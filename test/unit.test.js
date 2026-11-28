@@ -243,9 +243,12 @@ test('версія — лише в package.json; manifest.json синхроні�
   assert.doesNotMatch(fs.readFileSync(new URL('../src/config.js', import.meta.url), 'utf8'), /VERSION = '\d/);
 });
 
-test('назва розширення в manifest.json незмінна — інакше Claude Desktop поставить нову версію поруч зі старою', () => {
-  // Claude Desktop впізнає розширення за полем name (тека «Claude Extensions\local.mcpb.ua-legislation-mcp.ua-legislation-mcp»),
-  // а не за назвою файлу .mcpb. Якщо name зміниться, оновлення не замінить стару версію, а з'явиться другий сервер.
+test('ідентифікатор розширення незмінний — інакше Claude Desktop поставить нову версію поруч зі старою', () => {
+  // Claude Desktop впізнає розширення за автором і назвою з manifest.json: тека «Claude Extensions\local.mcpb.rmonakov.ua-legislation-mcp»
+  // (author.name → «rmonakov», name → «ua-legislation-mcp»), а не за назвою файлу .mcpb.
+  // Перевірено 28.11.2026: стара локальна збірка з author.name «Автори ua-legislation-mcp» стала окремим розширенням
+  // «local.mcpb.ua-legislation-mcp.ua-legislation-mcp», і після встановлення 0.1.4 у Claude Desktop було два сервери.
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.name, 'ua-legislation-mcp');
+  assert.equal(manifest.author?.name, 'Rmonakov');
 });
