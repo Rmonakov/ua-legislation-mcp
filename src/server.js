@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { VERSION } from './config.js';
 import { RadaError } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
+import { locate, parseStructure, topLevelSummary } from './structure.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
@@ -62,6 +63,21 @@ function textHeader(summary, edition) {
   if (summary.isArchive) lines.push('Увага: картка позначена як архівна копія документа.');
   lines.push('Джерело: офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
   return lines.join('\n');
+}
+
+/** Відповідь для параметра element: шлях, ідентифікатор, текст елемента, примітки про зміни — або чітка відмова. */
+function elementText(head, text, element, offset, maxChars) {
+  const doc = parseStructure(text);
+  const r = locate(doc, element);
+  if (!r.found) {
+    const summary = topLevelSummary(doc);
+    return `${head}\n---\nЕлемент «${element}» не знайдено. ${r.error}${summary ? `\nУ тексті: ${summary}.` : ''}\nПеревірте посилання або скористайтеся outline чи find.`;
+  }
+  const p = page(r.text, offset, maxChars);
+  const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}]` : '';
+  const notes = r.notes.length && !p.more ? `\n---\nПримітки про зміни до цього елемента:\n${r.notes.join('\n')}` : '';
+  const scope = r.scopeNote ? `\n${r.scopeNote}` : '';
+  return `${head}\nЕлемент: ${r.path}\nІдентифікатор: ${r.eId}${scope}\n---\n${p.chunk}${tail}${notes}`;
 }
 
 /**
@@ -145,6 +161,7 @@ export function createMcpServer({ client, index, compat = false }) {
       title: 'Текст акта (стаття, пошук, зміст)',
       description:
         'Повертає офіційний текст акта в поточній або вказаній редакції. Для довгих актів використовуй article (одна стаття), ' +
+        'element (частина, пункт, підпункт, абзац за посиланням українською), ' +
         'find (пошук фрагмента з контекстом і назвою статті) або outline (зміст: розділи, глави, статті). ' +
         'Без цих параметрів текст видається частинами по max_chars символів (параметр offset — для продовження). ' +
         'Кожна відповідь містить дату редакції і посилання на неї — наводь їх у результаті.',
@@ -152,6 +169,13 @@ export function createMcpServer({ client, index, compat = false }) {
         nreg: z.string().min(1).describe('Код документа nreg або посилання zakon.rada.gov.ua (можна з /edРРРРММДД)'),
         edition: z.string().optional().describe('Дата редакції: РРРРММДД або ДД.ММ.РРРР. Без неї — поточна редакція'),
         article: z.string().optional().describe('Номер статті: «23», «23-1», «23¹»'),
+        element: z
+          .string()
+          .optional()
+          .describe(
+            'Структурний елемент: посилання українською («частина друга статті 23», «пункт 3 частини першої статті 23», ' +
+              '«абзац другий пункту 5», «підпункт «а» пункту 2», «пункт 4 розділу VI», «пункт 3 Порядку») або ідентифікатор (art_23__para_1__point_3)',
+          ),
         find: z.string().optional().describe('Фрагмент тексту для пошуку в акті'),
         outline: z.boolean().optional().describe('Повернути зміст (розділи, глави, статті) замість тексту'),
         offset: z.number().int().min(0).optional().describe('З якого символу продовжити вивід'),
@@ -160,7 +184,7 @@ export function createMcpServer({ client, index, compat = false }) {
       },
       annotations: { title: 'Текст акта', ...READ_ONLY },
     },
-    async ({ nreg, edition, article, find, outline: wantOutline, offset, max_chars, context_lines }) => {
+    async ({ nreg, edition, article, element, find, outline: wantOutline, offset, max_chars, context_lines }) => {
       try {
         const ref = parseDocRef(nreg);
         const ed = normalizeEdition(edition) || ref.edition;
@@ -175,9 +199,13 @@ export function createMcpServer({ client, index, compat = false }) {
           const body = o.items.map((i) => `${i.kind === 'section' ? '' : '  '}${i.text}`).join('\n');
           return ok(`${head}\n---\nЗміст (${o.total}${o.total > o.items.length ? `, показано ${o.items.length}` : ''}):\n${body}`);
         }
+        if (element) return ok(elementText(head, text, element, offset ?? 0, maxChars));
         if (article) {
           const a = extractArticle(text, article);
           if (!a.found) {
+            // Номери з надрядковими цифрами портал пише злито («Стаття 141» = 14¹) — їх розпізнає розбір структури.
+            const viaStructure = locate(parseStructure(text), `стаття ${article}`);
+            if (viaStructure.found) return ok(elementText(head, text, `стаття ${article}`, offset ?? 0, maxChars));
             const hint = a.suggestions.length ? `Схожі статті:\n${a.suggestions.join('\n')}` : 'Перевірте номер або скористайтеся outline.';
             return ok(`${head}\n---\nСтаттю «${article}» не знайдено. ${hint}`);
           }
