@@ -465,6 +465,7 @@ curl.exe -sS --compressed -A "OpenData" -o 1315-18.card.json "https://data.rada.
 - Windows: PowerShell блокує `npx.ps1` — у інструкціях писати `npx.cmd`; ChatGPT вимагає віддалений HTTPS (тунель + секретний шлях); навички Codex — у `~/.agents/skills`.
 - Реліз створює Claude командою `gh release create` (тег створюється на GitHub, тож заборона push тегів не заважає); workflow спрацьовує на `release: published`. Порядок обов'язковий: спершу злити PR з версією, потім реліз — 28.11.2026 реліз v0.1.4, опублікований до злиття, вийшов без файлів (тег не збігся з `package.json`); його видалили разом з тегом і опублікували заново.
 - Не пиши в CHANGELOG технічним жаргоном: читачі — юристи.
+- Claude Desktop впізнає розширення за `name` у `manifest.json` (тека `Claude Extensionslocal.mcpb.ua-legislation-mcp.ua-legislation-mcp`), а не за назвою файлу: версія в назві `.mcpb` нешкідлива, а зміна `name` дасть другий сервер поруч зі старим. Тест у `unit.test.js` це стереже.
 - На комп'ютері власника `npm.cmd` у PowerShell може бути заблоковано груповою політикою («This program is blocked by group policy») — це не політика виконання скриптів; `npm` через Git Bash працює.
 - Надрядкові номери в текстах порталу злиті з основними (`141` = 14¹) — не покладайся на `normalizeArticleId` для таких текстів, бери номери з `parseStructure` (розділ 5.2).
 
