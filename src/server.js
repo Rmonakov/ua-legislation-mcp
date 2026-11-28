@@ -2,8 +2,8 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { VERSION } from './config.js';
 import { RadaError } from './rada-client.js';
-import { basisLabel, cardToText, fmtDate, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
-import { locate, parseStructure, topLevelSummary } from './structure.js';
+import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
+import { changedFragment, diffLines, locate, parseStructure, topLevelSummary } from './structure.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
@@ -66,7 +66,7 @@ function textHeader(summary, edition) {
 }
 
 /** Відповідь для параметра element: шлях, ідентифікатор, текст елемента, примітки про зміни — або чітка відмова. */
-function elementText(head, text, element, offset, maxChars) {
+async function elementText(head, text, element, offset, maxChars, future = null) {
   const doc = parseStructure(text);
   const r = locate(doc, element);
   if (!r.found) {
@@ -77,7 +77,55 @@ function elementText(head, text, element, offset, maxChars) {
   const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}]` : '';
   const notes = r.notes.length && !p.more ? `\n---\nПримітки про зміни до цього елемента:\n${r.notes.join('\n')}` : '';
   const scope = r.scopeNote ? `\n${r.scopeNote}` : '';
-  return `${head}\nЕлемент: ${r.path}\nІдентифікатор: ${r.eId}${scope}\n---\n${p.chunk}${tail}${notes}`;
+  const futureText = future ? await futureEditionsCheck(future, r) : '';
+  return `${head}\nЕлемент: ${r.path}\nІдентифікатор: ${r.eId}${scope}\n---\n${p.chunk}${tail}${notes}${futureText}`;
+}
+
+const FUTURE_MAX_EDITIONS = 5;
+const FUTURE_MAX_LINES = 6;
+const FUTURE_LONG_LINE = 200;
+
+/**
+ * Порівнює елемент із тим самим елементом (за eId) у кожній майбутній редакції акта.
+ * Тексти майбутніх редакцій портал віддає звичайним шляхом /edРРРРММДД.txt (умовні дати 3000010N для «дата не визначена»);
+ * вони незмінні й кешуються назавжди. Якщо текст отримати не вдалося — так і кажемо (не видаємо неперевірене за перевірене).
+ */
+async function futureEditionsCheck({ client, nreg, editions }, r) {
+  const list = editions.slice(0, FUTURE_MAX_EDITIONS);
+  const out = ['', '---', 'Майбутні редакції — перевірено порівнянням цього елемента:'];
+  const lines = (arr) => arr.slice(0, FUTURE_MAX_LINES).map((l) => `    ${l}`).join('\n') + (arr.length > FUTURE_MAX_LINES ? `\n    … (ще рядків: ${arr.length - FUTURE_MAX_LINES})` : '');
+  for (const e of list) {
+    const label = `${fmtFutureEdition(e)}${e.basis ? `, підстава ${basisLabel(e.basis)}` : ''}`;
+    try {
+      const { text } = await client.getText(nreg, String(e.date));
+      const f = locate(parseStructure(text), r.eId);
+      if (!f.found) {
+        out.push(`• ${label}: цього елемента в редакції немає (виключено або перенумеровано). Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      const d = diffLines(r.text, f.text);
+      if (d.same) {
+        out.push(`• ${label}: не змінюється.`);
+        continue;
+      }
+      out.push(`• ${label}: ЗМІНЮЄТЬСЯ.`);
+      if (d.removed.length === d.added.length && d.removed.length <= FUTURE_MAX_LINES && d.removed.some((l) => l.length > FUTURE_LONG_LINE)) {
+        // Довгі рядки змінено попарно — показуємо лише змінений фрагмент із контекстом.
+        d.removed.forEach((old, k) => {
+          const f = changedFragment(old, d.added[k]);
+          out.push(`  Було:  ${f.old}\n  Стане: ${f.new}`);
+        });
+      } else {
+        if (d.removed.length) out.push(`  Було:\n${lines(d.removed)}`);
+        if (d.added.length) out.push(`  Стане:\n${lines(d.added)}`);
+      }
+      out.push(`  Повністю: get_act_text з edition=${e.date} і element=${r.eId}; офіційний текст: ${siteLink(nreg, String(e.date))}`);
+    } catch (err) {
+      out.push(`• ${label}: не вдалося перевірити (${err?.message || err}). Не робіть висновку щодо цієї редакції без перевірки.`);
+    }
+  }
+  if (editions.length > list.length) out.push(`Ще майбутніх редакцій: ${editions.length - list.length} — не перевірено; дивіться get_act_card.`);
+  return out.join('\n');
 }
 
 /**
@@ -174,8 +222,13 @@ export function createMcpServer({ client, index, compat = false }) {
           .optional()
           .describe(
             'Структурний елемент: посилання українською («частина друга статті 23», «пункт 3 частини першої статті 23», ' +
-              '«абзац другий пункту 5», «підпункт «а» пункту 2», «пункт 4 розділу VI», «пункт 3 Порядку») або ідентифікатор (art_23__para_1__point_3)',
+              '«абзац другий пункту 5», «підпункт «а» пункту 2», «пункт 4 розділу VI», «пункт 3 Порядку») або ідентифікатор (art_23__para_1__point_3). ' +
+              'Якщо в акта є майбутні редакції, сервер сам порівнює з ними цей елемент і пише «змінюється» (з текстом «було / стане») або «не змінюється»',
           ),
+        future_editions: z
+          .boolean()
+          .optional()
+          .describe('Для element: порівняти елемент з майбутніми редакціями (типово так; перший раз — по одному запиту до порталу на кожну редакцію)'),
         find: z.string().optional().describe('Фрагмент тексту для пошуку в акті'),
         outline: z.boolean().optional().describe('Повернути зміст (розділи, глави, статті) замість тексту'),
         offset: z.number().int().min(0).optional().describe('З якого символу продовжити вивід'),
@@ -184,7 +237,7 @@ export function createMcpServer({ client, index, compat = false }) {
       },
       annotations: { title: 'Текст акта', ...READ_ONLY },
     },
-    async ({ nreg, edition, article, element, find, outline: wantOutline, offset, max_chars, context_lines }) => {
+    async ({ nreg, edition, article, element, future_editions, find, outline: wantOutline, offset, max_chars, context_lines }) => {
       try {
         const ref = parseDocRef(nreg);
         const ed = normalizeEdition(edition) || ref.edition;
@@ -199,13 +252,18 @@ export function createMcpServer({ client, index, compat = false }) {
           const body = o.items.map((i) => `${i.kind === 'section' ? '' : '  '}${i.text}`).join('\n');
           return ok(`${head}\n---\nЗміст (${o.total}${o.total > o.items.length ? `, показано ${o.items.length}` : ''}):\n${body}`);
         }
-        if (element) return ok(elementText(head, text, element, offset ?? 0, maxChars));
+        // Для поточної редакції елемент порівнюється з майбутніми — модель не мусить вгадувати, чи зміниться норма.
+        const future =
+          future_editions !== false && usedEd === summary.currentEdition && summary.futureEditions.length
+            ? { client, nreg: ref.nreg, editions: summary.futureEditions }
+            : null;
+        if (element) return ok(await elementText(head, text, element, offset ?? 0, maxChars, future));
         if (article) {
           const a = extractArticle(text, article);
           if (!a.found) {
             // Номери з надрядковими цифрами портал пише злито («Стаття 141» = 14¹) — їх розпізнає розбір структури.
             const viaStructure = locate(parseStructure(text), `стаття ${article}`);
-            if (viaStructure.found) return ok(elementText(head, text, `стаття ${article}`, offset ?? 0, maxChars));
+            if (viaStructure.found) return ok(await elementText(head, text, `стаття ${article}`, offset ?? 0, maxChars, future));
             const hint = a.suggestions.length ? `Схожі статті:\n${a.suggestions.join('\n')}` : 'Перевірте номер або скористайтеся outline.';
             return ok(`${head}\n---\nСтаттю «${article}» не знайдено. ${hint}`);
           }

@@ -81,9 +81,23 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(et, /Елемент: Розділ II → Стаття 23 → частина перша\nІдентифікатор: art_23__para_1/);
     assert.match(et, /---\n1\. Національні стандарти застосовуються добровільно\.\n---\nПримітки про зміни до цього елемента:\n\{Частина перша статті 23 в редакції Закону № 4196-IX\}/);
     assert.doesNotMatch(et, /Друга частина/);
+    // Майбутня редакція (умова «з дня припинення чи скасування воєнного стану») — частина перша не змінюється.
+    assert.match(et, /---\nМайбутні редакції — перевірено порівнянням цього елемента:\n• «з дня припинення чи скасування воєнного стану» \(дата не визначена\), підстава № 3153-IX \(nreg 3153-20\): не змінюється\./);
 
     const byId = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: 'art_23__para_2' } });
-    assert.match(text(byId), /Елемент: Розділ II → Стаття 23 → частина друга[\s\S]*2\. Друга частина тестової статті\./);
+    const bt = text(byId);
+    assert.match(bt, /Елемент: Розділ II → Стаття 23 → частина друга[\s\S]*2\. Друга частина тестової статті\./);
+    assert.match(
+      bt,
+      /підстава № 3153-IX \(nreg 3153-20\): ЗМІНЮЄТЬСЯ\.\n  Було:\n    2\. Друга частина тестової статті\.\n  Стане:\n    2\. Друга частина тестової статті в новій редакції\.\n  Повністю: get_act_text з edition=30000101 і element=art_23__para_2; офіційний текст: https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/1315-18\/ed30000101/,
+    );
+
+    // Без порівняння — на вимогу; і для вже майбутньої редакції порівнювати нема з чим.
+    const noFut = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: 'art_23__para_2', future_editions: false } });
+    assert.doesNotMatch(text(noFut), /Майбутні редакції — перевірено/);
+    const inFut = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: 'art_23__para_2', edition: '30000101' } });
+    assert.match(text(inFut), /майбутня редакція[\s\S]*в новій редакції\./);
+    assert.doesNotMatch(text(inFut), /Майбутні редакції — перевірено/);
 
     const noEl = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: "частина п'ята статті 23" } });
     assert.notEqual(noEl.isError, true);
