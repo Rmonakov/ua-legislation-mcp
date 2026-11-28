@@ -266,4 +266,7 @@ test('навички й інструкції сервера: застереже�
   const { SERVER_INSTRUCTIONS } = await import('../src/server.js');
   assert.match(SERVER_INSTRUCTIONS, /element/);
   assert.match(SERVER_INSTRUCTIONS, /Стаття 141\.» = стаття 14¹/);
+  // 0.2б: модель має знати, коли викликати check_references.
+  assert.match(base, /check_references/);
+  assert.match(SERVER_INSTRUCTIONS, /check_references/);
 });

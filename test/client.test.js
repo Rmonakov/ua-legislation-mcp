@@ -119,7 +119,7 @@ test('локальний індекс: пошук за назвою, номер�
   const { cfg, client } = mk();
   const idx = new IndexStore(client, cfg);
   assert.equal(await idx.ensure(), 'ready');
-  assert.equal(idx.docs.length, 8);
+  assert.equal(idx.docs.length, 15);
   const r1 = idx.search('стандартизацію');
   assert.equal(r1[0].nreg, '1315-18');
   assert.ok(r1.some((d) => d.nreg === '999-18'));

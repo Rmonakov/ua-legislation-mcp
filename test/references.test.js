@@ -1,0 +1,347 @@
+// check_references (етап 0.2б): розпізнавання згадок, визначення nreg, перевірка елементів, обмеження часу.
+// Без мережі: перелік документів — test/fake-rada.js (коди видів і видавців як у справжніх довідниках),
+// тексти — справжні з test/fixtures і тестовий текст закону 1315-18.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { IndexStore, foldNum, parseDocLine, parseOrgans, titleKey } from '../src/index-store.js';
+import { elementsBefore, findReferences, parseUaDate, readQuoted } from '../src/references.js';
+import { checkReferences, editionAt, reportText, reportView, resolveMention, sameNum } from '../src/check-references.js';
+import { RadaError } from '../src/rada-client.js';
+import { CARD_1315, DOC_TXT, EXTRA_ACTS, ORGANS_TXT, TEXT_1315_CURRENT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
+
+const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
+
+function makeIndex() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-ref-'));
+  const idx = new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 7 * 86400000 });
+  idx._load(encodeCp1251(DOC_TXT));
+  return idx;
+}
+const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+const DICTS = { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) };
+const CODES = [
+  { nreg: '435-15', title: 'Цивільний кодекс України', status: 5 },
+  { nreg: '8073-10', title: 'Кодекс України про адміністративні правопорушення', status: 5 },
+  { nreg: '254к/96-вр', title: 'Конституція України', status: 5 },
+  { nreg: '2341-14', title: 'Кримінальний кодекс України', status: 5 },
+  { nreg: '4651-17', title: 'Кримінальний процесуальний кодекс України', status: 5 },
+];
+const one = (text, opts) => findReferences(text, { codes: CODES, ...opts }).mentions;
+
+// ─── Перелік документів ────────────────────────────────────────────────────
+
+test('поле видавців doc.txt: «коди:дати:номери» з кількома видавцями', () => {
+  assert.deepEqual(parseOrgans('1:20140605:1315-VII'), [{ org: 1, date: '20140605', num: '1315-VII' }]);
+  // спільний наказ: одна дата й один номер на двох видавців
+  assert.deepEqual(parseOrgans('130|1206:20251118:448/1522'), [
+    { org: 130, date: '20251118', num: '448/1522' },
+    { org: 1206, date: '20251118', num: '448/1522' },
+  ]);
+  // договір: у кожного видавця своя дата й номер
+  assert.deepEqual(parseOrgans('2|329:20260819|20260723:6138/916|G1/1342'), [
+    { org: 2, date: '20260819', num: '6138/916' },
+    { org: 329, date: '20260723', num: 'G1/1342' },
+  ]);
+  assert.deepEqual(parseOrgans('70:20261124:'), [{ org: 70, date: '20261124', num: '' }]);
+  const d = parseDocLine('550485\tz1736-25\tПро затвердження Порядку\t5\t9|25\t60|1361:20251120:3179/5/601\t60:20251124:1736/45142\t1\t20251120');
+  assert.equal(d.organs.length, 2);
+  assert.equal(d.organs[1].num, '3179/5/601');
+  assert.equal(d.minjust, '60:20251124:1736/45142');
+});
+
+test('номери й назви для порівняння: латиниця/кирилиця, лапки, тире', () => {
+  assert.equal(foldNum('1315-VII'), foldNum('1315-VІІ')); // кирилична «І»
+  assert.equal(foldNum('4196-IX'), foldNum('4196-ІХ'));
+  assert.equal(foldNum('1163-р'), foldNum('1163-p'));
+  assert.notEqual(foldNum('1315-VII'), foldNum('1315-VIII'));
+  assert.equal(titleKey('Про «Державний» бюджет — 2025'), titleKey('Про "Державний" бюджет - 2025.'));
+  assert.ok(sameNum('493/92', '493'));
+  assert.ok(sameNum('156/92-рп', '156'));
+  assert.ok(!sameNum('1493/92', '493'));
+  assert.ok(!sameNum('493/92', '493/93'));
+});
+
+// ─── Розпізнавання ─────────────────────────────────────────────────────────
+
+test('дати: цифрами й словами', () => {
+  assert.equal(parseUaDate('05.06.2014'), '20140605');
+  assert.equal(parseUaDate('5 червня 2014 року'), '20140605');
+  assert.equal(parseUaDate('11 грудня 1996 р.'), '19961211');
+  assert.equal(parseUaDate('32.01.2020'), null);
+});
+
+test('назва в лапках: вкладені «„“», прямі "…" з вкладеними', () => {
+  assert.equal(readQuoted('«Про внесення змін до Закону України „Про стандартизацію“» (ВВР)', 0).title, 'Про внесення змін до Закону України „Про стандартизацію“');
+  assert.equal(readQuoted('"Про внесення змін до Закону України "Про стандартизацію"" та', 0).title, 'Про внесення змін до Закону України "Про стандартизацію"');
+  assert.equal(readQuoted('“Про доступ до публічної інформації”.', 0).title, 'Про доступ до публічної інформації');
+});
+
+test('закон: вид у відмінках, дата, номер, назва; елемент перед назвою', () => {
+  const [m] = one('Відповідно до пункту 3 частини першої статті 23 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію» встановлено.');
+  assert.equal(m.kind, 'law');
+  assert.equal(m.date, '20140605');
+  assert.equal(m.num, '1315-VII');
+  assert.equal(m.title, 'Про стандартизацію');
+  assert.deepEqual(m.elements, ['пункту 3 частини першої статті 23']);
+  assert.match(m.raw, /^пункту 3 частини першої статті 23 Закону України/);
+  assert.equal(m.line, 1);
+  // номер перед датою, «Законом», дата словами
+  const [n] = one('Законом України № 1315-VII від 5 червня 2014 року');
+  assert.equal(n.date, '20140605');
+  assert.equal(n.num, '1315-VII');
+});
+
+test('переліки й діапазони елементів, скорочення, розділ із назвою в лапках, кириличні римські цифри', () => {
+  assert.deepEqual(one('статей 5 і 7 Закону України «Про доступ до публічної інформації»')[0].elements, ['статті 5', 'статті 7']);
+  assert.deepEqual(one('частин першої та другої статті 9 Закону України «Про X»')[0].elements, ['частин першої статті 9', 'частин другої статті 9']);
+  assert.deepEqual(one('статтями 5–7 Закону України «Про X»')[0].elements, ['статтями 5', 'статтями 6', 'статтями 7']);
+  assert.deepEqual(one('ст. 23 Закону України «Про X»')[0].elements, ['статті 23']);
+  assert.deepEqual(one('пункт 4 розділу VI «Прикінцеві положення» Закону України «Про X»')[0].elements, ['пункт 4 розділу VI']);
+  assert.deepEqual(one('пункт 4 розділу ІІ Закону України «Про X»')[0].elements, ['пункт 4 розділу II']);
+  assert.deepEqual(one('підпункту «а» пункту 2 Закону України «Про X»')[0].elements, ['підпункту «а» пункту 2']);
+  assert.deepEqual(one('абзацу двадцять першого статті 1 Закону України «Про X»')[0].elements, ['абзацу двадцять першого статті 1']);
+  // елемент без номера не перевіряємо
+  assert.deepEqual(one('статті Закону України «Про X»')[0].elements, []);
+});
+
+test('кодекси й Конституція — за назвою в будь-якому відмінку; найдовша назва перемагає', () => {
+  const ms = one('статтею 14¹ Кодексу України про адміністративні правопорушення, частиною другою статті 3 Цивільного кодексу України, статтею 19 Конституції України, статті 263 Кримінального процесуального кодексу України');
+  assert.deepEqual(ms.map((m) => [m.kind, m.codeCandidates[0], m.elements[0]]), [
+    ['code', '8073-10', 'статтею 14¹'],
+    ['code', '435-15', 'частиною другою статті 3'],
+    ['constitution', '254к/96-вр', 'статтею 19'],
+    ['code', '4651-17', 'статті 263'],
+  ]);
+  // слова мають іти підряд
+  assert.equal(one('кримінальний процес за кодексом України').length, 0);
+});
+
+test('постанова КМУ з Порядком, указ, розпорядження, наказ із реєстрацією в Мін\'юсті, спільний наказ', () => {
+  const [p] = one('Пунктом 14 Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376, встановлено.');
+  assert.equal(p.kind, 'resolution');
+  assert.equal(p.issuer, 'Кабінету Міністрів України');
+  assert.deepEqual([p.date, p.num], ['20010423', '376']);
+  assert.deepEqual(p.elements, ['пунктом 14 Порядку']);
+  const [u, r] = one('Указом Президента України від 3 жовтня 1992 р. № 493 та розпорядженням Кабінету Міністрів України від 31.12.2024 № 1351-р');
+  assert.deepEqual([u.kind, u.issuer, u.num], ['decree', 'Президента України', '493']);
+  assert.deepEqual([r.kind, r.num], ['kmu_order', '1351-р']);
+  const [o] = one('наказ Міністерства освіти і науки України від 23.06.2025 № 899 «Про внесення змін», зареєстрований у Міністерстві юстиції України 25 червня 2025 р. за № 982/44388');
+  assert.equal(o.issuer, 'Міністерства освіти і науки України');
+  assert.deepEqual(o.minjust, { date: '20250625', num: '982/44388' });
+  const [j] = one("наказом Міністерства юстиції України, Міністерства охорони здоров'я від 20.11.2025 № 3179/5/601");
+  assert.equal(j.issuer, "Міністерства юстиції України Міністерства охорони здоров'я");
+  assert.equal(j.num, '3179/5/601');
+});
+
+test('посилання на сам документ, «зазначений», акти ЄС, кілька назв, загальні слова', () => {
+  const r = findReferences(
+    'Статтею 5 цього Закону. Абзац другий пункту 4 зазначеної постанови. Регламент (ЄС) 2016/679 Європейського Парламенту та Ради; Директива 2002/58/ЄС. ' +
+      'Законів України «Про Кабінет Міністрів України» та «Про центральні органи виконавчої влади». Відповідно до закону. Закон Республіки Польща від 01.01.2020 № 5. ' +
+      'рішенням Кабінету Міністрів України від 01.02.2024 № 5 щодо Регламенту (ЄС) № 910/2014.',
+    { codes: CODES },
+  );
+  assert.equal(r.selfRefs.length, 1);
+  assert.deepEqual(r.euActs.map((e) => e.raw), ['Регламент (ЄС) 2016/679', 'Директива 2002/58/ЄС', 'Регламенту (ЄС) № 910/2014']);
+  const kinds = r.mentions.map((m) => [m.kind, m.anaphor, m.title, m.num]);
+  assert.deepEqual(kinds, [
+    ['resolution', true, null, null],
+    ['law', false, 'Про Кабінет Міністрів України', null],
+    ['law', false, 'Про центральні органи виконавчої влади', null],
+    ['decision', false, null, '5'],
+  ]);
+  assert.deepEqual(r.mentions[0].elements, ['абзац другий пункту 4']);
+});
+
+test('елемент шукається лише в межах речення', () => {
+  const t = 'Стаття 5. Закону України «Про X»';
+  assert.deepEqual(elementsBefore(t, t.indexOf('Закону')).refs, []);
+});
+
+test('справжні тексти з бази: постанова КМУ 376-2001-п і закон 1315-18', () => {
+  const r = findReferences(fixture('376-2001-p.ed20251011.txt'), { codes: CODES });
+  const byNum = (n) => r.mentions.find((m) => m.num === n);
+  assert.equal(byNum('1504').title, 'Про запровадження Єдиного державного реєстру нормативних актів та здійснення правової інформатизації України');
+  assert.deepEqual([byNum('493').kind, byNum('493').date], ['decree', '19921003']);
+  assert.deepEqual([byNum('731').kind, byNum('731').date], ['resolution', '19921228']);
+  assert.ok(r.mentions.some((m) => m.kind === 'law' && m.title === 'Про доступ до публічної інформації'));
+  const law = findReferences(fixture('1315-18.ed20250828.txt'), { codes: CODES });
+  const consumers = law.mentions.find((m) => m.title === 'Про захист прав споживачів');
+  assert.deepEqual(consumers.elements, ['абзац четвертий частини першої статті 15']);
+  assert.ok(law.selfRefs.length >= 10, '«цього Закону» не є згадкою іншого акта');
+});
+
+// ─── Визначення nreg ───────────────────────────────────────────────────────
+
+test('nreg за реквізитами, назвою, номером; розбіжності реквізитів; неоднозначність', () => {
+  const idx = makeIndex();
+  const res = (text) => {
+    const [m] = findReferences(text, { codes: idx.codes() }).mentions;
+    return resolveMention(m, idx, DICTS);
+  };
+  let r = res('Закону України від 05.06.2014 № 1315-VII «Про стандартизацію»');
+  assert.deepEqual([r.state, r.doc.nreg, r.via, r.issues], ['found', '1315-18', 'requisites', []]);
+  r = res('Закону України від 05.06.2015 № 1315-VII «Про стандартизацію»');
+  assert.equal(r.doc.nreg, '1315-18');
+  assert.deepEqual(r.issues, ['реквізити не збігаються: у тексті від 05.06.2015 № 1315-VII, у базі від 05.06.2014 № 1315-VII']);
+  r = res('Закону України «Про доступ до публічної інформації»');
+  assert.deepEqual([r.doc.nreg, r.via], ['2939-17', 'title']);
+  // Чинний закон з цією назвою — перевага перед тим, що втратив чинність, лише за точного збігу назви.
+  r = res('Закону України «Про публічні закупівлі»');
+  assert.equal(r.state, 'ambiguous');
+  assert.deepEqual(r.candidates.map((d) => d.nreg).sort(), ['4888-20', '922-19']);
+  r = res('Закону України від 25.12.2015 № 922-VIII «Про публічні закупівлі»');
+  assert.equal(r.doc.nreg, '922-19');
+  r = res('Указом Президента України від 3 жовтня 1992 р. № 493');
+  assert.deepEqual([r.doc.nreg, r.issues], ['493/92', []]);
+  r = res('наказ Міністерства освіти і науки України від 23.06.2025 № 899, зареєстрований у Міністерстві юстиції України 25 червня 2025 р. за № 982/44388');
+  assert.deepEqual([r.doc.nreg, r.via], ['z0982-25', 'minjust']);
+  r = res('наказ Міністерства освіти і науки України від 23.06.2025 № 899, зареєстрований у Міністерстві юстиції України 25 червня 2025 р. за № 982/44389');
+  assert.equal(r.doc.nreg, 'z0982-25');
+  assert.match(r.issues[0], /реєстрація в Мін'юсті не збігається: у тексті від 25\.06\.2025 № 982\/44389, у базі від 25\.06\.2025 № 982\/44388/);
+  r = res("наказом Міністерства юстиції України, Міністерства охорони здоров'я від 20.11.2025 № 3179/5/601");
+  assert.equal(r.doc.nreg, 'z1736-25');
+  r = res('статтею 14¹ Кодексу України про адміністративні правопорушення');
+  assert.deepEqual([r.doc.nreg, r.via], ['8073-10', 'name']);
+  r = res('Цивільного кодексу України');
+  assert.equal(r.doc.nreg, '435-15', 'архівна копія «(редакції до …)» не є кандидатом');
+  r = res('постанови Кабінету Міністрів України від 01.01.2020 № 9999');
+  assert.equal(r.state, 'not_found');
+  assert.match(r.reason, /за реквізитами \(від 01\.01\.2020 № 9999\) документ не знайдено/);
+  // постанова з такими реквізитами є, але вид у тексті інший — не підставляємо
+  r = res('наказом Кабінету Міністрів України від 23.04.2001 № 376');
+  assert.equal(r.state, 'not_found');
+});
+
+test('редакція на дату', () => {
+  const eds = [{ date: '20140605' }, { date: '20200419' }, { date: '20250828' }, { date: '30000101' }];
+  assert.equal(editionAt(eds, '20210101'), '20200419');
+  assert.equal(editionAt(eds, '20250828'), '20250828');
+  assert.equal(editionAt(eds, '29991231'), '20250828');
+  assert.equal(editionAt(eds, '20100101'), null);
+});
+
+// ─── Перевірка: картки, елементи, обмеження часу ───────────────────────────
+
+/** Клієнт порталу без мережі: картки й тексти з імітації; кожен «запит» до порталу просуває годинник. */
+function stubClient({ clock, perRequestMs = 0, failOn = null, cached = new Set() } = {}) {
+  const cards = { '1315-18': CARD_1315, ...Object.fromEntries(Object.entries(EXTRA_ACTS).map(([k, v]) => [k, v.card])) };
+  const texts = { '1315-18@20250828': TEXT_1315_CURRENT };
+  for (const [k, v] of Object.entries(EXTRA_ACTS)) for (const [ed, t] of Object.entries(v.texts)) texts[`${k}@${ed}`] = t;
+  const requests = [];
+  const hit = (what) => {
+    if (failOn && what.startsWith(failOn)) throw new RadaError('daily_limit', 'Досягнуто добового ліміту запитів до порталу.');
+    requests.push(what);
+    if (clock) clock.t += perRequestMs;
+  };
+  return {
+    requests,
+    cfg: { checkBudgetMs: 40000 },
+    peekCard: (n) => (cached.has(n) ? cards[n] : null),
+    hasText: (n, ed) => cached.has(n) && Boolean(texts[`${n}@${ed}`]),
+    async getCard(n) {
+      if (!cached.has(n)) hit(`card ${n}`);
+      if (!cards[n]) throw new RadaError('not_found', `Документ з кодом «${n}» не знайдено в базі.`);
+      return cards[n];
+    },
+    async getText(n, ed) {
+      if (!cached.has(n)) hit(`text ${n}@${ed}`);
+      const t = texts[`${n}@${ed}`];
+      if (!t) throw new RadaError('not_found', `немає тексту ${n}@${ed}`);
+      return { text: t, edition: ed, card: cards[n] };
+    },
+  };
+}
+
+const PROJECT = [
+  '1. Відповідно до частини першої статті 23 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію» та статті 99 цього ж акта — частини другої статті 99 Закону України «Про стандартизацію».',
+  '2. Пунктом 14 Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376.',
+  '3. Згідно зі статтею 14¹ Кодексу України про адміністративні правопорушення і статтею 5 цього Закону.',
+  '4. Закону України від 05.06.2014 № 1315-VII «Про стандартизацію продукції»; постанови Кабінету Міністрів України від 01.01.2020 № 9999; Директива 2002/58/ЄС.',
+].join('\n');
+
+test('перевірка: статус, назва, елементи, посилання на редакцію; звіт', async () => {
+  const idx = makeIndex();
+  const client = stubClient();
+  const progress = [];
+  const rep = await checkReferences({ text: PROJECT, client, index: idx, dicts: DICTS, budgetMs: 40000, onProgress: (d, t) => progress.push(`${d}/${t}`) });
+  const v = reportView(rep);
+  const find = (re) => v.items.find((x) => re.test(x.mention));
+  const a = find(/^частини першої статті 23 Закону/);
+  assert.equal(a.nreg, '1315-18');
+  assert.equal(a.status, 'Чинний');
+  assert.equal(a.requisites, 'збігаються');
+  assert.equal(a.title, 'збігається');
+  assert.equal(a.elements, 'частини першої статті 23: є');
+  assert.match(a.edition, /^28\.08\.2025 https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/1315-18\/ed20250828$/);
+  const b = find(/^частини другої статті 99/);
+  assert.equal(b.elements, 'частини другої статті 99: НЕМАЄ');
+  assert.match(b.issues.join(), /елемент «частини другої статті 99» — у тексті немає: Стаття 99\. Наявні статті: 1, 2, 23, 23¹, 24\./);
+  const p = find(/^Пунктом 14 Порядку/);
+  assert.deepEqual([p.nreg, p.elements], ['376-2001-п', 'пунктом 14 Порядку: є']);
+  const k = find(/^статтею 14¹ Кодексу/);
+  assert.deepEqual([k.nreg, k.elements, k.requisites, k.title], ['8073-10', 'статтею 14¹: є', '—', '—']);
+  const wrongTitle = find(/«Про стандартизацію продукції»/);
+  assert.equal(wrongTitle.title, 'інша: «Про стандартизацію»');
+  assert.deepEqual(v.unresolved.map((u) => u.mention), ['постанови Кабінету Міністрів України від 01.01.2020 № 9999']);
+  assert.equal(v.selfRefs, 1);
+  assert.equal(v.euActs.length, 1);
+  assert.equal(v.skipped.length, 0);
+  // 1315-18 має майбутню редакцію (воєнний стан) — окремий розділ звіту
+  assert.equal(v.future[0].nreg, '1315-18');
+  // по одному запиту на картку і текст кожного акта; повторні згадки — без нових запитів
+  assert.deepEqual(client.requests.sort(), ['card 1315-18', 'card 376-2001-п', 'card 8073-10', 'text 1315-18@20250828', 'text 376-2001-п@20251011', 'text 8073-10@20261115']);
+  assert.equal(progress.at(-1), '3/3');
+  const text = reportText(v);
+  assert.match(text, /\| № \| Згадка \(рядок\) \| nreg \| Статус \| Реквізити \| Назва \| Елемент \| Редакція \|/);
+  assert.match(text, /Потребують уваги:\n• рядок 1 — частини другої статті 99/);
+  assert.match(text, /Нерозпізнані згадки \(перевірте вручну\):\n• рядок 4 — постанови Кабінету Міністрів України від 01\.01\.2020 № 9999: за реквізитами/);
+  assert.match(text, /Акти ЄС \(цей сервер їх не перевіряє\): Директива 2002\/58\/ЄС \(р\. 4\)/);
+  assert.match(text, /Посилань на сам документ \(«цього Закону» тощо\): 1/);
+});
+
+test('обмеження часу: решта актів — у наступному виклику; акти з кешу не чекають', async () => {
+  const idx = makeIndex();
+  const clock = { t: 0 };
+  const client = stubClient({ clock, perRequestMs: 15000 });
+  const rep = await checkReferences({ text: PROJECT, client, index: idx, dicts: DICTS, budgetMs: 40000, now: () => clock.t });
+  const v = reportView(rep);
+  // 1-й акт: 2 запити (30 с), 2-й: ще 2 (60 с) — далі ліміт вичерпано
+  assert.equal(v.checkedActs, 2);
+  assert.equal(v.skipped.length, 1);
+  const skippedNreg = v.skipped[0].nreg;
+  const row = v.items.find((x) => x.nreg === skippedNreg);
+  assert.match(row.status, /\(за переліком документів\)/);
+  assert.match(row.elements, /не перевірено/);
+  assert.match(reportText(v), /Викличте check_references ще раз з тим самим текстом/);
+  // Наступний виклик: перевірене — з кешу (без часу), решта — у межах ліміту.
+  const cached = new Set([...rep.acts.values()].filter((a) => a.summary).map((a) => a.nreg));
+  const clock2 = { t: 0 };
+  const client2 = stubClient({ clock: clock2, perRequestMs: 15000, cached });
+  const v2 = reportView(await checkReferences({ text: PROJECT, client: client2, index: idx, dicts: DICTS, budgetMs: 40000, now: () => clock2.t }));
+  assert.equal(v2.skipped.length, 0);
+  assert.equal(v2.checkedActs, 3);
+  assert.equal(client2.requests.length, 2);
+});
+
+test('добовий ліміт: решту не запитуємо, кажемо прямо', async () => {
+  const idx = makeIndex();
+  const client = stubClient({ failOn: 'card 376' });
+  const v = reportView(await checkReferences({ text: PROJECT, client, index: idx, dicts: DICTS, budgetMs: 40000 }));
+  const row = v.items.find((x) => x.nreg === '376-2001-п');
+  assert.match(row.issues.join(), /не вдалося перевірити: Досягнуто добового ліміту/);
+  assert.match(row.elements, /не вдалося перевірити/);
+  // акти після помилки ліміту не запитуються
+  assert.ok(v.skipped.every((s) => /ліміт/.test(s.reason)));
+});
+
+test('перевірка на дату: редакція, чинна на ту дату', async () => {
+  const idx = makeIndex();
+  const client = stubClient();
+  const v = reportView(await checkReferences({ text: 'статті 1 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію»', date: '20210101', client, index: idx, dicts: DICTS }));
+  const ed = editionAt(CARD_1315.eds.map((e) => ({ date: String(e.datred) })), '20210101');
+  assert.match(v.items[0].edition, new RegExp(`/ed${ed}$`));
+  assert.equal(v.future.length, 0, 'для перевірки на дату розділ майбутніх редакцій не показуємо');
+});
