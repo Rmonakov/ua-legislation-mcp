@@ -252,3 +252,18 @@ test('ідентифікатор розширення незмінний — і�
   assert.equal(manifest.name, 'ua-legislation-mcp');
   assert.equal(manifest.author?.name, 'Rmonakov');
 });
+
+test('навички й інструкції сервера: застереження і нові можливості', async () => {
+  // CLAUDE.md: кожна публічна навичка містить застереження.
+  const dir = new URL('../skills/', import.meta.url);
+  for (const name of fs.readdirSync(dir)) {
+    const skill = fs.readFileSync(new URL(`${name}/SKILL.md`, dir), 'utf8');
+    assert.match(skill, /Допоміжний інструмент; не офіційний документ і не замінює фахової перевірки\./, name);
+  }
+  const base = fs.readFileSync(new URL('npa-ofitsiini-dzherela/SKILL.md', dir), 'utf8');
+  assert.match(base, /get_act_text з element/);
+  assert.match(base, /не вдалося перевірити/);
+  const { SERVER_INSTRUCTIONS } = await import('../src/server.js');
+  assert.match(SERVER_INSTRUCTIONS, /element/);
+  assert.match(SERVER_INSTRUCTIONS, /Стаття 141\.» = стаття 14¹/);
+});
