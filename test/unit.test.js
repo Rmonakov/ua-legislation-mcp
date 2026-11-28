@@ -242,3 +242,10 @@ test('версія — лише в package.json; manifest.json синхроні�
   assert.equal(manifest.version, pkg.version, 'запустіть npm run version:sync');
   assert.doesNotMatch(fs.readFileSync(new URL('../src/config.js', import.meta.url), 'utf8'), /VERSION = '\d/);
 });
+
+test('назва розширення в manifest.json незмінна — інакше Claude Desktop поставить нову версію поруч зі старою', () => {
+  // Claude Desktop впізнає розширення за полем name (тека «Claude Extensions\local.mcpb.ua-legislation-mcp.ua-legislation-mcp»),
+  // а не за назвою файлу .mcpb. Якщо name зміниться, оновлення не замінить стару версію, а з'явиться другий сервер.
+  const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  assert.equal(manifest.name, 'ua-legislation-mcp');
+});
