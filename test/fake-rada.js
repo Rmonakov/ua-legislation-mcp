@@ -77,7 +77,11 @@ export const TEXT_1315_CURRENT = [
 
 export const TEXT_1315_2020 = TEXT_1315_CURRENT.replace('застосовуються добровільно', "застосовуються обов'язково").replace(/Стаття 23-1[\s\S]*?(?=Стаття 24)/, '');
 
-export const TEXT_CONST = 'КОНСТИТУЦІЯ УКРАЇНИ\r\nСтаття 1. Тестова стаття конституції.\r\n';
+// Майбутня редакція (картка 1315-18: datred 30000101 «з дня припинення чи скасування воєнного стану»).
+// Як на справжньому порталі: інший апостроф і номери через дефіс; по суті змінюється лише частина друга статті 23.
+export const TEXT_1315_FUTURE = TEXT_1315_CURRENT.replace('2. Друга частина тестової статті.', '2. Друга частина тестової статті в новій редакції.');
+
+export const TEXT_CONST ='КОНСТИТУЦІЯ УКРАЇНИ\r\nСтаття 1. Тестова стаття конституції.\r\n';
 
 export const R_TSV = [
   'num\tcard\tnazva\tstatus\tpublics\tlink\tsize\tfile',
@@ -147,6 +151,7 @@ export function startFakeRada({ gzip = true } = {}) {
     if (p === '/laws/show/1315-18.txt') return send(200, `﻿${TEXT_1315_CURRENT}`);
     if (p === '/laws/show/1315-18/ed20200419.txt') return send(200, TEXT_1315_2020);
     if (p === '/laws/show/1315-18/ed20250828.txt') return send(200, TEXT_1315_CURRENT);
+    if (p === '/laws/show/1315-18/ed30000101.txt') return send(200, TEXT_1315_FUTURE);
     if (p === '/laws/show/254к/96-вр.txt') return send(200, TEXT_CONST);
     if (p === '/laws/main/r.tsv') {
       if (state.rTsvCharset === 'widows-1251') return sendConditional(encodeCp1251(state.rTsv), 'text/plain; charset=widows-1251');

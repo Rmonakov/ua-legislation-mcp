@@ -726,6 +726,72 @@ export function locate(doc, ref) {
   return finish(r);
 }
 
+/**
+ * Текст для порівняння редакцій. Поточна редакція на порталі пише надрядкові номери злито й апостроф «'»
+ * («статтями 411 - 413», «Стаття 1721-1»), майбутні — через дефіс і «’» («41-1 - 41-3», «172-1-1»).
+ * Дефіс між цифрами прибираємо з lookbehind, інакше «172-1-1» не збігається з «1721-1». Лише для порівняння —
+ * людині показуємо оригінальний текст.
+ */
+export function comparableText(s) {
+  return String(s ?? '')
+    .replace(/(?<=\d)[-‐-―](?=\d)/g, '')
+    .replace(/[’ʼ`´]/g, "'")
+    .replace(/[ \t ]+/g, ' ')
+    .trim();
+}
+
+/**
+ * Порівняння двох текстів елемента по рядках (найдовша спільна підпослідовність за comparableText).
+ * @returns {{same:boolean, removed:string[], added:string[]}} — оригінальні рядки, яких немає в іншому тексті.
+ */
+export function diffLines(oldText, newText) {
+  const a = String(oldText ?? '').split('\n');
+  const b = String(newText ?? '').split('\n');
+  const ca = a.map(comparableText);
+  const cb = b.map(comparableText);
+  const n = a.length;
+  const m = b.length;
+  const L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = ca[i] === cb[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const removed = [];
+  const added = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (ca[i] === cb[j]) {
+      i++;
+      j++;
+    } else if (L[i + 1][j] >= L[i][j + 1]) removed.push(a[i++]);
+    else added.push(b[j++]);
+  }
+  while (i < n) removed.push(a[i++]);
+  while (j < m) added.push(b[j++]);
+  return { same: !removed.length && !added.length, removed, added };
+}
+
+/**
+ * Змінений фрагмент довгого рядка з кількома словами контексту:
+ * «…законами України "Про …" [та] "Про запобігання корупції", -» / «… [, "Про службу …" та] …».
+ * Слова порівнюються за comparableText; порожня частина позначається «[немає]».
+ */
+export function changedFragment(oldLine, newLine, context = 5) {
+  const A = String(oldLine ?? '').split(/\s+/).filter(Boolean);
+  const B = String(newLine ?? '').split(/\s+/).filter(Boolean);
+  const ca = A.map(comparableText);
+  const cb = B.map(comparableText);
+  let p = 0;
+  while (p < A.length && p < B.length && ca[p] === cb[p]) p++;
+  let s = 0;
+  while (s < A.length - p && s < B.length - p && ca[A.length - 1 - s] === cb[B.length - 1 - s]) s++;
+  const show = (W) => {
+    const mid = W.slice(p, W.length - s).join(' ') || 'немає';
+    const left = W.slice(Math.max(0, p - context), p).join(' ');
+    const right = W.slice(W.length - s, W.length - s + context).join(' ');
+    return `${p > context ? '…' : ''}${left ? `${left} ` : ''}[${mid}]${right ? ` ${right}` : ''}${s > context ? '…' : ''}`;
+  };
+  return { old: show(A), new: show(B) };
+}
+
 /** Короткий перелік верхнього рівня — для підказки, коли елемент не знайдено. */
 export function topLevelSummary(doc) {
   const out = [];

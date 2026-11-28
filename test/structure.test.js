@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, parseStructure } from '../src/structure.js';
+import { changedFragment, comparableText, diffLines, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, parseStructure } from '../src/structure.js';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 const LAW = parseStructure(fixture('1315-18.ed20250828.txt'));
@@ -137,6 +137,27 @@ test('злиті надрядкові номери: лише якщо послі
   // Виключена стаття і нова з тим самим номером (так у КУпАП зі статтею 163): береться чинна.
   const dup = parseStructure('Стаття 162. Назва\nТекст.\nСтаття 163. {Статтю 163 виключено}\nСтаття 163. Нова назва\nНовий текст.\nСтаття 164. Назва\nТекст.');
   assert.equal(locate(dup, 'стаття 163').text, 'Стаття 163. Нова назва\nНовий текст.');
+});
+
+test('порівняння редакцій: злиті номери й апострофи — не зміна', () => {
+  // Поточна редакція КУпАП і майбутні записують те саме по-різному (перевірено на 8073-10, 28.11.2026).
+  assert.equal(comparableText('Стаття 1721-1. Порушення'), comparableText('Стаття 172-1-1. Порушення'));
+  assert.equal(comparableText("статтями 411 - 413, пов'язані"), comparableText('статтями 41-1 - 41-3, пов’язані'));
+  assert.deepEqual(diffLines('Стаття 141. Назва\nТекст.', 'Стаття 14-1. Назва\nТекст.'), { same: true, removed: [], added: [] });
+  const d = diffLines('Стаття 413. Назва\nколективних угод, договорів\nКінець.', 'Стаття 41-3. Назва\nколективних договорів, угод\nКінець.');
+  assert.equal(d.same, false);
+  assert.deepEqual(d.removed, ['колективних угод, договорів']);
+  assert.deepEqual(d.added, ['колективних договорів, угод']);
+  assert.deepEqual(diffLines('а\nб', 'а\nб\nв'), { same: false, removed: [], added: ['в'] });
+  // Довгий рядок: лише змінений фрагмент (ст. 212³ КУпАП за Законом № 3077-IX).
+  const f = changedFragment(
+    "оприлюднення якої передбачено законами України \"Про доступ до публічної інформації\" та \"Про запобігання корупції\", -",
+    'оприлюднення якої передбачено законами України "Про доступ до публічної інформації", "Про службу в органах місцевого самоврядування" та "Про запобігання корупції", -',
+    2,
+  );
+  assert.equal(f.old, '…до публічної [інформації"] та "Про…');
+  assert.equal(f.new, '…до публічної [інформації", "Про службу в органах місцевого самоврядування"] та "Про…');
+  assert.deepEqual(changedFragment('а б в', 'а б х в', 5), { old: 'а б [немає] в', new: 'а б [х] в' });
 });
 
 test('закон 1315-18: частини, пункти, розділ «Прикінцеві та перехідні положення»', () => {
