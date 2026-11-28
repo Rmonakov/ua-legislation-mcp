@@ -75,6 +75,23 @@ test('stdio: інструменти, інструкції й робочі вик
     const o = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', outline: true } });
     assert.match(text(o), /Зміст \(7\)/);
 
+    const el = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: 'частина перша статті 23' } });
+    const et = text(el);
+    assert.match(et, /Офіційний текст: https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/1315-18\/ed20250828/);
+    assert.match(et, /Елемент: Розділ II → Стаття 23 → частина перша\nІдентифікатор: art_23__para_1/);
+    assert.match(et, /---\n1\. Національні стандарти застосовуються добровільно\.\n---\nПримітки про зміни до цього елемента:\n\{Частина перша статті 23 в редакції Закону № 4196-IX\}/);
+    assert.doesNotMatch(et, /Друга частина/);
+
+    const byId = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: 'art_23__para_2' } });
+    assert.match(text(byId), /Елемент: Розділ II → Стаття 23 → частина друга[\s\S]*2\. Друга частина тестової статті\./);
+
+    const noEl = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: "частина п'ята статті 23" } });
+    assert.notEqual(noEl.isError, true);
+    assert.match(text(noEl), /Елемент «частина п'ята статті 23» не знайдено\. У «Розділ II → Стаття 23» немає: частина п'ята\. Наявні частини: 1, 2\./);
+
+    const sup = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', article: '23¹' } });
+    assert.match(text(sup), /Стаття 23-1\. Додаткова стаття/);
+
     const pg = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', max_chars: 1000 } });
     assert.match(text(pg), /ЗАКОН УКРАЇНИ/);
 

@@ -1,0 +1,741 @@
+// Структура тексту акта за моделлю Akoma Ntoso: розділ → глава → стаття → частина → пункт → підпункт → абзац.
+// parseStructure(text) будує дерево з ідентифікаторами елементів (eId: art_23__para_1__point_3),
+// parseReference(str) розбирає українське посилання («пункт 3 частини першої статті 23») або eId,
+// locate(doc, ref) знаходить елемент або пояснює, чому його немає, з переліком наявних.
+//
+// Особливості текстів порталу (перевірено на 1315-18, 8073-10, 376-2001-п):
+// - надрядкові номери злиті з основними: «Стаття 14¹» записано як «Стаття 141», «5¹)» як «51)», «1¹.» як «11.».
+//   Номер відновлюємо за послідовністю: після 14 номер 141 (а не 15) означає 14-1;
+// - примітки про зміни — у фігурних дужках {…}, не частина норми;
+// - у кінці тексту — підпис (посада, прізвище, місце, дата, номер), він не є нормою;
+// - «ЗАТВЕРДЖЕНО» починає затверджений документ (порядок, положення) зі своєю нумерацією пунктів.
+
+import { classifyLines, normalizeArticleId } from './text.js';
+
+const CONTAINER_RANK = { book: 1, section: 2, subsection: 3, chapter: 4, paragraph: 5 };
+const CONTAINER_WORD = { книга: 'book', розділ: 'section', підрозділ: 'subsection', глава: 'chapter', параграф: 'paragraph' };
+const PREFIX = {
+  attachment: 'att',
+  book: 'book',
+  section: 'sec',
+  subsection: 'subsec',
+  chapter: 'chp',
+  paragraph: 'subchp',
+  article: 'art',
+  para: 'para',
+  point: 'point',
+  subpoint: 'subpoint',
+  item: 'item',
+  note: 'note',
+  subpara: 'subpara',
+};
+const TYPE_BY_PREFIX = Object.fromEntries(Object.entries(PREFIX).map(([t, p]) => [p, t]));
+const isContainer = (t) => t in CONTAINER_RANK;
+
+const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
+const POINT_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\)\s*/;
+const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
+const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф)\s+([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
+const NOTE_RE = /^примітк[аи](?=[\s.:]|$)/i;
+const APPROVED_RE = /^затверджен[оі]$/i;
+const ENDS_LIST = /[;:,]$/;
+const ACT_KIND_RE = /^(ПОСТАНОВА|РОЗПОРЯДЖЕННЯ|НАКАЗ|УКАЗ|РІШЕННЯ|ЗАКОН УКРАЇНИ)$/;
+const ENDS_SENTENCE = /[.;:,!?]$/;
+
+const isUpperHeading = (t) => (t.match(/\p{Lu}/gu)?.length ?? 0) >= 3 && !/\p{Ll}/u.test(t);
+
+// ─── Числа й порядкові слова ───────────────────────────────────────────────
+
+const ORD_STEMS = [
+  ['перш', 1], ['друг', 2], ['трет', 3], ['четверт', 4], ["п'ят", 5], ['шост', 6], ['сьом', 7], ['восьм', 8],
+  ["дев'ят", 9], ['десят', 10], ['одинадцят', 11], ['дванадцят', 12], ['тринадцят', 13], ['чотирнадцят', 14],
+  ["п'ятнадцят", 15], ['шістнадцят', 16], ['сімнадцят', 17], ['вісімнадцят', 18], ["дев'ятнадцят", 19], ['двадцят', 20],
+  ['тридцят', 30],
+];
+const ORD_ENDINGS = /^(ь?(ий|ій|ого|ому|им|ім|а|я|ої|ьої|ій|у|ю|ою|ьою|е|є|і|их|іх|ими))$/;
+
+/** «першої», «двадцять другий» (без «двадцять») → число або null. */
+export function ordinalValue(word) {
+  const w = String(word ?? '').toLowerCase().replace(/[’ʼ`´]/g, "'");
+  // Довші основи перевіряємо раніше: «п'ятнадцят» перед «п'ят».
+  for (const [stem, n] of [...ORD_STEMS].sort((a, b) => b[0].length - a[0].length)) {
+    if (w.startsWith(stem) && ORD_ENDINGS.test(w.slice(stem.length))) return n;
+  }
+  return null;
+}
+
+const ORD_FEM = ['', 'перша', 'друга', 'третя', 'четверта', "п'ята", 'шоста', 'сьома', 'восьма', "дев'ята", 'десята',
+  'одинадцята', 'дванадцята', 'тринадцята', 'чотирнадцята', "п'ятнадцята", 'шістнадцята', 'сімнадцята', 'вісімнадцята',
+  "дев'ятнадцята", 'двадцята'];
+const ORD_MASC = ['', 'перший', 'другий', 'третій', 'четвертий', "п'ятий", 'шостий', 'сьомий', 'восьмий', "дев'ятий", 'десятий',
+  'одинадцятий', 'дванадцятий', 'тринадцятий', 'чотирнадцятий', "п'ятнадцятий", 'шістнадцятий', 'сімнадцятий', 'вісімнадцятий',
+  "дев'ятнадцятий", 'двадцятий'];
+
+/** Номер для порівняння: «23¹» → «23-1», «13-а» → «13-а», «VI» → «vi». */
+export function normalizeNum(num) {
+  const SUPD = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+  // «172¹⁻¹» → «172¹-1» (далі normalizeArticleId дає «172-1-1»).
+  const s = String(num ?? '').replace(/⁻([⁰¹²³⁴⁵⁶⁷⁸⁹]+)/g, (_, d) => `-${[...d].map((c) => SUPD.indexOf(c)).join('')}`);
+  return normalizeArticleId(s).replace(/\s+/g, '').toLowerCase();
+}
+
+const leadingInt = (s) => {
+  const m = String(s).match(/^(\d+)/);
+  return m ? Number(m[1]) : null;
+};
+
+/**
+ * Відновлює надрядкові номери серед сусідніх елементів одного виду: 14, 141, 142, 15 → 14, 14-1, 14-2, 15.
+ * Номер «141» після базового 14 вважається надрядковим, лише якщо після нього (і подібних) послідовність
+ * продовжується з 15 — інакше це звичайний номер (статті 1, 2, 23 лишаються 1, 2, 23).
+ */
+function renumberSiblings(nodes) {
+  let base = null;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const s = normalizeNum(node.num);
+    const lead = s.match(/^\d+/)?.[0];
+    if (!lead) continue;
+    const bs = base == null ? null : String(base);
+    // Кандидат на злитий номер: «141» після 14, а також «1721-1» (= 172¹⁻¹) після 172.
+    const candidate = (x) => {
+      const d = x.match(/^\d+/)?.[0];
+      return d != null && bs != null && d.length > bs.length && d.startsWith(bs) && Number(d) > base + 1;
+    };
+    if (candidate(s)) {
+      let j = i + 1;
+      while (j < nodes.length && candidate(normalizeNum(nodes[j].num))) j++;
+      const next = j < nodes.length ? leadingInt(normalizeNum(nodes[j].num)) : null;
+      if (next === base + 1) {
+        node.num = `${base}-${lead.slice(bs.length)}${s.slice(lead.length)}`;
+        continue;
+      }
+    }
+    base = Number(lead);
+  }
+}
+
+/** Ідентифікатори eId після остаточної нумерації. */
+function assignEids(node, scopeEId) {
+  for (const c of node.children) {
+    const p = PREFIX[c.type];
+    if (isContainer(c.type) || c.type === 'article') c.eId = scopeEId ? `${scopeEId}__${p}_${c.num}` : `${p}_${c.num}`;
+    else c.eId = node.eId ? `${node.eId}__${p}_${c.num}` : `${p}_${c.num}`;
+    assignEids(c, scopeEId);
+  }
+}
+
+/** Остаточна нумерація: статті — наскрізно в межах документа, решта — серед сусідів одного виду. */
+function finalizeNumbers(scope) {
+  const articles = [];
+  const walk = (n) => {
+    const byType = new Map();
+    for (const c of n.children) {
+      if (c.type === 'article') articles.push(c);
+      else if (c.rawNum != null && !isContainer(c.type)) {
+        if (!byType.has(c.type)) byType.set(c.type, []);
+        byType.get(c.type).push(c);
+      }
+      walk(c);
+    }
+    for (const list of byType.values()) renumberSiblings(list);
+  };
+  walk(scope);
+  renumberSiblings(articles);
+  assignEids(scope, scope.eId);
+}
+
+// ─── Дерево ────────────────────────────────────────────────────────────────
+
+function makeNode(type, num, rawNum, n, parent, scope) {
+  const p = PREFIX[type];
+  let eId;
+  if (type === 'attachment') eId = `${p}_${num}`;
+  else if (isContainer(type) || type === 'article') eId = scope?.eId ? `${scope.eId}__${p}_${num}` : `${p}_${num}`;
+  else eId = parent?.eId ? `${parent.eId}__${p}_${num}` : `${p}_${num}`;
+  const node = {
+    type,
+    num: String(num),
+    rawNum: rawNum == null ? null : String(rawNum),
+    eId,
+    heading: null,
+    lineStart: n,
+    lineEnd: n,
+    own: [], // власні рядки норми: перший — вступ / абзац перший
+    items: [], // у порядку тексту: {kind:'line'|'heading'|'note'|'child', ...}
+    children: [],
+    notes: [],
+    parent,
+  };
+  if (parent) {
+    parent.children.push(node);
+    parent.items.push({ kind: 'child', node });
+  }
+  return node;
+}
+
+/** Рядки підпису в кінці кожної частини документа (перед «ЗАТВЕРДЖЕНО» і в кінці тексту). */
+function signatureLines(lines) {
+  const skip = new Set();
+  const ends = [];
+  lines.forEach((l, i) => {
+    if (APPROVED_RE.test(l.text.trim())) ends.push(i);
+  });
+  ends.push(lines.length);
+  for (const end of ends) {
+    let count = 0;
+    for (let i = end - 1; i >= 0 && count < 12; i--) {
+      const l = lines[i];
+      const t = l.text.trim();
+      if (!t || l.kind === 'meta') continue;
+      if (l.kind !== 'text' || ENDS_SENTENCE.test(t) || PARA_RE.test(t) || POINT_RE.test(t) || LETTER_RE.test(t)) break;
+      skip.add(i);
+      count += 1;
+    }
+  }
+  return skip;
+}
+
+/** Наступний рядок норми (не порожній, не примітка про зміни). */
+function nextContent(lines, i) {
+  for (let j = i + 1; j < lines.length; j++) {
+    const t = lines[j].text.trim();
+    if (t && lines[j].kind !== 'meta') return lines[j];
+  }
+  return null;
+}
+
+/** Чи має стаття (від рядка i) нумеровані частини «1.», «2.». */
+function articleHasNumberedParts(lines, i) {
+  for (let j = i + 1; j < lines.length; j++) {
+    const l = lines[j];
+    if (l.kind === 'article' || l.kind === 'section') return false;
+    const t = l.text.trim();
+    if (l.kind !== 'text' || !t) continue;
+    if (NOTE_RE.test(t)) return false;
+    if (APPROVED_RE.test(t)) return false;
+    if (PARA_RE.test(t)) return true;
+  }
+  return false;
+}
+
+/**
+ * Будує дерево структури тексту.
+ * @returns {{root, attachments, lines}} root — основний текст; attachments — затверджені документи.
+ */
+export function parseStructure(text) {
+  const lines = classifyLines(text);
+  const skip = signatureLines(lines);
+  const root = makeNode('body', '', null, 1, null, null);
+  root.eId = '';
+  const doc = { root, attachments: [], lines };
+
+  let scope = root;
+  let chain = [root]; // відкриті елементи від scope донизу
+  let numberedParts = false;
+  let inNote = false;
+  let header = null; // заголовок затвердженого документа, що збирається
+  let lastNote = null;
+
+  const top = () => chain[chain.length - 1];
+  const inArticle = () => chain.some((x) => x.type === 'article');
+  const touch = (n) => {
+    for (const x of chain) x.lineEnd = Math.max(x.lineEnd, n);
+  };
+  const popTo = (pred) => {
+    while (chain.length > 1 && !pred(top())) chain.pop();
+    return top();
+  };
+  const open = (type, raw, n, parent) => {
+    // Остаточні номери (надрядкові) і eId — після розбору всього тексту, у finalizeNumbers.
+    const num = type === 'para' && raw == null ? String(parent.children.filter((c) => c.type === 'para').length + 1) : normalizeNum(raw);
+    const node = makeNode(type, num, raw, n, parent, scope);
+    chain.push(node);
+    touch(n);
+    return node;
+  };
+  const addLine = (node, l) => {
+    const t = l.text.trim();
+    node.own.push({ n: l.n, text: t });
+    node.items.push({ kind: 'line', n: l.n, text: t });
+    node.lastText = t;
+    for (let x = node.parent; x; x = x.parent) x.lastText = t;
+    touch(l.n);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const t = l.text.trim();
+    if (!t) continue;
+
+    // Примітки про зміни {…}: до найглибшого відкритого елемента.
+    if (l.kind === 'meta') {
+      if (t.startsWith('{') || !lastNote) {
+        lastNote = { n: l.n, text: t };
+        top().notes.push(lastNote);
+        top().items.push({ kind: 'note', note: lastNote });
+      } else {
+        lastNote.text += `\n${t}`;
+      }
+      touch(l.n);
+      continue;
+    }
+    lastNote = null;
+    if (skip.has(i)) continue;
+
+    // «ЗАТВЕРДЖЕНО» — початок затвердженого документа (порядок, положення).
+    if (APPROVED_RE.test(t)) {
+      scope = makeNode('attachment', doc.attachments.length + 1, null, l.n, null, null);
+      scope.lines = [];
+      doc.attachments.push(scope);
+      chain = [scope];
+      header = [];
+      inNote = false;
+      continue;
+    }
+    if (header) {
+      const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isUpperHeading));
+      if (!isStart) {
+        header.push(t);
+        continue;
+      }
+      const ti = header.findIndex(isUpperHeading);
+      if (ti >= 0) {
+        const word = header[ti];
+        const rest = header[ti + 1] && !isUpperHeading(header[ti + 1]) ? ` ${header[ti + 1]}` : '';
+        scope.heading = `${word.charAt(0)}${word.slice(1).toLowerCase()}${rest}`;
+        scope.nameKey = word.toLowerCase();
+      }
+      header = null;
+    }
+
+    // Розділ, глава тощо.
+    if (l.kind === 'section') {
+      const m = t.match(CONTAINER_RE);
+      if (m) {
+        const type = CONTAINER_WORD[m[1].toLowerCase()];
+        const rank = CONTAINER_RANK[type];
+        const parent = popTo((x) => x === scope || (isContainer(x.type) && CONTAINER_RANK[x.type] < rank));
+        const num = m[2].replace(/\s+/g, '').replace(/[‐-―]/g, '-');
+        const node = makeNode(type, /^[ivxlcdm]+$/i.test(num) ? num.toUpperCase() : num, num, l.n, parent, scope);
+        node.items.push({ kind: 'heading', n: l.n, text: t });
+        let heading = m[3]?.trim() || '';
+        const nx = nextContent(lines, i);
+        if (!heading && nx?.kind === 'section_title') heading = nx.text.trim();
+        node.heading = heading || null;
+        chain.push(node);
+        touch(l.n);
+        inNote = false;
+        continue;
+      }
+    }
+    if (l.kind === 'section_title') {
+      const s = chain.slice().reverse().find((x) => isContainer(x.type));
+      if (s) s.items.push({ kind: 'heading', n: l.n, text: t });
+      continue;
+    }
+
+    // Стаття.
+    if (l.kind === 'article') {
+      const parent = popTo((x) => x === scope || isContainer(x.type));
+      const node = open('article', l.articleId, l.n, parent);
+      node.heading = t.replace(/^стаття\s+\S+?\.?\s+/i, '').trim() || null;
+      node.items.push({ kind: 'heading', n: l.n, text: t });
+      numberedParts = articleHasNumberedParts(lines, i);
+      inNote = false;
+      continue;
+    }
+
+    // Заголовки великими літерами (назви частин кодексу, «ПОРЯДОК») — не норма.
+    if (isUpperHeading(t)) {
+      // Вид акта із заголовка («ПОСТАНОВА») — для шляху «Постанова → пункт 2», коли є затверджений документ.
+      if (scope === root && !root.kindLabel && ACT_KIND_RE.test(t)) {
+        const w = t.split(' ')[0];
+        root.kindLabel = `${w.charAt(0)}${w.slice(1).toLowerCase()}`;
+      }
+      if (!inArticle()) popTo((x) => x === scope || isContainer(x.type));
+      continue;
+    }
+
+    if (inArticle()) {
+      const article = chain.find((x) => x.type === 'article');
+      if (inNote) {
+        addLine(top(), l);
+        continue;
+      }
+      if (NOTE_RE.test(t)) {
+        popTo((x) => x.type === 'article');
+        const note = makeNode('note', article.children.filter((c) => c.type === 'note').length + 1, null, l.n, article, scope);
+        chain.push(note);
+        addLine(note, l);
+        inNote = true;
+        continue;
+      }
+      let m;
+      if (numberedParts && (m = t.match(PARA_RE))) {
+        popTo((x) => x.type === 'article');
+        addLine(open('para', m[1], l.n, article), l);
+        continue;
+      }
+      if ((m = t.match(POINT_RE))) {
+        let parent = popTo((x) => x.type === 'para' || x.type === 'article');
+        if (parent.type === 'article') parent = open('para', null, l.n, article);
+        addLine(open('point', m[1], l.n, parent), l);
+        continue;
+      }
+      if ((m = t.match(LETTER_RE)) && chain.some((x) => x.type === 'point')) {
+        const parent = popTo((x) => x.type === 'point');
+        addLine(open('subpoint', m[1], l.n, parent), l);
+        continue;
+      }
+      // Ненумерований рядок у статті.
+      let cur = top();
+      if ((cur.type === 'point' || cur.type === 'subpoint') && ENDS_LIST.test(cur.lastText || '')) {
+        addLine(cur, l);
+        continue;
+      }
+      cur = popTo((x) => x.type === 'para' || x.type === 'article');
+      if (numberedParts) {
+        addLine(cur, l);
+      } else if (cur.type === 'para' && /:$/.test(cur.lastText || '')) {
+        addLine(cur, l);
+      } else {
+        popTo((x) => x.type === 'article');
+        addLine(open('para', null, l.n, article), l);
+      }
+      continue;
+    }
+
+    // Поза статтями: постанова, затверджений документ, розділ «Прикінцеві положення».
+    let m;
+    if ((m = t.match(PARA_RE))) {
+      const parent = popTo((x) => x === scope || isContainer(x.type));
+      addLine(open('point', m[1], l.n, parent), l);
+      continue;
+    }
+    if ((m = t.match(POINT_RE)) && chain.some((x) => x.type === 'point')) {
+      const parent = popTo((x) => x.type === 'point');
+      addLine(open('subpoint', m[1], l.n, parent), l);
+      continue;
+    }
+    if ((m = t.match(LETTER_RE)) && chain.some((x) => x.type === 'point')) {
+      const parent = popTo((x) => x.type === 'subpoint' || x.type === 'point');
+      addLine(open(parent.type === 'subpoint' ? 'item' : 'subpoint', m[1], l.n, parent), l);
+      continue;
+    }
+    // Підзаголовок у порядку чи положенні («Загальні положення», «Склад Реєстру»): короткий, без розділового знака в кінці, далі — пункт.
+    const nx = nextContent(lines, i);
+    if (!ENDS_SENTENCE.test(t) && t.length < 150 && nx && (PARA_RE.test(nx.text.trim()) || nx.kind === 'section' || nx.kind === 'article')) {
+      popTo((x) => x === scope || isContainer(x.type));
+      continue;
+    }
+    let cur = top();
+    if ((cur.type === 'subpoint' || cur.type === 'item') && !ENDS_LIST.test(cur.lastText || '')) {
+      cur = popTo((x) => x.type === 'point' || x === scope || isContainer(x.type));
+    }
+    addLine(cur, l);
+  }
+  root.hasAttachments = doc.attachments.length > 0;
+  finalizeNumbers(root);
+  for (const a of doc.attachments) finalizeNumbers(a);
+  return doc;
+}
+
+// ─── Посилання ─────────────────────────────────────────────────────────────
+
+const KIND_STEMS = [
+  ['підпункт', 'subpoint'],
+  ['пункт', 'point'],
+  ['підрозділ', 'subsection'],
+  ['розділ', 'section'],
+  ['статт', 'article'],
+  ['частин', 'para'],
+  ['абзац', 'subpara'],
+  ['глав', 'chapter'],
+  ['параграф', 'paragraph'],
+  ['примітк', 'note'],
+  ['книг', 'book'],
+];
+const ATTACHMENT_STEMS = ['порядк', 'положенн', 'перелік', 'переліку', 'правил', 'інструкці', 'статут', 'регламент', 'методик', 'вимог', 'тимчасов'];
+const BODY_STEMS = ['постанов', 'наказ', 'розпорядженн', 'указ', 'рішенн'];
+
+function kindOf(word) {
+  const w = word.toLowerCase();
+  for (const [stem, type] of KIND_STEMS) if (w.startsWith(stem)) return type;
+  return null;
+}
+
+const stripPunct = (w) => w.replace(/^[(\[]+|[,.;:)\]]+$/g, '');
+
+/** Число після назви елемента: цифри, римські, «а», порядкове слово. → {num, used} або null. */
+function readNumber(words, k, type) {
+  const w0 = words[k];
+  if (w0 == null) return null;
+  const quoted = w0.match(/^[«"„“']([^»"”“']+)[»"”“']?[,.;:]?$/);
+  if (quoted) return { num: normalizeNum(quoted[1]), used: 1 };
+  const w = stripPunct(w0);
+  if (/^[ivxlcdm]+$/i.test(w) && (type === 'section' || type === 'book' || type === 'subsection')) return { num: w.toUpperCase(), used: 1 };
+  // «23», «23-1», «23¹», «172-1-1», «172¹⁻¹», «13-А».
+  if (/^\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*(?:-[а-яґєіїa-z])?$/i.test(w)) return { num: normalizeNum(w), used: 1 };
+  if (/^[а-щьюяєіїґ]$/i.test(w)) return { num: w.toLowerCase(), used: 1 };
+  const low = w.toLowerCase();
+  if (low === 'двадцять' || low === 'тридцять') {
+    const n2 = ordinalValue(stripPunct(words[k + 1] || ''));
+    if (n2 && n2 < 10) return { num: String((low === 'двадцять' ? 20 : 30) + n2), used: 2 };
+  }
+  const n = ordinalValue(low);
+  if (n) return { num: String(n), used: 1 };
+  return null;
+}
+
+/**
+ * Українське посилання або eId → кроки від більшого до меншого: [{type, num}].
+ * «пункт 3 частини першої статті 23» → стаття 23 → частина 1 → пункт 3.
+ */
+export function parseReference(ref) {
+  const s = String(ref ?? '').trim();
+  if (!s) return { ok: false, error: 'Порожнє посилання.' };
+  if (/^[a-z]+_[^\s_]/.test(s) && !/\s/.test(s)) {
+    const steps = [];
+    for (const part of s.split('__')) {
+      const m = part.match(/^([a-z]+)_(.+)$/);
+      const type = m && TYPE_BY_PREFIX[m[1]];
+      if (!type) return { ok: false, error: `Невідомий ідентифікатор «${part}».` };
+      steps.push({ type, num: type === 'attachment' ? m[2] : normalizeNum(m[2]) });
+    }
+    return { ok: true, steps };
+  }
+  const words = s.replace(/[’ʼ`´]/g, "'").split(/\s+/);
+  const steps = [];
+  for (let k = 0; k < words.length; k++) {
+    const raw = stripPunct(words[k]);
+    const type = kindOf(raw);
+    if (type) {
+      const r = readNumber(words, k + 1, type);
+      if (r) {
+        steps.push({ type, num: r.num });
+        k += r.used;
+      } else if (type === 'note') {
+        steps.push({ type, num: '1' });
+      } else {
+        return { ok: false, error: `Не вдалося прочитати номер після «${raw}».` };
+      }
+      continue;
+    }
+    const low = raw.toLowerCase();
+    if (k > 0 && ATTACHMENT_STEMS.some((st) => low.startsWith(st))) steps.push({ type: 'attachment', name: low });
+    else if (k > 0 && BODY_STEMS.some((st) => low.startsWith(st))) steps.push({ type: 'body' });
+  }
+  if (!steps.some((x) => x.type !== 'attachment' && x.type !== 'body')) {
+    return { ok: false, error: 'У посиланні не знайдено елемента (стаття, частина, пункт, підпункт, абзац, розділ, глава).' };
+  }
+  steps.reverse();
+  // Документ (порядок / постанова) має стояти першим кроком.
+  // «пункт 3 Порядку, затвердженого постановою» — йдеться про Порядок, а не про постанову.
+  const scopeStep = steps.find((x) => x.type === 'attachment') || steps.find((x) => x.type === 'body');
+  const rest = steps.filter((x) => x.type !== 'attachment' && x.type !== 'body');
+  return { ok: true, steps: scopeStep ? [scopeStep, ...rest] : rest };
+}
+
+// ─── Пошук елемента ────────────────────────────────────────────────────────
+
+const LABEL = {
+  book: 'книга', section: 'розділ', subsection: 'підрозділ', chapter: 'глава', paragraph: 'параграф', article: 'стаття',
+  para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт', note: 'примітка', subpara: 'абзац', attachment: 'додаток',
+};
+const LABEL_PL = {
+  book: 'книги', section: 'розділи', subsection: 'підрозділи', chapter: 'глави', paragraph: 'параграфи', article: 'статті',
+  para: 'частини', point: 'пункти', subpoint: 'підпункти', item: 'підпункти', note: 'примітки', subpara: 'абзаци',
+};
+
+const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+const toSup = (digits) => [...digits].map((d) => SUP_DIGITS[+d]).join('');
+
+/** Номер для людини, як пишуть у документах: «14-1» → «14¹», «172-1-1» → «172¹⁻¹». Ідентифікатори eId не змінюються. */
+export function displayNum(num) {
+  const s = String(num ?? '');
+  const m = s.match(/^(\d+)((?:-\d+)+)$/);
+  if (!m) return s;
+  const parts = m[2].slice(1).split('-');
+  return `${m[1]}${parts.map(toSup).join('⁻')}`;
+}
+
+/** «частина перша», «пункт 3», «підпункт «а»», «Стаття 23». */
+export function nodeLabel(node) {
+  if (node.type === 'body') return node.kindLabel || 'Основний текст';
+  if (node.type === 'attachment') return node.heading || `затверджений документ ${node.num}`;
+  const n = displayNum(node.num);
+  if (node.type === 'para' && /^\d+$/.test(n) && ORD_FEM[+n]) return `частина ${ORD_FEM[+n]}`;
+  if (node.type === 'subpara' && /^\d+$/.test(n) && ORD_MASC[+n]) return `абзац ${ORD_MASC[+n]}`;
+  if ((node.type === 'subpoint' || node.type === 'item') && /^\p{L}$/u.test(n)) return `підпункт «${n}»`;
+  if (node.type === 'note') return 'примітка';
+  const label = LABEL[node.type] || node.type;
+  return `${node.type === 'article' || isContainer(node.type) ? label.charAt(0).toUpperCase() + label.slice(1) : label} ${n}`;
+}
+
+/**
+ * Шлях до елемента: «Розділ II → Стаття 23 → частина перша → пункт 3».
+ * Якщо в акті є затверджений документ (порядок, положення), пункти самого акта позначаються «Постанова → пункт 2».
+ */
+export function nodePath(node) {
+  const parts = [];
+  let x = node;
+  for (; x && x.type !== 'body'; x = x.parent) parts.unshift(nodeLabel(x));
+  if (x?.type === 'body' && x.hasAttachments) parts.unshift(nodeLabel(x));
+  return parts.join(' → ');
+}
+
+const typeMatches = (nodeType, want) => nodeType === want || (want === 'subpoint' && nodeType === 'item');
+
+/** Нащадки потрібного виду: крізь розділи/глави (і частини — для пунктів), не заходячи в знайдені. */
+function descendantsOfType(node, type) {
+  const out = [];
+  const walk = (n) => {
+    for (const c of n.children) {
+      if (typeMatches(c.type, type)) out.push(c);
+      else if (isContainer(c.type) || (type === 'point' && c.type === 'para')) walk(c);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+/** «Стаття 3. {Статтю 3 виключено…}» — заголовок без тексту норми. */
+const isDeletedStub = (n) => n.own.length === 0 && n.children.length === 0 && /^\{/.test(n.heading || '');
+
+function findChild(node, step) {
+  const all = descendantsOfType(node, step.type);
+  const want = normalizeNum(step.num);
+  let found = all.filter((c) => normalizeNum(c.num) === want);
+  if (!found.length) found = all.filter((c) => c.rawNum != null && normalizeNum(c.rawNum) === want);
+  // «32¹» = «32-1», а портал пише «321»; якщо номер не вдалося відновити (останній у переліку) — шукаємо злитий.
+  if (!found.length && /^\d+(-\d+)+$/.test(want)) found = all.filter((c) => normalizeNum(c.num) === want.replace(/-/g, ''));
+  // Портал іноді лишає і виключену статтю, і нову з тим самим номером: «Стаття 163. {Статтю 163 виключено…}».
+  if (found.length > 1) {
+    const live = found.filter((c) => !isDeletedStub(c));
+    if (live.length === 1) found = live;
+  }
+  return { all, found };
+}
+
+function availableText(type, nodes) {
+  const label = LABEL_PL[type] || 'елементи';
+  if (!nodes.length) return `${label.charAt(0).toUpperCase()}${label.slice(1)} тут не виділено`;
+  const nums = nodes.map((c) => displayNum(c.num));
+  const shown = nums.slice(0, 40).join(', ');
+  return `Наявні ${label}: ${shown}${nums.length > 40 ? ` … (усього ${nums.length})` : ''}`;
+}
+
+const stepLabel = (step) => nodeLabel({ type: step.type, num: step.num ?? '' });
+
+function locateIn(scopeNode, steps) {
+  let cur = scopeNode;
+  for (const step of steps) {
+    if (step.type === 'subpara') {
+      let own = cur.own;
+      // У статті без нумерованих частин кожен абзац — окрема частина.
+      if (!own.length && cur.type === 'article') own = cur.children.filter((c) => c.type === 'para').map((c) => c.own[0]).filter(Boolean);
+      const n = Number(step.num);
+      if (!Number.isInteger(n) || n < 1 || n > own.length) {
+        return { found: false, at: cur, want: step, reason: 'not_found', available: own.length ? `Абзаців у цьому елементі: ${own.length}` : 'Окремих абзаців немає' };
+      }
+      const line = own[n - 1];
+      const items = [{ kind: 'line', n: line.n, text: line.text }];
+      // Примітки про зміни, що стоять одразу після абзацу, стосуються саме його.
+      const at = cur.items.findIndex((it) => it.kind === 'line' && it.n === line.n);
+      for (let j = at + 1; at >= 0 && j < cur.items.length && cur.items[j].kind === 'note'; j++) items.push(cur.items[j]);
+      const sub = {
+        type: 'subpara', num: String(n), rawNum: null, eId: `${cur.eId}__subpara_${n}`, heading: null,
+        lineStart: line.n, lineEnd: line.n, own: [line], items, children: [], notes: items.filter((it) => it.kind === 'note').map((it) => it.note), parent: cur,
+      };
+      cur = sub;
+      continue;
+    }
+    const { all, found } = findChild(cur, step);
+    if (found.length === 1) {
+      cur = found[0];
+      continue;
+    }
+    if (!found.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText(step.type, all) };
+    return {
+      found: false, at: cur, want: step, reason: 'ambiguous',
+      available: `Таких елементів кілька: ${found.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання`,
+    };
+  }
+  return { found: true, node: cur };
+}
+
+/** Текст елемента (без приміток про зміни) і примітки окремо. */
+export function renderNode(node) {
+  const text = [];
+  const notes = [];
+  const walk = (n) => {
+    for (const it of n.items) {
+      if (it.kind === 'line' || it.kind === 'heading') text.push(it.text);
+      else if (it.kind === 'note') notes.push(it.note.text);
+      else if (it.kind === 'child') walk(it.node);
+    }
+  };
+  walk(node);
+  return { text: text.join('\n'), notes };
+}
+
+/**
+ * Знаходить елемент за посиланням.
+ * @returns {{found:true, node, eId, path, text, notes, scopeNote?} | {found:false, error}}
+ */
+export function locate(doc, ref) {
+  const parsed = parseReference(ref);
+  if (!parsed.ok) return { found: false, error: parsed.error };
+  let steps = parsed.steps;
+  const first = steps[0];
+  const finish = (r, scopeNote) => {
+    if (!r.found) {
+      const where = r.at.type === 'body' ? (doc.attachments.length ? 'В основному тексті' : 'У тексті') : `У «${nodePath(r.at)}»`;
+      const what = r.reason === 'ambiguous' ? `${stepLabel(r.want)} — неоднозначно` : `немає: ${stepLabel(r.want)}`;
+      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at };
+    }
+    const { text, notes } = renderNode(r.node);
+    return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote };
+  };
+
+  if (first.type === 'attachment') {
+    steps = steps.slice(1);
+    let att = null;
+    if (first.name) {
+      const key = first.name.slice(0, 5);
+      const hits = doc.attachments.filter((a) => (a.nameKey || '').startsWith(key));
+      att = hits.length === 1 ? hits[0] : null;
+      if (!att && doc.attachments.length === 1) att = doc.attachments[0];
+    } else {
+      att = doc.attachments.find((a) => a.num === String(first.num)) || null;
+    }
+    if (!att) {
+      const list = doc.attachments.map((a) => `${a.eId} — ${a.heading || 'без назви'}`).join('; ');
+      return { found: false, error: doc.attachments.length ? `Не вдалося визначити затверджений документ. Наявні: ${list}.` : 'У тексті немає затверджених документів (порядків, положень).' };
+    }
+    return finish(locateIn(att, steps));
+  }
+  if (first.type === 'body') steps = steps.slice(1);
+
+  const r = locateIn(doc.root, steps);
+  if (r.found || first.type === 'body' || !doc.attachments.length || r.at !== doc.root) return finish(r);
+  // В основному тексті немає — шукаємо в затверджених документах.
+  const hits = doc.attachments.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
+  if (hits.length === 1) return finish(hits[0].r, `Знайдено в затвердженому документі «${hits[0].a.heading || hits[0].a.eId}».`);
+  return finish(r);
+}
+
+/** Короткий перелік верхнього рівня — для підказки, коли елемент не знайдено. */
+export function topLevelSummary(doc) {
+  const out = [];
+  const arts = descendantsOfType(doc.root, 'article');
+  if (arts.length) out.push(`статті: ${displayNum(arts[0].num)}–${displayNum(arts[arts.length - 1].num)}`);
+  const pts = doc.root.children.filter((c) => c.type === 'point');
+  if (pts.length) out.push(`пункти (${nodeLabel(doc.root).toLowerCase()}): ${pts.map((p) => displayNum(p.num)).join(', ')}`);
+  for (const a of doc.attachments) {
+    const ap = a.children.filter((c) => c.type === 'point');
+    out.push(`${a.heading || a.eId} (${a.eId}): пункти ${ap.length ? `${displayNum(ap[0].num)}–${displayNum(ap[ap.length - 1].num)}` : 'немає'}`);
+  }
+  return out.join('; ');
+}
