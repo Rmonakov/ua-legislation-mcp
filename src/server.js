@@ -415,18 +415,24 @@ export function createMcpServer({ client, index, compat = false }) {
         'Перевіряє проєкт змін до актів України: розбирає інструкції («у пункті 3 слова «…» замінити словами «…»», «викласти в такій редакції», ' +
         '«доповнити пунктом 5¹ такого змісту», «виключити», «вважати відповідно …»), визначає змінюваний акт і елемент і перевіряє в офіційному тексті редакції: ' +
         'чи є елемент, чи трапляються слова рівно один раз, чи узгоджена нумерація. Для кожної інструкції — статус, eId елемента, дата редакції й посилання; ' +
-        'попередження про майбутні редакції, що зачіпають елемент; нерозпізнане — окремим списком. Один виклик перевіряє стільки актів, скільки встигає (~40 с); ' +
-        'якщо щось не перевірено, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом.',
+        'попередження про майбутні редакції, що зачіпають елемент; нерозпізнане — окремим списком. ' +
+        'З параметром table звіряє порівняльну таблицю: колонку «Зміст положення акта законодавства» — з офіційним текстом, колонку «Зміст відповідного положення проєкту акта» — з текстом після застосування змін. ' +
+        'Один виклик перевіряє стільки актів, скільки встигає (~40 с); якщо щось не перевірено, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом.',
       inputSchema: {
         text: z.string().min(1).describe('Текст змін (наприклад «ЗМІНИ, що вносяться до …» або розділ проєкту закону з інструкціями змін), до 200 000 символів'),
+        table: z
+          .string()
+          .optional()
+          .describe('Порівняльна таблиця, вставлена з Word як текст: клітинки через табуляцію, рядки таблиці — з нового рядка; рядок із назвою акта («Порядок …, затверджений постановою … від … № …») — перед його положеннями'),
         date: z.string().optional().describe('Дата набрання чинності змінами (ДД.ММ.РРРР або РРРРММДД): перевіряти в редакції, чинній на цю дату. Без неї — поточна редакція'),
       },
       annotations: { title: 'Перевірка змін', ...READ_ONLY },
     },
-    async ({ text, date }, extra) => {
+    async ({ text, table, date }, extra) => {
       try {
-        if (text.length > CHECK_MAX_CHARS) {
-          return ok(`Текст задовгий: ${text.length} символів (найбільше ${CHECK_MAX_CHARS}). Передайте його частинами — наприклад, по актах, до яких вносяться зміни.`);
+        const size = text.length + (table?.length || 0);
+        if (size > CHECK_MAX_CHARS) {
+          return ok(`Текст змін і таблиця задовгі: ${size} символів (найбільше ${CHECK_MAX_CHARS}). Передайте їх частинами — наприклад, по актах, до яких вносяться зміни.`);
         }
         let ymd = null;
         try {
@@ -449,7 +455,7 @@ export function createMcpServer({ client, index, compat = false }) {
           if (token === undefined || !extra?.sendNotification) return;
           extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
         };
-        const rep = await amend.checkAmendments({ text, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const rep = await amend.checkAmendments({ text, table: table || null, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
         const view = amend.reportView(rep);
         return { content: [{ type: 'text', text: amend.reportText(view) }], structuredContent: view };
       } catch (err) {
