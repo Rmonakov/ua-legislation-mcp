@@ -294,7 +294,9 @@ export function parseStructure(text) {
       continue;
     }
     if (header) {
-      const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isUpperHeading));
+      // Рядок одразу після «ПОРЯДОК» — продовження назви («передачі, збереження …»), навіть якщо далі одразу «1. …».
+      const afterWord = header.length && isUpperHeading(header[header.length - 1]);
+      const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isUpperHeading) && !afterWord);
       if (!isStart) {
         header.push(t);
         continue;
@@ -588,7 +590,7 @@ export function nodePath(node) {
 const typeMatches = (nodeType, want) => nodeType === want || (want === 'subpoint' && nodeType === 'item');
 
 /** Нащадки потрібного виду: крізь розділи/глави (і частини — для пунктів), не заходячи в знайдені. */
-function descendantsOfType(node, type) {
+export function descendantsOfType(node, type) {
   const out = [];
   const walk = (n) => {
     for (const c of n.children) {

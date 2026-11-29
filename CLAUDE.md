@@ -1,6 +1,6 @@
 # CLAUDE.md — робоча інструкція для Claude (Claude Code та інших агентів)
 
-Цей файл Claude Code читає автоматично. Повна база знань проєкту — у [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): прочитай її повністю перед першою зміною коду. План — у [ROADMAP.md](ROADMAP.md).
+Цей файл Claude Code читає автоматично. Сесія починається з цього файлу і [NEXT.md](NEXT.md) (поточний крок, що далі, питання до власника). Повна база знань проєкту — у [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): читай лише розділи, які називає NEXT.md. План — у [ROADMAP.md](ROADMAP.md).
 
 ## Що це за проєкт
 
