@@ -3,7 +3,8 @@
 // картка й текст редакції — через RadaClient (паузи, ліміти, кеш), з тим самим лімітом часу на виклик, що в check_references.
 // Неперевірене прямо позначається як неперевірене (правило 8 CLAUDE.md).
 
-import { OP_LABEL, STATUS_LABEL, applyAll, parseInstructions, toRef } from './amendments.js';
+import { OP_LABEL, STATUS_LABEL, applyAll, findAttachment, parseInstructions, toRef } from './amendments.js';
+import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-table.js';
 import { editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
 import { RadaError } from './rada-client.js';
@@ -17,13 +18,14 @@ const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, 
 /**
  * @param {object} p
  * @param {string} p.text — текст проєкту змін
+ * @param {string|null} p.table — порівняльна таблиця (текст із Word: клітинки через табуляцію)
  * @param {string|null} p.date — РРРРММДД: перевіряти в редакції, чинній на цю дату (типово — поточна)
  * @param {RadaClient} p.client
  * @param {IndexStore} p.index — уже завантажений
  * @param {object|null} p.dicts — довідники typ, organs
  * @param {number} p.budgetMs — скільки часу можна чекати на нові запити до порталу
  */
-export async function checkAmendments({ text, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
+export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   const { instructions } = parseInstructions(text, { codes: index.codes() });
   const acts = new Map(); // nreg → {nreg, doc, list}
@@ -49,6 +51,23 @@ export async function checkAmendments({ text, date = null, client, index, dicts 
     acts.get(nreg).list.push(ins);
   }
 
+  // Порівняльна таблиця: блоки за назвами актів; акт визначається так само, як для інструкцій.
+  const tbl = table ? parseTable(table, { codes: index.codes() }) : null;
+  const tableUnresolved = [];
+  for (const b of tbl?.blocks || []) {
+    const key = actKey(b.act);
+    if (!resolved.has(key)) resolved.set(key, resolveMention({ ...b.act, elements: [] }, index, dicts));
+    const r = resolved.get(key);
+    if (r.state !== 'found') {
+      tableUnresolved.push({ heading: b.heading, line: b.line, reason: r.reason });
+      continue;
+    }
+    if (!acts.has(r.doc.nreg)) acts.set(r.doc.nreg, { nreg: r.doc.nreg, doc: r.doc, list: [], issues: r.issues });
+    const a = acts.get(r.doc.nreg);
+    (a.blocks ||= []).push(b);
+    b.nreg = r.doc.nreg;
+  }
+
   const editionOf = (s) => (date ? editionAt(s.editions, date) : s.currentEdition);
   const isCached = (a) => {
     const card = client.peekCard(a.nreg);
@@ -72,6 +91,15 @@ export async function checkAmendments({ text, date = null, client, index, dicts 
           const doc = parseStructure((await client.getText(a.nreg, a.edition)).text);
           a.results = applyAll(doc, a.list, { edition: a.edition });
           a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget() });
+          for (const b of a.blocks || []) {
+            const scope = b.attachment ? findAttachment(doc, b.attachment) : doc.root;
+            if (!scope) {
+              b.error = `не вдалося однозначно визначити затверджений документ «${b.attachment.name}»`;
+              continue;
+            }
+            const draft = a.results.draft;
+            b.result = compareBlock(b, draft.textOf(scope, new Map()), draft.textOf(scope));
+          }
         }
       } catch (err) {
         a.error = err instanceof RadaError ? err.message : String(err?.message || err);
@@ -94,7 +122,7 @@ export async function checkAmendments({ text, date = null, client, index, dicts 
     done++;
   }
   onProgress(order.length, order.length, 'Готово');
-  return { date, instructions, results: [...results.values()].sort((x, y) => x.ins.n - y.ins.n), acts, unresolvedActs, indexDate: index.loadedFrom || null };
+  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: [...results.values()].sort((x, y) => x.ins.n - y.ins.n), acts, unresolvedActs, indexDate: index.loadedFrom || null };
 }
 
 /**
@@ -196,8 +224,69 @@ export function reportView(rep) {
     items,
     unrecognized,
     unresolvedActs: [...rep.unresolvedActs.values()].map((u) => ({ act: u.act.raw, reason: u.reason, candidates: u.candidates.map((d) => `${d.nreg} — ${d.title}`), instructions: u.list.map((i) => i.n) })),
+    table: tableView(rep),
     indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
   };
+}
+
+function tableView(rep) {
+  if (!rep.table) return null;
+  const t = rep.table;
+  return {
+    blocks: t.blocks.filter((b) => b.nreg).map((b) => {
+      const a = rep.acts.get(b.nreg);
+      return {
+        heading: short(b.heading, 160),
+        line: b.line,
+        nreg: b.nreg,
+        edition: a?.edition || null,
+        link: a?.edition ? siteLink(b.nreg, a.edition) : null,
+        checked: b.result?.checked ?? null,
+        matched: b.result?.matched ?? null,
+        items: b.result?.items || [],
+        error: b.error || (a?.skipped ? 'не перевірено в цьому виклику — повторіть виклик' : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
+      };
+    }),
+    unresolved: t.unresolved,
+    wide: t.wide,
+    orphans: t.orphans,
+  };
+}
+
+const SIDE = { left: `«${COLUMN_OLD}»`, right: `«${COLUMN_NEW}»`, unknown: 'колонку не визначено' };
+
+function tableText(tv) {
+  const out = ['', 'Порівняльна таблиця — звірка з офіційним текстом:'];
+  if (!tv.blocks.length && !tv.unresolved.length) {
+    out.push('У таблиці не знайдено рядків із назвою акта («Порядок …, затверджений постановою … від … № …», «Закон України …»). Таблицю вставляйте з Word: клітинки через табуляцію, рядки — з нового рядка.');
+    return out;
+  }
+  for (const b of tv.blocks) {
+    out.push(`• ${b.heading} (${b.nreg}${b.edition ? `, редакція від ${fmtDate(b.edition)}: ${b.link}` : ''})`);
+    if (b.error) {
+      out.push(`  ${b.error}`);
+      continue;
+    }
+    // Абзаци без табуляції, яким немає подібних ніде (підписи, назви додатків), — лише підраховуємо.
+    const loose = b.items.filter((x) => x.side === 'unknown' && x.status === 'not_found');
+    const shown = b.items.filter((x) => !loose.includes(x));
+    out.push(`  Абзаців звірено: ${b.checked}; збігаються: ${b.matched}; розбіжностей: ${shown.length}${loose.length ? `; не вдалося зіставити: ${loose.length}` : ''}.`);
+    for (const x of shown) {
+      const where = x.against === 'after' ? 'з текстом після застосування змін з проєкту' : 'з офіційним текстом';
+      if (x.status === 'differs') {
+        out.push(`  – рядок таблиці ${x.line} (${SIDE[x.side]}): не збігається ${where}.`, `    У таблиці:  ${x.fragment.new}`, `    ${x.against === 'after' ? 'Після змін: ' : 'Офіційно:   '}${x.fragment.old}`);
+      } else {
+        out.push(`  – рядок таблиці ${x.line} (${SIDE[x.side]}): подібного абзацу немає ні в офіційному тексті, ні в тексті після змін — «${short(x.text, 120)}»`);
+      }
+    }
+    if (loose.length) {
+      out.push(`  Не вдалося зіставити (колонку не визначено, подібних абзаців немає — це можуть бути підписи чи назви): ${loose.slice(0, 3).map((x) => `р. ${x.line} «${short(x.text, 60)}»`).join('; ')}${loose.length > 3 ? ` і ще ${loose.length - 3}` : ''}.`);
+    }
+  }
+  for (const u of tv.unresolved) out.push(`• рядок таблиці ${u.line} — «${short(u.heading, 120)}»: акт не визначено (${u.reason}); цей блок не звірено.`);
+  if (tv.wide) out.push(`Рядків із кількома колонками (таблиці в додатках): ${tv.wide} — не звіряються.`);
+  if (tv.orphans) out.push(`Абзаців до першої назви акта: ${tv.orphans} — не звірено (незрозуміло, до якого акта вони належать).`);
+  return out;
 }
 
 export function reportText(v) {
@@ -206,6 +295,7 @@ export function reportText(v) {
   out.push(v.date ? `Редакції: чинні на ${fmtDate(v.date)}.` : 'Редакції: поточні.');
   if (!v.total) {
     out.push('', 'У тексті не знайдено інструкцій змін («слова … замінити словами …», «викласти в такій редакції», «доповнити …», «виключити» тощо).');
+    if (v.table) out.push(...tableText(v.table));
     return out.join('\n');
   }
   out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено в цьому виклику: ${v.notChecked}` : ''}.`);
@@ -247,6 +337,7 @@ export function reportText(v) {
   for (const u of v.unresolvedActs) {
     out.push('', `Акт не визначено — «${short(u.act, 160)}»: ${u.reason}.${u.candidates.length ? ` Можливо: ${u.candidates.join('; ')}.` : ''} Інструкції № ${u.instructions.join(', ')} не перевірено.`);
   }
+  if (v.table) out.push(...tableText(v.table));
   if (v.notChecked) {
     out.push('', 'Частину актів не перевірено в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте check_amendments ще раз з тим самим текстом — уже отримане береться з кешу.');
   }

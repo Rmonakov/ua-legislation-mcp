@@ -4,7 +4,7 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { findReferences, prepareText, readQuoted, stems } from './references.js';
-import { descendantsOfType, displayNum, locate, normalizeNum, ordinalValue, renderNode } from './structure.js';
+import { descendantsOfType, displayNum, locate, normalizeNum, ordinalValue } from './structure.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
 
@@ -282,7 +282,7 @@ function parseRenumber(clause) {
 
 // ─── Заголовки (акт, затверджений документ, область) ───────────────────────
 
-const ATTACH_WORD = /^(порядк|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн)\p{L}*$/iu;
+const ATTACH_WORD = /^(поряд|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн)\p{L}*$/iu;
 
 /**
  * Заголовок блоку змін: «1. У Порядку …, затвердженому постановою … від … № …(Офіційний вісник …):»,
@@ -737,7 +737,7 @@ const EID_PREFIX = { section: 'sec', subsection: 'subsec', chapter: 'chp', artic
  * Затверджений документ за назвою із заголовка блоку («Порядку передачі, збереження …»): у постанові їх буває кілька
  * з однаковим першим словом. Порівнюємо основи слів назви; лише однозначний збіг.
  */
-function findAttachment(doc, attachment) {
+export function findAttachment(doc, attachment) {
   const list = doc.attachments;
   if (!list.length) return null;
   const want = stems(attachment.name).filter((s) => s.length >= 4).slice(0, 10);
@@ -838,20 +838,84 @@ function splitContents(contents, count) {
  * @param {{current?: Map<string,string>}} [opts] — текст елементів після попередніх інструкцій (eId → текст)
  * @returns {{n, status, ok, label, ref?, eId?, path?, oldText?, newText?, problems: string[], info?}}
  */
-export function applyInstruction(doc, ins, { current = new Map() } = {}) {
+// ─── Чернетка: текст акта після змін, по рядках ────────────────────────────
+
+/** Номери рядків тексту елемента (без приміток про зміни) — у тому порядку, що й renderNode. */
+export function nodeLines(node) {
+  const out = [];
+  const walk = (n) => {
+    for (const it of n.items) {
+      if (it.kind === 'line' || it.kind === 'heading') out.push(it.n);
+      else if (it.kind === 'child') walk(it.node);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+/**
+ * Текст акта після застосованих інструкцій. Кожен рядок джерела (за номером) може бути замінено кількома рядками
+ * або виключено; так зміни кількох абзаців одного пункту складаються в один текст пункту.
+ * Правки: {kind:'replace', lines, text} | {kind:'before'|'after', line, add: string[]}.
+ */
+export class Draft {
+  constructor(doc) {
+    this.src = new Map();
+    const walk = (n) => {
+      for (const it of n.items) {
+        if (it.kind === 'line' || it.kind === 'heading') this.src.set(it.n, it.text);
+        else if (it.kind === 'child') walk(it.node);
+      }
+    };
+    walk(doc.root);
+    for (const a of doc.attachments) walk(a);
+    this.work = new Map();
+  }
+
+  line(n, work = this.work) {
+    return work.has(n) ? work.get(n) : [this.src.get(n) ?? ''];
+  }
+
+  textOf(node, work = this.work) {
+    return nodeLines(node).flatMap((n) => this.line(n, work)).join('\n');
+  }
+
+  apply(edit, work = this.work) {
+    if (!edit) return;
+    if (edit.kind === 'replace') {
+      const L = edit.lines;
+      const add = edit.text === '' ? [] : String(edit.text).split('\n');
+      const now = L.map((n) => this.line(n, work));
+      if (add.length === L.length && now.every((x) => x.length === 1)) L.forEach((n, k) => work.set(n, [add[k]]));
+      else L.forEach((n, k) => work.set(n, k === 0 ? add : []));
+    } else if (edit.kind === 'before') work.set(edit.line, [...edit.add, ...this.line(edit.line, work)]);
+    else if (edit.kind === 'after') work.set(edit.line, [...this.line(edit.line, work), ...edit.add]);
+  }
+
+  /** Текст вузла, якби правку застосували (чернетка не змінюється). */
+  preview(edit, node) {
+    const w = new Map(this.work);
+    this.apply(edit, w);
+    return this.textOf(node, w);
+  }
+}
+
+export function applyInstruction(doc, ins, { draft = new Draft(doc) } = {}) {
   if (ins.status === 'unsupported') return result(ins, 'unsupported', { problems: [ins.reason] });
   if (ins.status !== 'parsed') return result(ins, 'unrecognized', { problems: [ins.reason || 'інструкцію не розпізнано'] });
   if (ins.op === 'renumber') return result(ins, 'unrecognized', { problems: ['перенумерація перевіряється разом із попередньою зміною (applyAll)'] });
-  if (ins.op === 'insert_element') return applyInsert(doc, ins);
-  if (ins.op === 'replace_elements') return applyReplaceElements(doc, ins);
+  if (ins.op === 'insert_element') return applyInsert(doc, ins, draft);
+  if (ins.op === 'replace_elements') return applyReplaceElements(doc, ins, draft);
 
   const loc = find(doc, ins, ins.target);
   const ref = loc.ref;
   if (!loc.found) return result(ins, 'no_element', { ref, problems: [loc.error] });
-  const oldText = current.get(loc.eId) ?? loc.text;
+  const oldText = draft.textOf(loc.node);
+  const lines = nodeLines(loc.node);
   const base = { ref, eId: loc.eId, path: loc.path, oldText };
+  const ok = (newText, extra = {}) => result(ins, 'ok', { ...base, newText, edit: { kind: 'replace', lines, text: newText }, ...extra });
 
-  if (ins.op === 'delete_element') return result(ins, 'ok', { ...base, newText: '', info: { type: loc.node.type, num: loc.node.num, parent: loc.node.parent } });
+  if (ins.op === 'delete_element') return ok('', { info: { type: loc.node.type, num: loc.node.num, parent: loc.node.parent } });
 
   if (ins.op === 'restate') {
     const content = ins.content?.[0] ?? '';
@@ -872,16 +936,16 @@ export function applyInstruction(doc, ins, { current = new Map() } = {}) {
     if (words > SHORT_ELEMENT_WORDS && similarity(oldText, content) < 0.25) {
       return result(ins, 'check_element', { ...base, newText, warning: true, problems: ['нова редакція майже не має спільних слів із чинним текстом — перевірте, чи це той елемент (можливо, проєкт готували до іншої редакції акта)'] });
     }
-    return result(ins, 'ok', { ...base, newText });
+    return ok(newText);
   }
 
   const w = ins.words || {};
   if (ins.op === 'append_words') {
-    const lines = oldText.split('\n');
-    if (lines.length !== 1) return result(ins, 'unrecognized', { ...base, problems: [`в елементі ${lines.length} абзаців — незрозуміло, до якого додати слова`] });
+    const parts = oldText.split('\n');
+    if (parts.length !== 1) return result(ins, 'unrecognized', { ...base, problems: [`в елементі ${parts.length} абзаців — незрозуміло, до якого додати слова`] });
     const m = oldText.match(/^([\s\S]*?)([.;:,]?)\s*$/u);
     const add = String(w.new ?? '').trim();
-    return result(ins, 'ok', { ...base, newText: `${m[1]}${/^[,.;:)]/.test(add) ? '' : ' '}${add}${m[2]}` });
+    return ok(`${m[1]}${/^[,.;:)]/.test(add) ? '' : ' '}${add}${m[2]}`);
   }
   const look = ins.op === 'insert_after_words' ? w.after : w.old;
   const hits = findWords(oldText, look);
@@ -899,16 +963,18 @@ export function applyInstruction(doc, ins, { current = new Map() } = {}) {
     const add = String(w.new ?? '').trim();
     newText = oldText.slice(0, end) + (/^[,.;:)]/.test(add) ? '' : ' ') + add + (!right || /^[\s,.;:)]/.test(right) ? '' : ' ') + right;
   }
-  return result(ins, 'ok', { ...base, newText });
+  return ok(newText);
 }
 
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
-function applyInsert(doc, ins) {
+function applyInsert(doc, ins, draft) {
   const p = parentNode(doc, ins);
   if (p.error) return result(ins, 'no_element', { ref: p.ref, problems: [p.error] });
   const parent = p.node;
   const { type, nums, count, after } = ins.insert;
-  const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: renderNode(parent).text };
+  const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: draft.textOf(parent) };
+  const all = nodeLines(parent);
+  const done = (edit, info) => result(ins, 'ok', { ...base, newText: draft.preview(edit, parent), edit, info });
   const contents = splitContents(ins.content || [], count);
   if (contents.length !== count) return result(ins, 'unrecognized', { ...base, problems: [`нових елементів ${count}, а текстів — ${contents.length}`] });
 
@@ -929,13 +995,10 @@ function applyInsert(doc, ins) {
         return result(ins, 'numbering', { ...base, problems: [`у «${p.path}» абзаців: ${total}; нові абзаци мали б мати номери ${span(expect[0], expect[expect.length - 1])}, а в тексті змін — ${nums.join(', ')}`] });
       }
     }
-    const lines = base.oldText.split('\n');
-    let at = lines.length;
-    if (pos === 0) at = lines.indexOf(own[0]?.text);
-    else if (pos < total) at = lines.indexOf(own[pos].text);
-    if (at < 0) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
-    lines.splice(at, 0, ...contents);
-    return result(ins, 'ok', { ...base, newText: lines.join('\n'), info: { type, parent, pos, count, total } });
+    // Новий абзац стає перед наступним абзацом (або в кінці елемента).
+    const edit = pos < total ? { kind: 'before', line: own[pos].n, add: contents } : { kind: 'after', line: all[all.length - 1], add: contents };
+    if (edit.line == null) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
+    return done(edit, { type, parent, pos, count, total });
   }
 
   // Нумеровані елементи: стаття, частина, пункт, підпункт.
@@ -960,11 +1023,12 @@ function applyInsert(doc, ins) {
     }
   }
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
-  return result(ins, 'ok', { ...base, newText: `${base.oldText}\n${contents.join('\n')}`, info: { type, parent, nums, count } });
+  if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
+  return done({ kind: 'after', line: all[all.length - 1], add: contents }, { type, parent, nums, count });
 }
 
 /** «абзаци п'ятий і шостий замінити абзацом такого змісту» — лише абзаци, що йдуть підряд в одному елементі. */
-function applyReplaceElements(doc, ins) {
+function applyReplaceElements(doc, ins, draft) {
   const locs = ins.targets.map((tg) => {
     const loc = find(doc, ins, tg);
     return { ref: loc.ref, loc };
@@ -979,14 +1043,12 @@ function applyReplaceElements(doc, ins) {
   }
   const contents = splitContents(ins.content || [], ins.count);
   if (contents.length !== ins.count) return result(ins, 'unrecognized', { problems: [`нових абзаців ${ins.count}, а текстів — ${contents.length}`] });
-  const oldText = renderNode(parent).text;
-  const lines = oldText.split('\n');
-  const first = lines.indexOf(nodes[0].own[0].text);
-  const last = lines.indexOf(nodes[nodes.length - 1].own[0].text);
-  if (first < 0 || last < first) return result(ins, 'unrecognized', { problems: ['не вдалося визначити абзаци в тексті елемента'] });
-  lines.splice(first, last - first + 1, ...contents);
+  const oldText = draft.textOf(parent);
+  // Перший замінюваний абзац отримує новий текст, решта — виключаються.
+  const lines = nodes.flatMap((x) => nodeLines(x));
+  const edit = { kind: 'replace', lines, text: contents.join('\n') };
   const total = ownLines(parent).length;
-  const r = result(ins, 'ok', { ref: locs.map((x) => x.ref).join('; '), eId: parent.eId, path: nodePathOf(locs[0].loc.path), oldText, newText: lines.join('\n') });
+  const r = result(ins, 'ok', { ref: locs.map((x) => x.ref).join('; '), eId: parent.eId, path: nodePathOf(locs[0].loc.path), oldText, newText: draft.preview(edit, parent), edit });
   if (nums[nums.length - 1] < total && nums.length !== contents.length) {
     r.problems.push(`після заміни абзаци ${span(nums[nums.length - 1] + 1, total)} змінять номери, але в тексті змін про це не сказано`);
   }
@@ -1002,17 +1064,19 @@ const nodePathOf = (path) => String(path).replace(/ → абзац [^→]+$/u, '
  * @param {Array} instructions — інструкції одного акта (з parseInstructions)
  * @param {{edition?: string}} [opts] — дата редакції (РРРРММДД), на якій перевіряли; додається до кожного результату
  */
-export function applyAll(doc, instructions, { edition = null } = {}) {
-  const current = new Map();
+export function applyAll(doc, instructions, { edition = null, draft = new Draft(doc) } = {}) {
   const out = [];
   const byN = new Map();
   for (const ins of instructions) {
-    const r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { current });
+    const r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { draft });
     r.edition = edition;
-    if (r.ok && r.eId && ['replace_words', 'delete_words', 'insert_after_words', 'append_words', 'restate'].includes(ins.op)) current.set(r.eId, r.newText);
+    // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила).
+    if (r.ok && r.edit) draft.apply(r.edit);
     byN.set(ins.n, { ins, r });
     out.push(r);
   }
+  // Текст акта після змін (для порівняльної таблиці).
+  out.draft = draft;
   for (const { ins, r } of byN.values()) {
     if (!r.ok || !r.info) continue;
     if (instructions.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) continue;
@@ -1057,4 +1121,10 @@ function checkRenumber(ins, byN) {
   const label = `${NOM[info.type]}и`.replace('абзаци', 'абзаци');
   const exp = expFrom.length ? `${label} ${span(expFrom[0], expFrom[expFrom.length - 1])} → ${span(expTo[0], expTo[expTo.length - 1])}` : 'перенумерація не потрібна';
   return result(ins, 'numbering', { path: prev.r.path, problems: [`за текстом акта мало б бути: ${exp}; у тексті змін — ${span(from[0]?.num, from[from.length - 1]?.num)} → ${span(to[0]?.num, to[to.length - 1]?.num)}`] });
+}
+
+/** Рядок-назва акта (як у порівняльній таблиці): «Порядок …, затверджений постановою … від … № …» → {act, attachment, scope} або null. */
+export function parseActHeading(text, { codes = [] } = {}) {
+  const h = parseHeader(String(text ?? '').trim().replace(/[:\s]+$/u, ''), [], codes);
+  return h?.act ? { ...h, act: actView(h.act) } : null;
 }

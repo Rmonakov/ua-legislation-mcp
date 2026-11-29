@@ -143,6 +143,20 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(cat, /рядок 6 — статтю 1 переставити: вид зміни не розпізнано/);
     assert.equal(ca.structuredContent.items.length, 3);
     assert.equal(ca.structuredContent.items[0].eId, 'art_23__para_1');
+
+    // check_amendments з таблицею (текст із Word: клітинки через табуляцію).
+    const tbl = [
+      'Закон України «Про стандартизацію»',
+      '1. Національні стандарти застосовуються добровільно.\t1. Національні стандарти застосовуються добровільно, якщо інше не встановлено законом.',
+      '2. Друга частина тестової статті.\t2. Друга частина тестової статті зі змінами.',
+      '1. Тестова сфера дії закону.\t1. Тестова сфера дії закону.',
+    ].join('\n');
+    const cTab = await client.callTool({ name: 'check_amendments', arguments: { text: amendText, table: tbl } });
+    const ctt = text(cTab);
+    assert.match(ctt, /Порівняльна таблиця — звірка з офіційним текстом:\n• Закон України «Про стандартизацію» \(1315-18, редакція від 28\.08\.2025/);
+    assert.match(ctt, /Абзаців звірено: 6; збігаються: 4; розбіжностей: 2\./);
+    assert.match(ctt, /рядок таблиці 4 \(«Зміст положення акта законодавства»\): не збігається з офіційним текстом\.\n {4}У таблиці: .*\[дії закону\.\]/);
+    assert.equal(cTab.structuredContent.table.blocks[0].matched, 4);
     assert.match(text(crDate), /Не вдалося прочитати дату «вчора»/);
 
     const pg = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', max_chars: 1000 } });
