@@ -5,6 +5,7 @@ import { RadaError } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, diffLines, locate, parseStructure, topLevelSummary } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
+import * as amend from './check-amendments.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
@@ -18,6 +19,7 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 6. Сервер робить не більше одного запиту до порталу на кілька секунд — не запитуй зайвого. Повторні звернення беруться з кешу.
 7. У кінці результату наведи перелік використаних актів: акт, nreg, статус, дата редакції, посилання; для майбутніх редакцій — чи зачіпають вони використані елементи.
 8. Щоб перевірити посилання на акти в тексті проєкту чи висновку (реквізити, назви, статус, чи існують згадані статті й пункти), передай текст у check_references, а не перевіряй акти по одному. Що сервер позначив «не перевірено» — так і подай; якщо він просить повторити виклик — повтори з тим самим текстом. Нерозпізнані згадки перевір окремо (search_acts, get_act_card).
+9. Якщо проєкт вносить зміни до актів («слова … замінити словами …», «викласти в такій редакції», «доповнити пунктом …», «виключити», «вважати відповідно …»), передай текст змін у check_amendments: сервер перевірить кожну інструкцію в офіційному тексті (чи є елемент, чи є слова рівно один раз, нумерацію) і попередить про майбутні редакції. «Перевірте, чи це той елемент» — покажи людині обидва тексти, рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
 
 const CHECK_MAX_CHARS = 200000;
@@ -399,6 +401,57 @@ export function createMcpServer({ client, index, compat = false }) {
         const rep = await checkReferences({ text, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
         const view = reportView(rep);
         return { content: [{ type: 'text', text: reportText(view) }], structuredContent: view };
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'check_amendments',
+    {
+      title: 'Перевірка інструкцій змін до актів',
+      description:
+        'Перевіряє проєкт змін до актів України: розбирає інструкції («у пункті 3 слова «…» замінити словами «…»», «викласти в такій редакції», ' +
+        '«доповнити пунктом 5¹ такого змісту», «виключити», «вважати відповідно …»), визначає змінюваний акт і елемент і перевіряє в офіційному тексті редакції: ' +
+        'чи є елемент, чи трапляються слова рівно один раз, чи узгоджена нумерація. Для кожної інструкції — статус, eId елемента, дата редакції й посилання; ' +
+        'попередження про майбутні редакції, що зачіпають елемент; нерозпізнане — окремим списком. Один виклик перевіряє стільки актів, скільки встигає (~40 с); ' +
+        'якщо щось не перевірено, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом.',
+      inputSchema: {
+        text: z.string().min(1).describe('Текст змін (наприклад «ЗМІНИ, що вносяться до …» або розділ проєкту закону з інструкціями змін), до 200 000 символів'),
+        date: z.string().optional().describe('Дата набрання чинності змінами (ДД.ММ.РРРР або РРРРММДД): перевіряти в редакції, чинній на цю дату. Без неї — поточна редакція'),
+      },
+      annotations: { title: 'Перевірка змін', ...READ_ONLY },
+    },
+    async ({ text, date }, extra) => {
+      try {
+        if (text.length > CHECK_MAX_CHARS) {
+          return ok(`Текст задовгий: ${text.length} символів (найбільше ${CHECK_MAX_CHARS}). Передайте його частинами — наприклад, по актах, до яких вносяться зміни.`);
+        }
+        let ymd = null;
+        try {
+          ymd = date ? normalizeEdition(date) : null;
+        } catch {
+          ymd = null;
+        }
+        if (date && !ymd) return ok(`Не вдалося прочитати дату «${date}». Вкажіть її як ДД.ММ.РРРР або РРРРММДД.`);
+        const state = await index.ensure();
+        if (state !== 'ready') {
+          return ok(
+            state === 'building'
+              ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
+              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього зміни перевірити не можна.`,
+          );
+        }
+        const dicts = await client.getDicts();
+        const token = extra?._meta?.progressToken;
+        const onProgress = (done, total, message) => {
+          if (token === undefined || !extra?.sendNotification) return;
+          extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
+        };
+        const rep = await amend.checkAmendments({ text, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const view = amend.reportView(rep);
+        return { content: [{ type: 'text', text: amend.reportText(view) }], structuredContent: view };
       } catch (err) {
         return fail(err);
       }

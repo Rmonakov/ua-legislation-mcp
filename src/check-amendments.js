@@ -1,0 +1,255 @@
+// Інструмент check_amendments (етап 0.2в, крок 3а): інструкції змін у тексті проєкту → статус кожної в офіційному тексті.
+// Розбір і застосування — amendments.js (без мережі); акт — з локального переліку документів (resolveMention);
+// картка й текст редакції — через RadaClient (паузи, ліміти, кеш), з тим самим лімітом часу на виклик, що в check_references.
+// Неперевірене прямо позначається як неперевірене (правило 8 CLAUDE.md).
+
+import { OP_LABEL, STATUS_LABEL, applyAll, parseInstructions, toRef } from './amendments.js';
+import { editionAt, resolveMention } from './check-references.js';
+import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
+import { RadaError } from './rada-client.js';
+import { diffLines, locate, parseStructure } from './structure.js';
+
+const FUTURE_MAX = 3;
+const SHOW_TEXT = 700;
+
+const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, a.minjust?.num, a.codeCandidates]);
+
+/**
+ * @param {object} p
+ * @param {string} p.text — текст проєкту змін
+ * @param {string|null} p.date — РРРРММДД: перевіряти в редакції, чинній на цю дату (типово — поточна)
+ * @param {RadaClient} p.client
+ * @param {IndexStore} p.index — уже завантажений
+ * @param {object|null} p.dicts — довідники typ, organs
+ * @param {number} p.budgetMs — скільки часу можна чекати на нові запити до порталу
+ */
+export async function checkAmendments({ text, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
+  const started = now();
+  const { instructions } = parseInstructions(text, { codes: index.codes() });
+  const acts = new Map(); // nreg → {nreg, doc, list}
+  const unresolvedActs = new Map(); // ключ акта → {act, reason, candidates, list}
+  const results = new Map(); // n → {ins, r, nreg?}
+  const resolved = new Map();
+  for (const ins of instructions) {
+    if (!ins.act) {
+      results.set(ins.n, { ins, r: { n: ins.n, status: ins.status === 'unsupported' ? 'unsupported' : 'unrecognized', problems: [ins.reason] } });
+      continue;
+    }
+    const key = actKey(ins.act);
+    if (!resolved.has(key)) resolved.set(key, resolveMention({ ...ins.act, elements: [] }, index, dicts));
+    const r = resolved.get(key);
+    if (r.state !== 'found') {
+      if (!unresolvedActs.has(key)) unresolvedActs.set(key, { act: ins.act, reason: r.reason, candidates: r.candidates || [], list: [] });
+      unresolvedActs.get(key).list.push(ins);
+      results.set(ins.n, { ins, r: { n: ins.n, status: 'unrecognized', problems: [`акт не визначено: ${r.reason}`] } });
+      continue;
+    }
+    const nreg = r.doc.nreg;
+    if (!acts.has(nreg)) acts.set(nreg, { nreg, doc: r.doc, list: [], issues: r.issues });
+    acts.get(nreg).list.push(ins);
+  }
+
+  const editionOf = (s) => (date ? editionAt(s.editions, date) : s.currentEdition);
+  const isCached = (a) => {
+    const card = client.peekCard(a.nreg);
+    return Boolean(card) && client.hasText(a.nreg, editionOf(summarizeCard(card)));
+  };
+  const order = [...acts.values()].map((a) => ({ a, cached: isCached(a) })).sort((x, y) => Number(y.cached) - Number(x.cached));
+  let stopReason = null;
+  let done = 0;
+  const overBudget = () => now() - started > budgetMs;
+  for (const { a, cached } of order) {
+    onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
+    if (!cached && (stopReason || overBudget())) {
+      a.skipped = stopReason || 'time';
+    } else {
+      try {
+        const s = summarizeCard(await client.getCard(a.nreg));
+        a.summary = s;
+        a.edition = editionOf(s);
+        if (!a.edition) a.noEdition = true;
+        else {
+          const doc = parseStructure((await client.getText(a.nreg, a.edition)).text);
+          a.results = applyAll(doc, a.list, { edition: a.edition });
+          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget() });
+        }
+      } catch (err) {
+        a.error = err instanceof RadaError ? err.message : String(err?.message || err);
+        if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
+      }
+    }
+    a.list.forEach((ins, k) => {
+      let r = a.results?.[k];
+      if (!r) {
+        const why = a.skipped ? 'not_checked' : 'unrecognized';
+        const problem = a.skipped
+          ? 'не перевірено в цьому виклику — повторіть виклик'
+          : a.noEdition
+            ? `на ${fmtDate(date)} акта ще не було`
+            : `не вдалося перевірити: ${a.error}`;
+        r = { n: ins.n, status: why, problems: [problem] };
+      }
+      results.set(ins.n, { ins, r, nreg: a.nreg });
+    });
+    done++;
+  }
+  onProgress(order.length, order.length, 'Готово');
+  return { date, instructions, results: [...results.values()].sort((x, y) => x.ins.n - y.ins.n), acts, unresolvedActs, indexDate: index.loadedFrom || null };
+}
+
+/**
+ * Майбутні редакції (пізніші за перевірену): чи змінюється в них кожен знайдений елемент — порівняння за eId, як у get_act_text.
+ * Тексти майбутніх редакцій великі, тож лише в межах ліміту часу; що не встигли — так і кажемо.
+ */
+async function futureCheck({ client, a, doc, overBudget }) {
+  const later = a.summary.editions.filter((e) => e.date !== a.edition && (isUndeterminedDate(e.date) || e.date > a.edition));
+  if (!later.length) return [];
+  const withEid = a.results.filter((r) => r.eId);
+  const out = [];
+  for (const e of later.slice(0, FUTURE_MAX)) {
+    const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], error: null };
+    out.push(f);
+    if (!withEid.length) continue;
+    if (!client.hasText(a.nreg, String(e.date)) && overBudget()) {
+      f.error = 'не перевірено в цьому виклику (час)';
+      continue;
+    }
+    try {
+      const fdoc = parseStructure((await client.getText(a.nreg, String(e.date))).text);
+      const seen = new Set();
+      for (const r of withEid) {
+        if (seen.has(r.eId)) continue;
+        seen.add(r.eId);
+        const now = locate(doc, r.eId);
+        const fut = locate(fdoc, r.eId);
+        if (!fut.found) f.missing.push(r.eId);
+        else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
+      }
+    } catch (err) {
+      f.error = `не вдалося перевірити (${err?.message || err})`;
+    }
+  }
+  if (later.length > FUTURE_MAX) out.push({ more: later.length - FUTURE_MAX });
+  return out;
+}
+
+// ─── Подання результату ────────────────────────────────────────────────────
+
+const LABEL = { ...STATUS_LABEL, not_checked: 'не перевірено в цьому виклику' };
+const short = (s, n = 140) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+const cell = (s) => String(s ?? '').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
+
+/** Звіт як структура (для structuredContent). */
+export function reportView(rep) {
+  const items = [];
+  const unrecognized = [];
+  for (const { ins, r, nreg } of rep.results) {
+    const a = nreg ? rep.acts.get(nreg) : null;
+    const element = r.ref || r.path || ins.targetRef || (ins.target ? toRef(ins.target) : '');
+    const future = (a?.future || []).filter((f) => !f.more && (f.changed.includes(r.eId) || f.missing.includes(r.eId))).map((f) => `${f.label}: ${f.missing.includes(r.eId) ? 'елемента немає' : 'ЗМІНЮЄТЬСЯ'}`);
+    const it = {
+      n: ins.n,
+      line: ins.line,
+      instruction: short(ins.raw, 220).replace(/[s.;]+$/, ''),
+      op: OP_LABEL[ins.op] || null,
+      nreg: nreg || null,
+      element,
+      eId: r.eId || null,
+      status: r.status,
+      label: r.label || LABEL[r.status] || r.status,
+      problems: r.problems || [],
+      edition: r.edition || a?.edition || null,
+      link: nreg && (r.edition || a?.edition) ? siteLink(nreg, r.edition || a.edition) : null,
+      future,
+    };
+    if (r.status === 'check_element') {
+      it.currentText = short(r.oldText, SHOW_TEXT);
+      it.newText = short(r.newText, SHOW_TEXT);
+    }
+    if (r.status === 'unrecognized' || r.status === 'unsupported') unrecognized.push(it);
+    else items.push(it);
+  }
+  const acts = [...rep.acts.values()].map((a) => ({
+    nreg: a.nreg,
+    title: a.summary?.title || a.doc.title,
+    status: a.summary?.status?.label || null,
+    edition: a.edition || null,
+    link: a.edition ? siteLink(a.nreg, a.edition) : null,
+    issues: a.issues || [],
+    skipped: Boolean(a.skipped),
+    error: a.error || null,
+    future: (a.future || []).map((f) => (f.more ? { more: f.more } : { edition: f.label, changed: f.changed.length, missing: f.missing.length, error: f.error })),
+  }));
+  const count = (st) => rep.results.filter((x) => x.r.status === st).length;
+  return {
+    date: rep.date,
+    total: rep.results.length,
+    ok: count('ok'),
+    warnings: count('check_element'),
+    errors: ['no_element', 'no_words', 'many_words', 'numbering'].reduce((s, st) => s + count(st), 0),
+    notChecked: count('not_checked'),
+    unrecognizedCount: unrecognized.length,
+    acts,
+    items,
+    unrecognized,
+    unresolvedActs: [...rep.unresolvedActs.values()].map((u) => ({ act: u.act.raw, reason: u.reason, candidates: u.candidates.map((d) => `${d.nreg} — ${d.title}`), instructions: u.list.map((i) => i.n) })),
+    indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
+  };
+}
+
+export function reportText(v) {
+  const out = [];
+  out.push('Перевірка інструкцій змін — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
+  out.push(v.date ? `Редакції: чинні на ${fmtDate(v.date)}.` : 'Редакції: поточні.');
+  if (!v.total) {
+    out.push('', 'У тексті не знайдено інструкцій змін («слова … замінити словами …», «викласти в такій редакції», «доповнити …», «виключити» тощо).');
+    return out.join('\n');
+  }
+  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено в цьому виклику: ${v.notChecked}` : ''}.`);
+  if (v.acts.length) {
+    out.push('', 'Змінювані акти:');
+    for (const a of v.acts) {
+      const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося перевірити: ${a.error}` : 'редакції на дату немає';
+      out.push(`• ${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}; ${ed}${a.issues.length ? `; ${a.issues.join('; ')}` : ''}`);
+    }
+  }
+  if (v.items.length) {
+    out.push('', '| № | Рядок | Акт | Елемент (eId) | Зміна | Результат |', '|---|---|---|---|---|---|');
+    for (const x of v.items) out.push(`| ${x.n} | ${x.line} | ${x.nreg || '—'} | ${cell(short(x.element, 90))}${x.eId ? ` (${x.eId})` : ''} | ${cell(x.op || '—')} | ${cell(x.label)} |`);
+  }
+  const errs = v.items.filter((x) => ['no_element', 'no_words', 'many_words', 'numbering'].includes(x.status) || (x.status === 'ok' && x.problems.length));
+  if (errs.length) {
+    out.push('', 'Потребують уваги:');
+    for (const x of errs) out.push(`• № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${x.label} — ${x.problems.join('; ')}`);
+  }
+  const warn = v.items.filter((x) => x.status === 'check_element');
+  if (warn.length) {
+    out.push('', 'Перевірте, чи це той елемент (нова редакція майже не схожа на чинну — можливо, проєкт готували до іншої редакції акта):');
+    for (const x of warn) out.push(`• № ${x.n} (рядок ${x.line}) — ${x.element} (${x.eId}):`, `  Чинний текст: ${x.currentText}`, `  Нова редакція: ${x.newText}`);
+  }
+  const fut = v.items.filter((x) => x.future.length);
+  if (fut.length) {
+    out.push('', 'Майбутні редакції зачіпають змінювані елементи:');
+    for (const x of fut) out.push(`• № ${x.n} — ${short(x.element, 90)}: ${x.future.join('; ')}`);
+  }
+  const futErr = v.acts.flatMap((a) => a.future.filter((f) => f.error).map((f) => `${a.nreg}, ${f.edition}: ${f.error}`));
+  const futMore = v.acts.filter((a) => a.future.some((f) => f.more)).map((a) => a.nreg);
+  if (futErr.length || futMore.length) {
+    out.push('', `Майбутні редакції, які не перевірено: ${[...futErr, ...futMore.map((n) => `${n}: є ще пізніші редакції — дивіться get_act_card`)].join('; ')}.`);
+  }
+  if (v.unrecognized.length) {
+    out.push('', 'Не розпізнано або не перевіряється автоматично (перевірте вручну):');
+    for (const x of v.unrecognized) out.push(`• рядок ${x.line} — ${short(x.instruction, 160)}: ${x.problems.join('; ') || x.label}`);
+  }
+  for (const u of v.unresolvedActs) {
+    out.push('', `Акт не визначено — «${short(u.act, 160)}»: ${u.reason}.${u.candidates.length ? ` Можливо: ${u.candidates.join('; ')}.` : ''} Інструкції № ${u.instructions.join(', ')} не перевірено.`);
+  }
+  if (v.notChecked) {
+    out.push('', 'Частину актів не перевірено в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте check_amendments ще раз з тим самим текстом — уже отримане береться з кешу.');
+  }
+  out.push('', 'Перевірено автоматично: чи є елемент у редакції, чи трапляються слова рівно один раз, нумерація нових і перенумерованих елементів, номер на початку нової редакції. Зміст змін і правильність формулювань сервер не оцінює.');
+  return out.join('\n');
+}
