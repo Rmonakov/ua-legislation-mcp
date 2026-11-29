@@ -1,0 +1,717 @@
+// Розпізнавання згадок актів України в тексті проєкту акта чи висновку (етап 0.2б).
+// Модуль не звертається до мережі: лише розбирає текст. Визначення nreg і перевірка — у check-references.js.
+// Форми посилань — docs/DEVELOPMENT.md, розділ 5.1; структурні елементи — розділ 5.2.
+
+import { ordinalValue } from './structure.js';
+
+// ─── Дати ──────────────────────────────────────────────────────────────────
+
+const MONTHS = {
+  січня: 1, лютого: 2, березня: 3, квітня: 4, травня: 5, червня: 6,
+  липня: 7, серпня: 8, вересня: 9, жовтня: 10, листопада: 11, грудня: 12,
+};
+const MONTH_RE = Object.keys(MONTHS).join('|');
+const DATE_SRC = `(?:(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})|(\\d{1,2})\\s+(${MONTH_RE})\\s+(\\d{4}))(?:\\s*(?:року|р\\.|р(?![\\p{L}])))?`;
+
+function ymd(y, m, d) {
+  const mm = Number(m);
+  const dd = Number(d);
+  if (!(mm >= 1 && mm <= 12 && dd >= 1 && dd <= 31)) return null;
+  return `${y}${String(mm).padStart(2, '0')}${String(dd).padStart(2, '0')}`;
+}
+
+/** «05.06.2014», «5 червня 2014 року» → «20140605» або null. */
+export function parseUaDate(s) {
+  const m = String(s ?? '').trim().match(new RegExp(`^${DATE_SRC}`, 'iu'));
+  if (!m) return null;
+  if (m[1]) return ymd(m[3], m[2], m[1]);
+  return ymd(m[6], MONTHS[m[5].toLowerCase()], m[4]);
+}
+
+// ─── Лапки й назви ─────────────────────────────────────────────────────────
+
+const QUOTES = '«»"„“”‟';
+const isQuote = (c) => QUOTES.includes(c);
+const isWordChar = (c) => c != null && /[\p{L}\d]/u.test(c);
+
+/**
+ * Назва в лапках, що починається з позиції i (там має бути лапка). Вкладені лапки підтримуються
+ * («Про внесення змін до Закону України „Про …“»; у текстах порталу — прямі "…" і “…”).
+ * Лапка відкриває, якщо перед нею пробіл/початок/дужка/інша лапка, а після — літера, цифра чи лапка; інакше закриває.
+ * @returns {{title, end} | null}
+ */
+export function readQuoted(text, i, maxLen = 600) {
+  if (!isQuote(text[i]) || text[i] === '»' || text[i] === '”') return null;
+  let depth = 0;
+  for (let k = i; k < text.length && k - i <= maxLen; k++) {
+    const c = text[k];
+    if (c === '\n') return null;
+    if (!isQuote(c)) continue;
+    const prev = text[k - 1];
+    const next = text[k + 1];
+    let opener;
+    if (c === '«' || c === '„') opener = true;
+    else if (c === '»' || c === '”') opener = false;
+    else opener = (k === i || prev == null || /[\s(«„“"]/.test(prev)) && (isWordChar(next) || isQuote(next));
+    if (k === i) opener = true;
+    depth += opener ? 1 : -1;
+    if (depth === 0) {
+      const title = text.slice(i + 1, k).replace(/\s+/g, ' ').trim();
+      return title ? { title, end: k + 1 } : null;
+    }
+  }
+  return null;
+}
+
+// ─── Основи слів (для назв кодексів і видавців у відмінках) ────────────────
+
+/**
+ * Основа слова — перші 4 літери кожної частини (закінчення відмінків їх не зачіпають):
+ * «Цивільного» → «циві», «Митного» → «митн», «кримінально-виконавчого» → «крим-вико».
+ * Назва вважається знайденою, лише якщо збігаються всі її слова підряд.
+ */
+export function stem(word) {
+  return String(word ?? '')
+    .toLowerCase()
+    .replace(/[’ʼ`´‘']/g, '')
+    .split('-')
+    .map((w) => w.slice(0, 4))
+    .join('-');
+}
+
+const WORD_RE = /[\p{L}\d][\p{L}\d’ʼ'`-]*/gu;
+export function stems(s) {
+  return (String(s ?? '').match(WORD_RE) || []).map(stem);
+}
+
+// ─── Види актів ────────────────────────────────────────────────────────────
+
+/** Вид акта за словом у будь-якому відмінку. Закінчення перелічено явно: «законодавство», «указаних», «постановляє» — не згадки. */
+const KIND_WORDS = [
+  ['law', 'закон', ['', 'у', 'ом', 'і', 'и', 'ів', 'ам', 'ами', 'ах']],
+  ['resolution', 'постанов', ['а', 'и', 'і', 'у', 'ою', '', 'ам', 'ами', 'ах']],
+  ['kmu_order', 'розпорядженн', ['я', 'ям', 'ю', 'ями', 'ях']],
+  ['decree', 'указ', ['', 'у', 'ом', 'і', 'и', 'ів', 'ами']],
+  ['order', 'наказ', ['', 'у', 'ом', 'і', 'и', 'ів', 'ами', 'ах']],
+  ['decision', 'рішенн', ['я', 'ям', 'ю', 'ями', 'ях']],
+];
+export const KIND_LABEL = {
+  law: 'Закон', resolution: 'Постанова', kmu_order: 'Розпорядження', decree: 'Указ', order: 'Наказ',
+  decision: 'Рішення', code: 'Кодекс', constitution: 'Конституція',
+};
+const KIND_SCAN = new RegExp(`(?<![\\p{L}\\d'’])(${KIND_WORDS.map((k) => k[1]).join('|')})(\\p{L}*)`, 'giu');
+
+const SELF_WORDS = new Set(['цього', 'цієї', 'цим', 'цією', 'цьому', 'цій', 'цих', 'цими', 'даного', 'даної', 'даним', 'даною', 'цей', 'ця', 'ці']);
+const ANAPHOR_WORDS = new Set([
+  'зазначеного', 'зазначеної', 'зазначеним', 'зазначеною', 'зазначеному', 'зазначеній', 'зазначений', 'зазначена',
+  'вказаного', 'вказаної', 'вказаним', 'вказаною', 'вказаному', 'вказаній', 'вказаний', 'вказана',
+  'названого', 'названої', 'названим', 'названою', 'названому', 'названій',
+  'вищезазначеного', 'вищезазначеної', 'вищезазначеним', 'вищезазначеною',
+]);
+
+// ─── Акти ЄС (перевіряє eu-law-ua-mcp) ─────────────────────────────────────
+
+const EU_MARK = /\((?:ЄС|ЄЕС|Євратом|ЄСВС)\)|\b\d{2,4}\/\d{1,4}\/(?:ЄС|ЄЕС|ЄСВС|Євратом)(?![\p{L}])/u;
+const EU_SCAN = /(?<![\p{L}])(?:(?:Імплементаційн|Делегован)\p{L}*\s+)?(?:Регламент|Директив|Рішенн)\p{L}*[^.;\n]{0,160}?(?:\((?:ЄС|ЄЕС|Євратом)\)\s*(?:№\s*)?\d{1,4}\/\d{1,4}|(?:№\s*)?\d{2,4}\/\d{1,4}\/(?:ЄС|ЄЕС|ЄСВС|Євратом)(?![\p{L}]))/giu;
+
+// ─── Структурні елементи перед назвою акта ─────────────────────────────────
+
+const ELEM_RE = /^(підпункт|пункт|підрозділ|розділ|статт|стате|частин|абзац|глав|параграф|примітк|книг)\p{L}*$/iu;
+const ELEM_ABBR = { 'ст.': 'статті', 'ч.': 'частини', 'п.': 'пункту', 'пп.': 'підпункту', 'підп.': 'підпункту', 'абз.': 'абзацу', 'розд.': 'розділу' };
+const ATTACH_RE = /^(Порядк|Положенн|Правил|Інструкці|Перелік|Статут|Регламент|Методик|Вимог|Технічн)\p{L}*$/u;
+const APPROVED_RE = /^затверджен\p{L}*$/iu;
+const CONNECT = new Set(['і', 'та', 'й', ',', 'або', 'чи']);
+const RANGE_DASH = /^[–—-]$/;
+
+const stripEdge = (t) => t.replace(/^[(\[]+/, '').replace(/[,;:)\]]+$/, '');
+
+function numToken(tok) {
+  const t = stripEdge(tok);
+  if (/^\d+(?:[-‐]\d+|[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:⁻[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*)*(?:-[а-яієїґ])?$/iu.test(t)) return { num: t };
+  if (/^\d+[–—]\d+$/.test(t)) {
+    const [a, b] = t.split(/[–—]/).map(Number);
+    return { range: [a, b] };
+  }
+  if (/^[IVXLCІХ]+$/.test(t)) return { num: t.replace(/І/g, 'I').replace(/Х/g, 'X') };
+  const q = t.match(/^[«"„“]([\p{L}](?:-\d+)?)[»"“”]$/u);
+  if (q) return { num: `«${q[1].toLowerCase()}»` };
+  if (/^[а-щьюяєіїґ]\)$/u.test(tok.replace(/[,;]$/, ''))) return { num: `«${tok[0]}»` };
+  if (/^(двадцять|тридцять)$/i.test(t)) return { tens: t.toLowerCase() === 'двадцять' ? 20 : 30 };
+  if (ordinalValue(t)) return { num: t };
+  return null;
+}
+
+/**
+ * Ланцюжок елементів, що стоїть безпосередньо перед назвою акта: «пункту 3 частини першої статті 23», «статей 5 і 7»,
+ * «пункту 14 Порядку …, затвердженого». Повертає посилання для locate (по одному на кожен елемент переліку).
+ */
+export function elementsBefore(text, pos) {
+  const none = { refs: [], raw: '', start: null };
+  const from = Math.max(0, pos - 500);
+  let pre = text.slice(from, pos);
+  let preStart = from;
+  // Лише в межах речення: після останнього «;», переходу рядка чи крапки перед великою літерою.
+  const dot = [...pre.matchAll(/\.\s+(?=\p{Lu})/gu)].pop();
+  const cut = Math.max(pre.lastIndexOf('\n'), pre.lastIndexOf(';'), dot ? dot.index : -1);
+  if (cut >= 0) {
+    pre = pre.slice(cut + 1);
+    preStart += cut + 1;
+  }
+  const tokens = [...pre.matchAll(/[«„“"][^«»„“”"\n]{1,200}[»“”"][,]?|\S+/g)].map((m) => ({ t: m[0], at: m.index }));
+  let i = tokens.length - 1;
+  // Анафора між елементом і видом акта («статті 23 зазначеного Закону»).
+  if (i >= 0 && ANAPHOR_WORDS.has(tokens[i].t.toLowerCase())) i--;
+  let attachment = null;
+  if (i >= 0 && APPROVED_RE.test(stripEdge(tokens[i].t))) {
+    // «… пункту 14 Порядку ведення Реєстру, затвердженого постановою …», «пункту 26⁵ Обов’язкових вимог до …, затверджених …»:
+    // назва затвердженого документа починається зі слова з великої літери одразу після номера елемента.
+    let nameStart = -1;
+    for (let k = i - 1; k >= Math.max(1, i - 40); k--) {
+      if (/^\p{Lu}/u.test(tokens[k].t) && numToken(tokens[k - 1].t) && !ELEM_RE.test(stripEdge(tokens[k].t))) {
+        nameStart = k;
+        break;
+      }
+    }
+    if (nameStart < 0) return none;
+    for (let k = nameStart; k < i; k++) {
+      const w = stripEdge(tokens[k].t);
+      if (ATTACH_RE.test(w.charAt(0).toUpperCase() + w.slice(1))) {
+        attachment = w;
+        break;
+      }
+    }
+    // Без відомого слова («Порядку», «Положення», «вимог»…) — перше слово назви; locate тоді шукає спершу в постанові,
+    // далі в затверджених документах.
+    if (!attachment) attachment = stripEdge(tokens[nameStart].t);
+    i = nameStart - 1;
+  }
+  // Ланцюжок справа наліво: номери, сполучники, назви елементів; назви розділів у лапках пропускаємо.
+  const chain = [];
+  for (; i >= 0; i--) {
+    const tok = tokens[i].t;
+    const low = tok.toLowerCase();
+    const bare = stripEdge(tok);
+    const abbr = ELEM_ABBR[low] || ELEM_ABBR[bare.toLowerCase()];
+    const num = numToken(tok);
+    if (abbr || ELEM_RE.test(bare)) chain.unshift({ elem: abbr || bare.toLowerCase().replace(/^стате\p{L}*/u, 'статті'), idx: i });
+    else if (num) chain.unshift({ ...num, idx: i });
+    else if (CONNECT.has(low.replace(/,$/, '')) || tok === ',') chain.unshift({ conn: true, idx: i });
+    else if (RANGE_DASH.test(tok)) chain.unshift({ dash: true, idx: i });
+    else if (/^[«„“"].{2,}[»“”"],?$/u.test(tok) && i > 0 && numToken(tokens[i - 1].t)) continue;
+    else break;
+  }
+  while (chain.length && !chain[0].elem) chain.shift();
+  if (!chain.length) return none;
+  // Групи: назва елемента + номери (перелік, діапазон).
+  const groups = [];
+  for (let k = 0; k < chain.length; k++) {
+    const t = chain[k];
+    if (t.elem) {
+      groups.push({ elem: t.elem, nums: [], idx: t.idx });
+      continue;
+    }
+    const g = groups[groups.length - 1];
+    if (t.tens) {
+      const next = chain[k + 1];
+      const v = next?.num && ordinalValue(stripEdge(next.num));
+      if (v && v < 10) {
+        g.nums.push(`${t.tens === 20 ? 'двадцять' : 'тридцять'} ${next.num}`);
+        k++;
+      }
+      continue;
+    }
+    if (t.range) {
+      const [a, b] = t.range;
+      for (let n = a; n <= b && n - a < 20; n++) g.nums.push(String(n));
+      continue;
+    }
+    if (t.dash) {
+      const prev = g.nums[g.nums.length - 1];
+      const next = chain[k + 1];
+      if (prev && next?.num && /^\d+$/.test(prev) && /^\d+$/.test(next.num)) {
+        for (let n = Number(prev) + 1; n <= Number(next.num) && n - Number(prev) < 20; n++) g.nums.push(String(n));
+        k++;
+      }
+      continue;
+    }
+    if (t.num) g.nums.push(t.num);
+  }
+  // Назва елемента без номера («статті Закону») — посилання неповне; лишаємо лише повний хвіст ланцюжка.
+  let lastEmpty = -1;
+  groups.forEach((g, k) => {
+    if (!g.nums.length) lastEmpty = k;
+  });
+  const used = groups.slice(lastEmpty + 1);
+  if (!used.length) return none;
+  // Розгортання переліків: «пунктів 2 і 3 частини першої» → два посилання (не більше 20).
+  let refs = [''];
+  for (const g of used) {
+    const next = [];
+    for (const r of refs) for (const n of g.nums) next.push(`${r}${r ? ' ' : ''}${g.elem} ${n}`);
+    refs = next.slice(0, 20);
+  }
+  if (attachment) refs = refs.map((r) => `${r} ${attachment}`);
+  // «(абзац четвертий статті 1 Закону …)» — дужка не входить у згадку.
+  const start = preStart + tokens[used[0].idx].at + (tokens[used[0].idx].t.match(/^[(\[]+/)?.[0].length || 0);
+  return { refs, raw: text.slice(start, pos).replace(/\s+/g, ' ').trim(), start };
+}
+
+// ─── Реквізити після виду акта ─────────────────────────────────────────────
+
+const DATE_AT = new RegExp(`^від\\s+${DATE_SRC}`, 'iu');
+const DATE_PLAIN_AT = new RegExp(`^${DATE_SRC}`, 'iu');
+const NUM_AT = /^(?:№|N|No\.?)\s*([\p{L}\d](?:[\p{L}\d/-]|[-‐–](?=[\p{L}\d]))*)/u;
+const MINJUST_AT = /^зареєстрован\p{L}*\s+(?:в|у)\s+Міністерстві\s+юстиції(?:\s+України)?\s+/iu;
+const ISSUER_STOP = /^(від|№|N|за|про|щодо|і|та|й|або|у|в|на|до|з|із|зі|яким|якою|який|яка|які|що|це)$/i;
+const ISSUER_SMALL = /^(і|та|й|з|із|у|в|при|для)$/i;
+const SEP_AT = /^[\s,]+/;
+
+/**
+ * Видавець після виду акта: «Кабінету Міністрів України», «Міністерства освіти і науки України», «Мінцифри».
+ * Починається з великої літери і закінчується словом з великої літери; не переходить на інший рядок.
+ */
+function readIssuer(t) {
+  // Кілька видавців через кому («Міністерства юстиції України, Міністерства охорони здоров'я») — кома лише перед великою літерою.
+  const re = /[ \t]*(,[ \t]*)?([\p{L}’'ʼ-]+)/uy;
+  let pos = 0;
+  let lastCapEnd = -1;
+  let capCount = 0;
+  let allEnd = -1;
+  const words = [];
+  for (let k = 0; k < 25; k++) {
+    re.lastIndex = pos;
+    const m = re.exec(t);
+    if (!m) break;
+    const w = m[2];
+    const cap = /^\p{Lu}/u.test(w);
+    if (k === 0 && (m[1] || !cap)) break;
+    if (m[1] && !cap) break;
+    if (!cap && ISSUER_STOP.test(w) && !ISSUER_SMALL.test(w)) break;
+    words.push(w);
+    pos = re.lastIndex;
+    allEnd = pos;
+    if (cap) {
+      lastCapEnd = pos;
+      capCount = words.length;
+    }
+  }
+  if (lastCapEnd < 0) return null;
+  // Далі реквізити — видавець усі слова («Міністерства охорони здоров'я від …»); інакше — до останнього слова з великої літери.
+  if (/^[\s,]*(?:від\s|№|N\s|[«"„“])/u.test(t.slice(allEnd))) return { issuer: words.join(' '), len: allEnd };
+  return { issuer: words.slice(0, capCount).join(' '), len: lastCapEnd };
+}
+
+function readRequisites(text, at, { issuer: withIssuer = true } = {}) {
+  const r = { date: null, num: null, title: null, minjust: null, issuer: null, end: at };
+  let pos = at;
+  const tail = () => text.slice(pos, pos + 700);
+  // Видавець (для закону — «України»).
+  const iss = withIssuer ? readIssuer(tail()) : null;
+  if (iss) {
+    r.issuer = iss.issuer;
+    pos += iss.len;
+  }
+  for (let guard = 0; guard < 6; guard++) {
+    const t = tail();
+    const sep = t.match(SEP_AT);
+    const s = sep ? t.slice(sep[0].length) : t;
+    const skip = sep ? sep[0].length : 0;
+    if (sep && sep[0].includes('\n')) break;
+    let m;
+    if (!r.date && (m = s.match(DATE_AT))) {
+      r.date = m[1] ? ymd(m[3], m[2], m[1]) : ymd(m[6], MONTHS[m[5].toLowerCase()], m[4]);
+      pos += skip + m[0].length;
+    } else if (!r.num && (m = s.match(NUM_AT))) {
+      r.num = m[1].replace(/[-‐–]$/, '');
+      pos += skip + m[0].length;
+    } else if (!r.title && isQuote(s[0]) && (m = readQuoted(s, 0))) {
+      r.title = m.title;
+      pos += skip + m.end;
+    } else if (!r.minjust && (m = s.match(MINJUST_AT))) {
+      let rest = s.slice(m[0].length);
+      let used = m[0].length;
+      const d = rest.match(/^(?:від\s+)?/i);
+      rest = rest.slice(d[0].length);
+      used += d[0].length;
+      const dm = rest.match(DATE_PLAIN_AT);
+      let mjDate = null;
+      if (dm) {
+        mjDate = dm[1] ? ymd(dm[3], dm[2], dm[1]) : ymd(dm[6], MONTHS[dm[5].toLowerCase()], dm[4]);
+        rest = rest.slice(dm[0].length);
+        used += dm[0].length;
+      }
+      const nm = rest.match(/^\s*за\s+(?:№|N)\s*(\d+\/\d+)/i);
+      if (!nm) break;
+      used += nm[0].length;
+      r.minjust = { date: mjDate, num: nm[1] };
+      pos += skip + used;
+    } else break;
+  }
+  r.end = pos;
+  return r;
+}
+
+// ─── Кодекси й Конституція ─────────────────────────────────────────────────
+
+/** Підготовка переліку кодексів: [{nreg, title, status}] → з основами слів. */
+export function prepareCodes(codes) {
+  return (codes || [])
+    .map((c) => ({ ...c, stems: stems(c.title) }))
+    .filter((c) => c.stems.length >= 2);
+}
+
+// ─── Підготовка тексту ─────────────────────────────────────────────────────
+
+const LIST_START = /^[ \t]*(?:\d+(?:\.\d+)*[.)]|[а-щьюяєіїґ]\)|[-–—•])\s/u;
+
+/**
+ * Текст з .docx чи PDF → текст для розбору і відповідність позицій вихідному тексту (для номерів рядків).
+ * - нерозривні пробіли → пробіли, м'які переноси прибираються;
+ * - номери сторінок (рядок лише з числом між порожніми рядками) і розриви сторінок прибираються;
+ * - перенос слова в кінці рядка («інформа-\nції») зшивається;
+ * - розрив рядка всередині речення (PDF ламає рядки за шириною сторінки) стає пробілом, якщо рядок не закінчується
+ *   «.», «;», «:», «!», «?» і наступний не починається як пункт переліку. Абзаци після крапки лишаються абзацами.
+ * @returns {{text: string, map: number[]}} map[i] — позиція i-го символу у вихідному тексті
+ */
+export function prepareText(input) {
+  const src = String(input ?? '');
+  const out = [];
+  const map = [];
+  const push = (c, at) => {
+    out.push(c);
+    map.push(at);
+  };
+  const lines = [];
+  // Рядки з позиціями; \r\n, \r і розрив сторінки \f — межі рядків.
+  for (let i = 0, start = 0; i <= src.length; i++) {
+    const c = src[i];
+    if (i === src.length || c === '\n' || c === '\r' || c === '\f') {
+      lines.push({ s: start, e: i });
+      if (c === '\r' && src[i + 1] === '\n') i++;
+      start = i + 1;
+    }
+  }
+  const textOf = (k) => src.slice(lines[k].s, lines[k].e);
+  const blank = lines.map((_, k) => /^\s*$/.test(textOf(k)));
+  // Номер сторінки: рядок лише з числом поруч із порожнім рядком.
+  const pageNum = lines.map((_, k) => /^\s*\d{1,3}\s*$/.test(textOf(k)) && ((k > 0 && blank[k - 1]) || (k < lines.length - 1 && blank[k + 1])));
+  const skip = (k) => blank[k] || pageNum[k];
+  for (let k = 0; k < lines.length; k++) {
+    if (!pageNum[k]) {
+      const line = textOf(k);
+      for (let j = 0; j < line.length; j++) {
+        let c = line[j];
+        if (c === '­') continue;
+        if (c === ' ' || c === ' ' || c === ' ' || c === ' ') c = ' ';
+        push(c, lines[k].s + j);
+      }
+    }
+    if (k === lines.length - 1) break;
+    // Чи зшивати з наступним непорожнім рядком.
+    let n = k + 1;
+    while (n < lines.length && skip(n)) n++;
+    if (n >= lines.length) {
+      push('\n', lines[k].e);
+      continue;
+    }
+    const next = textOf(n);
+    let j = out.length - 1;
+    while (j >= 0 && (out[j] === ' ' || out[j] === '\t')) j--;
+    const lastChar = j >= 0 ? out[j] : '';
+    if (lastChar === '\n' || lastChar === '') {
+      push('\n', lines[k].e);
+      continue;
+    }
+    const nextFirst = next.trimStart()[0] || '';
+    const gap = n > k + 1;
+    const pageGap = gap && lines.slice(k + 1, n).some((_, x) => pageNum[k + 1 + x]);
+    const terminal = /[.;:!?]/.test(lastChar);
+    const lower = /\p{Ll}/u.test(nextFirst);
+    let soft = false;
+    if (!LIST_START.test(next)) soft = gap ? pageGap && (!terminal || lower) : !terminal || lower;
+    if (soft) {
+      if (lastChar === '-' && j > 0 && /\p{L}/u.test(out[j - 1]) && lower) {
+        // «інформа-» + «ції» → «інформації»
+        out.length = j;
+        map.length = j;
+      } else push(' ', lines[k].e);
+      k = n - 1;
+    } else {
+      push('\n', lines[k].e);
+    }
+  }
+  return { text: out.join(''), map };
+}
+
+/** Текст для розбору (без відповідності позицій). */
+export function normalizeInput(text) {
+  return prepareText(text).text;
+}
+
+function lineCounter(src) {
+  const starts = [0];
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === '\n' || (src[i] === '\r' && src[i + 1] !== '\n')) starts.push(i + 1);
+  }
+  return (pos) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= pos) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+}
+
+// ─── Головна функція ───────────────────────────────────────────────────────
+
+const DRAFT_WORDS = /^(проєкт|проект)(у|ом|і|и|ів|ах)?$/i;
+const ALIAS_DEF = /^\s*\(\s*далі\s*[–—-]+\s*([^()]{2,100}?)\s*\)/u;
+const ALIAS_KIND = /^(Закон|Кодекс|Постанов|Указ|Наказ|Розпорядженн|Рішенн)/u;
+
+/**
+ * Знаходить згадки актів України.
+ * @param {string} input
+ * @param {{codes?: Array<{nreg, title, status}>}} opts — кодекси й Конституція з переліку документів (для назв у відмінках)
+ * @returns {{mentions: Array, selfRefs: Array, drafts: Array, euActs: Array}}
+ *   mention: {kind, start, end, line, raw, issuer, date, num, title, minjust, elements, elementsRaw, anaphor, aliasOf?, codeCandidates?}
+ */
+export function findReferences(input, { codes = [] } = {}) {
+  const src = String(input ?? '');
+  const { text, map } = prepareText(src);
+  const lineAt = lineCounter(src);
+  const lineOf = (_t, pos) => lineAt(map[Math.min(pos, map.length - 1)] ?? 0);
+  const mentions = [];
+  const selfRefs = [];
+  const drafts = [];
+  const euActs = [];
+
+  // Акти ЄС — окремо, щоб «Рішення Ради (ЄС) …» не стало українським рішенням.
+  const euSpans = [];
+  for (const m of text.matchAll(EU_SCAN)) {
+    if (!EU_MARK.test(m[0])) continue;
+    // Початок — останнє слово «Регламент/Директива/Рішення» перед номером: «рішенням Кабінету Міністрів … щодо Регламенту (ЄС) …»
+    // не повинно поглинути українське рішення.
+    const kinds = [...m[0].matchAll(/(?:(?:Імплементаційн|Делегован)\p{L}*\s+)?(?:Регламент|Директив|Рішенн)\p{L}*/giu)];
+    const off = kinds.length ? kinds[kinds.length - 1].index : 0;
+    const s = m.index + off;
+    euSpans.push([s, m.index + m[0].length]);
+    euActs.push({ raw: m[0].slice(off).replace(/\s+/g, ' ').trim(), line: lineOf(text, s), start: s });
+  }
+  const inEu = (pos) => euSpans.some(([a, b]) => pos >= a && pos < b);
+
+  const words = [...text.matchAll(WORD_RE)].map((m) => ({ w: m[0], s: m.index, e: m.index + m[0].length, st: stem(m[0]) }));
+  const wordIndexAt = (pos) => {
+    let lo = 0;
+    let hi = words.length - 1;
+    let ans = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (words[mid].e <= pos) {
+        ans = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return ans;
+  };
+  const prevWord = (pos) => {
+    const k = wordIndexAt(pos);
+    return k >= 0 ? words[k] : null;
+  };
+  const nearBefore = (pos) => {
+    const pw = prevWord(pos);
+    return pw && /^\s*$/.test(text.slice(pw.e, pos)) ? pw : null;
+  };
+
+  const addMention = (m, kindStart) => {
+    const pw = nearBefore(kindStart);
+    const near = pw ? pw.w.toLowerCase() : '';
+    if (DRAFT_WORDS.test(near)) {
+      // «проєкту постанови Кабінету Міністрів України «Про …»» — сам проєкт, його в базі ще немає.
+      drafts.push({ raw: text.slice(pw.s, m.end).replace(/\s+/g, ' ').trim(), line: lineOf(text, pw.s) });
+      return null;
+    }
+    if (SELF_WORDS.has(near) && !m.num && !m.date && !m.title) {
+      selfRefs.push({ raw: text.slice(pw.s, m.end).trim(), line: lineOf(text, pw.s) });
+      return null;
+    }
+    const anaphor = ANAPHOR_WORDS.has(near) && !m.num && !m.date && !m.title;
+    const el = elementsBefore(text, anaphor ? pw.s : kindStart);
+    const start = el.refs.length && el.start != null && el.start < kindStart ? el.start : anaphor ? pw.s : kindStart;
+    const mention = {
+      ...m,
+      start,
+      line: lineOf(text, start),
+      raw: text.slice(start, m.end).replace(/\s+/g, ' ').trim(),
+      elements: el.refs,
+      elementsRaw: el.raw,
+      anaphor,
+    };
+    mentions.push(mention);
+    return mention;
+  };
+
+  // 1. Кодекси й Конституція — за назвами з переліку документів, у будь-якому відмінку.
+  const prepared = prepareCodes(codes);
+  const taken = [];
+  if (prepared.length) {
+    for (let k = 0; k < words.length; k++) {
+      const st = words[k].st;
+      if (!st.startsWith('коде') && !st.startsWith('конс')) continue;
+      let best = null;
+      for (const c of prepared) {
+        const p = c.stems.findIndex((x) => x.startsWith('коде') || x.startsWith('конс'));
+        if (p < 0) continue;
+        const from = k - p;
+        if (from < 0 || from + c.stems.length > words.length) continue;
+        let ok = true;
+        for (let j = 0; j < c.stems.length && ok; j++) ok = words[from + j].st === c.stems[j];
+        if (!ok) continue;
+        // Слова мають іти підряд (лише пробіли між ними).
+        for (let j = from; j < from + c.stems.length - 1 && ok; j++) ok = /^\s+$/.test(text.slice(words[j].e, words[j + 1].s));
+        if (!ok) continue;
+        if (!best || c.stems.length > best.len) best = { len: c.stems.length, from, list: [c] };
+        else if (c.stems.length === best.len && best.from === from) best.list.push(c);
+      }
+      if (!best) continue;
+      const s = words[best.from].s;
+      const e = words[best.from + best.len - 1].e;
+      if (inEu(s)) continue;
+      const kind = best.list[0].stems.some((x) => x.startsWith('конс')) && !best.list[0].stems.some((x) => x.startsWith('коде')) ? 'constitution' : 'code';
+      const req = readRequisites(text, e);
+      const hasReq = req.date || req.num;
+      addMention(
+        {
+          kind,
+          end: hasReq ? req.end : e,
+          issuer: null,
+          date: hasReq ? req.date : null,
+          num: hasReq ? req.num : null,
+          title: best.list[0].title,
+          titleFromCode: true,
+          minjust: null,
+          codeCandidates: best.list.map((c) => c.nreg),
+        },
+        s,
+      );
+      taken.push([s, e]);
+      k = best.from + best.len - 1;
+    }
+  }
+  const inTaken = (pos) => taken.some(([a, b]) => pos >= a && pos < b);
+
+  // 2. Закони, постанови, розпорядження, укази, накази, рішення — за реквізитами.
+  const kindMentions = [];
+  for (const m of text.matchAll(KIND_SCAN)) {
+    const stemWord = m[1].toLowerCase();
+    const ending = m[2].toLowerCase();
+    const def = KIND_WORDS.find((k) => k[1] === stemWord);
+    if (!def || !def[2].includes(ending)) continue;
+    const kindStart = m.index;
+    if (inEu(kindStart) || inTaken(kindStart)) continue;
+    const kind = def[0];
+    const after = kindStart + m[0].length;
+    const req = readRequisites(text, after);
+    // Акт ЄС, не впійманий загальним шаблоном («Рішення Ради (ЄС) …»).
+    if (/^[\s\p{L}]{0,80}\((?:ЄС|ЄЕС|Євратом)\)/u.test(text.slice(after, after + 90))) continue;
+    const near = nearBefore(kindStart)?.w.toLowerCase() || '';
+    const hasOwn = req.num || req.title || req.minjust || (req.date && (kind === 'law' || req.issuer));
+    if (!hasOwn) {
+      // «цього Закону», «зазначеної постанови» — без реквізитів.
+      if (SELF_WORDS.has(near) || ANAPHOR_WORDS.has(near)) {
+        addMention({ kind, end: after, issuer: null, date: null, num: null, title: null, minjust: null }, kindStart);
+      }
+      continue;
+    }
+    if (kind === 'law' && req.issuer && !/^Україн/u.test(req.issuer)) {
+      // «Закон Республіки Польща …» — не акт України.
+      continue;
+    }
+    const issuer = kind === 'law' ? null : req.issuer;
+    const first = addMention({ kind, end: req.end, issuer, date: req.date, num: req.num, title: req.title, minjust: req.minjust }, kindStart);
+    if (first) kindMentions.push({ m: first, kindStart });
+    let pos = req.end;
+    // «постанов Кабінету Міністрів України від … № 1500 і від … № 205» — ще одні реквізити того самого виду й видавця.
+    for (let guard = 0; guard < 10; guard++) {
+      const t = text.slice(pos, pos + 700);
+      const sep = t.match(/^(?:\s*,\s*(?:а\s+також\s+|та\s+|і\s+)?|\s+(?:і|та|й)\s+)(?=від\s)/);
+      if (!sep) break;
+      const r2 = readRequisites(text, pos + sep[0].length, { issuer: false });
+      if (!r2.date || !r2.num) break;
+      const s = pos + sep[0].length;
+      mentions.push({
+        kind, start: s, end: r2.end, line: lineOf(text, s), raw: text.slice(s, r2.end).replace(/\s+/g, ' ').trim(),
+        issuer, date: r2.date, num: r2.num, title: r2.title, minjust: r2.minjust, elements: [], elementsRaw: '', anaphor: false,
+      });
+      pos = r2.end;
+    }
+    // «законів України «Про X» і «Про Y»» — кожна назва окремо.
+    for (let guard = 0; guard < 10; guard++) {
+      const t = text.slice(pos, pos + 700);
+      const sep = t.match(/^(?:\s*,\s*|\s+(?:і|та|й)\s+)/);
+      if (!sep || !isQuote(t[sep[0].length])) break;
+      const q = readQuoted(t, sep[0].length);
+      if (!q) break;
+      const s = pos + sep[0].length;
+      mentions.push({
+        kind, start: s, end: pos + q.end, line: lineOf(text, s), raw: t.slice(sep[0].length, q.end),
+        issuer: null, date: null, num: null, title: q.title, minjust: null, elements: [], elementsRaw: '', anaphor: false,
+      });
+      pos += q.end;
+    }
+  }
+
+  // 3. Скорочені назви: «Закон України «Про …» (далі – Закон № 771)» → далі «статті 25 Закону № 771» — той самий акт.
+  const aliases = [];
+  for (const m of [...mentions].sort((a, b) => a.start - b.start)) {
+    const d = text.slice(m.end, m.end + 140).match(ALIAS_DEF);
+    if (!d) continue;
+    const name = d[1].replace(/\s+/g, ' ').trim();
+    if (!ALIAS_KIND.test(name)) continue;
+    const st = stems(name);
+    if (st.length < 2) continue;
+    const defStart = m.end;
+    const defEnd = m.end + d[0].length;
+    aliases.push({ name, stems: st, target: m, defStart, defEnd });
+  }
+  if (aliases.length) {
+    const aliasSpans = [];
+    for (let k = 0; k < words.length; k++) {
+      for (const a of aliases) {
+        if (words[k].s < a.defEnd) continue;
+        if (k + a.stems.length > words.length) continue;
+        let ok = true;
+        for (let j = 0; j < a.stems.length && ok; j++) ok = words[k + j].st === a.stems[j];
+        for (let j = k; j < k + a.stems.length - 1 && ok; j++) ok = /^[\s№]+$/.test(text.slice(words[j].e, words[j + 1].s));
+        if (!ok) continue;
+        // Наступна згадка того самого скорочення після нового визначення — до нового акта (визначення ближче).
+        const own = aliases.filter((x) => x.name === a.name && x.defEnd <= words[k].s).pop();
+        if (own !== a) continue;
+        const s = words[k].s;
+        const e = words[k + a.stems.length - 1].e;
+        if (inEu(s) || inTaken(s)) continue;
+        aliasSpans.push([s, e]);
+        const el = elementsBefore(text, s);
+        const start = el.refs.length && el.start != null ? el.start : s;
+        mentions.push({
+          kind: a.target.kind, start, end: e, line: lineOf(text, start), raw: text.slice(start, e).replace(/\s+/g, ' ').trim(),
+          issuer: null, date: null, num: null, title: null, minjust: null, elements: el.refs, elementsRaw: el.raw, anaphor: false,
+          aliasOf: a.target, aliasName: a.name,
+        });
+        k += a.stems.length - 1;
+        break;
+      }
+    }
+    // Згадки «Закону № 771», що є скороченням, — не окремі акти; визначення «(далі – Закон № 771)» — теж.
+    const drop = new Set();
+    for (const { m, kindStart } of kindMentions) {
+      if (aliasSpans.some(([a, b]) => kindStart >= a && kindStart < b) || aliases.some((x) => kindStart >= x.defStart && kindStart < x.defEnd)) drop.add(m);
+    }
+    for (let k = mentions.length - 1; k >= 0; k--) if (drop.has(mentions[k])) mentions.splice(k, 1);
+  }
+
+  mentions.sort((a, b) => a.start - b.start);
+  return { mentions, selfRefs, drafts, euActs };
+}

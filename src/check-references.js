@@ -1,0 +1,433 @@
+// Інструмент check_references (етап 0.2б): згадки актів у тексті → nreg → статус, назва, елемент, посилання на редакцію.
+// Розпізнавання — references.js (без мережі); nreg — з локального переліку документів (IndexStore);
+// статус, назва й текст — через RadaClient (паузи, ліміти, кеш). Неперевірене прямо позначається як неперевірене.
+
+import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
+import { foldNum, titleKey } from './index-store.js';
+import { RadaError } from './rada-client.js';
+import { KIND_LABEL, findReferences, stems } from './references.js';
+import { locate, parseStructure } from './structure.js';
+
+/** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
+const KIND_TYPES = {
+  law: [1], resolution: [2], kmu_order: [6], decree: [3], order: [9], decision: [22],
+  code: [21, 124], constitution: [100, 216],
+};
+/** Статуси, за яких акт діє хоча б частково (довідник stan). */
+const ACTIVE = new Set([2, 4, 5, 8, 9]);
+
+const rank = (d) => (d.status === 5 ? 0 : ACTIVE.has(d.status) ? 1 : d.status === 1 ? 3 : 2);
+
+/** Чи підходить видавець із тексту («Кабінету Міністрів України») до видавців документа за довідником organs. */
+/** Вид документа за довідником typ: «постанова», «закон»… */
+function kindOfDoc(d, dicts) {
+  const name = d.types.map((t) => dicts?.types?.get(t)).find(Boolean);
+  return name ? name.toLowerCase() : 'інший вид';
+}
+
+function issuerMatches(d, issuer, dicts) {
+  if (!issuer || !dicts?.organs) return null;
+  const want = stems(issuer);
+  const contains = (a, b) => {
+    if (!b.length || b.length > a.length) return false;
+    for (let i = 0; i + b.length <= a.length; i++) if (b.every((x, k) => a[i + k] === x)) return true;
+    return false;
+  };
+  for (const o of d.organs) {
+    const name = dicts.organs.get(o.org);
+    if (!name) continue;
+    const have = stems(name);
+    if (contains(want, have) || contains(have, want)) return true;
+  }
+  return false;
+}
+
+function narrow(list, pred) {
+  if (list.length <= 1) return list;
+  const n = list.filter(pred);
+  return n.length ? n : list;
+}
+
+function preferActive(list) {
+  if (list.length <= 1) return list;
+  const best = Math.min(...list.map(rank));
+  return list.filter((d) => rank(d) === best);
+}
+
+/**
+ * Номер у тексті й у базі: точний збіг або скорочений запис без року — «Указ … № 493» = «493/92»,
+ * «розпорядження Президента № 156» = «156/92-рп» (дата при цьому має збігтися).
+ */
+export function sameNum(base, written) {
+  const b = foldNum(base);
+  const w = foldNum(written);
+  if (!b || !w) return false;
+  // Дефіс не враховуємо: «1678VII» з PDF — той самий номер, що «1678-VII».
+  return b === w || b.replace(/-/g, '') === w.replace(/-/g, '') || (!w.includes('/') && b.startsWith(`${w}/`));
+}
+
+const reqLabel = (date, num) => [date ? `від ${fmtDate(date)}` : '', num ? `№ ${num}` : ''].filter(Boolean).join(' ');
+
+/**
+ * Визначає документ для згадки за реквізитами.
+ * @returns {{state: 'found'|'ambiguous'|'not_found', doc?, via?, candidates?, reason?, issues: string[]}}
+ */
+export function resolveMention(m, index, dicts) {
+  const types = KIND_TYPES[m.kind];
+  const typeOk = (d) => !types || !d.types.length || d.types.some((t) => types.includes(t));
+  const issuerOk = (d) => issuerMatches(d, m.issuer, dicts) !== false;
+  const numOk = (d) => m.num && d.organs.some((o) => sameNum(o.num, m.num));
+  const dateOk = (d) => m.date && d.organs.some((o) => o.date === m.date);
+  const found = (doc, via) => ({ state: 'found', doc, via, issues: requisiteIssues(m, doc) });
+  const many = (list, reason) => ({ state: 'ambiguous', candidates: list.slice(0, 5), reason, issues: [] });
+
+  if (m.codeCandidates) {
+    const list = preferActive(m.codeCandidates.map((n) => index.byNreg(n)).filter(Boolean));
+    if (list.length === 1) return found(list[0], 'name');
+    if (list.length) return many(list, 'кілька кодексів з такою назвою');
+    return { state: 'not_found', reason: 'кодекс не знайдено в переліку документів', issues: [] };
+  }
+  if (m.minjust) {
+    const list = index.byMinjust(m.minjust.num).filter(typeOk);
+    if (list.length === 1) return found(list[0], 'minjust');
+  }
+  if (m.date && m.num) {
+    let list = index.byDate(m.date).filter((d) => d.organs.some((o) => o.date === m.date && sameNum(o.num, m.num))).filter(typeOk);
+    list = narrow(list, issuerOk);
+    if (m.title) list = narrow(list, (d) => titleKey(d.title) === titleKey(m.title));
+    if (list.length === 1) return found(list[0], 'requisites');
+    if (list.length > 1) return many(list, 'кілька документів з такими датою і номером');
+    // Номер без скликання чи року: «Закон … від 04 лютого 2021 року № 1206» — у базі «1206-IX». Дата має збігатися;
+    // розбіжність номера піде в зауваження (requisiteIssues).
+    const w = foldNum(m.num);
+    const loose = (n) => n.replace(/-/g, '');
+    const near = (o) => o.date === m.date && (foldNum(o.num).startsWith(`${w}-`) || loose(foldNum(o.num)) === loose(w));
+    // «№ 1206» замість «1206-IX»; «1678VII» замість «1678-VII» (дефіс загубився під час копіювання з PDF).
+    list = index.byDate(m.date).filter((d) => d.organs.some(near)).filter(typeOk);
+    list = narrow(list, issuerOk);
+    if (list.length === 1) return found(list[0], 'requisites');
+    // Вид у тексті інший, ніж у базі («розпорядженням … № 179», а це постанова 179-2021-п) — знаходимо й кажемо про це.
+    list = index.byDate(m.date).filter((d) => d.organs.some((o) => (o.date === m.date && sameNum(o.num, m.num)) || near(o)));
+    list = list.filter((d) => issuerMatches(d, m.issuer, dicts) !== false);
+    if (list.length === 1) {
+      const r = found(list[0], 'requisites');
+      r.issues.unshift(`вид акта не збігається: у тексті — ${KIND_LABEL[m.kind]?.toLowerCase() || m.kind}, у базі — ${kindOfDoc(list[0], dicts)}`);
+      return r;
+    }
+  }
+  if (m.title) {
+    let list = index.byTitle(m.title).filter(typeOk);
+    list = narrow(list, issuerOk);
+    if (m.date) list = narrow(list, dateOk);
+    if (m.num) list = narrow(list, numOk);
+    list = preferActive(list);
+    if (list.length === 1) return found(list[0], 'title');
+    if (list.length > 1) return many(list, 'кілька документів з такою назвою');
+  }
+  if (m.num) {
+    // Лише точний номер і, якщо видавця названо, — лише цього видавця (номер «179» мають сотні документів).
+    let list = index.byNumber(m.num).filter(typeOk).filter(issuerOk);
+    if (m.date) list = narrow(list, dateOk);
+    if (list.length === 1) return found(list[0], 'number');
+    if (list.length > 1 && !m.date) return many(list, 'кілька документів з таким номером; уточніть дату');
+  }
+  if (m.date && (m.kind === 'law' || m.issuer)) {
+    let list = index.byDate(m.date).filter(typeOk);
+    if (m.issuer) list = list.filter((d) => issuerMatches(d, m.issuer, dicts) === true);
+    if (list.length === 1) return found(list[0], 'date');
+  }
+  const what = [m.date || m.num ? `за реквізитами (${reqLabel(m.date, m.num)})` : '', m.title ? 'за назвою' : ''].filter(Boolean).join(' і ');
+  return { state: 'not_found', reason: `${what || 'за наведеними даними'} документ не знайдено`, issues: [] };
+}
+
+/** Розбіжності реквізитів у тексті з переліком документів. */
+function requisiteIssues(m, d) {
+  const issues = [];
+  if (m.codeCandidates) return issues;
+  const org = d.organs.find((o) => m.num && sameNum(o.num, m.num)) || d.organs.find((o) => m.date && o.date === m.date) || d.organs[0];
+  const badDate = m.date && !d.organs.some((o) => o.date === m.date);
+  const badNum = m.num && !d.organs.some((o) => sameNum(o.num, m.num));
+  if ((badDate || badNum) && org) {
+    issues.push(`реквізити не збігаються: у тексті ${reqLabel(m.date, m.num)}, у базі ${reqLabel(org.date, org.num)}`);
+  }
+  if (m.minjust) {
+    const p = d.minjust.split(':');
+    const date = p[1] || '';
+    const num = p.slice(2).join(':');
+    if (!num) issues.push('у базі немає відомостей про державну реєстрацію в Мін\'юсті');
+    else if (foldNum(num) !== foldNum(m.minjust.num) || (m.minjust.date && m.minjust.date !== date)) {
+      issues.push(`реєстрація в Мін'юсті не збігається: у тексті ${reqLabel(m.minjust.date, m.minjust.num)}, у базі ${reqLabel(date, num)}`);
+    }
+  }
+  return issues;
+}
+
+/** Редакція, чинна на дату: остання з визначеною датою, не пізніша за дату. */
+export function editionAt(editions, date) {
+  let best = null;
+  for (const e of editions) if (!isUndeterminedDate(e.date) && e.date <= date) best = e.date;
+  return best;
+}
+
+/**
+ * Визначає документи для всіх згадок: власні реквізити, «зазначений …» (попередня згадка того самого виду),
+ * скорочення «(далі – Закон № 771)» (згадка, після якої його визначено).
+ * @returns {Array<{m, r}>}
+ */
+export function resolveAll(mentions, index, dicts) {
+  const rows = [];
+  const lastByKind = {};
+  const byMention = new Map();
+  for (const m of mentions) {
+    let r;
+    if (m.aliasOf) {
+      const t = byMention.get(m.aliasOf);
+      r = t?.state === 'found'
+        ? { state: 'found', doc: t.doc, via: 'alias', issues: [] }
+        : { state: 'not_found', reason: `не вдалося визначити акт, скорочено названий «${m.aliasName}»`, issues: [] };
+    } else if (m.anaphor) {
+      const prev = lastByKind[m.kind];
+      r = prev
+        ? { state: 'found', doc: prev.doc, via: 'context', issues: [] }
+        : { state: 'not_found', reason: 'не вдалося визначити, на який акт вказує «зазначений»', issues: [] };
+    } else {
+      r = resolveMention(m, index, dicts);
+    }
+    if (r.state === 'found' && !m.anaphor && !m.aliasOf) lastByKind[m.kind] = r;
+    byMention.set(m, r);
+    rows.push({ m, r });
+  }
+  return rows;
+}
+
+const titleNote = (written, official) => {
+  if (!written) return null;
+  return titleKey(written) === titleKey(official) ? { same: true } : { same: false, official };
+};
+
+/**
+ * Головна функція.
+ * @param {object} p
+ * @param {string} p.text — текст проєкту чи висновку
+ * @param {string|null} p.date — РРРРММДД, на яку перевіряти (типово — поточні редакції)
+ * @param {RadaClient} p.client
+ * @param {IndexStore} p.index — уже завантажений
+ * @param {object|null} p.dicts — довідники (typ, organs)
+ * @param {number} p.budgetMs — скільки часу можна чекати на нові запити до порталу
+ * @param {(done:number,total:number,message:string)=>void} [p.onProgress]
+ */
+export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
+  const started = now();
+  const found = findReferences(text, { codes: index.codes() });
+  const rows = resolveAll(found.mentions, index, dicts);
+
+  // Акти для перевірки: картка (статус, назва, редакції) і — якщо згадано елементи — текст редакції.
+  const acts = new Map();
+  for (const row of rows) {
+    if (row.r.state !== 'found') continue;
+    const nreg = row.r.doc.nreg;
+    if (!acts.has(nreg)) acts.set(nreg, { nreg, doc: row.r.doc, rows: [], needsText: false });
+    const a = acts.get(nreg);
+    a.rows.push(row);
+    if (row.m.elements.length) a.needsText = true;
+  }
+  const isCached = (a) => {
+    const card = client.peekCard(a.nreg);
+    if (!card) return false;
+    if (!a.needsText) return true;
+    const s = summarizeCard(card);
+    return client.hasText(a.nreg, date ? editionAt(s.editions, date) : s.currentEdition);
+  };
+  const order = [...acts.values()].map((a) => ({ a, cached: isCached(a) }));
+  order.sort((x, y) => Number(y.cached) - Number(x.cached));
+
+  let stopReason = null;
+  let done = 0;
+  for (const { a, cached } of order) {
+    onProgress(done, order.length, `Перевірка: ${a.doc.title.slice(0, 80)}`);
+    if (!cached && (stopReason || now() - started > budgetMs)) {
+      a.skipped = stopReason || 'time';
+      continue;
+    }
+    try {
+      const card = await client.getCard(a.nreg);
+      const s = summarizeCard(card);
+      a.summary = s;
+      a.edition = date ? editionAt(s.editions, date) : s.currentEdition;
+      if (date && !a.edition) a.noEditionAtDate = true;
+      if (a.needsText && a.edition) {
+        const { text: actText } = await client.getText(a.nreg, a.edition);
+        const doc = parseStructure(actText);
+        for (const row of a.rows) {
+          row.elements = row.m.elements.map((ref) => {
+            const loc = locate(doc, ref);
+            return loc.found ? { ref, found: true, path: loc.path, eId: loc.eId } : { ref, found: false, error: loc.error };
+          });
+        }
+      }
+    } catch (err) {
+      a.error = err instanceof RadaError ? err.message : String(err?.message || err);
+      if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
+    }
+    done++;
+  }
+  onProgress(order.length, order.length, 'Готово');
+
+  return {
+    date,
+    rows,
+    acts,
+    selfRefs: found.selfRefs,
+    drafts: found.drafts,
+    euActs: found.euActs,
+    indexDate: index.loadedFrom || null,
+  };
+}
+
+// ─── Подання результату ────────────────────────────────────────────────────
+
+const cell = (s) => String(s ?? '').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
+const short = (s, n = 140) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+function rowView(row, acts) {
+  const { m, r } = row;
+  const a = acts.get(r.doc.nreg);
+  const s = a.summary;
+  const official = s ? s.title : r.doc.title;
+  const fromIndex = !s;
+  const status = s ? s.status : { code: r.doc.status, label: statusLabel(r.doc.status) };
+  const issues = [...r.issues];
+  const t = m.titleFromCode ? null : titleNote(m.title, official);
+  if (t && !t.same) issues.push(`назва інша: в базі «${official}»`);
+  if (status.code === 1) issues.push('акт втратив чинність');
+  else if (status.code === 6) issues.push('акт не набрав чинності');
+  else if (status.code === 3) issues.push('дію акта зупинено');
+  let elements = '—';
+  if (m.elements.length) {
+    if (row.elements) {
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є` : `${e.ref}: НЕМАЄ`)).join('; ');
+      for (const e of row.elements) if (!e.found) issues.push(`елемент «${e.ref}» — ${e.error.charAt(0).toLowerCase()}${e.error.slice(1)}`);
+    } else if (a.error) elements = `${m.elements.join('; ')}: не вдалося перевірити`;
+    else if (a.noEditionAtDate) elements = `${m.elements.join('; ')}: на дату акта ще не було`;
+    else elements = `${m.elements.join('; ')}: не перевірено`;
+  }
+  let edition = '—';
+  if (a.edition) edition = `${fmtDate(a.edition)} ${siteLink(r.doc.nreg, a.edition)}`;
+  else if (a.noEditionAtDate) {
+    edition = 'на цю дату акта ще не було';
+    issues.push('на дату перевірки акт ще не було прийнято');
+  } else if (r.doc.edition) edition = `${fmtDate(r.doc.edition)} ${siteLink(r.doc.nreg, r.doc.edition)} (за переліком документів)`;
+  if (a.error) issues.push(`не вдалося перевірити: ${a.error}`);
+  return {
+    mention: m.raw,
+    line: m.line,
+    nreg: r.doc.nreg,
+    status: `${status.label}${fromIndex ? ' (за переліком документів)' : ''}`,
+    requisites: m.codeCandidates ? '—' : r.issues.some((x) => x.startsWith('реквізити') || x.startsWith('реєстрація')) ? 'НЕ ЗБІГАЮТЬСЯ' : m.date || m.num || m.minjust ? 'збігаються' : '—',
+    title: m.titleFromCode || !m.title ? '—' : t.same ? 'збігається' : `інша: «${official}»`,
+    elements,
+    edition,
+    via: r.via,
+    issues,
+  };
+}
+
+/** Звіт як структура (для structuredContent) і як текст. */
+export function reportView(rep) {
+  const items = [];
+  const unresolved = [];
+  for (const row of rep.rows) {
+    if (row.r.state === 'found') items.push(rowView(row, rep.acts));
+    else unresolved.push({ mention: row.m.raw, line: row.m.line, reason: row.r.reason, candidates: (row.r.candidates || []).map((d) => ({ nreg: d.nreg, title: d.title, status: statusLabel(d.status) })) });
+  }
+  // Однакові згадки (той самий акт, текст і елементи) — одним рядком із переліком рядків тексту.
+  const merged = [];
+  const byKey = new Map();
+  for (const it of items) {
+    const key = `${it.nreg}|${titleKey(it.mention)}|${it.elements}`;
+    const prev = byKey.get(key);
+    if (prev) prev.lines.push(it.line);
+    else {
+      const x = { ...it, lines: [it.line] };
+      byKey.set(key, x);
+      merged.push(x);
+    }
+  }
+  const skipped = [...rep.acts.values()].filter((a) => a.skipped);
+  const future = rep.date
+    ? []
+    : [...rep.acts.values()]
+        .filter((a) => a.summary?.futureEditions?.length)
+        .map((a) => ({ nreg: a.nreg, title: a.summary.title, editions: a.summary.futureEditions.map(fmtFutureEdition) }));
+  return {
+    date: rep.date,
+    mentions: items.length + unresolved.length,
+    acts: rep.acts.size,
+    checkedActs: [...rep.acts.values()].filter((a) => a.summary).length,
+    items: merged,
+    unresolved,
+    selfRefs: rep.selfRefs.length,
+    drafts: rep.drafts.length,
+    euActs: rep.euActs,
+    future,
+    skipped: skipped.map((a) => ({ nreg: a.nreg, title: a.doc.title, reason: a.skipped === 'time' ? 'time' : a.skipped })),
+    indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
+  };
+}
+
+export function reportText(v) {
+  const out = [];
+  out.push('Перевірка посилань на акти України — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
+  out.push(v.date ? `Редакції: чинні на ${fmtDate(v.date)}.` : 'Редакції: поточні.');
+  out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
+  if (!v.mentions) {
+    out.push('', 'У тексті не знайдено згадок актів України з реквізитами (вид, дата, номер, назва в лапках) чи назв кодексів.');
+  }
+  const attention = v.items.filter((x) => x.issues.length);
+  if (attention.length) {
+    out.push('', 'Потребують уваги:');
+    for (const x of attention) out.push(`• рядок ${x.lines.join(', ')} — ${short(x.mention, 120)} (${x.nreg}): ${x.issues.join('; ')}`);
+  }
+  if (v.items.length) {
+    out.push('', '| № | Згадка (рядок) | nreg | Статус | Реквізити | Назва | Елемент | Редакція |', '|---|---|---|---|---|---|---|---|');
+    v.items.forEach((x, k) => {
+      const via = x.via === 'context' ? ' [за контекстом]' : x.via === 'alias' ? ' [скорочена назва]' : '';
+      out.push(`| ${k + 1} | ${cell(short(x.mention))} (р. ${x.lines.join(', ')})${via} | ${x.nreg} | ${cell(x.status)} | ${x.requisites} | ${cell(x.title)} | ${cell(x.elements)} | ${cell(x.edition)} |`);
+    });
+  }
+  if (v.unresolved.length) {
+    out.push('', 'Нерозпізнані згадки (перевірте вручну):');
+    for (const u of v.unresolved) {
+      const c = u.candidates.length ? ` Можливо: ${u.candidates.map((d) => `${d.nreg} — ${short(d.title, 90)} (${d.status})`).join('; ')}.` : '';
+      out.push(`• рядок ${u.line} — ${short(u.mention, 160)}: ${u.reason}.${c}`);
+    }
+  }
+  if (v.future.length) {
+    out.push('', 'Майбутні редакції згаданих актів (чи зачіпають вони згадані норми — перевірте get_act_text з element: сервер порівняє елемент):');
+    for (const f of v.future) out.push(`• ${f.nreg} — ${short(f.title, 100)}: ${f.editions.join('; ')}`);
+  }
+  if (v.euActs.length) {
+    // Однакові згадки — один раз із переліком рядків.
+    const eu = new Map();
+    for (const e of v.euActs) {
+      const key = e.raw.replace(/^\p{L}+/u, (w) => w.slice(0, 5).toLowerCase());
+      if (!eu.has(key)) eu.set(key, { raw: e.raw, lines: [] });
+      if (!eu.get(key).lines.includes(e.line)) eu.get(key).lines.push(e.line);
+    }
+    out.push('', `Акти ЄС (цей сервер їх не перевіряє): ${[...eu.values()].map((e) => `${short(e.raw, 80)} (р. ${e.lines.join(', ')})`).join('; ')}.`);
+  }
+  if (v.skipped.length) {
+    const time = v.skipped.filter((s) => s.reason === 'time');
+    const other = v.skipped.filter((s) => s.reason !== 'time');
+    if (time.length) {
+      out.push(
+        '',
+        `Не перевірено в цьому виклику (щоб не перевищити час відповіді; портал віддає не більше одного документа на кілька секунд): ${time.map((s) => s.nreg).join(', ')}.`,
+        'Викличте check_references ще раз з тим самим текстом — уже перевірене береться з кешу, і перевірка продовжиться. Статус і назва цих актів у таблиці — з переліку документів, елементи не перевірено.',
+      );
+    }
+    if (other.length) out.push('', `Не перевірено: ${other.map((s) => s.nreg).join(', ')} — ${other[0].reason}`);
+  }
+  out.push('', `Знайдено автоматично: реквізити звірено з переліком документів бази${v.indexDate ? ` (станом на ${fmtDate(v.indexDate.replace(/-/g, ''))})` : ''}, статус і назва — з картки акта, елементи — з тексту редакції. Згадки без реквізитів і непрямі посилання («зазначений Закон») перевірте вручну.`);
+  return out.join('\n');
+}

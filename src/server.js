@@ -4,6 +4,7 @@ import { VERSION } from './config.js';
 import { RadaError } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, diffLines, locate, parseStructure, topLevelSummary } from './structure.js';
+import { checkReferences, reportText, reportView } from './check-references.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
@@ -16,7 +17,10 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 5. Надрядкові номери в тексті бази злиті («Стаття 141.» = стаття 14¹). Номер елемента для цитати бери з рядка «Елемент:».
 6. Сервер робить не більше одного запиту до порталу на кілька секунд — не запитуй зайвого. Повторні звернення беруться з кешу.
 7. У кінці результату наведи перелік використаних актів: акт, nreg, статус, дата редакції, посилання; для майбутніх редакцій — чи зачіпають вони використані елементи.
+8. Щоб перевірити посилання на акти в тексті проєкту чи висновку (реквізити, назви, статус, чи існують згадані статті й пункти), передай текст у check_references, а не перевіряй акти по одному. Що сервер позначив «не перевірено» — так і подай; якщо він просить повторити виклик — повтори з тим самим текстом. Нерозпізнані згадки перевір окремо (search_acts, get_act_card).
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
+
+const CHECK_MAX_CHARS = 200000;
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
@@ -344,6 +348,57 @@ export function createMcpServer({ client, index, compat = false }) {
           }
         }
         return ok([`Перевірено актів: ${acts.length}; змінилось: ${changed}.`, '', ...out].join('\n'));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'check_references',
+    {
+      title: 'Перевірка посилань на акти в тексті',
+      description:
+        'Знаходить у тексті проєкту акта або висновку згадки актів України (закони, кодекси, Конституція, постанови й розпорядження КМУ, укази, накази, ' +
+        'рішення: вид, дата, номер, назва в лапках, реєстрація в Мін\'юсті) і згадані структурні елементи («пункт 3 частини першої статті 23»). ' +
+        'Для кожної згадки: nreg, статус, чи збігаються реквізити й назва з базою, чи існує елемент у редакції, посилання на редакцію; окремо — нерозпізнані згадки. ' +
+        'Акти ЄС лише перелічуються. Портал віддає документ раз на кілька секунд, тому один виклик перевіряє стільки актів, скільки встигає (~40 с); ' +
+        'якщо щось не перевірено, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом (перевірене береться з кешу).',
+      inputSchema: {
+        text: z.string().min(1).describe('Текст проєкту акта або висновку (до 200 000 символів)'),
+        date: z.string().optional().describe('Дата, на яку перевіряти (ДД.ММ.РРРР або РРРРММДД): редакції, чинні на цю дату. Без неї — поточні редакції'),
+      },
+      annotations: { title: 'Перевірка посилань', ...READ_ONLY },
+    },
+    async ({ text, date }, extra) => {
+      try {
+        if (text.length > CHECK_MAX_CHARS) {
+          return ok(`Текст задовгий: ${text.length} символів (найбільше ${CHECK_MAX_CHARS}). Передайте його частинами — наприклад, по розділах.`);
+        }
+        let ymd = null;
+        try {
+          ymd = date ? normalizeEdition(date) : null;
+        } catch {
+          ymd = null;
+        }
+        if (date && !ymd) return ok(`Не вдалося прочитати дату «${date}». Вкажіть її як ДД.ММ.РРРР або РРРРММДД.`);
+        const state = await index.ensure();
+        if (state !== 'ready') {
+          return ok(
+            state === 'building'
+              ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього акти не можна визначити однозначно — повторіть виклик трохи згодом.'
+              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього посилання перевірити не можна.`,
+          );
+        }
+        const dicts = await client.getDicts();
+        const token = extra?._meta?.progressToken;
+        const onProgress = (done, total, message) => {
+          if (token === undefined || !extra?.sendNotification) return;
+          extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
+        };
+        const rep = await checkReferences({ text, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const view = reportView(rep);
+        return { content: [{ type: 'text', text: reportText(view) }], structuredContent: view };
       } catch (err) {
         return fail(err);
       }

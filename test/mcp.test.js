@@ -34,7 +34,7 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(client.getInstructions() || '', /Законодавство України/);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'get_act_card', 'get_act_text', 'list_recent_updates', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_references', 'get_act_card', 'get_act_text', 'list_recent_updates', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
 
     const s = await client.callTool({ name: 'search_acts', arguments: { query: 'про стандартизацію' } });
@@ -105,6 +105,24 @@ test('stdio: інструменти, інструкції й робочі вик
 
     const sup = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', article: '23¹' } });
     assert.match(text(sup), /Стаття 23-1\. Додаткова стаття/);
+
+    // check_references: згадки в тексті проєкту → nreg, статус, назва, елементи, посилання на редакцію.
+    const projectText =
+      'Відповідно до частини першої статті 23 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію», статті 99 Закону України «Про стандартизацію» ' +
+      'і пункту 14 Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376.\n' +
+      'Згідно з постановою Кабінету Міністрів України від 01.01.2020 № 9999 і статтею 5 цього Закону.';
+    const cr = await client.callTool({ name: 'check_references', arguments: { text: projectText } });
+    const crt = text(cr);
+    assert.notEqual(cr.isError, true);
+    assert.match(crt, /Згадок актів: 4 \(різних актів: 2; перевірено за карткою: 2\)\. Посилань на сам документ \(«цього Закону» тощо\): 1/);
+    assert.match(crt, /\| 1315-18 \| Чинний \| збігаються \| збігається \| частини першої статті 23: є \| 28\.08\.2025 https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/1315-18\/ed20250828 \|/);
+    assert.match(crt, /статті 99: НЕМАЄ/);
+    assert.match(crt, /\| 376-2001-п \| Чинний \| збігаються \| — \| пункту 14 Порядку: є \| 11\.10\.2025 /);
+    assert.match(crt, /Нерозпізнані згадки \(перевірте вручну\):\n• рядок 2 — постановою Кабінету Міністрів України від 01\.01\.2020 № 9999/);
+    assert.equal(cr.structuredContent.items.length, 3);
+    assert.equal(cr.structuredContent.unresolved.length, 1);
+    const crDate = await client.callTool({ name: 'check_references', arguments: { text: projectText, date: 'вчора' } });
+    assert.match(text(crDate), /Не вдалося прочитати дату «вчора»/);
 
     const pg = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', max_chars: 1000 } });
     assert.match(text(pg), /ЗАКОН УКРАЇНИ/);

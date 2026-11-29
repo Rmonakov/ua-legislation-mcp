@@ -16,6 +16,29 @@ export function normalizeForSearch(s) {
     .trim();
 }
 
+/**
+ * Поле видавців: «коди:дати:номери», де кожна частина — перелік через «|».
+ * Один видавець: «1:20140605:1315-VII». Спільний наказ: «130|1206:20251118:448/1522» (одна дата й один номер на всіх).
+ * Договір: «2|329:20260819|20260723:6138/916|G1/1342». Номер може містити «:» — беремо все після другої двокрапки.
+ * (Перевірено на справжньому doc.txt 24.11.2026: 281 284 записи з одним видавцем, 14 683 — з кількома.)
+ */
+export function parseOrgans(field) {
+  const s = String(field ?? '').trim();
+  if (!s) return [];
+  const i1 = s.indexOf(':');
+  const i2 = i1 < 0 ? -1 : s.indexOf(':', i1 + 1);
+  const orgs = (i1 < 0 ? s : s.slice(0, i1)).split('|');
+  const dates = i1 < 0 ? [''] : (i2 < 0 ? s.slice(i1 + 1) : s.slice(i1 + 1, i2)).split('|');
+  const nums = i2 < 0 ? [''] : s.slice(i2 + 1).split('|');
+  return orgs
+    .map((o, k) => ({
+      org: Number(o) || 0,
+      date: (dates[k] ?? dates[0] ?? '').trim(),
+      num: (nums[k] ?? nums[0] ?? '').trim(),
+    }))
+    .filter((o) => o.org || o.date || o.num);
+}
+
 export function parseDocLine(line) {
   const f = line.split('\t');
   if (f.length < 9) return null;
@@ -25,22 +48,31 @@ export function parseDocLine(line) {
   if (!nreg) return null;
   const n = f.length;
   const title = f.slice(2, n - 6).join(' ').trim();
-  const organs = f[n - 4]
-    .split('|')
-    .filter(Boolean)
-    .map((s) => {
-      const [org, date, num] = s.split(':');
-      return { org: Number(org) || 0, date: date || '', num: (num || '').trim() };
-    });
   return {
     nreg,
     title,
     status: Number(f[n - 6]) || 0,
     types: f[n - 5].split('|').map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0),
-    organs,
+    organs: parseOrgans(f[n - 4]),
+    // Реєстрація в Мін'юсті: «60:20251124:1736/45142» (код Мін'юсту, дата, номер).
     minjust: f[n - 3].trim(),
     edition: f[n - 1].trim(),
   };
+}
+
+/** Номер акта для порівняння: регістр, пробіли, тире, латинські й кириличні двійники (IX / ІХ, 1163-р / 1163-p). */
+const LOOKALIKE = { а: 'a', в: 'b', е: 'e', і: 'i', к: 'k', м: 'm', н: 'h', о: 'o', р: 'p', с: 'c', т: 't', х: 'x', у: 'y' };
+export function foldNum(s) {
+  return String(s ?? '')
+    .toLowerCase()
+    .replace(/[‐-―−]/g, '-')
+    .replace(/\s+/g, '')
+    .replace(/[авеікмнорстху]/g, (c) => LOOKALIKE[c]);
+}
+
+/** Чи є запис архівною копією («Цивільний кодекс України (редакції до 01.01.2004)»). */
+export function isArchiveTitle(title) {
+  return /\(редакц[іїя][^)]*до\s/i.test(String(title ?? ''));
 }
 
 export class IndexStore {
@@ -75,6 +107,7 @@ export class IndexStore {
       docs.push(d);
     }
     this.docs = docs;
+    this._lookup = null;
     try {
       this.loadedFrom = buffer ? new Date() : fs.statSync(this.file).mtime;
     } catch {
@@ -167,7 +200,7 @@ export class IndexStore {
     const results = [];
     for (const d of this.docs) {
       if (inForceOnly && d.status !== 5) continue;
-      if (!includeArchive && /\(редакц[іїя][^)]*до\s/i.test(d.title)) continue;
+      if (!includeArchive && isArchiveTitle(d.title)) continue;
       let numHit = false;
       if (numberTokens.length) {
         numHit = numberTokens.every((t) => numMatch(d, t));
@@ -189,4 +222,88 @@ export class IndexStore {
     results.sort((a, b) => b.score - a.score || b.d.edition.localeCompare(a.d.edition));
     return results.slice(0, limit).map((r) => r.d);
   }
+
+  /** Покажчики для точного пошуку за реквізитами (будуються один раз після завантаження індексу). */
+  _lookups() {
+    if (this._lookup && this._lookup.docs === this.docs) return this._lookup;
+    const byNum = new Map();
+    const byTitle = new Map();
+    const byMinjust = new Map();
+    const byDate = new Map();
+    const byNreg = new Map();
+    const add = (map, key, d) => {
+      if (!key) return;
+      const list = map.get(key);
+      // Той самий документ поспіль (кілька видавців з тим самим номером чи датою) — один раз.
+      if (list) {
+        if (list[list.length - 1] !== d) list.push(d);
+      } else map.set(key, [d]);
+    };
+    for (const d of this.docs || []) {
+      if (isArchiveTitle(d.title)) continue;
+      byNreg.set(d.nreg, d);
+      for (const o of d.organs) {
+        add(byNum, foldNum(o.num), d);
+        add(byDate, o.date, d);
+      }
+      add(byTitle, titleKey(d.title), d);
+      const mj = d.minjust.split(':');
+      if (mj.length >= 3) add(byMinjust, foldNum(mj.slice(2).join(':')), d);
+    }
+    this._lookup = { docs: this.docs, byNum, byTitle, byMinjust, byDate, byNreg };
+    return this._lookup;
+  }
+
+  /** Документи з таким номером (у будь-якого видавця). */
+  byNumber(num) {
+    if (!this.docs) return [];
+    return this._lookups().byNum.get(foldNum(num)) || [];
+  }
+
+  /** Документи з такою назвою (без урахування лапок, регістру, апострофів і пробілів). */
+  byTitle(title) {
+    if (!this.docs) return [];
+    return this._lookups().byTitle.get(titleKey(title)) || [];
+  }
+
+  /** Документи, прийняті цієї дати (РРРРММДД). */
+  byDate(ymd) {
+    if (!this.docs) return [];
+    return this._lookups().byDate.get(String(ymd)) || [];
+  }
+
+  /** Запис переліку за кодом nreg (без архівних копій). */
+  byNreg(nreg) {
+    if (!this.docs) return null;
+    return this._lookups().byNreg.get(nreg) || null;
+  }
+
+  /** Документ за номером державної реєстрації в Мін'юсті («1736/45142»). */
+  byMinjust(num) {
+    if (!this.docs) return [];
+    return this._lookups().byMinjust.get(foldNum(num)) || [];
+  }
+
+  /** Кодекси й Конституція (для розпізнавання назв у відмінках). Типи довідника typ: 21, 124 — кодекс; 100, 216 — конституція. */
+  codes() {
+    if (!this.docs) return [];
+    if (this._codes && this._codes.docs === this.docs) return this._codes.list;
+    const list = this.docs.filter((d) => !isArchiveTitle(d.title) && d.types.some((t) => t === 21 || t === 124 || t === 100 || t === 216));
+    this._codes = { docs: this.docs, list };
+    return list;
+  }
+}
+
+/** Ключ назви: без лапок, апострофів, тире, регістру, зайвих пробілів і крапки в кінці. */
+export function titleKey(s) {
+  return String(s ?? '')
+    .toLowerCase()
+    .replace(/[’ʼ`´‘']/g, "'")
+    .replace(/[«»"„“”‟]/g, '')
+    .replace(/[‐-―−]/g, '-')
+    // Дефіси й тире не враховуємо: у тексті з PDF перенос «інформаційно-|комунікаційних» часто губить дефіс.
+    .replace(/\s*-\s*/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[\s.;,]+$/, '')
+    .trim();
 }

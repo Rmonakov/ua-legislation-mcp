@@ -706,6 +706,11 @@ export function locate(doc, ref) {
       const key = first.name.slice(0, 5);
       const hits = doc.attachments.filter((a) => (a.nameKey || '').startsWith(key));
       att = hits.length === 1 ? hits[0] : null;
+      // «пункт 26⁵ … вимог» — у назві «Обов'язкові вимоги до …» потрібне слово не перше.
+      if (!att && !hits.length) {
+        const inHeading = doc.attachments.filter((a) => (a.heading || '').toLowerCase().split(/[^\p{L}'’]+/u).some((w) => w.startsWith(key)));
+        if (inHeading.length === 1) att = inHeading[0];
+      }
       if (!att && doc.attachments.length === 1) att = doc.attachments[0];
     } else {
       att = doc.attachments.find((a) => a.num === String(first.num)) || null;

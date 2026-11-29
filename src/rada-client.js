@@ -313,6 +313,28 @@ export class RadaClient {
     return card;
   }
 
+  /** Картка з кешу, якщо вона ще свіжа; без запиту до порталу. */
+  peekCard(nreg) {
+    const cached = this._readCached(this._cachePath('cards', `${safeName(nreg)}.json`), this.cfg.cardTtlMs);
+    if (!cached) return null;
+    try {
+      const j = JSON.parse(cached.toString('utf8'));
+      return j && j.nreg ? j : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Чи є в кеші текст цієї редакції (тоді getText не звертається до порталу). */
+  hasText(nreg, edition) {
+    if (!edition) return false;
+    try {
+      return fs.statSync(this._cachePath('texts', `${safeName(nreg)}@${edition}.txt`)).isFile();
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Текст документа. Без edition — поточна редакція (дата береться з картки),
    * з edition — конкретна редакція. Редакції незмінні, тому кешуються назавжди.
