@@ -5,8 +5,8 @@
 // get_act_text для названого акта (сервер збереже текст у кеш), тоді запустіть скрипт ще раз.
 //
 // Використання (Git Bash):
-//   node scripts/eval-amendments.mjs <зміни.txt|.docx> [--table <таблиця.docx|.txt>] [<зміни2> [--table …]] … [--date РРРРММДД] [--report]
-//   --table  — порівняльна таблиця до попереднього файлу змін (.docx читається «як із Word»: клітинки через табуляцію);
+//   node scripts/eval-amendments.mjs <зміни.txt|.docx|.rtf> [--table <таблиця.docx|.rtf|.txt>] [<зміни2> [--table …]] … [--date РРРРММДД] [--report]
+//   --table  — порівняльна таблиця до попереднього файлу змін (.docx і .rtf читаються «як із Word»: клітинки через табуляцію);
 //   --date   — перевіряти в редакції на дату (як параметр date у check_amendments);
 //   --report — надрукувати ще й повний звіт інструмента (як його бачить користувач).
 //
@@ -31,6 +31,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from '../src/config.js';
 import { docxToText } from '../src/docx.js';
+import { rtfToText } from '../src/rtf.js';
 import { IndexStore } from '../src/index-store.js';
 import { RadaClient, RadaError } from '../src/rada-client.js';
 import { STATUS_LABEL, normalizeForMatch } from '../src/amendments.js';
@@ -159,8 +160,9 @@ function readInput(file) {
     const notes = r.numbered ? [`у ${path.basename(file)} ${r.numbered} абзаців з автоматичною нумерацією — номери («1)», «2.») не відтворено`] : [];
     return { text: r.text, notes };
   }
+  if (/\.rtf$/i.test(file)) return { text: rtfToText(buf).text, notes: [] };
   if (/\.(txt|md)$/i.test(file)) return { text: buf.toString('utf8').replace(/^﻿/, ''), notes: [] };
-  throw new Error(`${path.basename(file)}: підтримуються лише .txt і .docx`);
+  throw new Error(`${path.basename(file)}: підтримуються лише .txt, .docx і .rtf`);
 }
 
 function parseArgs(argv) {
@@ -196,7 +198,7 @@ async function main() {
     process.exit(2);
   }
   if (!args || !args.examples.length) {
-    console.error('Використання: node scripts/eval-amendments.mjs <зміни.txt|.docx> [--table <таблиця.docx>] … [--date РРРРММДД] [--report]');
+    console.error('Використання: node scripts/eval-amendments.mjs <зміни.txt|.docx|.rtf> [--table <таблиця.docx|.rtf>] … [--date РРРРММДД] [--report]');
     console.error('Формат файлу очікуваних статусів (<зміни>.expected.txt) — у шапці скрипта.');
     process.exit(2);
   }
@@ -290,7 +292,7 @@ async function main() {
     }
 
     // Очікуване (людська перевірка).
-    const expFile = ex.changes.replace(/\.(txt|docx|md)$/i, '.expected.txt');
+    const expFile = ex.changes.replace(/\.(txt|docx|rtf|md)$/i, '.expected.txt');
     if (expFile !== ex.changes && fs.existsSync(expFile)) {
       const exp = parseExpected(fs.readFileSync(expFile, 'utf8'));
       for (const b of exp.bad) console.log(`  ${path.basename(expFile)}: не прочитано — ${b}`);

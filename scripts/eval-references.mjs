@@ -3,7 +3,7 @@
 // До порталу НЕ звертається: бере локальний перелік документів і довідники з кешу сервера.
 //
 // Використання (Git Bash):
-//   node scripts/eval-references.mjs <файл.txt|файл.docx> [...]
+//   node scripts/eval-references.mjs <файл.txt|.docx|.rtf> [...]
 // Поруч із прикладом можна покласти <назва>.expected.txt — по одному рядку на згадку, яку знайшла людина
 // (фрагмент тексту згадки, напр. «статті 23 Закону України «Про стандартизацію»»; рядки з # — коментарі).
 // Скрипт покаже, скільки з них знайдено і що пропущено. Службові тексти тримайте поза репозиторієм.
@@ -13,14 +13,16 @@ import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { decodeCp1251 } from '../src/cp1251.js';
 import { docxToText } from '../src/docx.js';
+import { rtfToText } from '../src/rtf.js';
 import { IndexStore, titleKey } from '../src/index-store.js';
 import { findReferences, normalizeInput } from '../src/references.js';
 import { resolveAll } from '../src/check-references.js';
 import { fmtDate, statusLabel } from '../src/format.js';
 
-/** Текст із .docx (src/docx.js: абзаци й таблиці «як із Word»). */
+/** Текст із .docx чи .rtf (src/docx.js, src/rtf.js: абзаци й таблиці «як із Word»). */
 export function docxText(file) {
-  return docxToText(fs.readFileSync(file)).text;
+  const buf = fs.readFileSync(file);
+  return /\.rtf$/i.test(file) ? rtfToText(buf).text : docxToText(buf).text;
 }
 
 function readDict(dir, name) {
@@ -53,7 +55,7 @@ const dicts = { types: readDict(cfg.cacheDir, 'typ'), organs: readDict(cfg.cache
 let totalExpected = 0;
 let totalHit = 0;
 for (const file of files) {
-  const raw = /\.docx$/i.test(file) ? docxText(file) : fs.readFileSync(file, 'utf8');
+  const raw = /\.(docx|rtf)$/i.test(file) ? docxText(file) : fs.readFileSync(file, 'utf8');
   const text = normalizeInput(raw);
   const r = findReferences(raw, { codes: index.codes() });
   console.log(`\n=== ${path.basename(file)}: згадок ${r.mentions.length}, на себе ${r.selfRefs.length}, ЄС ${r.euActs.length}`);
@@ -71,7 +73,7 @@ for (const file of files) {
   for (const d of r.drafts) console.log(`  · проєкт: р.${d.line} ${d.raw.slice(0, 120)}`);
   for (const s of r.selfRefs) console.log(`  · на себе: р.${s.line} ${s.raw}`);
   for (const e of r.euActs) console.log(`  · ЄС: р.${e.line} ${e.raw}`);
-  const expFile = file.replace(/\.(txt|docx)$/i, '.expected.txt');
+  const expFile = file.replace(/\.(txt|docx|rtf)$/i, '.expected.txt');
   if (expFile !== file && fs.existsSync(expFile)) {
     const norm = (s) => normalizeInput(s).replace(/\s+/g, ' ').toLowerCase();
     const want = fs.readFileSync(expFile, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith('#'));
