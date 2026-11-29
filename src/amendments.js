@@ -283,15 +283,27 @@ function parseRenumber(clause) {
 // ─── Заголовки (акт, затверджений документ, область) ───────────────────────
 
 const ATTACH_WORD = /^(поряд|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн)\p{L}*$/iu;
+// «У постанові», «у розпорядженні» — сам акт без реквізитів.
+const KIND_ONLY = /^(?:у|в|до)\s+(постанов|розпорядженн|закон|указ|наказ)\p{L}*$/iu;
+const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu_order', закон: 'law', указ: 'decree', наказ: 'order' };
 
 /**
  * Заголовок блоку змін: «1. У Порядку …, затвердженому постановою … від … № …(Офіційний вісник …):»,
  * «Внести до пункту 1 Порядку …, затвердженого постановою … такі зміни:», «У Законі України «…»:», «у пункті 9:».
  */
-function parseHeader(head, quotes, codes) {
+function parseHeader(head, quotes, codes, ctxAct = null) {
   const text = head.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
-  const refs = findReferences(text, { codes }).mentions.filter((m) => !m.anaphor && (m.num || m.date || m.title));
-  const act = refs[0] || null;
+  const all = findReferences(text, { codes }).mentions;
+  const refs = all.filter((m) => !m.anaphor && (m.num || m.date || m.title));
+  let act = refs[0] || null;
+  // Акт, названий раніше: «…, затвердженому зазначеною постановою», «У пункті 3 зазначеної постанови», або просто «У постанові»
+  // (у «ЗМІНАХ, що вносяться до постанови …» — та сама постанова). Вид акта має збігатися.
+  let anaphor = null;
+  if (!act && ctxAct) {
+    anaphor = all.find((m) => m.anaphor && (!m.kind || !ctxAct.kind || m.kind === ctxAct.kind)) || null;
+    const kindOnly = text.trim().match(KIND_ONLY);
+    if (anaphor || (kindOnly && KIND_OF[kindOnly[1].toLowerCase()] === ctxAct.kind)) act = ctxAct;
+  }
   let attachment = null;
   let scopeText = '';
   const appr = text.search(/,?\s+затверджен\p{L}*\s/iu);
@@ -304,6 +316,9 @@ function parseHeader(head, quotes, codes) {
       attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase() };
       scopeText = before.slice(0, start).join(' ');
     }
+  } else if (act === ctxAct && act) {
+    // «У пункті 3 зазначеної постанови» — елемент перед відсилкою; «У постанові» — без елемента.
+    scopeText = anaphor?.elements?.length === 1 ? anaphor.elements[0] : anaphor ? text.slice(0, text.indexOf(anaphor.raw)) : '';
   } else if (act) {
     // «У статті 5 Закону України …» — елемент перед видом акта.
     scopeText = act.elements?.length === 1 ? act.elements[0] : '';
@@ -351,6 +366,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
 
   const out = [];
   let docAct = null;
+  let lastAct = null; // останній акт, названий у заголовку блоку, — для «зазначеною постановою»
   let block = null; // {act, attachment, scope} — заголовок рівня акта
   let sub = null; // {scope} — заголовок рівня елемента («у пункті 9:»)
   let pending = null; // інструкція, що чекає тексту нового змісту
@@ -431,9 +447,10 @@ export function parseInstructions(input, { codes = [] } = {}) {
       const body = c.replace(/[\s.;,]+$/u, '');
       if (/:\s*$/.test(c) && !open && (!VERB_RE.test(c) || /такі\s+зміни\s*:\s*$/iu.test(c))) {
         if (blockMark) c = c.slice(blockMark[0].length);
-        const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes);
+        const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes, lastAct || docAct);
         if (h?.act || h?.attachment) {
           block = h;
+          if (h.act) lastAct = h.act;
           sub = null;
         } else if (h?.scope.length) {
           sub = { scope: h.scope };
