@@ -2,7 +2,11 @@
 // Усі речення вигадані за зразком розділу 5.3 docs/DEVELOPMENT.md; службові тексти сюди не потрапляють.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { compose, parseInstructions, parseTargets, toRef } from '../src/amendments.js';
+import fs from 'node:fs';
+import { applyAll, compose, findWords, parseInstructions, parseTargets, toRef } from '../src/amendments.js';
+import { parseStructure } from '../src/structure.js';
+
+const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 
 const parsed = (text) => parseInstructions(text).instructions;
 const only = (text) => {
@@ -188,12 +192,160 @@ test('«викласти» кількох елементів: по тексту 
 });
 
 test('не вгадує: невідомий вид зміни, невідомий елемент, акт не названо', () => {
-  const ins = parsed(`${KMU_HEAD}\n1) абзаци п'ятий і шостий замінити абзацом такого змісту:\n«Новий абзац.»;\n2) у додатку 1 до Порядку пункти 1 і 2 викласти в такій редакції:\n«1. Текст.»;`);
-  assert.equal(ins.length, 2);
-  assert.ok(ins.every((x) => x.status === 'unrecognized'));
+  const ins = parsed(`${KMU_HEAD}\n1) абзаци п'ятий і шостий пункту 2 замінити абзацом такого змісту:\n«Новий абзац.»;\n2) у додатку 1 до Порядку пункти 1 і 2 викласти в такій редакції:\n«1. Текст.»;\n3) пункт 4 переставити.`);
+  assert.equal(ins.length, 3);
+  assert.equal(ins[0].op, 'replace_elements');
+  assert.deepEqual(ins[0].targets.map(toRef), ['абзац 5 пункту 2', 'абзац 6 пункту 2']);
+  assert.deepEqual(ins[0].content, ['Новий абзац.']);
+  assert.equal(ins[0].count, 1);
+  assert.ok(ins.slice(1).every((x) => x.status === 'unrecognized'));
   const noAct = only('1) у пункті 3 слова «А» замінити словами «Б».');
   assert.equal(noAct.status, 'unrecognized');
   assert.match(noAct.reason, /акта/);
   // Підпис, «ЗАТВЕРДЖЕНО …», назва — не інструкції.
   assert.equal(parsed('ЗАТВЕРДЖЕНО\nпостановою Кабінету Міністрів України\nвід ____ 2026 р. № ____\n____________').length, 0);
+});
+
+// ─── Крок 2: застосування до офіційного тексту (test/fixtures) ─────────────
+
+const PORYADOK = parseStructure(fixture('376-2001-p.ed20251011.txt'));
+const LAW = parseStructure(fixture('1315-18.ed20250828.txt'));
+const PORYADOK_HEAD = '1. У Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженому постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376:';
+const run = (doc, body, head = PORYADOK_HEAD) => applyAll(doc, parsed(`${head}\n${body}`), { edition: '20251011' });
+
+test('normalizeForMatch / findWords: лапки, апострофи, пробіли, надрядкові номери, цілі слова', () => {
+  assert.equal(findWords('акти Мін\'юсту «А»', 'Мін’юсту "А"').length, 1);
+  assert.equal(findWords('пункту 26-5 цього', 'пункту 26⁵').length, 1);
+  assert.equal(findWords('пункту 265 цього', 'пункту 26⁵').length, 1);
+  assert.equal(findWords('інформаційно -  комунікаційної системи', 'інформаційно - комунікаційної системи').length, 1);
+  assert.equal(findWords('технологіями', 'технологій').length, 0);
+  assert.equal(findWords('реєстру і Реєстру', 'Реєстру').length, 1);
+});
+
+test('слова: можна застосувати лише при одному входженні; інакше — немає слів / кілька разів', () => {
+  const [ok] = run(PORYADOK, '1) в абзаці першому пункту 6 слова «Акта проголошення незалежності України» замінити словами «Акта проголошення незалежності України від 24 серпня 1991 року»;');
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.eId, 'att_1__point_6__subpara_1');
+  assert.equal(ok.edition, '20251011');
+  assert.match(ok.newText, /Акта проголошення незалежності України від 24 серпня 1991 року \(24 серпня/);
+  const [none] = run(PORYADOK, '1) у пункті 6 слова «закони Республіки» виключити;');
+  assert.equal(none.status, 'no_words');
+  const [many] = run(PORYADOK, '1) у пункті 2 слово «Реєстру» замінити словом «реєстру»;');
+  assert.equal(many.status, 'many_words');
+  assert.match(many.label, /14 рази/);
+  const [noEl] = run(PORYADOK, '1) в абзаці десятому пункту 6 слова «акти» виключити;');
+  assert.equal(noEl.status, 'no_element');
+  assert.match(noEl.problems[0], /Абзаців у цьому елементі: 2/);
+});
+
+test('кілька змін того самого елемента накопичуються; виключення слів без зайвих пробілів', () => {
+  const r = run(PORYADOK, '1) в абзаці першому пункту 6 після слів «Акта проголошення незалежності України» доповнити словами «, ухваленого Верховною Радою»;\n2) в абзаці першому пункту 6 слова «у тому числі з обмежувальними грифами,» виключити;');
+  assert.deepEqual(r.map((x) => x.status), ['ok', 'ok']);
+  assert.match(r[1].newText, /незалежності України, ухваленого Верховною Радою \(24 серпня/);
+  assert.match(r[1].newText, /неопубліковані, закони України/);
+  const [app] = run(PORYADOK, '1) пункт 3 доповнити словами «, а також веде облік користувачів»;');
+  assert.equal(app.status, 'ok');
+  assert.match(app.newText, /, а також веде облік користувачів\.$/);
+});
+
+test('викласти в редакції: номер нового тексту має збігатися з номером елемента', () => {
+  const [ok, bad, noEl] = run(PORYADOK, '1) пункт 8 викласти в такій редакції:\n«8. Новий текст пункту.»;\n2) пункт 9 викласти в такій редакції:\n«10. Інший текст.»;\n3) пункт 7 викласти в такій редакції:\n«7. Текст.».');
+  assert.equal(ok.status, 'ok');
+  assert.equal(ok.newText, '8. Новий текст пункту.');
+  assert.equal(bad.status, 'numbering');
+  assert.match(bad.problems[0], /пункт 9.*«10»/);
+  assert.equal(noEl.status, 'no_element');
+});
+
+test('доповнити абзацом у середину і перенумерація: узгоджена, неузгоджена, відсутня', () => {
+  const add = '1) доповнити пункт 2 після абзацу третього новим абзацом такого змісту:\n«Новий фонд Реєстру - тестовий фонд;».';
+  const good = run(PORYADOK, `${add}\nУ зв'язку з цим абзаци четвертий – дев'ятий вважати відповідно абзацами п'ятим – десятим;`);
+  assert.deepEqual(good.map((x) => x.status), ['ok', 'ok']);
+  assert.equal(good[0].problems.length, 0);
+  assert.equal(good[0].newText.split('\n')[3], 'Новий фонд Реєстру - тестовий фонд;');
+  const bad = run(PORYADOK, `${add}\nУ зв'язку з цим абзаци четвертий – восьмий вважати відповідно абзацами п'ятим – дев'ятим;`);
+  assert.equal(bad[1].status, 'numbering');
+  assert.match(bad[1].problems[0], /абзаци 4–9 → 5–10/);
+  const silent = run(PORYADOK, add);
+  assert.equal(silent[0].status, 'ok');
+  assert.match(silent[0].problems[0], /абзаци 4–9 стають 5–10/);
+});
+
+test('доповнити абзацами в кінці; нумерованими елементами (пункт, частина)', () => {
+  const [ab] = run(PORYADOK, '1) доповнити пункт 6 абзацами третім та четвертим такого змісту:\n«перший новий абзац; другий новий абзац.».');
+  assert.equal(ab.status, 'ok');
+  assert.deepEqual(ab.newText.split('\n').slice(-2), ['перший новий абзац;', 'другий новий абзац.']);
+  const [abBad] = run(PORYADOK, "1) доповнити пункт 6 абзацами четвертим та п'ятим такого змісту:\n«перший; другий.».");
+  assert.equal(abBad.status, 'numbering');
+  const [p19, p8, p20, p14a] = run(PORYADOK, '1) доповнити пунктом 19 такого змісту:\n«19. Новий пункт.»;\n2) доповнити пунктом 8 такого змісту:\n«8. Текст.»;\n3) доповнити пунктом 20 такого змісту:\n«20. Текст.»;\n4) доповнити пунктом 14¹ такого змісту:\n«14¹. Текст.».');
+  assert.equal(p19.status, 'ok');
+  assert.equal(p8.status, 'numbering');
+  assert.match(p8.problems[0], /пункт 8 уже є/);
+  assert.equal(p20.status, 'numbering');
+  assert.equal(p14a.status, 'ok');
+  const lawHead = 'Внести до Закону України «Про стандартизацію» (Відомості Верховної Ради України, 2014 р., № 31, ст. 1058) такі зміни:';
+  const [c2, c3] = run(LAW, '1) статтю 5 доповнити частиною другою такого змісту:\n«2. Нова частина.»;\n2) статтю 5 доповнити частиною третьою такого змісту:\n«3. Нова частина.».', lawHead);
+  assert.equal(c2.status, 'ok');
+  assert.equal(c3.status, 'numbering');
+});
+
+test('виключення елемента і перенумерація; заміна абзаців одним', () => {
+  const [del, ren] = run(PORYADOK, "1) пункт 16 виключити. У зв'язку з цим пункти 17 і 18 вважати відповідно пунктами 16 і 17;");
+  assert.deepEqual([del.status, ren.status], ['ok', 'ok']);
+  const [delSilent] = run(PORYADOK, '1) пункт 16 виключити;');
+  assert.match(delSilent.problems[0], /17–18/);
+  const [tail] = run(PORYADOK, "1) абзаци восьмий і дев'ятий пункту 2 замінити абзацом такого змісту:\n«Новий останній абзац.».");
+  assert.equal(tail.status, 'ok');
+  assert.equal(tail.newText.split('\n').length, 8);
+  assert.equal(tail.problems.length, 0);
+  const [mid] = run(PORYADOK, '1) абзаци другий і третій пункту 2 замінити абзацом такого змісту:\n«Новий абзац.».');
+  assert.equal(mid.status, 'ok');
+  assert.match(mid.problems[0], /абзаци 4–9 змінять номери/);
+});
+
+test('нерозпізнане і «в усіх відмінках» не стають «можна застосувати»', () => {
+  const r = run(PORYADOK, '1) у тексті Порядку слова «Реєстр» в усіх відмінках замінити словами «Єдиний реєстр» у відповідному відмінку;\n2) пункт 4 переставити.');
+  assert.deepEqual(r.map((x) => x.status), ['unsupported', 'unrecognized']);
+  assert.ok(r.every((x) => !x.ok));
+});
+
+test('кілька затверджених документів з однаковим першим словом: вибір за назвою', () => {
+  const two = [
+    'КАБІНЕТ МІНІСТРІВ УКРАЇНИ',
+    'ПОСТАНОВА',
+    'від 1 січня 2020 р. № 1',
+    'Київ',
+    'Про тестові порядки',
+    'Кабінет Міністрів України постановляє:',
+    '1. Затвердити порядки, що додаються.',
+    'ЗАТВЕРДЖЕНО',
+    'постановою Кабінету Міністрів України',
+    'від 1 січня 2020 р. № 1',
+    'ПОРЯДОК',
+    'ведення тестового реєстру',
+    '1. Цей Порядок визначає ведення тестового реєстру.',
+    '2. Реєстр веде держатель.',
+    'ЗАТВЕРДЖЕНО',
+    'постановою Кабінету Міністрів України',
+    'від 1 січня 2020 р. № 1',
+    'ПОРЯДОК',
+    'надання тестових послуг',
+    '1. Цей Порядок визначає надання тестових послуг.',
+    '2. Послуги надає центр.',
+  ].join('\n');
+  const doc = parseStructure(two);
+  assert.deepEqual(doc.attachments.map((a) => a.heading), ['Порядок ведення тестового реєстру', 'Порядок надання тестових послуг']);
+  const [r] = applyAll(doc, parsed('1. У Порядку надання тестових послуг, затвердженому постановою Кабінету Міністрів України від 1 січня 2020 р. № 1:\n1) у пункті 2 слово «центр» замінити словом «орган»;'));
+  assert.equal(r.status, 'ok');
+  assert.equal(r.eId, 'att_2__point_2');
+  assert.equal(r.newText, '2. Послуги надає орган.');
+});
+
+test('викласти в редакції: нова редакція не схожа на чинну — «перевірити елемент»; номер пункту в абзаці першому лишається', () => {
+  const [odd] = run(PORYADOK, '1) пункт 3 викласти в такій редакції:\n«3. Пасічники утримують вулики з бджолами на присадибних ділянках у селах і містах.».');
+  assert.equal(odd.status, 'check_element');
+  assert.ok(!odd.ok);
+  const [first] = run(PORYADOK, '1) абзац перший пункту 8 викласти в такій редакції:\n«Для включення до Реєстру повні офіційні тексти рішень Конституційного Суду України надсилаються Мін\'юсту.».');
+  assert.equal(first.status, 'ok');
+  assert.match(first.newText, /^8\. Для включення до Реєстру/);
 });
