@@ -271,4 +271,16 @@ test('навички й інструкції сервера: застереже�
   assert.match(SERVER_INSTRUCTIONS, /check_references/);
   // 0.2в: і коли викликати check_amendments.
   assert.match(SERVER_INSTRUCTIONS, /check_amendments/);
+  // Навичка перевірки проєкту: обидва інструменти і всі статуси check_amendments.
+  const check = fs.readFileSync(new URL('npa-perevirka-proektu/SKILL.md', dir), 'utf8');
+  assert.match(check, /^---\r?\nname: "npa-perevirka-proektu"\r?\n/);
+  assert.match(check, /check_amendments/);
+  assert.match(check, /check_references/);
+  const { STATUS_LABEL } = await import('../src/amendments.js');
+  for (const label of Object.values(STATUS_LABEL)) assert.ok(check.includes(label), label);
+});
+
+test('реліз додає архів кожної навички', () => {
+  const yml = fs.readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
+  for (const name of fs.readdirSync(new URL('../skills/', import.meta.url))) assert.ok(yml.includes(`zip -r ../dist/${name}.zip ${name}`), name);
 });

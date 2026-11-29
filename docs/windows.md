@@ -20,13 +20,14 @@
 
 1. Відкрийте [останній реліз](https://github.com/Rmonakov/ua-legislation-mcp/releases/latest) і завантажте:
    - `ua-legislation-mcp-<версія>.mcpb` — розширення;
-   - `npa-ofitsiini-dzherela.zip` — навичка з правилами роботи з НПА.
+   - `npa-ofitsiini-dzherela.zip` — навичка з правилами роботи з НПА;
+   - `npa-perevirka-proektu.zip` — навичка перевірки проєкту змін до актів (для висновків на проєкти; необов'язково).
 2. **Розширення.** У Claude Desktop клацніть на своє ім'я внизу ліворуч → **Settings** → **Desktop app** → біля **Extensions** натисніть **Manage** (у старому вигляді налаштувань — просто розділ **Extensions**) → **Advanced settings** → **Install Extension…** → виберіть файл `.mcpb` → **Install**. Налаштування лишіть типовими.
 
    > Файл треба встановлювати саме тут. Якщо перетягнути його в поле повідомлення чату, він просто прикріпиться до повідомлення.
 
    > Кнопка **Передати плагін** у каталозі конекторів і плагінів — не для цього файлу: вона приймає плагіни Claude, а `.mcpb` — це розширення.
-3. **Навичка.** **Customize → Skills** → **+** → **Create skill** → **Upload a skill** → виберіть `npa-ofitsiini-dzherela.zip`. У **Settings → Capabilities** має бути ввімкнено «Code execution and file creation» (у новому вигляді — «Create and edit files»).
+3. **Навичка.** **Customize → Skills** → **+** → **Create skill** → **Upload a skill** → виберіть `npa-ofitsiini-dzherela.zip`; так само — `npa-perevirka-proektu.zip`. У **Settings → Capabilities** має бути ввімкнено «Code execution and file creation» (у новому вигляді — «Create and edit files»).
 4. **Перевірка.** У новому чаті напишіть: «Знайди Закон про стандартизацію і покажи статтю 23 з датою редакції».
 
 Розширення працює, поки Claude Desktop відкритий. Першого разу пошук за назвою може тривати до хвилини: сервер завантажує офіційний перелік документів (~50 МБ, оновлюється раз на тиждень).
@@ -169,8 +170,8 @@ ChatGPT може попросити підтвердити виклик інст
 
 Навичка вчить асистента правил роботи з НПА: лише офіційні джерела, дата редакції в кожному посиланні, реєстр джерел у кінці документа.
 
-1. Завантажте `npa-ofitsiini-dzherela.zip` з [останнього релізу](https://github.com/Rmonakov/ua-legislation-mcp/releases/latest).
-2. **Plugins → Skills → Create → Upload from your computer** → виберіть архів.
+1. Завантажте `npa-ofitsiini-dzherela.zip` (і, для перевірки проєктів змін, `npa-perevirka-proektu.zip`) з [останнього релізу](https://github.com/Rmonakov/ua-legislation-mcp/releases/latest).
+2. **Plugins → Skills → Create → Upload from your computer** → виберіть архів (кожен окремо).
 
 Якщо вкладки **Skills** немає (наприклад, на Plus чи Pro), створіть у ChatGPT проєкт для роботи з НПА й вставте в його інструкції текст [`SKILL.md`](../skills/npa-ofitsiini-dzherela/SKILL.md).
 
