@@ -15,6 +15,8 @@ const SKIP_DEST = new Set([
   'datastore', 'filetbl', 'revtbl', 'pgdsctbl', 'mmathPr', 'shpinst', 'shppict', 'nonshppict', 'sp', 'sn', 'sv',
   'bkmkstart', 'bkmkend', 'template', 'userprops', 'docvar', 'pnseclvl', 'nesttableprops', 'txe', 'xe', 'tc',
   'background', 'ftnsep', 'ftnsepc', 'ftncn', 'aftnsep', 'aftnsepc', 'aftncn', 'wgrffmtfilter', 'fchars', 'lchars',
+  // Запасний текст для програм без вкладених таблиць — дублює вміст \nestcell.
+  'nonesttables',
 ]);
 
 const SYMBOL = {
@@ -24,10 +26,16 @@ const SYMBOL = {
 
 const CHARSET_CP = { 0: 1252, 204: 1251, 238: 1250, 161: 1253, 162: 1254, 186: 1257 };
 
+// cp1252 у діапазоні 0x80–0x9F (решта збігається з latin1): лапки, «…», тире тощо.
+const CP1252_HIGH = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
+
 function decodeBytes(bytes, cp) {
   const buf = Buffer.from(bytes);
   if (cp === 1251) return decodeCp1251(buf);
-  return buf.toString('latin1'); // 1252 і решта: латиниця, для кирилиці в таких документах Word пише \uN
+  // 1252 і решта: латиниця; кирилицю в таких шрифтах Word пише через \uN.
+  let out = '';
+  for (const b of buf) out += b >= 0x80 && b <= 0x9f ? CP1252_HIGH[b - 0x80] : String.fromCharCode(b);
+  return out;
 }
 
 /**
@@ -70,6 +78,10 @@ export function rtfToText(input) {
     if (st.skip || st.deleted || st.hidden) return;
     cur += st.listtext ? t.replace(/\t/g, ' ') : t;
   }
+  const endNestRow = () => {
+    cellParas.push(cur.replace(/\t$/, ''));
+    cur = '';
+  };
   const endPara = () => {
     if (st.intbl) cellParas.push(cur);
     else {
@@ -119,7 +131,12 @@ export function rtfToText(input) {
         if (first && (star || SKIP_DEST.has(word))) {
           // Таблицю шрифтів розбираємо (кодові сторінки), решту службових груп — пропускаємо.
           st.skip = true;
-          if (word === 'fonttbl') st.dest = 'fonttbl';
+          if (word === 'fonttbl' || word === 'nesttableprops') st.dest = word;
+          continue;
+        }
+        // Word пише кінець рядка вкладеної таблиці всередині {\*\nesttableprops … \nestrow}.
+        if (word === 'nestrow' && st.dest === 'nesttableprops') {
+          endNestRow();
           continue;
         }
         if (word === 'bin' && param > 0) {
@@ -185,8 +202,7 @@ export function rtfToText(input) {
             cur += '\t';
             break;
           case 'nestrow':
-            cellParas.push(cur.replace(/\t$/, ''));
-            cur = '';
+            endNestRow();
             break;
           case 'row':
             if (!inTable) tables++;
@@ -216,7 +232,7 @@ export function rtfToText(input) {
       }
       flush();
       if (n === '{' || n === '}' || n === '\\') emit(n);
-      else if (n === '~') emit(' ');
+      else if (n === '~') emit(' '); // нерозривний пробіл, як у .docx
       else if (n === '_') emit('-');
       else if (n === '\n' || n === '\r') endPara(); // «\» + кінець рядка = \par
       continue;

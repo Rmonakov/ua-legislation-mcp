@@ -20,7 +20,7 @@ test('rtf: cp1251 через шрифт, \\uN з замінником, служ�
     `\\pard {\\deleted ${u('видалене')}}{\\v ${u('приховане')}}${u('видно')}\\tab ${u('далі')}\\line ${u('рядок')}\\par\n` +
     `{\\pict\\wmetafile8 0123456789abcdef}\\pard ${u('кінець')}\\par}`;
   const r = rtfToText(Buffer.from(rtf, 'latin1'));
-  assert.deepEqual(r.text.split('\n'), ['Пункт 21 “Тест” {x} a b c-d', 'Законпосилання', 'видно\tдалі', 'рядок', 'кінець']);
+  assert.deepEqual(r.text.split('\n'), ['Пункт 21 “Тест” {x} a b c-d', 'Законпосилання', 'видно\tдалі', 'рядок', 'кінець']);
   assert.equal(r.tables, 0);
 });
 
@@ -57,8 +57,21 @@ test('rtf: таблиця «як із Word» — клітинки через т�
 });
 
 test('rtf: вкладена таблиця й не RTF', () => {
-  const rtf = `{\\rtf1\\ansi\\trowd\\cellx8000 \\pard\\intbl zovni\\par x\\nestcell y\\nestcell{\\*\\nesttableprops\\trowd\\nestrow}\\nestrow\\cell \\pard\\intbl sprava\\cell \\row}`;
+  const rtf = `{\\rtf1\\ansi\\trowd\\cellx8000 \\pard\\intbl zovni\\par x\\nestcell y\\nestcell\\nestrow\\cell \\pard\\intbl sprava\\cell \\row}`;
   // Після вкладеної таблиці клітинка закінчується порожнім абзацом (як у Word).
   assert.equal(rtfToText(rtf).text, 'zovni\nx\ty\n\tsprava');
   assert.throws(() => rtfToText('просто текст'), /не схожий на \.rtf/);
+});
+
+test('rtf: вкладена таблиця так, як її пише Word (\\nestrow у nesttableprops, запасний текст \\nonesttables)', () => {
+  const nestRow = (a, b) =>
+    `\\pard\\intbl\\itap2 ${a}\\nestcell{\\nonesttables \\par }${b}\\nestcell{\\nonesttables \\par }` +
+    `\\pard\\intbl\\itap2 {{\\*\\nesttableprops\\trowd\\cellx2000\\cellx4000\\nestrow}{\\nonesttables \\par }}`;
+  const rtf = `{\\rtf1\\ansi\\trowd\\cellx8000 ${nestRow('h1', 'h2')}${nestRow('1', '2')}\\pard\\intbl\\itap1 \\cell \\pard\\intbl right\\cell {\\trowd\\cellx8000\\row }}`;
+  assert.equal(rtfToText(rtf).text, 'h1\th2\n1\t2\n\tright');
+});
+
+test('rtf: байти 0x80–0x9F у шрифті cp1252 — лапки, «…», тире (а не керівні символи latin1)', () => {
+  const rtf = "{\\rtf1\\ansi\\ansicpg1251\\deff0{\\fonttbl{\\f0\\fcharset0 Times;}{\\f1\\fcharset204 Times Cyr;}}\\pard\\f0 \\'93x\\'94 \\'85 \\'96 {\\f1 \\'cf}\\par}";
+  assert.equal(rtfToText(rtf).text, '“x” … – П');
 });
