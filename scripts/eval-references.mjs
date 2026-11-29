@@ -15,7 +15,7 @@ import { loadConfig } from '../src/config.js';
 import { decodeCp1251 } from '../src/cp1251.js';
 import { IndexStore, titleKey } from '../src/index-store.js';
 import { findReferences, normalizeInput } from '../src/references.js';
-import { resolveMention } from '../src/check-references.js';
+import { resolveAll } from '../src/check-references.js';
 import { fmtDate, statusLabel } from '../src/format.js';
 
 /** Текст із .docx (ZIP + word/document.xml) без сторонніх бібліотек. */
@@ -92,15 +92,9 @@ let totalHit = 0;
 for (const file of files) {
   const raw = /\.docx$/i.test(file) ? docxText(file) : fs.readFileSync(file, 'utf8');
   const text = normalizeInput(raw);
-  const r = findReferences(text, { codes: index.codes() });
+  const r = findReferences(raw, { codes: index.codes() });
   console.log(`\n=== ${path.basename(file)}: згадок ${r.mentions.length}, на себе ${r.selfRefs.length}, ЄС ${r.euActs.length}`);
-  const last = {};
-  for (const m of r.mentions) {
-    let res;
-    if (m.anaphor) {
-      res = last[m.kind] ? { state: 'found', doc: last[m.kind], via: 'context', issues: [] } : { state: 'not_found', reason: 'не визначено, на що вказує «зазначений»', issues: [] };
-    } else res = resolveMention(m, index, dicts);
-    if (res.state === 'found' && !m.anaphor) last[m.kind] = res.doc;
+  for (const { m, r: res } of resolveAll(r.mentions, index, dicts)) {
     const head = `р.${m.line} ${m.raw.slice(0, 150)}`;
     if (res.state === 'found') {
       const o = res.doc.organs[0] || {};
@@ -111,6 +105,7 @@ for (const file of files) {
       console.log(`  ✗ ${head}\n      ${res.state}: ${res.reason}${res.candidates ? ` — ${res.candidates.map((d) => d.nreg).join(', ')}` : ''}`);
     }
   }
+  for (const d of r.drafts) console.log(`  · проєкт: р.${d.line} ${d.raw.slice(0, 120)}`);
   for (const s of r.selfRefs) console.log(`  · на себе: р.${s.line} ${s.raw}`);
   for (const e of r.euActs) console.log(`  · ЄС: р.${e.line} ${e.raw}`);
   const expFile = file.replace(/\.(txt|docx)$/i, '.expected.txt');

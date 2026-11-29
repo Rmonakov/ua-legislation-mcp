@@ -7,8 +7,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { IndexStore, foldNum, parseDocLine, parseOrgans, titleKey } from '../src/index-store.js';
-import { elementsBefore, findReferences, parseUaDate, readQuoted } from '../src/references.js';
-import { checkReferences, editionAt, reportText, reportView, resolveMention, sameNum } from '../src/check-references.js';
+import { elementsBefore, findReferences, normalizeInput, parseUaDate, readQuoted } from '../src/references.js';
+import { checkReferences, editionAt, reportText, reportView, resolveAll, resolveMention, sameNum } from '../src/check-references.js';
 import { RadaError } from '../src/rada-client.js';
 import { CARD_1315, DOC_TXT, EXTRA_ACTS, ORGANS_TXT, TEXT_1315_CURRENT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
@@ -210,9 +210,21 @@ test('nreg за реквізитами, назвою, номером; розбі
   r = res('постанови Кабінету Міністрів України від 01.01.2020 № 9999');
   assert.equal(r.state, 'not_found');
   assert.match(r.reason, /за реквізитами \(від 01\.01\.2020 № 9999\) документ не знайдено/);
-  // постанова з такими реквізитами є, але вид у тексті інший — не підставляємо
-  r = res('наказом Кабінету Міністрів України від 23.04.2001 № 376');
+  // постанова з такими реквізитами є, а вид у тексті інший — знаходимо й кажемо про розбіжність
+  r = res('розпорядженням Кабінету Міністрів України від 23.04.2001 № 376');
+  assert.deepEqual([r.state, r.doc.nreg], ['found', '376-2001-п']);
+  assert.equal(r.issues[0], 'вид акта не збігається: у тексті — розпорядження, у базі — постанова');
+  // номер без скликання (у базі 1315-VII) і загублений дефіс (з PDF)
+  r = res('Законом України від 05.06.2014 № 1315 «Про стандартизацію»');
+  assert.deepEqual([r.doc.nreg, r.issues], ['1315-18', ['реквізити не збігаються: у тексті від 05.06.2014 № 1315, у базі від 05.06.2014 № 1315-VII']]);
+  r = res('Законом України від 05.06.2014 № 1315VII');
+  assert.equal(r.doc.nreg, '1315-18');
+  // той самий номер в іншого видавця — не підставляємо
+  r = res('постановою Міністерства освіти і науки України від 01.01.2019 № 1178');
   assert.equal(r.state, 'not_found');
+  // той самий видавець, номер точний, а рік інший — знаходимо й кажемо про розбіжність
+  r = res('постановою Кабінету Міністрів України від 01.01.2019 № 1178');
+  assert.deepEqual([r.doc.nreg, r.issues], ['1178-2022-п', ['реквізити не збігаються: у тексті від 01.01.2019 № 1178, у базі від 18.10.2022 № 1178']]);
 });
 
 test('редакція на дату', () => {
@@ -344,4 +356,52 @@ test('перевірка на дату: редакція, чинна на ту �
   const ed = editionAt(CARD_1315.eds.map((e) => ({ date: String(e.datred) })), '20210101');
   assert.match(v.items[0].edition, new RegExp(`/ed${ed}$`));
   assert.equal(v.future.length, 0, 'для перевірки на дату розділ майбутніх редакцій не показуємо');
+});
+
+// ─── Випадки зі справжніх проєктів і висновків (речення вигадані за їхнім зразком) ───
+
+test('текст з PDF: розриви рядків, номери сторінок, перенос слова', () => {
+  const pdf = 'Відповідно до статті 23 Закону України “Про\nстандарти-\nзацію”. Також статті 5 Закону України “Про доступ до\n\n2\n\nпублічної інформації”.\nСтаття 7. Наступний абзац.';
+  const r = findReferences(pdf, { codes: CODES });
+  assert.deepEqual(r.mentions.map((m) => [m.title, m.line, m.elements[0]]), [
+    ['Про стандартизацію', 1, 'статті 23'],
+    ['Про доступ до публічної інформації', 3, 'статті 5'],
+  ]);
+  // абзаци після крапки лишаються абзацами
+  assert.match(normalizeInput('Перше речення.\nДруге речення.'), /\.\nДруге/);
+  assert.equal(normalizeInput('рядок\nпродовження'), 'рядок продовження');
+  assert.equal(normalizeInput('перелік:\n1) перший;\n2) другий.'), 'перелік:\n1) перший;\n2) другий.');
+});
+
+test('скорочена назва «(далі – Закон № 771)» і «(далі – Закон про контроль)»', () => {
+  const idx = makeIndex();
+  const t =
+    'відповідно до Закону України «Про стандартизацію» (далі – Закон № 1315). Згідно з частиною другою статті 23 Закону № 1315 та статтею 1 Закону № 1315. ' +
+    'Закон України «Про доступ до публічної інформації» (далі — Закон про доступ) визначає. Відповідно до Закону про доступ.';
+  const r = findReferences(t, { codes: idx.codes() });
+  const rows = resolveAll(r.mentions, idx, DICTS);
+  assert.deepEqual(rows.map(({ m, r: x }) => [m.raw, x.doc?.nreg, x.via]), [
+    ['Закону України «Про стандартизацію»', '1315-18', 'title'],
+    ['частиною другою статті 23 Закону № 1315', '1315-18', 'alias'],
+    ['статтею 1 Закону № 1315', '1315-18', 'alias'],
+    ['Закон України «Про доступ до публічної інформації»', '2939-17', 'title'],
+    ['Закону про доступ', '2939-17', 'alias'],
+  ]);
+  assert.deepEqual(rows[1].m.elements, ['частиною другою статті 23']);
+});
+
+test('проєкт акта не перевіряється; кілька постанов з одним видавцем; затверджений документ із незвичною назвою', () => {
+  const r = findReferences(
+    'ВИСНОВОК до проєкту постанови Кабінету Міністрів України «Про внесення змін до постанов Кабінету Міністрів України від 30 грудня 2022 р. № 1500 і від 21 лютого 2025 р. № 205». ' +
+      'Абзацом третім пункту 26⁵ Обов’язкових вимог до створення засобу інформатизації, затверджених постановою Кабінету Міністрів України від 21 лютого 2025 р. № 205, передбачено.',
+    { codes: CODES },
+  );
+  assert.equal(r.drafts.length, 1);
+  assert.match(r.drafts[0].raw, /^проєкту постанови Кабінету Міністрів України «Про внесення змін/);
+  assert.deepEqual(r.mentions.map((m) => [m.kind, m.date, m.num, m.issuer]), [
+    ['resolution', '20221230', '1500', 'Кабінету Міністрів України'],
+    ['resolution', '20250221', '205', 'Кабінету Міністрів України'],
+    ['resolution', '20250221', '205', 'Кабінету Міністрів України'],
+  ]);
+  assert.deepEqual(r.mentions[2].elements, ['абзацом третім пункту 26⁵ вимог']);
 });
