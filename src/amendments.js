@@ -10,11 +10,19 @@ import { descendantsOfType, displayNum, locate, normalizeNum, ordinalValue } fro
 
 const ELEM_KINDS = [
   ['підпункт', 'subpoint'], ['пункт', 'point'], ['підрозділ', 'subsection'], ['розділ', 'section'], ['статт', 'article'],
-  ['стате', 'article'], ['частин', 'para'], ['абзац', 'subpara'], ['глав', 'chapter'], ['примітк', 'note'],
+  ['стате', 'article'], ['частин', 'para'], ['абзац', 'subpara'], ['глав', 'chapter'], ['примітк', 'note'], ['речен', 'sentence'],
 ];
-const NOM = { section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт', subpara: 'абзац', note: 'примітка' };
-const GEN = { section: 'розділу', subsection: 'підрозділу', chapter: 'глави', article: 'статті', para: 'частини', point: 'пункту', subpoint: 'підпункту', item: 'підпункту', subpara: 'абзацу', note: 'примітки' };
-const RANK = { section: 2, subsection: 3, chapter: 4, article: 6, para: 7, point: 8, subpoint: 9, item: 10, subpara: 11, note: 11 };
+const NOM = {
+  section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт',
+  subpara: 'абзац', note: 'примітка', sentence: 'речення', title: 'назва', preamble: 'вступна частина', operative: 'постановляюча частина',
+};
+const GEN = {
+  section: 'розділу', subsection: 'підрозділу', chapter: 'глави', article: 'статті', para: 'частини', point: 'пункту', subpoint: 'підпункту', item: 'підпункту',
+  subpara: 'абзацу', note: 'примітки', sentence: 'речення', title: 'назви', preamble: 'вступної частини', operative: 'постановляючої частини',
+};
+const RANK = { section: 2, subsection: 3, chapter: 4, article: 6, para: 7, point: 8, subpoint: 9, item: 10, subpara: 11, note: 11, sentence: 12 };
+// Частини акта без номера: назва, вступна й постановляюча частини постанови; назва затвердженого документа.
+const SPECIAL = new Set(['title', 'preamble', 'operative', 'parts']);
 
 /** Вид елемента за словом у будь-якому відмінку: «абзаці» → subpara; інакше null. */
 export function elemKind(word) {
@@ -29,7 +37,49 @@ const isInstrumental = (word) => elemKind(word) && /(ом|ами|ою|ею|ям�
 /** Посилання для structure.locate з кроків (від більшого до меншого): [{point,9},{subpara,3}] → «абзац 3 пункту 9». */
 export function toRef(steps) {
   const num = (s) => (/^\p{L}$/u.test(s.num) ? `«${s.num}»` : s.num);
-  return [...steps].reverse().map((s, k) => `${k === 0 ? NOM[s.type] : GEN[s.type]} ${num(s)}`).join(' ');
+  return [...steps]
+    .reverse()
+    .map((s, k) => {
+      const W = k === 0 ? NOM : GEN;
+      if (s.type === 'parts') return `${s.parts.map((p) => W[p]).join(' і ')} ${s.owner}`;
+      if (SPECIAL.has(s.type)) return `${W[s.type]} ${s.owner}`;
+      return `${W[s.type]} ${num(s)}`;
+    })
+    .join(' ');
+}
+
+const SPECIAL_PART = [
+  [/^назв/iu, 'title'],
+  [/^(?:вступн|преамбул)/iu, 'preamble'],
+  [/^(?:постановляюч|резолютивн)/iu, 'operative'],
+];
+
+/**
+ * «назву постанови», «вступну та постановляючу частини постанови», «у назві та постановляючій частині постанови», «у назві Порядку»
+ * → по кроку на кожну частину: {type: 'title'|'preamble'|'operative', of: 'act'|'attachment', owner}. Інакше null.
+ */
+export function parseSpecialTargets(phrase) {
+  const words = String(phrase ?? '').replace(/[’ʼ`´]/g, "'").replace(/,/g, ' , ').split(/\s+/).filter(Boolean);
+  if (words.length < 2) return null;
+  const parts = [];
+  for (let k = PREP.test(words[0]) ? 1 : 0; k < words.length - 1; k++) {
+    const w = words[k].toLowerCase();
+    const sp = SPECIAL_PART.find(([re]) => re.test(w));
+    if (sp) {
+      if (!parts.includes(sp[1])) parts.push(sp[1]);
+      continue;
+    }
+    if (CONNECT.test(w) || /^частин\p{L}*$/u.test(w)) continue;
+    return null;
+  }
+  if (!parts.length) return null;
+  const owner = words[words.length - 1];
+  const ow = owner.toLowerCase().replace(/[^\p{L}']/gu, '');
+  let of = null;
+  if (/^(?:постанов|розпорядженн)\p{L}*$/u.test(ow)) of = 'act';
+  else if (ATTACH_WORD.test(ow)) of = 'attachment';
+  if (!of || (of === 'attachment' && parts.some((p) => p !== 'title'))) return null;
+  return { ok: true, list: parts.map((type) => [{ type, num: '', of, owner }]) };
 }
 
 /** Об'єднує область із заголовка («у пункті 9:») з елементом інструкції («абзац третій») → «абзац 3 пункту 9». */
@@ -62,7 +112,11 @@ function numOf(tok) {
  * @returns {{ok:true, list: Array<Array<{type,num}>>} | {ok:false, error}}
  */
 export function parseTargets(phrase) {
-  const raw = String(phrase ?? '').replace(/[’ʼ`´]/g, "'").trim();
+  // «у другому реченні абзацу першого» — номер речення перед словом: переставляємо («реченні другому абзацу першого»).
+  const raw = String(phrase ?? '')
+    .replace(/[’ʼ`´]/g, "'")
+    .trim()
+    .replace(/^((?:у|в)\s+)?(\p{L}+)\s+(речен\p{L}*)(?=\s|$)/iu, (m, p, ord, w) => (ordinalValue(ord) ? `${p || ''}${w} ${ord}` : m));
   if (!raw) return { ok: false, error: 'немає елемента' };
   // «третій-четвертий», «20–23» — діапазон; «26-5», «5-1» — надрядковий номер, не діапазон.
   const words = raw
@@ -232,6 +286,12 @@ const OPS = [
 const VERB_RE = /(?:^|\s)(слова|слово|цифри|цифру|число|знаки|знак|після|доповнити|викласти|виключити|замінити|вважати)(?=[\s:.;,]|$)/iu;
 const ELEM_START = /^(?:(?:у|в|до)\s+)?(?:підпункт|пункт|абзац|статт|частин|розділ|глав)\p{L}*\s/iu;
 const UNSUPPORTED_RE = /в\s+усіх\s+відмінках|у\s+відповідному\s+відмінку|^(?:у|в|по)\s+тексті(?![\p{L}])/iu;
+const POSITION_RE = /(?:^|\s)позиці\p{L}*(?=[\s:.,;⟦]|$)/iu;
+// Приймач тексту непідтримуваної зміни не читає далі рядка, схожого на нову інструкцію: у тексті з PDF лапки позицій
+// часто не закриваються, і без цього він проковтнув би решту документа.
+const INSTR_START = /^(?:\d+[.)]\s|позиці\p{L}*(?:\s|$)|замінити\s|виключити|доповнити\s|(?:у|в)\s+(?:пункт|підпункт|абзац|розділ|додат)\p{L}*\s)/iu;
+const sinkStops = (pending, line) => Boolean(pending?.sink) && INSTR_START.test(String(line).trim());
+const NEW_DOC_RE = /^доповнити\s+(?:постанову|розпорядження)\s+(?:новим\s+)?(?:Порядком|Положенням|Правилами|Інструкцією|Переліком|Статутом|Регламентом|Методикою|Вимогами|додатком)/iu;
 
 /** «доповнити [пункт 3] [після абзацу дев'ятнадцятого] [новим] абзацом/абзацами чотирнадцятим та п'ятнадцятим такого змісту» */
 function parseInsert(rest) {
@@ -271,7 +331,7 @@ function parseInsert(rest) {
 
 /** «абзаци двадцятий – двадцять третій вважати відповідно абзацами двадцять першим – двадцять четвертим» */
 function parseRenumber(clause) {
-  const m = clause.match(/^(?:у\s+зв'язку\s+з\s+цим\s+)?(.+?)\s+вважати\s+відповідно\s+(.+)$/iu);
+  const m = clause.match(/^(?:у\s+зв'язку\s+з\s+цим\s+)?(.+?)\s+вважати\s+(?:відповідно\s+)?(.+)$/iu);
   if (!m) return null;
   const from = parseTargets(m[1]);
   const to = parseTargets(m[2]);
@@ -283,15 +343,27 @@ function parseRenumber(clause) {
 // ─── Заголовки (акт, затверджений документ, область) ───────────────────────
 
 const ATTACH_WORD = /^(поряд|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн)\p{L}*$/iu;
+// «У постанові», «у розпорядженні» — сам акт без реквізитів.
+const KIND_ONLY = /^(?:у|в|до)\s+(постанов|розпорядженн|закон|указ|наказ)\p{L}*$/iu;
+const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu_order', закон: 'law', указ: 'decree', наказ: 'order' };
 
 /**
  * Заголовок блоку змін: «1. У Порядку …, затвердженому постановою … від … № …(Офіційний вісник …):»,
  * «Внести до пункту 1 Порядку …, затвердженого постановою … такі зміни:», «У Законі України «…»:», «у пункті 9:».
  */
-function parseHeader(head, quotes, codes) {
+function parseHeader(head, quotes, codes, ctxAct = null) {
   const text = head.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
-  const refs = findReferences(text, { codes }).mentions.filter((m) => !m.anaphor && (m.num || m.date || m.title));
-  const act = refs[0] || null;
+  const all = findReferences(text, { codes }).mentions;
+  const refs = all.filter((m) => !m.anaphor && (m.num || m.date || m.title));
+  let act = refs[0] || null;
+  // Акт, названий раніше: «…, затвердженому зазначеною постановою», «У пункті 3 зазначеної постанови», або просто «У постанові»
+  // (у «ЗМІНАХ, що вносяться до постанови …» — та сама постанова). Вид акта має збігатися.
+  let anaphor = null;
+  if (!act && ctxAct) {
+    anaphor = all.find((m) => m.anaphor && (!m.kind || !ctxAct.kind || m.kind === ctxAct.kind)) || null;
+    const kindOnly = text.trim().match(KIND_ONLY);
+    if (anaphor || (kindOnly && KIND_OF[kindOnly[1].toLowerCase()] === ctxAct.kind)) act = ctxAct;
+  }
   let attachment = null;
   let scopeText = '';
   const appr = text.search(/,?\s+затверджен\p{L}*\s/iu);
@@ -304,6 +376,9 @@ function parseHeader(head, quotes, codes) {
       attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase() };
       scopeText = before.slice(0, start).join(' ');
     }
+  } else if (act === ctxAct && act) {
+    // «У пункті 3 зазначеної постанови» — елемент перед відсилкою; «У постанові» — без елемента.
+    scopeText = anaphor?.elements?.length === 1 ? anaphor.elements[0] : anaphor ? text.slice(0, text.indexOf(anaphor.raw)) : '';
   } else if (act) {
     // «У статті 5 Закону України …» — елемент перед видом акта.
     scopeText = act.elements?.length === 1 ? act.elements[0] : '';
@@ -351,6 +426,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
 
   const out = [];
   let docAct = null;
+  let lastAct = null; // останній акт, названий у заголовку блоку, — для «зазначеною постановою»
   let block = null; // {act, attachment, scope} — заголовок рівня акта
   let sub = null; // {scope} — заголовок рівня елемента («у пункті 9:»)
   let pending = null; // інструкція, що чекає тексту нового змісту
@@ -392,8 +468,8 @@ export function parseInstructions(input, { codes = [] } = {}) {
       let body = trimmed;
       let j = li;
       if (!CLOSES_LINE.test(trimmed) || (trimmed.length === 1)) {
-        while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim())) body += `\n${lines[++j].t.trim()}`;
-        if (j + 1 < lines.length) body += `\n${lines[++j].t.trim()}`;
+        while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !sinkStops(pending, lines[j + 1].t)) body += `\n${lines[++j].t.trim()}`;
+        if (j + 1 < lines.length && !sinkStops(pending, lines[j + 1].t)) body += `\n${lines[++j].t.trim()}`;
       }
       pending.contentRaw.push(stripOuter(body));
       li = j;
@@ -428,12 +504,13 @@ export function parseInstructions(input, { codes = [] } = {}) {
         c = c.slice(itemMark[0].length);
         sub = null;
       }
-      const body = c.replace(/[\s.;,]+$/u, '');
+      let body = c.replace(/[\s.;,]+$/u, '');
       if (/:\s*$/.test(c) && !open && (!VERB_RE.test(c) || /такі\s+зміни\s*:\s*$/iu.test(c))) {
         if (blockMark) c = c.slice(blockMark[0].length);
-        const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes);
+        const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes, lastAct || docAct);
         if (h?.act || h?.attachment) {
           block = h;
+          if (h.act) lastAct = h.act;
           sub = null;
         } else if (h?.scope.length) {
           sub = { scope: h.scope };
@@ -452,7 +529,21 @@ export function parseInstructions(input, { codes = [] } = {}) {
         pending = null;
         continue;
       }
-      if (blockMark) c = c.slice(blockMark[0].length);
+      if (blockMark) {
+        // «2. Підпункт 25 пункту 6 Положення …, затвердженого постановою … № 1068, викласти …» — інструкція з номером блоку
+        // сама є новим блоком: акт і документ — з неї; не названо — акт із заголовка документа, а не з попереднього блоку.
+        c = c.slice(blockMark[0].length);
+        const vm0 = c.match(VERB_RE);
+        const head = vm0 ? c.slice(0, vm0.index).trim() : '';
+        const h = head ? parseHeader(head, quotes, codes, lastAct || docAct) : null;
+        if (h?.act) {
+          block = { act: h.act, attachment: h.attachment, scope: [] };
+          lastAct = h.act;
+          c = `${h.scope.length ? `${toRef(h.scope)} ` : ''}${c.slice(vm0.index)}`;
+        } else block = null;
+        sub = null;
+        body = c.replace(/[\s.;,]+$/u, '');
+      }
 
       const act = block?.unknown ? null : block?.act || docAct;
       const base = {
@@ -470,13 +561,27 @@ export function parseInstructions(input, { codes = [] } = {}) {
         fail('unsupported', 'зміни «в усіх відмінках» чи «у тексті» акта не перевіряються автоматично');
         continue;
       }
+      // Позиції переліків-таблиць і новий затверджений документ: не перевіряються, але їхній текст нового змісту
+      // (рядки в лапках нижче) не повинен стати «інструкціями» — його забирає порожній приймач.
+      const unsupported = POSITION_RE.test(c)
+        ? 'зміни позицій у переліках-таблицях не перевіряються автоматично'
+        : NEW_DOC_RE.test(c)
+          ? 'доповнення акта новим документом (порядком, положенням) не перевіряється автоматично'
+          : null;
+      if (unsupported) {
+        fail('unsupported', unsupported);
+        if (CONTENT_HEAD.test(c) || open || /такою\s+позицією|позиціями/iu.test(c)) pending = { contentRaw: [], sink: true };
+        continue;
+      }
       if (!act) {
         fail('unrecognized', 'не вдалося визначити, до якого акта зміна');
         continue;
       }
 
       // Перенумерація.
-      if (/\sвважати\s+відповідно\s/iu.test(body)) {
+      // «… вважати відповідно абзацами …»; «відповідно» іноді пропускають — тоді далі має йти назва елемента («абзацами»).
+      const ren = body.match(/\sвважати\s+(відповідно\s+)?(\p{L}+)/iu);
+      if (ren && (ren[1] || isInstrumental(ren[2]))) {
         const r = parseRenumber(body);
         if (!r || r.error) {
           fail('unrecognized', r?.error || 'не вдалося розібрати перенумерацію');
@@ -500,14 +605,25 @@ export function parseInstructions(input, { codes = [] } = {}) {
       }
       const targetText = body.slice(0, vm.index).trim();
       let rest = body.slice(vm.index).trim();
+      // «пункт 2 після підпункту 3 доповнити підпунктом такого змісту» → «доповнити після підпункту 3 підпунктом …».
+      const afterEl = rest.match(/^після\s+((?:(?!слів|слова|цифр)\p{L}+\s+)[^⟦]*?)\s+доповнити\s+(.*)$/iu);
+      if (afterEl && elemKind(afterEl[1].split(/\s+/)[0])) rest = `доповнити після ${afterEl[1]} ${afterEl[2]}`;
       let targets = [scope];
       if (targetText) {
-        const p = parseTargets(targetText);
+        const special = parseSpecialTargets(targetText);
+        const p = special || parseTargets(targetText);
         if (!p.ok) {
           fail('unrecognized', `не вдалося визначити елемент: ${p.error}`);
           continue;
         }
-        targets = p.list.map((x) => compose(scope, x));
+        if (special) {
+          // Назва чи частина самої постанови — не затвердженого документа з заголовка блоку; назва Порядку — того,
+          // що в заголовку блоку, або (без нього) затвердженого документа з такою назвою.
+          const { of, owner } = special.list[0][0];
+          if (of === 'act') base.attachment = null;
+          else if (!base.attachment) base.attachment = { name: owner, word: owner.toLowerCase().replace(/[^\p{L}']/gu, '') };
+          targets = special.list;
+        } else targets = p.list.map((x) => compose(scope, x));
       }
 
       // Доповнення елементом.
@@ -540,8 +656,21 @@ export function parseInstructions(input, { codes = [] } = {}) {
       const rs = rest.match(/^викласти\s+(?:в|у)\s+(?:такій|новій)\s+редакції\s*:?\s*((?:⟦\d+⟧\s*[,;]?\s*)*)$/iu);
       if (rs) {
         if (!targetText) {
+          if (base.attachment && !scope.length) {
+            // «Порядок …, затверджений постановою …, викласти в такій редакції: «…»» — новий текст усього документа.
+            // Не перевіряємо, але його пункти («1. …», «2. …») не повинні стати інструкціями: забираємо текст у лапках.
+            fail('unsupported', 'нова редакція всього затвердженого документа не перевіряється автоматично');
+            pending = { contentRaw: [...rs[1].matchAll(/⟦(\d+)⟧/g)].map((x) => quotes[Number(x[1])]) };
+            if (open) pending.contentRaw.push(stripOuter(open));
+            continue;
+          }
           fail('unrecognized', 'не названо елемент, який викладають у новій редакції');
           continue;
+        }
+        // «вступну та постановляючу частини постанови викласти в такій редакції: «…»» — один текст на всі названі частини.
+        if (targets.length > 1 && targets.every((t) => t.length === 1 && SPECIAL.has(t[0].type))) {
+          const { of, owner } = targets[0][0];
+          targets = [[{ type: 'parts', num: '', of, owner, parts: targets.map((t) => t[0].type) }]];
         }
         const group = targets.map((tg) => add(base, { status: 'parsed', op: 'restate', target: tg, targetRef: toRef(tg), contentRaw: [] }));
         const inline = [...rs[1].matchAll(/⟦(\d+)⟧/g)].map((x) => quotes[Number(x[1])]);
@@ -610,8 +739,8 @@ export function parseInstructions(input, { codes = [] } = {}) {
       const target = pending;
       let body = target.contentRaw.pop() || '';
       if (!CLOSES_LINE.test(last.open.trim())) {
-        while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim())) body += `\n${lines[++j].t.trim()}`;
-        if (j + 1 < lines.length) body += `\n${stripOuter(lines[++j].t.trim())}`;
+        while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !sinkStops(target, lines[j + 1].t)) body += `\n${lines[++j].t.trim()}`;
+        if (j + 1 < lines.length && !sinkStops(target, lines[j + 1].t)) body += `\n${stripOuter(lines[++j].t.trim())}`;
       }
       target.contentRaw.push(body);
       li = j;
@@ -671,6 +800,9 @@ export const STATUS_LABEL = {
 };
 
 const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+// Латинські літери, що виглядають як кириличні: у тексті з PDF «MBC» замість «МВС». Для порівняння — однаково з обох боків.
+const HOMO_LAT = 'ABCEHIKMOPTXaceiopxy';
+const HOMO_CYR = 'АВСЕНІКМОРТХасеіорху';
 /** Елемент до стількох слів — «викласти» може повністю змінити текст, схожість не перевіряємо. */
 const SHORT_ELEMENT_WORDS = 8;
 
@@ -691,6 +823,7 @@ export function normalizeForMatch(s) {
     else if ('«»„“”‟"'.includes(c)) c = '"';
     else if ('–—‐‑―⁻'.includes(c)) c = '-';
     else if (c === '­') continue;
+    else if (HOMO_LAT.includes(c)) c = HOMO_CYR[HOMO_LAT.indexOf(c)];
     else if (/\s/u.test(c)) {
       if (!out.length || out[out.length - 1] === ' ') continue;
       c = ' ';
@@ -774,8 +907,97 @@ function refFor(doc, ins, steps) {
   return { label, ref: label };
 }
 
-/** Знаходить елемент за інструкцією: {found, node, eId, path, text, ref} або {found:false, error, ref}. */
+// ─── Частини без номера: назва, вступна і постановляюча частини, назва затвердженого документа ───
+
+const pseudo = (type, eId, items) => ({ type, num: '', rawNum: null, eId, heading: null, items, own: items.filter((it) => it.kind === 'line'), children: [], notes: [], parent: null });
+const PREAMBLE_END = /постановля[єю]\s*:\s*$/iu;
+const UPPER_WORD = /^[\p{Lu}'’ʼ\s-]{4,}$/u;
+
+/**
+ * Назва, вступна і постановляюча частини постанови (розпорядження) в основному тексті, як його дає портал:
+ * «від … № …» / «Київ» / назва / {примітки} / «… постановляє:» / постановляюча частина. Не впізнали — null.
+ */
+function actParts(doc) {
+  const items = doc.root.items;
+  const lineIdx = items.map((it, k) => (it.kind === 'line' ? k : -1)).filter((k) => k >= 0);
+  let at = lineIdx.find((k) => /^Київ$/u.test(items[k].text.trim()));
+  if (at == null) at = lineIdx.find((k) => /^від\s.*№/u.test(items[k].text.trim()));
+  if (at == null) return null;
+  const ti = lineIdx.find((k) => k > at);
+  if (ti == null) return null;
+  const titleText = items[ti].text.trim();
+  if (/:$/.test(titleText) || /^\d/.test(titleText) || PREAMBLE_END.test(titleText)) return null;
+  const pe = lineIdx.find((k) => k > ti && PREAMBLE_END.test(items[k].text.trim()));
+  const parts = { title: [items[ti]] };
+  if (pe != null) {
+    parts.preamble = items.slice(ti + 1, pe + 1).filter((it) => it.kind === 'line');
+    parts.operative = items.slice(pe + 1).filter((it) => it.kind === 'line' || it.kind === 'child');
+  }
+  return parts;
+}
+
+/** Назва затвердженого документа: рядки шапки після «ЗАТВЕРДЖЕНО …» від «ПОРЯДОК» до першого рядка норми. */
+function attachmentTitle(doc, att) {
+  const first = nodeLines(att)[0];
+  if (first == null) return null;
+  const hdr = doc.lines.filter((l) => l.n > att.lineStart && l.n < first && l.kind !== 'meta' && l.text.trim());
+  const wi = hdr.findIndex((l) => UPPER_WORD.test(l.text.trim()) && ATTACH_WORD.test(l.text.trim().split(/\s+/)[0].toLowerCase()));
+  if (wi < 0) return null;
+  // Назва — «ПОРЯДОК» і рядки-продовження з малої літери; «Загальні положення» тощо — уже не назва.
+  let end = wi + 1;
+  while (end < hdr.length && /^[\p{Ll}(«"“]/u.test(hdr[end].text.trim())) end++;
+  return hdr.slice(wi, end).map((l) => ({ kind: 'line', n: l.n, text: l.text.trim() }));
+}
+
+/** Вузол для назви / вступної / постановляючої частини: {found, node, path, ref, special} або {found:false, error, special}. */
+function findSpecial(doc, ins, step) {
+  const ref = toRef([step]);
+  const miss = (error) => ({ found: false, error, ref, special: true });
+  if (step.of === 'attachment') {
+    const r = refFor(doc, ins, []);
+    if (r.error) return miss(r.error);
+    const lines = attachmentTitle(doc, r.att);
+    if (!lines) return miss(`не вдалося визначити назву в тексті «${r.att.heading || r.att.eId}»`);
+    return { found: true, node: pseudo('title', `${r.att.eId}__title`, lines), path: `${r.att.heading || r.att.eId} → назва`, ref, special: true };
+  }
+  if (!['resolution', 'kmu_order'].includes(ins.act?.kind)) return miss('назву, вступну й постановляючу частини сервер визначає лише в постановах і розпорядженнях Кабінету Міністрів');
+  const parts = actParts(doc);
+  const want = step.type === 'parts' ? step.parts : [step.type];
+  if (!parts || want.some((p) => !parts[p])) return miss(`не вдалося визначити в тексті акта: ${want.map((p) => NOM[p]).join(', ')}`);
+  return { found: true, node: pseudo(step.type, want.join('+'), want.flatMap((p) => parts[p])), path: want.map((p) => NOM[p]).join(' і '), ref, special: true };
+}
+
+// ─── Речення ───────────────────────────────────────────────────────────────
+
+// Після цих скорочень крапка не закінчує речення: «м. Київ», «ст. 5», «2012 р. № 146».
+const ABBR_END = /(?:^|[\s(])(?:м|р|рр|ст|п|пп|ч|абз|с|т|обл|вул|див|напр|тис|млн|млрд|грн|коп|і\.\s?е|т\.\s?ч)\.$/iu;
+
+/** Межі речень у тексті: [{start, end}]; кінець — «.», «!», «?» перед пробілом і великою літерою чи лапкою (крім скорочень). */
+export function sentenceSpans(text) {
+  const out = [];
+  let start = 0;
+  const re = /[.!?…](?=\s+[\p{Lu}«"„“(])/gu;
+  for (const m of text.matchAll(re)) {
+    const end = m.index + 1;
+    if (ABBR_END.test(text.slice(Math.max(0, end - 12), end))) continue;
+    // Номер пункту на початку абзацу («12. На пошкоджених …») — не окреме речення.
+    if (start === 0 && /^\s*\d+(?:[-.]\d+)*\.$/.test(text.slice(0, end))) continue;
+    out.push({ start, end });
+    start = end;
+    while (/\s/.test(text[start] || '')) start++;
+  }
+  out.push({ start, end: text.length });
+  return out;
+}
+
+/** Знаходить елемент за інструкцією: {found, node, eId, path, text, ref, sentence?} або {found:false, error, ref}. */
 function find(doc, ins, steps) {
+  const last = steps[steps.length - 1];
+  if (last?.type === 'sentence') {
+    const loc = find(doc, ins, steps.slice(0, -1));
+    return loc.found ? { ...loc, sentence: Number(last.num), ref: toRef(steps) } : loc;
+  }
+  if (steps.length === 1 && SPECIAL.has(steps[0].type)) return findSpecial(doc, ins, steps[0]);
   const r = refFor(doc, ins, steps);
   if (r.error) return { found: false, error: r.error, ref: r.label };
   const loc = locate(doc, r.ref);
@@ -869,6 +1091,8 @@ export class Draft {
     };
     walk(doc.root);
     for (const a of doc.attachments) walk(a);
+    // Рядки, що не входять у вузли (шапка затвердженого документа з його назвою), — щоб змінювати й назву.
+    for (const l of doc.lines || []) if (!this.src.has(l.n) && l.kind !== 'meta') this.src.set(l.n, l.text.trim());
     this.work = new Map();
   }
 
@@ -909,19 +1133,27 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc) } = {}) {
 
   const loc = find(doc, ins, ins.target);
   const ref = loc.ref;
-  if (!loc.found) return result(ins, 'no_element', { ref, problems: [loc.error] });
+  // Назву чи частину акта не впізнали в тексті — це не помилка проєкту, а межа сервера: «не розпізнано».
+  if (!loc.found) return result(ins, loc.special ? 'unrecognized' : 'no_element', { ref, problems: [loc.error] });
   const oldText = draft.textOf(loc.node);
   const lines = nodeLines(loc.node);
-  const base = { ref, eId: loc.eId, path: loc.path, oldText };
+  const base = { ref, eId: loc.eId || null, path: loc.path, oldText };
   const ok = (newText, extra = {}) => result(ins, 'ok', { ...base, newText, edit: { kind: 'replace', lines, text: newText }, ...extra });
+  const isSpecial = SPECIAL.has(loc.node.type);
+  if (loc.sentence && !['replace_words', 'delete_words', 'insert_after_words'].includes(ins.op)) {
+    return result(ins, 'unrecognized', { ...base, problems: ['у межах речення сервер перевіряє лише зміни слів'] });
+  }
 
-  if (ins.op === 'delete_element') return ok('', { info: { type: loc.node.type, num: loc.node.num, parent: loc.node.parent } });
+  if (ins.op === 'delete_element') {
+    if (isSpecial) return result(ins, 'unrecognized', { ...base, problems: ['виключення назви чи частини акта сервер не перевіряє'] });
+    return ok('', { info: { type: loc.node.type, num: loc.node.num, parent: loc.node.parent } });
+  }
 
   if (ins.op === 'restate') {
     const content = ins.content?.[0] ?? '';
     const want = leadingNum(content);
     const node = loc.node;
-    if (want && node.type !== 'subpara') {
+    if (want && node.type !== 'subpara' && !isSpecial) {
       const have = [node.num, node.rawNum].filter(Boolean);
       const same = /^\d/.test(want) ? have.map(digitsOf).includes(digitsOf(want)) : have.includes(want);
       if (!same) return result(ins, 'numbering', { ...base, newText: content, problems: [`елемент — ${nameOf(node.type, node.num)}, а нова редакція починається з номера «${want}»`] });
@@ -948,9 +1180,17 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc) } = {}) {
     return ok(`${m[1]}${/^[,.;:)]/.test(add) ? '' : ' '}${add}${m[2]}`);
   }
   const look = ins.op === 'insert_after_words' ? w.after : w.old;
-  const hits = findWords(oldText, look);
+  let hits = findWords(oldText, look);
+  if (loc.sentence) {
+    // «у другому реченні абзацу першого»: слова шукаємо лише в цьому реченні.
+    const spans = sentenceSpans(oldText);
+    const s = spans[loc.sentence - 1];
+    if (!s) return result(ins, 'no_element', { ...base, problems: [`в елементі речень: ${spans.length}; немає речення ${loc.sentence}`] });
+    hits = hits.filter((h) => h.start >= s.start && h.end <= s.end);
+    if (!hits.length) return result(ins, 'no_words', { ...base, problems: [`у реченні ${loc.sentence} немає слів «${look}»`] });
+  }
   if (!hits.length) return result(ins, 'no_words', { ...base, problems: [`в елементі немає слів «${look}»`] });
-  if (hits.length > 1) return result(ins, 'many_words', { ...base, label: `слова трапляються ${hits.length} рази — уточнити`, problems: [`слова «${look}» трапляються в елементі ${hits.length} рази`] });
+  if (hits.length > 1) return result(ins, 'many_words', { ...base, label: `слова трапляються ${hits.length} рази — уточнити`, problems: [`слова «${look}» трапляються ${loc.sentence ? `у реченні ${loc.sentence}` : 'в елементі'} ${hits.length} рази`] });
   const { start, end } = hits[0];
   let left = oldText.slice(0, start);
   const right = oldText.slice(end);
