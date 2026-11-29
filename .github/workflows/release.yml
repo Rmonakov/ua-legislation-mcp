@@ -1,6 +1,6 @@
 name: release
 # Запускається, коли на GitHub публікують реліз (Releases → Draft a new release → тег vX.Y.Z → Publish).
-# Збирає розширення .mcpb і архів навички та додає їх до цього релізу.
+# Збирає розширення .mcpb і архіви навичок та додає їх до цього релізу.
 on:
   release:
     types: [published]
@@ -21,8 +21,11 @@ jobs:
       - run: npm test
       - run: npm ci --omit=dev
       - run: npx -y @anthropic-ai/mcpb pack . "dist/ua-legislation-mcp-${GITHUB_REF_NAME#v}.mcpb"
-      - name: Пакет навички для Claude (тека навички — верхній рівень архіву)
-        run: cd skills && zip -r ../dist/npa-ofitsiini-dzherela.zip npa-ofitsiini-dzherela
+      - name: Пакети навичок для Claude (тека навички — верхній рівень архіву)
+        run: |
+          cd skills
+          zip -r ../dist/npa-ofitsiini-dzherela.zip npa-ofitsiini-dzherela
+          zip -r ../dist/npa-perevirka-proektu.zip npa-perevirka-proektu
       - uses: softprops/action-gh-release@v2
         with:
           files: |
