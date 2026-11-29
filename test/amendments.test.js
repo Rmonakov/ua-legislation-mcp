@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { applyAll, compose, findWords, parseInstructions, parseTargets, toRef } from '../src/amendments.js';
+import { applyAll, compose, findWords, parseInstructions, parseTargets, sentenceSpans, toRef } from '../src/amendments.js';
 import { parseStructure } from '../src/structure.js';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
@@ -392,4 +392,125 @@ test('«перевірте, чи це той елемент» — поперед
   const [short] = applyAll(mini, parsed('Внести до Закону України «Про тест» такі зміни:\n1) частину першу статті 1 викласти в такій редакції:\n«1. Пасічники утримують вулики з бджолами.»;'));
   assert.equal(short.status, 'ok');
   assert.equal(short.newText, '1. Пасічники утримують вулики з бджолами.');
+});
+
+// ─── Назва, вступна й постановляюча частини, речення, позиції (корпус проєктів КМУ) ───
+
+const ZMINY_376 = 'ЗМІНИ, що вносяться до постанови Кабінету Міністрів України від 23 квітня 2001 р. № 376';
+
+test('назва постанови, назва Порядку, вступна й постановляюча частини', () => {
+  const r = run(
+    PORYADOK,
+    [
+      '1. Назву постанови викласти в такій редакції:',
+      '«Деякі питання ведення Єдиного державного реєстру нормативно-правових актів».',
+      '2. У назві та постановляючій частині постанови слово «ведення» замінити словом «формування».',
+      '3. У Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженому зазначеною постановою:',
+      '1) у назві Порядку слова «та користування ним» виключити;',
+    ].join('\n'),
+    ZMINY_376,
+  );
+  const [title, inTitle, inOperative, attTitle] = r;
+  assert.equal(title.status, 'ok', JSON.stringify(title));
+  assert.equal(title.ref, 'назва постанови');
+  assert.equal(title.newText, 'Деякі питання ведення Єдиного державного реєстру нормативно-правових актів');
+  // «У назві та постановляючій частині постанови слово …» — дві окремі перевірки; назву вже змінено інструкцією 1.
+  assert.equal(inTitle.ref, 'назва постанови');
+  assert.equal(inTitle.status, 'ok', JSON.stringify(inTitle));
+  assert.match(inTitle.newText, /^Деякі питання формування Єдиного/);
+  assert.equal(inOperative.ref, 'постановляюча частина постанови');
+  assert.equal(inOperative.status, 'ok', JSON.stringify(inOperative));
+  assert.match(inOperative.newText, /^1\. Затвердити Порядок формування Єдиного/);
+  assert.equal(attTitle.ref, 'назва Порядку');
+  assert.equal(attTitle.status, 'ok', JSON.stringify(attTitle));
+  assert.match(attTitle.newText, /^ПОРЯДОК\nведення Єдиного державного реєстру нормативно-правових актів$/);
+
+  const [both] = run(PORYADOK, '1. Вступну та постановляючу частини постанови викласти в такій редакції:\n«Кабінет Міністрів України постановляє:\nЗатвердити Порядок.».', ZMINY_376);
+  assert.equal(both.status, 'ok', JSON.stringify(both));
+  assert.equal(both.ref, 'вступна частина і постановляюча частина постанови');
+  assert.equal(both.newText, 'Кабінет Міністрів України постановляє:\nЗатвердити Порядок.');
+  // У законі назву й частини постанови не шукаємо — «не розпізнано», а не «немає елемента».
+  const [inLaw] = applyAll(LAW, parsed('Внести до Закону України «Про стандартизацію» такі зміни:\n1) назву постанови викласти в такій редакції:\n«Нова».'));
+  assert.equal(inLaw.status, 'unrecognized');
+});
+
+test('речення: слова шукаються лише в названому реченні; номер пункту — не окреме речення', () => {
+  assert.equal(sentenceSpans('12. Перше речення, м. Київ, 2012 р. № 5. Друге речення.').length, 2);
+  // Пункт 10: «… у паперовій формі. Копія нормативно-правового акта повинна бути підписана …».
+  const [ok] = run(PORYADOK, '1) у другому реченні абзацу першого пункту 10 слово «підписана» замінити словом «засвідчена»;');
+  assert.equal(ok.ref, 'речення 2 абзацу 1 пункту 10');
+  assert.equal(ok.status, 'ok', JSON.stringify(ok));
+  assert.match(ok.newText, /повинна бути засвідчена відповідальною особою/);
+  const [miss] = run(PORYADOK, '1) у першому реченні абзацу першого пункту 10 слово «підписана» замінити словом «засвідчена»;');
+  assert.equal(miss.status, 'no_words');
+  assert.match(miss.problems[0], /у реченні 1/);
+  const [noSent] = run(PORYADOK, '1) у третьому реченні абзацу першого пункту 10 слово «підписана» виключити;');
+  assert.equal(noSent.status, 'no_element');
+  const [restate] = run(PORYADOK, '1) друге речення абзацу першого пункту 10 викласти в такій редакції:\n«Нове речення.»;');
+  assert.equal(restate.status, 'unrecognized');
+});
+
+test('позиції переліків і новий документ — «не перевіряється»; їхній текст не стає інструкціями', () => {
+  const ins = parsed(
+    [
+      ZMINY_376,
+      '1. У переліку органів, затвердженому зазначеною постановою:',
+      '1) позицію',
+      '«Комітет з питань',
+      'бюджету Мінфін»',
+      'замінити такою позицією:',
+      '«Комітет з питань',
+      'стор. 4',
+      '2) у пункті 3 слово «Реєстру» виключити;',
+      '2. Доповнити постанову Порядком обміну даними такого змісту:',
+      '«ЗАТВЕРДЖЕНО',
+      '1. Цей Порядок визначає механізм.',
+      '2. Обмін здійснюється щомісяця.»',
+    ].join('\n'),
+  );
+  assert.deepEqual(
+    ins.map((x) => [x.status, x.op]),
+    // «позицію «…» замінити такою позицією: «…»» — одна інструкція; рядок колонтитула «стор. 4» і текст нової позиції — не інструкції.
+    [
+      ['unsupported', null],
+      ['parsed', 'delete_words'],
+      ['unsupported', null],
+    ],
+  );
+  assert.match(ins[0].reason, /позицій/);
+  assert.match(ins[2].reason, /новим документом/);
+});
+
+test('нова редакція всього документа — «не перевіряється»; інструкція з номером блоку бере акт із себе', () => {
+  const ins = parsed(
+    [
+      'ЗМІНИ, що вносяться до постанов Кабінету Міністрів України від 23 квітня 2001 р. № 376 і від 6 жовтня 2021 р. № 1068',
+      '1. Порядок ведення Реєстру, затверджений постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376, викласти в такій редакції:',
+      '«ЗАТВЕРДЖЕНО',
+      'ПОРЯДОК ведення Реєстру',
+      '1. Цей Порядок визначає механізм.',
+      '2. Реєстр веде Мін\'юст.»',
+      '2. Підпункт 25 пункту 6 Положення про Бюро економічної безпеки України, затвердженого постановою Кабінету Міністрів України від 6 жовтня 2021 р. № 1068, викласти в такій редакції:',
+      '«25) здійснює міжнародне співробітництво;».',
+    ].join('\n'),
+  );
+  assert.equal(ins.length, 2, JSON.stringify(ins.map((x) => x.raw)));
+  assert.equal(ins[0].status, 'unsupported');
+  assert.equal(ins[1].status, 'parsed');
+  assert.equal(ins[1].act.num, '1068');
+  assert.equal(ins[1].attachment.word, 'положення');
+  assert.equal(ins[1].targetRef, 'підпункт 25 пункту 6');
+  assert.deepEqual(ins[1].content, ['25) здійснює міжнародне співробітництво;']);
+});
+
+test('«пункт 2 після підпункту 3 доповнити підпунктом»; перенумерація без «відповідно»; латинські двійники літер', () => {
+  const [ins] = parsed(`${KMU_HEAD}\n1) пункт 2 після підпункту 3 доповнити підпунктом 3¹ такого змісту:\n«3¹) новий підпункт;»;`);
+  assert.equal(ins.op, 'insert_element');
+  assert.equal(ins.targetRef, 'пункт 2');
+  assert.deepEqual(ins.insert.after, [{ type: 'point', num: '2' }, { type: 'subpoint', num: '3' }]);
+  const [ren] = parsed(`${KMU_HEAD}\n1) у пункті 3 абзаци другий та третій вважати абзацами третім та четвертим;`).filter((x) => x.op === 'renumber');
+  assert.equal(ren.status, 'parsed');
+  assert.equal(parsed(`${KMU_HEAD}\n1) пункти 2 і 3 вважати такими, що втратили чинність;`)[0].op, null);
+  // «MBC» латиницею (текст із PDF) і «МВС» кирилицею — ті самі слова.
+  assert.equal(findWords('сервісних послуг МВС.', 'послуг MBC').length, 1);
 });
