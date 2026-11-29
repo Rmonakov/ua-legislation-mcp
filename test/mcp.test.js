@@ -34,7 +34,7 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(client.getInstructions() || '', /Законодавство України/);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'check_references', 'get_act_card', 'get_act_text', 'list_recent_updates', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_text', 'list_recent_updates', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
 
     const s = await client.callTool({ name: 'search_acts', arguments: { query: 'про стандартизацію' } });
@@ -122,6 +122,27 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.equal(cr.structuredContent.items.length, 3);
     assert.equal(cr.structuredContent.unresolved.length, 1);
     const crDate = await client.callTool({ name: 'check_references', arguments: { text: projectText, date: 'вчора' } });
+
+    // check_amendments: інструкції змін → статус у редакції, eId, посилання; майбутня редакція; нерозпізнане окремо.
+    const amendText = [
+      '1. У Законі України від 05.06.2014 № 1315-VII «Про стандартизацію»:',
+      '1) у частині першій статті 23 слово «добровільно» замінити словами «добровільно, якщо інше не встановлено законом»;',
+      '2) частину другу статті 23 викласти в такій редакції:',
+      '«2. Друга частина тестової статті зі змінами.»;',
+      '3) у статті 99 слова «тест» виключити;',
+      '4) статтю 1 переставити.',
+    ].join('\n');
+    const ca = await client.callTool({ name: 'check_amendments', arguments: { text: amendText } });
+    const cat = text(ca);
+    assert.notEqual(ca.isError, true);
+    assert.match(cat, /Інструкцій: 4\. Можна застосувати: 2; перевірте, чи це той елемент: 0; з помилками: 1; не розпізнано або не перевіряється автоматично: 1\./);
+    assert.match(cat, /• 1315-18 — Про стандартизацію \(Чинний\); редакція від 28\.08\.2025: https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/1315-18\/ed20250828/);
+    assert.match(cat, /\| 1 \| 2 \| 1315-18 \| частина 1 статті 23 \(art_23__para_1\) \| замінити слова \| можна застосувати \|/);
+    assert.match(cat, /\| 3 \| 5 \| 1315-18 \| стаття 99 \| виключити слова \| немає такого елемента \|/);
+    assert.match(cat, /Майбутні редакції зачіпають змінювані елементи:\n• № 2 — частина 2 статті 23: .*ЗМІНЮЄТЬСЯ/);
+    assert.match(cat, /рядок 6 — статтю 1 переставити: вид зміни не розпізнано/);
+    assert.equal(ca.structuredContent.items.length, 3);
+    assert.equal(ca.structuredContent.items[0].eId, 'art_23__para_1');
     assert.match(text(crDate), /Не вдалося прочитати дату «вчора»/);
 
     const pg = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', max_chars: 1000 } });

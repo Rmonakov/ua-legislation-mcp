@@ -665,12 +665,14 @@ export const STATUS_LABEL = {
   no_words: 'немає таких слів',
   many_words: 'слова трапляються кілька разів — уточнити',
   numbering: 'нумерація не узгоджена',
-  check_element: 'перевірити елемент: нова редакція не схожа на чинну',
+  check_element: 'перевірте, чи це той елемент',
   unrecognized: 'не розпізнано',
   unsupported: 'не перевіряється автоматично',
 };
 
 const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+/** Елемент до стількох слів — «викласти» може повністю змінити текст, схожість не перевіряємо. */
+const SHORT_ELEMENT_WORDS = 8;
 
 /**
  * Текст для пошуку слів: лапки → ", апострофи → ', тире → -, пробіли (зокрема нерозривні й переноси рядків) → один пробіл,
@@ -864,8 +866,11 @@ export function applyInstruction(doc, ins, { current = new Map() } = {}) {
     const prefix = node.type === 'subpara' && node.num === '1' && !want ? oldText.match(/^\s*(\d+(?:-\d+)?[.)]\s+)/)?.[1] || '' : '';
     const newText = prefix + content;
     // Нова редакція зовсім не схожа на чинну — найчастіше проєкт готували до старішої редакції, і номер елемента змістився.
-    if (similarity(oldText, content) < 0.25) {
-      return result(ins, 'check_element', { ...base, newText, problems: ['нова редакція майже не має спільних слів із чинним текстом елемента — перевірте, чи це той елемент (можливо, проєкт готували до іншої редакції акта)'] });
+    // Це попередження: людина бачить обидва тексти і вирішує сама. Короткі елементи (до 8 слів) не перевіряємо —
+    // там повна заміна тексту звичайна.
+    const words = oldText.split(/\s+/).filter(Boolean).length;
+    if (words > SHORT_ELEMENT_WORDS && similarity(oldText, content) < 0.25) {
+      return result(ins, 'check_element', { ...base, newText, warning: true, problems: ['нова редакція майже не має спільних слів із чинним текстом — перевірте, чи це той елемент (можливо, проєкт готували до іншої редакції акта)'] });
     }
     return result(ins, 'ok', { ...base, newText });
   }

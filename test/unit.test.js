@@ -269,4 +269,6 @@ test('навички й інструкції сервера: застереже�
   // 0.2б: модель має знати, коли викликати check_references.
   assert.match(base, /check_references/);
   assert.match(SERVER_INSTRUCTIONS, /check_references/);
+  // 0.2в: і коли викликати check_amendments.
+  assert.match(SERVER_INSTRUCTIONS, /check_amendments/);
 });
