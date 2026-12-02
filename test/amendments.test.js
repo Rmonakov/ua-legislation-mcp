@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { applyAll, compose, findWords, parseInstructions, parseTargets, sentenceSpans, toRef } from '../src/amendments.js';
-import { parseStructure } from '../src/structure.js';
+import { locate, parseStructure } from '../src/structure.js';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 
@@ -513,4 +513,72 @@ test('«пункт 2 після підпункту 3 доповнити підп
   assert.equal(parsed(`${KMU_HEAD}\n1) пункти 2 і 3 вважати такими, що втратили чинність;`)[0].op, null);
   // «MBC» латиницею (текст із PDF) і «МВС» кирилицею — ті самі слова.
   assert.equal(findWords('сервісних послуг МВС.', 'послуг MBC').length, 1);
+});
+
+test('перенумерація з «відповідно» в кінці; діапазони «другий-третій», «перший - другий», «4-13»', () => {
+  const refs = (s) => parseTargets(s).list.map(toRef);
+  assert.deepEqual(refs('абзац другий-третій'), ['абзац 2', 'абзац 3']);
+  assert.deepEqual(refs('абзаци перший - другий'), ['абзац 1', 'абзац 2']);
+  // Звичайний дефіс після назви в множині — діапазон; в однині — надрядковий номер (як і було).
+  assert.deepEqual(refs('підпункти 4-6'), ['підпункт 4', 'підпункт 5', 'підпункт 6']);
+  assert.deepEqual(refs('підпунктами 5-7'), ['підпункт 5', 'підпункт 6', 'підпункт 7']);
+  assert.deepEqual(refs('підпункт 4-1'), ['підпункт 4-1']);
+  assert.deepEqual(refs('пункт 26-5'), ['пункт 26-5']);
+  assert.deepEqual(refs('статті 5-1'), ['стаття 5-1']);
+
+  for (const tail of [
+    "абзаци другий та третій вважати абзацами третім та четвертим відповідно",
+    "абзаци другий-третій вважати абзацами третім - четвертим відповідно",
+    "абзаци другий та третій вважати відповідно абзацами третім та четвертим",
+  ]) {
+    const [, ren] = parsed(`${KMU_HEAD}\n1) пункт 45 доповнити абзацом другим такого змісту:\n«новий абзац;».\nУ зв'язку з цим ${tail};`);
+    assert.equal(ren.op, 'renumber', tail);
+    assert.deepEqual(ren.renumber.from.map(toRef), ['абзац 2 пункту 45', 'абзац 3 пункту 45'], tail);
+    assert.deepEqual(ren.renumber.to.map(toRef), ['абзац 3 пункту 45', 'абзац 4 пункту 45'], tail);
+  }
+  const [, sp] = parsed(`${KMU_HEAD}\n1) пункт 5 доповнити новим підпунктом 4 такого змісту:\n«4) новий підпункт;».\nУ зв'язку з цим підпункти 4-13 вважати підпунктами 5-14 відповідно;`);
+  assert.equal(sp.op, 'renumber');
+  assert.equal(sp.renumber.from.length, 10);
+  assert.equal(toRef(sp.renumber.to[9]), 'підпункт 14 пункту 5');
+});
+
+test('«доповнити абзацом другим» + «… вважати … відповідно»: вставка в середину, без хибного «нумерація не узгоджена»', () => {
+  const add = '1) пункт 2 доповнити новим абзацом другим такого змісту:\n«Новий другий абзац;».';
+  const good = run(PORYADOK, `${add}\nУ зв'язку з цим абзаци другий – дев'ятий вважати абзацами третім – десятим відповідно;`);
+  assert.deepEqual(good.map((x) => x.status), ['ok', 'ok']);
+  assert.equal(good[0].problems.length, 0);
+  assert.equal(good[0].newText.split('\n')[1], 'Новий другий абзац;');
+  const bad = run(PORYADOK, `${add}\nУ зв'язку з цим абзаци другий – восьмий вважати абзацами третім – дев'ятим відповідно;`);
+  assert.equal(bad[1].status, 'numbering');
+  assert.match(bad[1].problems[0], /абзаци 2–9 → 3–10/);
+  // Без перенумерації — вставка застосовна, але з попередженням.
+  const [silent] = run(PORYADOK, add);
+  assert.equal(silent.status, 'ok');
+  assert.match(silent.problems[0], /абзаци 2–9 стають 3–10/);
+});
+
+test('новий пункт у середину переліку + «пункти 4-22 вважати пунктами 5-23 відповідно»; кількість не збігається', () => {
+  const add = '1) частину першу статті 1 доповнити новим пунктом 4 такого змісту:\n«4) вигаданий термін - вигадане визначення;».';
+  const [ins, ren] = run(LAW, `${add}\nУ зв'язку з цим пункти 4-22 вважати пунктами 5-23 відповідно;`, LAW_HEAD);
+  assert.deepEqual([ins.status, ren.status], ['ok', 'ok']);
+  const lines = ins.newText.split('\n');
+  assert.equal(lines[4], '4) вигаданий термін - вигадане визначення;');
+  assert.match(lines[5], /^4\) кодекс усталеної практики/);
+  // У тексті після змін (для звірки порівняльної таблиці) зсунуті пункти мають нові номери.
+  const out = run(LAW, `${add}\nУ зв'язку з цим пункти 4-22 вважати пунктами 5-23 відповідно;`, LAW_HEAD);
+  const after = out.draft.textOf(locate(LAW, 'частина 1 статті 1').node).split('\n');
+  assert.match(after[5], /^5\) кодекс усталеної практики/);
+  assert.match(after[after.length - 1], /^23\) технічні умови/);
+  // «4-22 → 5-24»: 19 пунктів отримують 20 номерів.
+  const [, wrong] = run(LAW, `${add}\nУ зв'язку з цим пункти 4-22 вважати пунктами 5-24 відповідно;`, LAW_HEAD);
+  assert.equal(wrong.status, 'numbering');
+  assert.match(wrong.problems.join(' '), /19 елементів отримують 20 нових номерів/);
+  // Без перенумерації новий пункт 4 — уже наявний номер.
+  const [alone] = run(LAW, add, LAW_HEAD);
+  assert.equal(alone.status, 'numbering');
+  assert.match(alone.problems[0], /пункт 4 уже є/);
+  // Новий пункт у кінці не потребує перенумерації.
+  const [, extra] = run(LAW, "1) частину першу статті 1 доповнити пунктом 23 такого змісту:\n«23) термін;».\nУ зв'язку з цим пункти 4-22 вважати пунктами 5-23 відповідно;", LAW_HEAD);
+  assert.equal(extra.status, 'numbering');
+  assert.match(extra.problems[0], /перенумерація не потрібна/);
 });

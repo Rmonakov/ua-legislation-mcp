@@ -90,6 +90,8 @@ export function compose(scope, target) {
 }
 
 const DASH = /^[-–—‐]$/;
+// Назва елемента в множині: «підпункти», «пунктів», «абзацами». «Статті», «частини» — і однина, тож для них лише непрямі відмінки.
+const PLURAL = /^(?:(?:підпункт|пункт|абзац|розділ|підрозділ)(?:и|ів|ам|ами|ах)|(?:статт|частин|глав)(?:ям|ями|ях|ам|ами|ах)|статей)$/iu;
 const CONNECT = /^(і|та|й|,)$/i;
 const PREP = /^(у|в|до|з)$/i;
 
@@ -144,12 +146,18 @@ export function parseTargets(phrase) {
         groups = [];
         pieces.push(groups);
       }
-      g = { type: kind, nums: [] };
+      g = { type: kind, nums: [], plural: PLURAL.test(w.replace(/[,;:.]+$/, '')) };
       groups.push(g);
       continue;
     }
     if (!g) return { ok: false, error: `не вдалося прочитати «${raw}»` };
     if (CONNECT.test(w)) continue;
+    // «підпункти 4-13» (звичайний дефіс) — діапазон, бо назва в множині; «пункт 26-5» — надрядковий номер 26⁵.
+    const hy = g.plural && w.replace(/[,;:.]+$/, '').match(/^(\d+)-(\d+)$/);
+    if (hy && Number(hy[2]) > Number(hy[1]) && Number(hy[2]) - Number(hy[1]) <= 30) {
+      for (let x = Number(hy[1]); x <= Number(hy[2]); x++) g.nums.push(String(x));
+      continue;
+    }
     if (/^⟦\d+⟧$/.test(w) && g.type === 'section') continue; // назва розділу в лапках
     const n = numOf(w);
     if (n?.tens) {
@@ -329,14 +337,17 @@ function parseInsert(rest) {
   return { parent, after, type, nums, count: nums.length || count, contents: [...m[2].matchAll(/⟦(\d+)⟧/g)].map((x) => Number(x[1])) };
 }
 
-/** «абзаци двадцятий – двадцять третій вважати відповідно абзацами двадцять першим – двадцять четвертим» */
+/**
+ * «абзаци двадцятий – двадцять третій вважати відповідно абзацами двадцять першим – двадцять четвертим»;
+ * «відповідно» буває й у кінці: «абзаци другий та третій вважати абзацами третім та четвертим відповідно».
+ * Різна кількість елементів до і після — не відмова: це помилка нумерації, її покаже checkRenumber.
+ */
 function parseRenumber(clause) {
-  const m = clause.match(/^(?:у\s+зв'язку\s+з\s+цим\s+)?(.+?)\s+вважати\s+(?:відповідно\s+)?(.+)$/iu);
+  const m = clause.match(/^(?:у\s+зв'язку\s+з\s+цим\s+)?(.+?)\s+вважати\s+(?:відповідно\s+)?(.+?)(?:,?\s+відповідно)?$/iu);
   if (!m) return null;
   const from = parseTargets(m[1]);
   const to = parseTargets(m[2]);
   if (!from.ok || !to.ok) return { error: (from.ok ? to : from).error };
-  if (from.list.length !== to.list.length) return { error: 'кількість елементів до і після перенумерації не збігається' };
   return { from: from.list, to: to.list };
 }
 
@@ -1078,7 +1089,7 @@ export function nodeLines(node) {
 /**
  * Текст акта після застосованих інструкцій. Кожен рядок джерела (за номером) може бути замінено кількома рядками
  * або виключено; так зміни кількох абзаців одного пункту складаються в один текст пункту.
- * Правки: {kind:'replace', lines, text} | {kind:'before'|'after', line, add: string[]}.
+ * Правки: {kind:'replace', lines, text} | {kind:'before'|'after', line, add: string[]} | {kind:'renum', lines: [{line, from, to}]}.
  */
 export class Draft {
   constructor(doc) {
@@ -1114,6 +1125,14 @@ export class Draft {
       else L.forEach((n, k) => work.set(n, k === 0 ? add : []));
     } else if (edit.kind === 'before') work.set(edit.line, [...edit.add, ...this.line(edit.line, work)]);
     else if (edit.kind === 'after') work.set(edit.line, [...this.line(edit.line, work), ...edit.add]);
+    else if (edit.kind === 'renum') {
+      // Новий номер — лише в рядку, якого ще не змінювали (нова редакція має свій номер).
+      for (const { line, from, to } of edit.lines) {
+        const src = this.src.get(line);
+        const re = new RegExp(`^(\\s*)${String(from).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[.)]\\s)`, 'u');
+        work.set(line, this.line(line, work).map((t) => (t === src ? t.replace(re, `$1${to}`) : t)));
+      }
+    }
   }
 
   /** Текст вузла, якби правку застосували (чернетка не змінюється). */
@@ -1124,11 +1143,11 @@ export class Draft {
   }
 }
 
-export function applyInstruction(doc, ins, { draft = new Draft(doc) } = {}) {
+export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = null } = {}) {
   if (ins.status === 'unsupported') return result(ins, 'unsupported', { problems: [ins.reason] });
   if (ins.status !== 'parsed') return result(ins, 'unrecognized', { problems: [ins.reason || 'інструкцію не розпізнано'] });
   if (ins.op === 'renumber') return result(ins, 'unrecognized', { problems: ['перенумерація перевіряється разом із попередньою зміною (applyAll)'] });
-  if (ins.op === 'insert_element') return applyInsert(doc, ins, draft);
+  if (ins.op === 'insert_element') return applyInsert(doc, ins, draft, renumber);
   if (ins.op === 'replace_elements') return applyReplaceElements(doc, ins, draft);
 
   const loc = find(doc, ins, ins.target);
@@ -1207,7 +1226,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc) } = {}) {
 }
 
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
-function applyInsert(doc, ins, draft) {
+function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
   if (p.error) return result(ins, 'no_element', { ref: p.ref, problems: [p.error] });
   const parent = p.node;
@@ -1228,6 +1247,10 @@ function applyInsert(doc, ins, draft) {
         return result(ins, 'no_element', { ...base, problems: [`у «${p.path}» абзаців: ${total}; немає ${a.type === 'subpara' ? `абзацу ${a.num}` : nameOf(a.type, a.num)}`] });
       }
       pos = Number(a.num);
+    } else if (nums.length && plainInt(nums[0]) >= 2 && plainInt(nums[0]) <= total) {
+      // «доповнити новим абзацом другим» без «після абзацу …»: новий абзац стає другим, а чинні другий і далі
+      // зсуваються (про це має бути «… вважати відповідно …»; якщо ні — попередження в applyAll).
+      pos = plainInt(nums[0]) - 1;
     }
     if (nums.length) {
       const expect = nums.map((_, k) => pos + 1 + k);
@@ -1244,7 +1267,20 @@ function applyInsert(doc, ins, draft) {
   // Нумеровані елементи: стаття, частина, пункт, підпункт.
   if (!nums.length) return result(ins, 'unrecognized', { ...base, problems: ['не названо номер нового елемента'] });
   const sibs = descendantsOfType(parent, type);
-  const has = (num) => sibs.some((c) => normalizeNum(c.num) === normalizeNum(num) || (/^\d+$/.test(num) && c.rawNum != null && digitsOf(c.rawNum) === num));
+  const same = (c, num) => normalizeNum(c.num) === normalizeNum(num) || (/^\d+$/.test(num) && c.rawNum != null && digitsOf(c.rawNum) === num);
+  const has = (num) => sibs.some((c) => same(c, num));
+  // «доповнити новим підпунктом 4 …» + «підпункти 4–13 вважати відповідно підпунктами 5–14»: новий стає перед чинним 4.
+  // Чи узгоджена сама перенумерація, перевіряє checkRenumber.
+  const shifted = (renumber?.renumber?.from || []).map((x) => x[x.length - 1]).filter((x) => x.type === type).map((x) => String(x.num));
+  const first = plainInt(nums[0]);
+  if (first != null && has(nums[0]) && shifted.includes(nums[0])) {
+    const consecutive = nums.every((x, k) => plainInt(x) === first + k);
+    const node = sibs.find((c) => same(c, nums[0]));
+    const line = node && nodeLines(node)[0];
+    if (!consecutive) return result(ins, 'numbering', { ...base, problems: [`номери нових елементів (${nums.join(', ')}) не йдуть підряд`] });
+    if (line == null) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
+    return done({ kind: 'before', line, add: contents }, { type, parent, nums, count, mid: true });
+  }
   const problems = [];
   for (const num of nums) {
     if (has(num)) {
@@ -1308,7 +1344,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   const out = [];
   const byN = new Map();
   for (const ins of instructions) {
-    const r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { draft });
+    const renumber = instructions.find((x) => x.op === 'renumber' && x.status === 'parsed' && x.renumber?.after === ins.n) || null;
+    const r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { draft, renumber });
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила).
     if (r.ok && r.edit) draft.apply(r.edit);
@@ -1333,18 +1370,29 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
 
 /** «… вважати відповідно …» — чи збігається з тим, що дає попередня вставка чи виключення. */
 function checkRenumber(ins, byN) {
-  const prev = ins.renumber.after != null ? byN.get(ins.renumber.after) : null;
-  if (!prev) return result(ins, 'unrecognized', { problems: ["немає попередньої зміни (вставки чи виключення), з якою пов'язана перенумерація"] });
-  if (!prev.r.ok || !prev.r.info) return result(ins, 'unrecognized', { problems: [`не перевірено: зміна № ${prev.ins.n} не застосовна`] });
-  const info = prev.r.info;
   const from = ins.renumber.from.map((x) => x[x.length - 1]);
   const to = ins.renumber.to.map((x) => x[x.length - 1]);
+  // «підпункти 4–13 вважати підпунктами 5–15»: помилка видна й без тексту акта.
+  const countBad = from.length !== to.length ? [`у тексті змін ${from.length} елементів отримують ${to.length} нових номерів — кількість не збігається`] : [];
+  const prev = ins.renumber.after != null ? byN.get(ins.renumber.after) : null;
+  if (!prev) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, "немає попередньої зміни (вставки чи виключення), з якою пов'язана перенумерація"] });
+  if (!prev.r.ok || !prev.r.info) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `не перевірено: зміна № ${prev.ins.n} не застосовна`] });
+  const info = prev.r.info;
   const expFrom = [];
   const expTo = [];
   if (prev.ins.op === 'insert_element' && info.type === 'subpara') {
     for (let k = info.pos + 1; k <= info.total; k++) {
       expFrom.push(k);
       expTo.push(k + info.count);
+    }
+  } else if (prev.ins.op === 'insert_element' && info.nums?.length) {
+    // Нумерований елемент: якщо новий став перед чинним (info.mid), чинні від його номера до останнього зсуваються.
+    if (info.mid) {
+      const last = Math.max(...descendantsOfType(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
+      for (let k = plainInt(info.nums[0]); k <= last; k++) {
+        expFrom.push(k);
+        expTo.push(k + info.count);
+      }
     }
   } else if (prev.ins.op === 'delete_element' && plainInt(info.num)) {
     const last = Math.max(...descendantsOfType(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
@@ -1357,10 +1405,20 @@ function checkRenumber(ins, byN) {
   }
   const same = (a, b) => a.length === b.length && a.every((x, k) => String(x) === String(b[k]));
   const typeOk = from.every((x) => x.type === info.type) && to.every((x) => x.type === info.type);
-  if (typeOk && same(from.map((x) => x.num), expFrom) && same(to.map((x) => x.num), expTo)) return result(ins, 'ok', { path: prev.r.path });
+  if (typeOk && same(from.map((x) => x.num), expFrom) && same(to.map((x) => x.num), expTo)) {
+    // У чернетці (текст після змін) зсунуті пункти й підпункти отримують нові номери: «4) …» → «5) …».
+    const renum = info.type === 'subpara' ? [] : descendantsOfType(info.parent, info.type).flatMap((c) => {
+      const k = expFrom.indexOf(plainInt(c.num));
+      const line = k >= 0 ? nodeLines(c)[0] : null;
+      return line == null ? [] : [{ line, from: c.rawNum ?? c.num, to: String(expTo[k]) }];
+    });
+    return result(ins, 'ok', { path: prev.r.path, edit: renum.length ? { kind: 'renum', lines: renum } : null });
+  }
   const label = `${NOM[info.type]}и`.replace('абзаци', 'абзаци');
   const exp = expFrom.length ? `${label} ${span(expFrom[0], expFrom[expFrom.length - 1])} → ${span(expTo[0], expTo[expTo.length - 1])}` : 'перенумерація не потрібна';
-  return result(ins, 'numbering', { path: prev.r.path, problems: [`за текстом акта мало б бути: ${exp}; у тексті змін — ${span(from[0]?.num, from[from.length - 1]?.num)} → ${span(to[0]?.num, to[to.length - 1]?.num)}`] });
+  const problems = [`за текстом акта мало б бути: ${exp}; у тексті змін — ${span(from[0]?.num, from[from.length - 1]?.num)} → ${span(to[0]?.num, to[to.length - 1]?.num)}`];
+  problems.push(...countBad);
+  return result(ins, 'numbering', { path: prev.r.path, problems });
 }
 
 /** Рядок-назва акта (як у порівняльній таблиці): «Порядок …, затверджений постановою … від … № …» → {act, attachment, scope} або null. */
