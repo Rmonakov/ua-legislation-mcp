@@ -278,6 +278,10 @@ test('навички й інструкції сервера: застереже�
   assert.match(check, /check_references/);
   const { STATUS_LABEL } = await import('../src/amendments.js');
   for (const label of Object.values(STATUS_LABEL)) assert.ok(check.includes(label), label);
+  // 0.2г: навичка висновку спирається на обидві навички, розрізняє перевірене сервером і оцінки, дає позиції за Регламентом.
+  const vysnovok = fs.readFileSync(new URL('npa-vysnovok/SKILL.md', dir), 'utf8');
+  assert.match(vysnovok, /^---\r?\nname: "npa-vysnovok"\r?\n/);
+  for (const s of ['npa-perevirka-proektu', 'npa-ofitsiini-dzherela', 'check_references', 'check_amendments', 'перевірено сервером', 'не перевірено', 'погоджено без зауважень', 'погоджено із зауваженнями', 'не підтримано']) assert.ok(vysnovok.includes(s), s);
 });
 
 test('реліз додає архів кожної навички', () => {
