@@ -632,6 +632,7 @@ const stepLabel = (step) => nodeLabel({ type: step.type, num: step.num ?? '' });
 
 function locateIn(scopeNode, steps) {
   let cur = scopeNode;
+  let note = null;
   for (const step of steps) {
     if (step.type === 'subpara') {
       let own = cur.own;
@@ -658,13 +659,26 @@ function locateIn(scopeNode, steps) {
       cur = found[0];
       continue;
     }
+    // «Прикінцеві положення» статтею закону: елементи «1.», «3¹.» закон називає пунктами, а в розборі вони — частини
+    // (стаття з нумерацією «N.»). Якщо пунктів у статті немає зовсім, «пункт 3¹ статті 15» — це її елемент «3¹.».
+    if (!all.length && step.type === 'point' && cur.type === 'article') {
+      const asParas = findChild(cur, { ...step, type: 'para' });
+      const numbered = asParas.all.filter((c) => c.rawNum != null);
+      const paras = asParas.found.filter((c) => c.rawNum != null);
+      if (!paras.length && numbered.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText('point', numbered) };
+      if (paras.length === 1) {
+        cur = paras[0];
+        note = `Пункти статті ${displayNum(paras[0].parent.num)} пронумеровано «1.», «2.», як частини, — тому в шляху цей пункт названо частиною ${displayNum(paras[0].num)}.`;
+        continue;
+      }
+    }
     if (!found.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText(step.type, all) };
     return {
       found: false, at: cur, want: step, reason: 'ambiguous',
       available: `Таких елементів кілька: ${found.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання`,
     };
   }
-  return { found: true, node: cur };
+  return { found: true, node: cur, note };
 }
 
 /** Текст елемента (без приміток про зміни) і примітки окремо. */
@@ -698,7 +712,7 @@ export function locate(doc, ref) {
       return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at };
     }
     const { text, notes } = renderNode(r.node);
-    return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote };
+    return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote: [scopeNote, r.note].filter(Boolean).join(' ') || undefined };
   };
 
   if (first.type === 'attachment') {
