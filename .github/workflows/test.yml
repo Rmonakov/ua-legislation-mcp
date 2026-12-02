@@ -9,8 +9,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         node: [20, 22]
+        # macOS — лише одна перевірка: з 02.12.2026 GitHub дає репозиторію одну машину macOS за раз,
+        # і друга перевірка macOS скасовувалася після 15 хвилин очікування, не почавшись.
+        # Node 20 і далі перевіряється на Linux і Windows.
+        include:
+          - os: macos-latest
+            node: 22
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
