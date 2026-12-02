@@ -26,6 +26,7 @@ jobs:
           cd skills
           zip -r ../dist/npa-ofitsiini-dzherela.zip npa-ofitsiini-dzherela
           zip -r ../dist/npa-perevirka-proektu.zip npa-perevirka-proektu
+          zip -r ../dist/npa-vysnovok.zip npa-vysnovok
       - uses: softprops/action-gh-release@v2
         with:
           files: |
