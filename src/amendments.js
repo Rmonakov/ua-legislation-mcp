@@ -82,6 +82,15 @@ export function parseSpecialTargets(phrase) {
   return { ok: true, list: parts.map((type) => [{ type, num: '', of, owner }]) };
 }
 
+/** Уточнює область заголовка: [стаття 287] + [частина 3] → [стаття 287, частина 3]; [стаття 287, частина 3] + [частина 4] → [стаття 287, частина 4]. */
+function nest(prev, next) {
+  if (!prev?.length) return next;
+  const first = RANK[next[0].type] ?? 0;
+  let k = prev.length;
+  while (k > 0 && (RANK[prev[k - 1].type] ?? 0) >= first) k--;
+  return [...prev.slice(0, k), ...next];
+}
+
 /** Об'єднує область із заголовка («у пункті 9:») з елементом інструкції («абзац третій») → «абзац 3 пункту 9». */
 export function compose(scope, target) {
   if (!scope?.length) return target;
@@ -211,6 +220,7 @@ export function parseTargets(phrase) {
 // ─── Лапки ─────────────────────────────────────────────────────────────────
 
 const OPEN_RE = /[«„“"]/;
+const LOST_SUP = 'у тексті з PDF загубилися надрядкові номери (цифри на початку рядка) — перевірте номери вручну або передайте текст із Word';
 const CONTENT_HEAD = /(?:такого\s+змісту|(?:такій|новій)\s+редакції)\s*:?\s*$/iu;
 const CLOSES_LINE = /[»”"“][\s.;,]*$/u;
 
@@ -294,7 +304,10 @@ function quoteBalance(s, depth) {
 }
 
 // Початок нового блоку змін («2. У Законі України «…» …:») — далі текст нового змісту не шукаємо.
-const BLOCK_HEAD = /^(?:\d+|[IVXІХ]+)\.\s+(?:(?:У|В|До)\s+\p{Lu}.*:\s*$|(?:У|В|До)\s+(?:Закон|Кодекс|постанов|розпорядженн|указ|наказ|Порядк|Положенн|Правил|Інструкці)\p{L}*\s)/u;
+const BLOCK_HEAD_RE = /^(?:\d+|[IVXІХ]+)\.\s+(?:(?:У|В|До)\s+\p{Lu}.*:\s*$|(?:У|В|До)\s+(?:Закон|Кодекс|постанов|розпорядженн|указ|наказ|Порядк|Положенн|Правил|Інструкці)\p{L}*\s)/u;
+// Реквізити акта в заголовку блоку: «16. У постанові Верховного Суду, ухваленій …, зазначаються:» у тексті нової статті — не заголовок.
+const ACT_REQUISITES = /Відомості|Офіційн\p{L}*\s+вісник|від\s+\d|№\s*\d|[«“„"]\s*Про\s|Кодекс\p{L}*\s+України|затверджен\p{L}*\s+(?:постановою|наказом|розпорядженням|зазначен)/u;
+const BLOCK_HEAD = { test: (s) => BLOCK_HEAD_RE.test(s) && ACT_REQUISITES.test(s) };
 
 /**
  * Де закривається лапка нового змісту, відкрита в рядку li (open — текст після неї): {line, col} або null.
@@ -479,7 +492,8 @@ export function parseInstructions(input, { codes = [] } = {}) {
   let docAttachment = null; // затверджений документ, до якого «зміни, що додаються»
   let lastAct = null; // останній акт, названий у заголовку блоку, — для «зазначеною постановою»
   let block = null; // {act, attachment, scope} — заголовок рівня акта
-  let sub = null; // {scope} — заголовок рівня елемента («у пункті 9:»)
+  let sub = null; // {scope, level} — заголовок рівня елемента («у пункті 9:»)
+  let level = 0; // рівень останнього маркера: 0 — «1.», 1 — «1)», 2 — «а)»
   let pending = null; // інструкція, що чекає тексту нового змісту
   let lastInsert = null;
 
@@ -501,6 +515,13 @@ export function parseInstructions(input, { codes = [] } = {}) {
     let { t: t0, at: at0 } = lines[li];
     let trimmed = t0.trim();
     if (!trimmed) continue;
+    // PDF виносить надрядкові номери на початок рядка: «1 “Стаття 135 . …» (було «Стаття 135¹»).
+    const supQ = pending && trimmed.match(/^(?:\d\s+)+(?=[«„“"])/u);
+    if (supQ) {
+      at0 += t0.length - t0.trimStart().length + supQ[0].length;
+      t0 = trimmed.slice(supQ[0].length);
+      trimmed = t0;
+    }
     // Текст нового змісту окремим рядком (або кількома): «…» після «викласти в такій редакції:».
     if (pending && OPEN_RE.test(trimmed[0])) {
       // PDF міг зшити «…»; з наступною інструкцією — тоді лапки закриваються в цьому ж рядку, а далі звичайний текст.
@@ -540,6 +561,14 @@ export function parseInstructions(input, { codes = [] } = {}) {
         docAttachment = h.attachment;
       }
     }
+    // «І. Внести до Закону України «…» (…) такі зміни: 1. … 2. …» — акт для всіх пунктів нижче, навіть якщо пункт «1.» сам
+    // починається з дієслова; «Внести зміни до таких законодавчих актів:» — далі кожен блок називає свій акт.
+    const vn = t.match(/(?:^|[\s:.])Внести\s+(?:(?:до|у|в)\s+(.+?)\s+(?:такі\s+)?зміни\s*:|зміни\s+до\s+(?:таких|деяких|наступних)\s[^:]*:)/u);
+    if (vn && !dd) {
+      const h = vn[1] ? parseHeader(vn[1].replace(/,\s*$/u, ''), [], codes) : null;
+      docAct = h?.act || null;
+      docAttachment = h?.act ? h.attachment : null;
+    }
     const zm = t.match(/(?:ЗМІНИ|Зміни),?\s+що\s+вносяться\s+до\s/u);
     if (zm) {
       const tail = t.slice(zm.index);
@@ -561,16 +590,32 @@ export function parseInstructions(input, { codes = [] } = {}) {
     const quotes = [];
     const clauses = splitLine(t, quotes);
     for (let ci = 0; ci < clauses.length; ci++) {
-      let c = clauses[ci].text.trim().replace(/^[–—-]\s+/, '').replace(/[’ʼ`´]/g, "'");
+      let c = clauses[ci].text
+        .trim()
+        .replace(/^[–—-]\s+/, '')
+        .replace(/[’ʼ`´]/g, "'")
+        // PDF: «п ' ятій» → «п'ятій»; «4 ) …», «1 3) …» — розірваний номер; «1 д) …» — цифра виноски перед літерою.
+        .replace(/(\p{L})(?:\s+'\s*|'\s+)(\p{L})/gu, "$1'$2")
+        .replace(/^(\d)\s(\d)\)/u, '$1$2)')
+        .replace(/^(\d+)\s+\)/u, '$1)');
+      // «1 д) доповнити статтею 135 …», «1 2 й) … главами 1 та 1 …» — надрядкові номери (135¹; 1¹, 1²), винесені PDF на початок.
+      const supM = c.match(/^((?:\d\s+)+)(?=[а-щьюяєіїґ]\)\s|\p{Ll})/u);
+      const sup = supM ? supM[1].trim().split(/\s+/) : null;
+      if (supM) c = c.slice(supM[0].length);
       const open = clauses[ci].open;
       if (!c && !open) continue;
       const line = lineOf(at + clauses[ci].start + (clauses[ci].text.length - clauses[ci].text.trimStart().length));
-      // Маркери: «1.» — блок акта; «1)» — інструкція (скидає область «у пункті 9:»).
+      // Маркери: «1.» — блок акта; «1)» — інструкція; «а)» — інструкція всередині «1)». Маркер скидає область
+      // («у пункті 9:»), задану на його рівні чи глибше, і лишає задану вище («4. У статті 24:» → «1) …», «2) …»).
       const blockMark = c.match(/^(\d+|[IVXІХ]+)\.\s+/u);
       const itemMark = c.match(/^\d+(?:[-¹²³⁴⁵⁶⁷⁸⁹]\d*)?\)\s*/u);
-      if (itemMark) {
-        c = c.slice(itemMark[0].length);
-        sub = null;
+      const letterMark = itemMark ? null : c.match(/^[а-щьюяєіїґ]\)\s+/u);
+      const mark = itemMark || letterMark;
+      if (blockMark) level = 0;
+      if (mark) {
+        c = c.slice(mark[0].length);
+        level = itemMark ? 1 : 2;
+        if (sub && sub.level >= level) sub = null;
       }
       let body = c.replace(/[\s.;,]+$/u, '');
       if (/:\s*$/.test(c) && !open && (!VERB_RE.test(c) || /такі\s+зміни\s*:\s*$/iu.test(c))) {
@@ -581,7 +626,10 @@ export function parseInstructions(input, { codes = [] } = {}) {
           if (h.act) lastAct = h.act;
           sub = null;
         } else if (h?.scope.length) {
-          sub = { scope: h.scope };
+          // Заголовок без маркера — всередині поточного пункту; глибший заголовок уточнює попередній
+          // («л) у статті 287: … у частині третій: … у пункті 2: …» → пункт 2 частини 3 статті 287).
+          const lv = blockMark ? 0 : mark ? level : level + 0.5;
+          sub = { scope: sub && !mark && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv };
         } else if (blockMark || /^(?:у|в)\s+\p{Lu}/u.test(c)) {
           // Новий блок, акт якого не визначено: не успадковуємо акт попереднього блоку.
           block = { act: null, attachment: null, scope: [], unknown: true };
@@ -627,7 +675,9 @@ export function parseInstructions(input, { codes = [] } = {}) {
       };
       const scope = compose(block?.scope, sub?.scope) || [];
       const fail = (status, reason) => {
-        pending = null;
+        // Текст нового змісту нижче («… такого змісту:» у кінці) не повинен стати інструкціями, навіть якщо саму інструкцію
+        // не розібрано: його забирає порожній приймач.
+        pending = CONTENT_HEAD.test(c) && !open ? { contentRaw: [], sink: true } : null;
         return add(base, { status, reason, op: null });
       };
       if (UNSUPPORTED_RE.test(c)) {
@@ -648,6 +698,12 @@ export function parseInstructions(input, { codes = [] } = {}) {
       }
       if (!act) {
         fail('unrecognized', 'не вдалося визначити, до якого акта зміна');
+        continue;
+      }
+      // Надрядкові номери загубилися: відновлюємо лише в «доповнити … N такого змісту» (стільки цифр, скільки нових номерів);
+      // в інших інструкціях не знаємо, до якого номера цифра, — краще «не розпізнано», ніж перевірка не того елемента.
+      if (sup && !(/(?:^|\s)доповнити\s/iu.test(body) && /такого\s+змісту/iu.test(body))) {
+        fail('unrecognized', LOST_SUP);
         continue;
       }
 
@@ -709,6 +765,13 @@ export function parseInstructions(input, { codes = [] } = {}) {
         if (targets.length !== 1) {
           fail('unrecognized', 'доповнення кількох елементів одразу не розбирається');
           continue;
+        }
+        if (sup) {
+          if (sup.length !== r.nums.length || r.nums.some((x) => !/^\d+$/.test(x))) {
+            fail('unrecognized', LOST_SUP);
+            continue;
+          }
+          r.nums = r.nums.map((x, k) => `${x}-${sup[k]}`);
         }
         const parent = compose(targets[0], r.parent);
         const ins = add(base, {

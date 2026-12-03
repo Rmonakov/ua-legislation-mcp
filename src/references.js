@@ -364,6 +364,84 @@ export function prepareCodes(codes) {
 
 const LIST_START = /^[ \t]*(?:\d+(?:\.\d+)*[.)]|[а-щьюяєіїґ]\)|[-–—•])\s/u;
 
+// ─── Штамп електронного підпису в PDF ──────────────────────────────────────
+// Системи документообігу ставлять на кожну сторінку штамп: «ДОКУМЕНТ СЕД <орган>», «Підписувач …», «Сертифікат <hex>»,
+// «Дійсний з … по …», реєстраційний номер «1234/5/67-26 від 01.02.2026». У тексті з PDF він опиняється посеред абзацу
+// чи тексту в лапках і рве його. Рядок зі «Сертифікат» без шістнадцяткового номера («Сертифікат у двох примірниках …») — не штамп.
+const STAMP_START = /ДОКУМЕНТ\s+СЕД|\(\s*Підписано\s+кваліфікованим\s+електронним/u;
+// «Вихідний документ <орган> ( Підписано …» — початок штампа, лише якщо далі в рядку є сам штамп.
+const OUTGOING = /Вихідний\s+документ(?=\s|$)/u;
+const STAMP_ANCHOR = new RegExp(
+  [
+    STAMP_START.source,
+    'Сертифікат:?\\s*(?:[0-9A-F]{20,}|#Certificate#)',
+    "Підписувач:?\\s+(?:#Signer#|\\p{Lu}[\\p{Ll}'’-]+\\s+\\p{Lu}[\\p{Ll}'’-]+)",
+    'Дійсний\\s+з\\s+(?:\\d{2}\\.\\d{2}\\.\\d{4}|#ValidFrom#)',
+    'Дата\\s+підписання\\s+\\d{2}\\.\\d{2}\\.\\d{4}',
+  ].join('|'),
+  'u',
+);
+// Рядки, що трапляються лише поруч зі штампом: реєстраційний номер, номер сертифіката, «підписом )», назва органу.
+const STAMP_NEAR = /^(?:[\p{L}\d/.№-]*\d[\p{L}\d/.№-]*\s+від\s+\d{2}\.\d{2}\.\d{4}|[0-9A-F\s]{20,}|(?:електронним\s+)?підписом\s*\)|Сертифікат:?|Підписувач:?|Вихідний\s+документ)$/u;
+
+/**
+ * Скільки символів кожного рядка лишити, щоб прибрати штамп: 0 — рядок цілком штамп; довжина рядка — штампа немає.
+ * Текст перед «ДОКУМЕНТ СЕД» у тому самому рядку («Форс-мажорні обставини ДОКУМЕНТ СЕД …») лишається.
+ * @param {string[]} lines
+ * @returns {{keep: number[], stamp: boolean[]}} stamp[k] — у рядку було щось від штампа
+ */
+export function stampCuts(lines) {
+  const keep = lines.map((l) => l.length);
+  const stamp = lines.map(() => false);
+  const cut = (k, at) => {
+    const prefix = lines[k].slice(0, at);
+    // Перед штампом лише номер сторінки («2 ДОКУМЕНТ СЕД») — теж не текст.
+    keep[k] = /^\s*\d{0,3}\s*$/.test(prefix) ? 0 : prefix.replace(/\s+$/u, '').length;
+    stamp[k] = true;
+  };
+  for (let k = 0; k < lines.length; k++) {
+    const m = lines[k].match(STAMP_ANCHOR);
+    if (!m) continue;
+    const st = lines[k].match(STAMP_START);
+    const out = lines[k].match(OUTGOING);
+    cut(k, out && out.index < m.index ? out.index : st ? st.index : 0);
+    // Назва органу між «ДОКУМЕНТ СЕД» і «Підписувач» («Міністерство …,» / «та територій України Підписувач …»).
+    if (st) {
+      for (let j = k + 1; j < Math.min(lines.length, k + 4); j++) {
+        const anchor = STAMP_ANCHOR.test(lines[j]) && !STAMP_START.test(lines[j]);
+        if (anchor) {
+          for (let x = k + 1; x < j; x++) if (!stamp[x] && lines[x].trim().length < 120) cut(x, 0);
+          break;
+        }
+      }
+    }
+  }
+  // Рядки поруч зі штампом (до двох рядків до і після, через порожні рядки).
+  for (let pass = 0; pass < 2; pass++) {
+    for (let k = 0; k < lines.length; k++) {
+      if (stamp[k] || !STAMP_NEAR.test(lines[k].trim())) continue;
+      const near = (d) => {
+        for (let j = k + d, steps = 0; j >= 0 && j < lines.length && steps < 3; j += d) {
+          if (!lines[j].trim()) continue;
+          steps++;
+          if (stamp[j] && keep[j] === 0) return true;
+          if (!/^\s*\d{1,3}\s*$/.test(lines[j])) return false;
+        }
+        return false;
+      };
+      if (near(-1) || near(1)) cut(k, 0);
+    }
+  }
+  return { keep, stamp };
+}
+
+/** Текст без штампів (рядки зі штампом стають порожніми, тож номери рядків не зсуваються). */
+export function stripStamps(text) {
+  const lines = String(text ?? '').split('\n');
+  const { keep, stamp } = stampCuts(lines.map((l) => l.replace(/\r$/, '')));
+  return lines.map((l, k) => (stamp[k] ? l.slice(0, keep[k]) : l)).join('\n');
+}
+
 /**
  * Текст з .docx чи PDF → текст для розбору і відповідність позицій вихідному тексту (для номерів рядків).
  * - нерозривні пробіли → пробіли, м'які переноси прибираються;
@@ -391,10 +469,16 @@ export function prepareText(input) {
       start = i + 1;
     }
   }
+  // Штамп електронного підпису — геть (рядок цілком або хвіст рядка після «ДОКУМЕНТ СЕД»).
+  const { keep, stamp } = stampCuts(lines.map((l) => src.slice(l.s, l.e)));
+  for (let k = 0; k < lines.length; k++) lines[k].e = lines[k].s + keep[k];
   const textOf = (k) => src.slice(lines[k].s, lines[k].e);
   const blank = lines.map((_, k) => /^\s*$/.test(textOf(k)));
-  // Номер сторінки: рядок лише з числом поруч із порожнім рядком.
-  const pageNum = lines.map((_, k) => /^\s*\d{1,3}\s*$/.test(textOf(k)) && ((k > 0 && blank[k - 1]) || (k < lines.length - 1 && blank[k + 1])));
+  // Номер сторінки: рядок лише з числом поруч із порожнім рядком (чи зі штампом). Рядок цілком зі штампу — як номер сторінки:
+  // через нього текст зшивається так само, як через розрив сторінки.
+  const pageNum = lines.map(
+    (_, k) => (stamp[k] && blank[k]) || (/^\s*\d{1,3}\s*$/.test(textOf(k)) && ((k > 0 && (blank[k - 1] || stamp[k - 1])) || (k < lines.length - 1 && (blank[k + 1] || stamp[k + 1])))),
+  );
   const skip = (k) => blank[k] || pageNum[k];
   for (let k = 0; k < lines.length; k++) {
     if (!pageNum[k]) {
