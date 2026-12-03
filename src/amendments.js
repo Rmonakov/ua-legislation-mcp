@@ -278,6 +278,41 @@ function splitLine(line, quotes) {
   return clauses;
 }
 
+/**
+ * Глибина лапок після тексту s, починаючи з depth: «„ відкривають, »” закривають, “ і " — за opensAt.
+ * @returns {{depth:number, at:number}} at — позиція, де глибина стала 0 (лапка нового змісту закрилася), або -1.
+ */
+function quoteBalance(s, depth) {
+  for (let k = 0; k < s.length; k++) {
+    const c = s[k];
+    if (c === '«' || c === '„') depth++;
+    else if (c === '»' || c === '”') depth--;
+    else if (c === '“' || c === '"') depth += opensAt(s, k) ? 1 : -1;
+    if (depth <= 0) return { depth: 0, at: k };
+  }
+  return { depth, at: -1 };
+}
+
+// Початок нового блоку змін («2. У Законі України «…» …:») — далі текст нового змісту не шукаємо.
+const BLOCK_HEAD = /^(?:\d+|[IVXІХ]+)\.\s+(?:(?:У|В|До)\s+\p{Lu}.*:\s*$|(?:У|В|До)\s+(?:Закон|Кодекс|постанов|розпорядженн|указ|наказ|Порядк|Положенн|Правил|Інструкці)\p{L}*\s)/u;
+
+/**
+ * Де закривається лапка нового змісту, відкрита в рядку li (open — текст після неї): {line, col} або null.
+ * Не знайшли за 400 рядків чи натрапили на заголовок нового блоку — null (лапку, мабуть, загублено; не ковтаємо решту).
+ */
+function findClose(lines, li, open) {
+  let d = quoteBalance(open, 1).depth;
+  if (d <= 0) return null;
+  for (let j = li + 1; j < lines.length && j <= li + 400; j++) {
+    const t = lines[j].t.trim();
+    if (BLOCK_HEAD.test(t)) return null;
+    const r = quoteBalance(t, d);
+    if (r.at >= 0) return { line: j, col: r.at };
+    d = r.depth;
+  }
+  return null;
+}
+
 const stripOuter = (s) => s.trim().replace(/^[«„“"]/, '').replace(/[»”"“][\s.;,]*$/u, '');
 
 // ─── Операції ──────────────────────────────────────────────────────────────
@@ -291,7 +326,10 @@ const OPS = [
   ['insert_after_words', new RegExp(`^після\\s+(?:слів|слова|цифр|цифри)\\s+${Q}\\s+доповнити\\s+${WITH}\\s+${Q}$`, 'iu'), (m) => ({ after: m[1], new: m[2] })],
   ['append_words', new RegExp(`^доповнити\\s+${WITH}\\s+${Q}$`, 'iu'), (m) => ({ new: m[1] })],
 ];
-const VERB_RE = /(?:^|\s)(слова|слово|цифри|цифру|число|знаки|знак|після|доповнити|викласти|виключити|замінити|вважати)(?=[\s:.;,]|$)/iu;
+// «Після» — ознака інструкції лише перед «слів», «абзацу» тощо: у тексті нового закону «після його припинення» — не зміна.
+const VERB_RE = /(?:^|\s)(слова|слово|цифри|цифру|число|знаки|знак|після(?=\s+(?:слів|слова|цифр|цифри|числа|знак|абзац|пункт|підпункт|частин|статт|розділ|підрозділ|глав|речен|позиці|примітк|додат)\p{L}*)|доповнити|викласти|виключити|замінити|вважати)(?=[\s:.;,]|$)/iu;
+// Заголовок статті в тексті нового закону («Стаття 27. Оскарження рішень …») — не інструкція.
+const ARTICLE_HEADING = /^Стаття\s+\d+[\d¹²³⁴⁵⁶⁷⁸⁹-]*\.\s+\p{Lu}/u;
 const ELEM_START = /^(?:(?:у|в|до)\s+)?(?:підпункт|пункт|абзац|статт|частин|розділ|глав)\p{L}*\s/iu;
 const UNSUPPORTED_RE = /в\s+усіх\s+відмінках|у\s+відповідному\s+відмінку|^(?:у|в|по)\s+тексті(?![\p{L}])/iu;
 const POSITION_RE = /(?:^|\s)позиці\p{L}*(?=[\s:.,;⟦]|$)/iu;
@@ -437,6 +475,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
 
   const out = [];
   let docAct = null;
+  let docAttachment = null; // затверджений документ, до якого «зміни, що додаються»
   let lastAct = null; // останній акт, названий у заголовку блоку, — для «зазначеною постановою»
   let block = null; // {act, attachment, scope} — заголовок рівня акта
   let sub = null; // {scope} — заголовок рівня елемента («у пункті 9:»)
@@ -490,13 +529,30 @@ export function parseInstructions(input, { codes = [] } = {}) {
     // якщо в ньому названо один акт — він типовий для всіх блоків; далі в рядку — звичайний текст.
     let t = t0;
     let at = at0;
-    const zm = t.match(/ЗМІНИ,?\s+що\s+вносяться\s+до\s/u);
+    // Постанова «Внести до Порядку …, затвердженого постановою … від … № …, зміни, що додаються» — зміни окремим документом
+    // («Зміни, що вносяться до Порядку …» часто без реквізитів): акт і затверджений документ — звідси.
+    const dd = t.match(/Внести\s+(?:до|у|в)\s+(.+?),?\s+(?:такі\s+)?зміни,?\s+що\s+додаються/iu);
+    if (dd) {
+      const h = parseHeader(dd[1], [], codes);
+      if (h?.act) {
+        docAct = h.act;
+        docAttachment = h.attachment;
+      }
+    }
+    const zm = t.match(/(?:ЗМІНИ|Зміни),?\s+що\s+вносяться\s+до\s/u);
     if (zm) {
       const tail = t.slice(zm.index);
       const stop = tail.search(/\s(?=Внести\s|\d+\.\s)/u);
       const title = stop > 0 ? tail.slice(0, stop) : tail;
       const refs = findReferences(title, { codes }).mentions.filter((m) => m.num || m.date || m.title);
-      docAct = refs.length === 1 ? refs[0] : null;
+      // Без реквізитів у назві змін — лишається акт із «… зміни, що додаються»; кілька актів — типового немає.
+      if (refs.length === 1) {
+        docAct = refs[0];
+        docAttachment = parseHeader(title.replace(/^[\s\S]*?вносяться\s+до\s+/u, ''), [], codes)?.attachment || null;
+      } else if (refs.length > 1) {
+        docAct = null;
+        docAttachment = null;
+      }
       if (stop < 0) continue;
       at += zm.index + stop + 1;
       t = tail.slice(stop + 1);
@@ -534,9 +590,14 @@ export function parseInstructions(input, { codes = [] } = {}) {
         continue;
       }
       if (blockMark && !VERB_RE.test(c)) continue;
-      // Без дієслова — не інструкція (підпис, «ЗАТВЕРДЖЕНО …», назва), якщо лише це не «1) пункт 4 переставити» —
-      // такий рядок має потрапити у звіт як нерозпізнаний, а не зникнути.
-      if (!VERB_RE.test(c) && !(itemMark || ELEM_START.test(c))) {
+      // Заголовок статті нового тексту («Стаття 27. Оскарження …») — не інструкція.
+      if (ARTICLE_HEADING.test(c)) {
+        pending = null;
+        continue;
+      }
+      // Без дієслова — не інструкція (підпис, «ЗАТВЕРДЖЕНО …», назва, «1) наявності …» у тексті нового закону),
+      // якщо лише це не «1) пункт 4 переставити» — такий рядок має потрапити у звіт як нерозпізнаний, а не зникнути.
+      if (!VERB_RE.test(c) && !ELEM_START.test(c)) {
         pending = null;
         continue;
       }
@@ -561,7 +622,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
         line,
         raw: c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`) + (open ? ` «${open.slice(0, 60)}…` : ''),
         act: actView(act),
-        attachment: block?.attachment || null,
+        attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
       };
       const scope = compose(block?.scope, sub?.scope) || [];
       const fail = (status, reason) => {
@@ -745,13 +806,34 @@ export function parseInstructions(input, { codes = [] } = {}) {
     }
     // Відкритий текст нового змісту триває в наступних рядках.
     const last = clauses[clauses.length - 1];
+    // Спершу — за балансом лапок: рядок, де закривається лапка нового змісту (вкладені «Про …» не рахуються).
+    // Так текст забирається й тоді, коли саму інструкцію не розпізнано: інакше кожен його рядок став би «інструкцією».
+    const close = last?.open ? findClose(lines, li, last.open) : null;
+    if (close) {
+      const target = pending || { contentRaw: [] };
+      let body = target.contentRaw.pop() ?? stripOuter(last.open);
+      for (let j = li + 1; j < close.line; j++) body += `\n${lines[j].t.trim()}`;
+      const cl = lines[close.line];
+      const lead = cl.t.length - cl.t.trimStart().length;
+      body += `\n${cl.t.trim().slice(0, close.col)}`;
+      target.contentRaw.push(body.replace(/\s+$/u, ''));
+      // Після закривної лапки в тому самому рядку може йти наступна інструкція («…». 2) пункт 5 виключити;).
+      const rest = cl.t.trim().slice(close.col + 1);
+      const restTrim = rest.replace(/^[\s.;,]+/u, '');
+      if (restTrim) {
+        lines[close.line] = { t: restTrim, at: cl.at + lead + close.col + 1 + (rest.length - restTrim.length) };
+        li = close.line - 1;
+      } else li = close.line;
+      continue;
+    }
     if (last?.open && pending) {
       let j = li;
       const target = pending;
       let body = target.contentRaw.pop() || '';
       if (!CLOSES_LINE.test(last.open.trim())) {
-        while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !sinkStops(target, lines[j + 1].t)) body += `\n${lines[++j].t.trim()}`;
-        if (j + 1 < lines.length && !sinkStops(target, lines[j + 1].t)) body += `\n${stripOuter(lines[++j].t.trim())}`;
+        const stops = (l) => sinkStops(target, l) || BLOCK_HEAD.test(l.trim());
+        while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !stops(lines[j + 1].t)) body += `\n${lines[++j].t.trim()}`;
+        if (j + 1 < lines.length && !stops(lines[j + 1].t)) body += `\n${stripOuter(lines[++j].t.trim())}`;
       }
       target.contentRaw.push(body);
       li = j;
