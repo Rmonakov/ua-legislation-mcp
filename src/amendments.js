@@ -391,7 +391,8 @@ function parseRenumber(clause) {
 
 // ─── Заголовки (акт, затверджений документ, область) ───────────────────────
 
-const ATTACH_WORD = /^(поряд|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн)\p{L}*$/iu;
+// «у типовому договорі …, затвердженому зазначеною постановою» — теж затверджений документ.
+const ATTACH_WORD = /^(поряд|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн|догов|критері)\p{L}*$/iu;
 // «У постанові», «у розпорядженні» — сам акт без реквізитів.
 const KIND_ONLY = /^(?:у|в|до)\s+(постанов|розпорядженн|закон|указ|наказ)\p{L}*$/iu;
 const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu_order', закон: 'law', указ: 'decree', наказ: 'order' };
@@ -845,6 +846,12 @@ export function parseInstructions(input, { codes = [] } = {}) {
     if (ins.contentGroup) {
       const grp = ins.contentGroup;
       const idx = grp.group.indexOf(ins);
+      // «частини другу та третю викласти в такій редакції: «2. … 3. …»» — один текст у лапках на кілька елементів.
+      if (grp.contentRaw.length === 1 && grp.group.length > 1 && !grp.split) {
+        grp.split = true;
+        const parts = splitByNumbers(grp.contentRaw[0], grp.group.map((g) => g.target[g.target.length - 1]?.num));
+        if (parts) grp.contentRaw = parts;
+      }
       const texts = grp.contentRaw;
       if (texts.length === grp.group.length) ins.content = [texts[idx]];
       else if (texts.length === 1) ins.content = [texts[0]];
@@ -963,6 +970,26 @@ const EID_PREFIX = { section: 'sec', subsection: 'subsec', chapter: 'chp', artic
  * Затверджений документ за назвою із заголовка блоку («Порядку передачі, збереження …»): у постанові їх буває кілька
  * з однаковим першим словом. Порівнюємо основи слів назви; лише однозначний збіг.
  */
+/** Ділить текст нової редакції за номерами елементів («2. …», «3. …» з нового рядка); не вийшло — null. */
+function splitByNumbers(text, nums) {
+  if (!nums.every((n) => /^\d+$/.test(String(n ?? '')))) return null;
+  const lines = text.split('\n');
+  const at = [];
+  for (const n of nums) {
+    const re = new RegExp(`^${n}[.)]\\s`, 'u');
+    const k = lines.findIndex((l, i) => i >= (at.length ? at[at.length - 1] + 1 : 0) && re.test(l.trim()));
+    if (k < 0 || (!at.length && k !== 0)) return null;
+    at.push(k);
+  }
+  return at.map((k, i) => lines.slice(k, at[i + 1] ?? lines.length).join('\n'));
+}
+
+/** Чи може затверджений документ бути документом такого виду («поряд», «догов»): невідома назва — може. */
+function kindFits(att, key) {
+  if (!key || !att.nameKey) return true;
+  return att.nameKey.split(/[\s-]+/u).some((w) => w.startsWith(key));
+}
+
 export function findAttachment(doc, attachment) {
   const list = doc.attachments;
   if (!list.length) return null;
@@ -973,11 +1000,13 @@ export function findAttachment(doc, attachment) {
   });
   const best = Math.max(...scored.map((x) => x.score));
   const top = scored.filter((x) => x.score === best);
-  if (best >= Math.min(3, want.length) && top.length === 1) return top[0].a;
+  // Вид документа має збігатися: «типовий договір про надання послуги з постачання теплової енергії» — не «Правила
+  // надання послуги з постачання теплової енергії», хоч більшість слів назви спільні.
+  if (best >= Math.min(3, want.length) && top.length === 1 && kindFits(top[0].a, String(attachment.word || '').slice(0, 5))) return top[0].a;
   const key = String(attachment.word || '').slice(0, 5);
-  const byWord = list.filter((a) => (a.nameKey || '').startsWith(key));
+  const byWord = list.filter((a) => (a.nameKey || '').split(/[\s-]+/u).some((w) => w.startsWith(key)));
   if (byWord.length === 1) return byWord[0];
-  return list.length === 1 ? list[0] : null;
+  return list.length === 1 && kindFits(list[0], key) ? list[0] : null;
 }
 
 /**
@@ -1337,7 +1366,14 @@ function applyInsert(doc, ins, draft, renumber = null) {
     if (nums.length) {
       const expect = nums.map((_, k) => pos + 1 + k);
       if (nums.some((x, k) => Number(x) !== expect[k])) {
-        return result(ins, 'numbering', { ...base, problems: [`у «${p.path}» абзаців: ${total}; нові абзаци мали б мати номери ${span(expect[0], expect[expect.length - 1])}, а в тексті змін — ${nums.join(', ')}`] });
+        // У частині з пунктами абзаци часто рахують разом із пунктами («1. … : 1) …; 2) …» — три абзаци): новий абзац
+        // після останнього пункту має тоді номер «усі рядки + 1». Така нумерація теж узгоджена.
+        const whole = all.length;
+        if (!after && parent.children.length && whole > total && nums.every((x, k) => Number(x) === whole + 1 + k)) {
+          return done({ kind: 'after', line: all[whole - 1], add: contents }, { type, parent, pos: whole, count, total: whole });
+        }
+        const withItems = parent.children.length && whole > total ? ` (разом із пунктами — ${whole})` : '';
+        return result(ins, 'numbering', { ...base, problems: [`у «${p.path}» абзаців: ${total}${withItems}; нові абзаци мали б мати номери ${span(expect[0], expect[expect.length - 1])}, а в тексті змін — ${nums.join(', ')}`] });
       }
     }
     // Новий абзац стає перед наступним абзацом (або в кінці елемента).
