@@ -4,7 +4,7 @@
 // Колонки — як в офіційній формі: «Зміст положення акта законодавства» | «Зміст відповідного положення проєкту акта».
 
 import { normalizeForMatch, parseActHeading } from './amendments.js';
-import { stems } from './references.js';
+import { stems, stripStamps } from './references.js';
 import { changedFragment } from './structure.js';
 
 export const COLUMN_OLD = 'Зміст положення акта законодавства';
@@ -23,7 +23,8 @@ export function parseTable(text, { codes = [] } = {}) {
   let block = null;
   let wide = 0;
   let orphans = 0;
-  const lines = String(text ?? '').split(/\r?\n/);
+  // Штамп електронного підпису з PDF (на кожній сторінці) — не абзаци таблиці.
+  const lines = stripStamps(String(text ?? '')).split(/\r?\n/);
   const add = (t, side, line) => {
     const s = t.replace(/\s+/g, ' ').trim();
     if (!s || PLACEHOLDER.test(s) || !/\p{L}.*\p{L}/u.test(s)) return;
