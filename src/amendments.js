@@ -521,6 +521,13 @@ export function parseInstructions(input, { codes = [] } = {}) {
       at0 += t0.length - t0.trimStart().length + supQ[0].length;
       t0 = trimmed.slice(supQ[0].length);
       trimmed = t0;
+      // «доповнити пунктом 24 такого змісту:» + «1 « 24 ) …» — новий пункт 24¹ (номер у тексті той самий, цифра — його надрядковий).
+      const lead = trimmed.match(/^[«„“"]\s*(\d+)\s*[.)]/u);
+      const digits = supQ[0].trim().split(/\s+/);
+      if (pending.op === 'insert_element' && lead && digits.length === 1) {
+        const k = pending.insert.nums.indexOf(lead[1]);
+        if (k >= 0) pending.insert.nums[k] = `${lead[1]}-${digits[0]}`;
+      }
     }
     // Текст нового змісту окремим рядком (або кількома): «…» після «викласти в такій редакції:».
     if (pending && OPEN_RE.test(trimmed[0])) {
@@ -678,6 +685,8 @@ export function parseInstructions(input, { codes = [] } = {}) {
         // Текст нового змісту нижче («… такого змісту:» у кінці) не повинен стати інструкціями, навіть якщо саму інструкцію
         // не розібрано: його забирає порожній приймач.
         pending = CONTENT_HEAD.test(c) && !open ? { contentRaw: [], sink: true } : null;
+        // «… вважати …» нижче не стосується попередньої вставки: між ними — нерозібрана зміна.
+        lastInsert = null;
         return add(base, { status, reason, op: null });
       };
       if (UNSUPPORTED_RE.test(c)) {
@@ -773,7 +782,10 @@ export function parseInstructions(input, { codes = [] } = {}) {
           }
           r.nums = r.nums.map((x, k) => `${x}-${sup[k]}`);
         }
-        const parent = compose(targets[0], r.parent);
+        // «у пункті 4: …» з рядка вище + «доповнити новим пунктом 4¹» — пункт не вставляють у пункт: лишаємо лише вищі рівні.
+        let parent = compose(targets[0], r.parent);
+        const rank = RANK[r.type];
+        if (rank != null) while (parent.length && (RANK[parent[parent.length - 1].type] ?? 0) >= rank) parent = parent.slice(0, -1);
         const ins = add(base, {
           status: 'parsed',
           op: 'insert_element',
@@ -829,6 +841,8 @@ export function parseInstructions(input, { codes = [] } = {}) {
           contentRaw: [...rp[2].matchAll(/⟦(\d+)⟧/g)].map((x) => quotes[Number(x[1])]),
         });
         if (open) ins.contentRaw.push(stripOuter(open));
+        // Перенумерацію після заміни кількох елементів одним сервер не звіряє — і не приписує її попередній вставці.
+        lastInsert = null;
         pending = ins;
         continue;
       }
