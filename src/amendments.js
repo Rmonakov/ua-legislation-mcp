@@ -1121,7 +1121,8 @@ function find(doc, ins, steps) {
   }
   if (steps.length === 1 && SPECIAL.has(steps[0].type)) return findSpecial(doc, ins, steps[0]);
   const r = refFor(doc, ins, steps);
-  if (r.error) return { found: false, error: r.error, ref: r.label };
+  // Затверджений документ не визначено — межа сервера (документ може бути додатком без «ЗАТВЕРДЖЕНО»), а не вада проєкту.
+  if (r.error) return { found: false, error: r.error, ref: r.label, special: true };
   const loc = locate(doc, r.ref);
   return loc.found ? { ...loc, ref: r.label } : { found: false, error: loc.error, ref: r.label };
 }
@@ -1130,11 +1131,11 @@ function find(doc, ins, steps) {
 function parentNode(doc, ins) {
   if (ins.target?.length) {
     const loc = find(doc, ins, ins.target);
-    return loc.found ? { node: loc.node, path: loc.path, ref: loc.ref } : { error: loc.error, ref: loc.ref };
+    return loc.found ? { node: loc.node, path: loc.path, ref: loc.ref } : { error: loc.error, ref: loc.ref, special: loc.special };
   }
   if (ins.attachment) {
     const r = refFor(doc, ins, []);
-    return r.att ? { node: r.att, path: r.att.heading || r.att.eId } : { error: r.error };
+    return r.att ? { node: r.att, path: r.att.heading || r.att.eId } : { error: r.error, special: true };
   }
   return { node: doc.root, path: 'основний текст' };
 }
@@ -1339,7 +1340,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
-  if (p.error) return result(ins, 'no_element', { ref: p.ref, problems: [p.error] });
+  if (p.error) return result(ins, p.special ? 'unrecognized' : 'no_element', { ref: p.ref, problems: [p.error] });
   const parent = p.node;
   const { type, nums, count, after } = ins.insert;
   const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: draft.textOf(parent) };

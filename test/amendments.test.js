@@ -675,8 +675,8 @@ test('затверджений документ іншого виду: змін�
   ].join('\n'));
   // Договору в тексті немає (лише Правила з майже тією самою назвою) — не вгадуємо, а не «нумерація не узгоджена» в Правилах.
   const [miss] = applyAll(parseStructure(rules.join('\n')), changes, { edition: '20200101' });
-  assert.notEqual(miss.status, 'ok');
-  assert.notEqual(miss.status, 'numbering');
+  // Це межа сервера (договір може бути додатком до Правил без «ЗАТВЕРДЖЕНО»), а не вада проєкту: «не розпізнано».
+  assert.equal(miss.status, 'unrecognized');
   assert.match(miss.problems[0], /не вдалося однозначно визначити затверджений документ/i);
   const [hit] = applyAll(parseStructure([...rules, ...contract].join('\n')), changes, { edition: '20200101' });
   assert.equal(hit.status, 'ok');
