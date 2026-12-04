@@ -129,3 +129,50 @@ test('check_amendments з таблицею: розділ «Порівняльн�
   assert.match(t, /рядок таблиці 3 \(«Зміст положення акта законодавства»\): не збігається з офіційним текстом\.\n {4}У таблиці: .*\[центральних\]/);
   assert.match(t, /рядок таблиці 2 \(«Зміст відповідного положення проєкту акта»\): не збігається з текстом після застосування змін з проєкту\./);
 });
+
+test('таблиця з «|» між клітинками; рядок-роздільник «|---|---|» пропускається', () => {
+  const t = parseTable([
+    HEAD_TABLE,
+    '| Зміст положення акта законодавства | Зміст відповідного положення проєкту акта |',
+    '|---|---|',
+    '| перший абзац | перший абзац у новій редакції |',
+    'старий абзац | новий абзац',
+  ].join('\n'));
+  assert.equal(t.blocks.length, 1);
+  assert.deepEqual(t.blocks[0].paras.map((p) => [p.side, p.text]), [
+    ['left', 'перший абзац'],
+    ['right', 'перший абзац у новій редакції'],
+    ['left', 'старий абзац'],
+    ['right', 'новий абзац'],
+  ]);
+});
+
+test('таблиця з PDF: абзац клітинки, перенесений на кілька рядків, збігається шматками; без колонок — позначка noColumns', () => {
+  const p3 = el('пункт 3 порядку');
+  const words = p3.split(/\s+/);
+  // Рядки по 6 слів, як їх дає PDF; колонку не визначено.
+  const wrapped = [];
+  for (let i = 0; i < words.length; i += 6) wrapped.push(words.slice(i, i + 6).join(' '));
+  const lines = [...wrapped, ...wrapped].slice(0, 12);
+  const [block] = parseTable([HEAD_TABLE, ...lines].join('\n')).blocks;
+  const att = DOC.attachments[0];
+  const rs = applyAll(DOC, []);
+  const r = compareBlock(block, rs.draft.textOf(att, new Map()), rs.draft.textOf(att));
+  const long = block.paras.filter((p) => p.text.length >= 20).length;
+  assert.ok(r.matched >= long, `збіглося ${r.matched} з ${block.paras.length}`);
+  assert.equal(r.noColumns, block.paras.length >= 10);
+});
+
+test('нова редакція з таблиці там, де зміну не застосовано, — не розбіжність, а «не застосовано»', () => {
+  const p3 = el('пункт 3 порядку');
+  const table = [HEAD_TABLE, `${p3}\t${p3.replace(/\.$/, '')}, а також веде облік користувачів.`].join('\n');
+  const [block] = parseTable(table).blocks;
+  const att = DOC.attachments[0];
+  const rs = applyAll(DOC, []); // зміну до пункту 3 сервер не застосував (наприклад, не розпізнав)
+  const before = rs.draft.textOf(att, new Map());
+  const off = compareBlock(block, before, before, { unapplied: true });
+  assert.deepEqual(off.items.map((x) => x.status), ['not_applied']);
+  // Усі зміни застосовано, а таблиця показує іншу — це справжня розбіжність.
+  const on = compareBlock(block, before, before, { unapplied: false });
+  assert.deepEqual(on.items.map((x) => x.status), ['differs']);
+});

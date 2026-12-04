@@ -524,6 +524,24 @@ export function prepareText(input) {
       push('\n', lines[k].e);
     }
   }
+  // PDF відділяє лапки пробілом: «“ На підставі … ”» — прибираємо пробіл після відкривної “ (перед нею пробіл, «:» чи
+  // початок рядка) і перед закривною ” (після неї не літера). Інакше лапку не впізнати як відкривну.
+  const keepCh = out.map(() => true);
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] === '“' && (i === 0 || /[\s:(]/.test(out[i - 1]))) {
+      let j = i + 1;
+      while (out[j] === ' ') j++;
+      if (j > i + 1 && out[j] != null && /[\p{L}\d«„“"(,.]/u.test(out[j])) for (let x = i + 1; x < j; x++) keepCh[x] = false;
+    }
+    if (out[i] === '”' && !/[\p{L}\d]/u.test(out[i + 1] || '')) {
+      let j = i - 1;
+      while (j >= 0 && out[j] === ' ') j--;
+      if (j < i - 1 && j >= 0 && out[j] !== '\n') for (let x = j + 1; x < i; x++) keepCh[x] = false;
+    }
+  }
+  if (keepCh.includes(false)) {
+    return { text: out.filter((_, i) => keepCh[i]).join(''), map: map.filter((_, i) => keepCh[i]) };
+  }
   return { text: out.join(''), map };
 }
 

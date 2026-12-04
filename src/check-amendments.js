@@ -98,7 +98,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
               continue;
             }
             const draft = a.results.draft;
-            b.result = compareBlock(b, draft.textOf(scope, new Map()), draft.textOf(scope));
+            const unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok');
+            b.result = compareBlock(b, draft.textOf(scope, new Map()), draft.textOf(scope), { unapplied });
           }
         }
       } catch (err) {
@@ -243,7 +244,9 @@ function tableView(rep) {
         link: a?.edition ? siteLink(b.nreg, a.edition) : null,
         checked: b.result?.checked ?? null,
         matched: b.result?.matched ?? null,
-        items: b.result?.items || [],
+        items: (b.result?.items || []).filter((x) => x.status !== 'not_applied'),
+        notApplied: (b.result?.items || []).filter((x) => x.status === 'not_applied').length,
+        noColumns: Boolean(b.result?.noColumns),
         error: b.error || (a?.skipped ? 'не перевірено в цьому виклику — повторіть виклик' : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
       };
     }),
@@ -271,6 +274,8 @@ function tableText(tv) {
     const loose = b.items.filter((x) => x.side === 'unknown' && x.status === 'not_found');
     const shown = b.items.filter((x) => !loose.includes(x));
     out.push(`  Абзаців звірено: ${b.checked}; збігаються: ${b.matched}; розбіжностей: ${shown.length}${loose.length ? `; не вдалося зіставити: ${loose.length}` : ''}.`);
+    if (b.noColumns) out.push('  Колонки таблиці не розпізнано (схоже, текст скопійовано з PDF): кожен рядок звірено з текстом до і після змін, тож розбіжності приблизні. Для точної звірки вставте таблицю з Word.');
+    if (b.notApplied) out.push(`  Ще ${b.notApplied} абз. нової редакції з таблиці стосуються змін, які сервер не застосував (не розпізнано чи з помилкою), — не звірено; звірте разом із цими змінами.`);
     for (const x of shown) {
       const where = x.against === 'after' ? 'з текстом після застосування змін з проєкту' : 'з офіційним текстом';
       if (x.status === 'differs') {
