@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { loadConfig } from '../src/config.js';
 import { RadaClient, RadaError } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
@@ -38,6 +39,103 @@ test('пауза між запитами витримується і запит�
   const reqs = fake.requests.slice(start);
   assert.equal(reqs.length, 3);
   for (let i = 1; i < reqs.length; i++) assert.ok(reqs[i].at - reqs[i - 1].at >= 280, `інтервал ${reqs[i].at - reqs[i - 1].at} мс`);
+});
+
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const assertSpaced = (reqs, minMs) => {
+  for (let i = 1; i < reqs.length; i++) assert.ok(reqs[i].at - reqs[i - 1].at >= minMs, `інтервал ${i}: ${reqs[i].at - reqs[i - 1].at} мс (потрібно ≥ ${minMs})`);
+};
+
+test('пауза спільна для кількох клієнтів з однією текою кешу', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'pace-shared-'));
+  const env = { RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0.3', RADA_CACHE_DIR: dir };
+  const a = new RadaClient(loadConfig(env));
+  const b = new RadaClient(loadConfig(env));
+  const n0 = fake.requests.length;
+  // Кожен клієнт сам по собі витримує паузу; разом вони теж не частіше одного запиту на 0,3 с.
+  await Promise.all([
+    a.getCard('1315-18', { fresh: true }),
+    b.getCard('1315-18', { fresh: true }),
+    a.getCard('254к/96-вр', { fresh: true }),
+    b.getCard('254к/96-вр', { fresh: true }),
+  ]);
+  const reqs = fake.requests.slice(n0);
+  assert.equal(reqs.length, 4);
+  assertSpaced(reqs, 280);
+  assert.ok(!fs.existsSync(path.join(dir, 'pace.lock')), 'замок відпущено');
+});
+
+test('пауза рахується від запиту іншого процесу (pace.json); чужий і застарілий замок, годинник «з майбутнього»', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'pace-file-'));
+  const client = new RadaClient(loadConfig({ RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0.3', RADA_CACHE_DIR: dir }));
+  const paceFile = path.join(dir, 'pace.json');
+  const lockFile = path.join(dir, 'pace.lock');
+  const lastOnDisk = () => JSON.parse(fs.readFileSync(paceFile, 'utf8')).lastStart;
+
+  // Інший процес щойно почав запит — цей клієнт чекає паузу від того часу, хоч сам ще нічого не запитував.
+  let n = fake.requests.length;
+  const t0 = Date.now();
+  fs.writeFileSync(paceFile, JSON.stringify({ lastStart: t0 }));
+  await client.getCard('1315-18', { fresh: true });
+  const at0 = fake.requests[n].at;
+  assert.ok(at0 - t0 >= 280, `чекали ${at0 - t0} мс`);
+  assert.ok(lastOnDisk() >= t0 + 300 && lastOnDisk() <= at0, 'свій час записано одразу перед запитом');
+  assert.ok(!fs.existsSync(lockFile), 'замок відпущено');
+
+  // Замок тримає інший процес — чекаємо, поки його відпустять (довше, ніж сама пауза).
+  n = fake.requests.length;
+  const t1 = Date.now();
+  fs.writeFileSync(lockFile, '');
+  setTimeout(() => fs.unlinkSync(lockFile), 600);
+  await client.getCard('1315-18', { fresh: true });
+  assert.ok(fake.requests[n].at - t1 >= 590, `чекали на замок ${fake.requests[n].at - t1} мс`);
+
+  // Замок, що лишився від аварійно завершеного процесу (хвилину тому), прибирається, а не блокує назавжди.
+  n = fake.requests.length;
+  fs.writeFileSync(lockFile, '');
+  const minuteAgo = new Date(Date.now() - 60_000);
+  fs.utimesSync(lockFile, minuteAgo, minuteAgo);
+  const t2 = Date.now();
+  await client.getCard('1315-18', { fresh: true });
+  assert.equal(fake.requests.length - n, 1);
+  assert.ok(Date.now() - t2 < 3000, `застарілий замок затримав на ${Date.now() - t2} мс`);
+  assert.ok(!fs.existsSync(lockFile));
+
+  // Час «з майбутнього» (годинник перевели назад) — чекаємо одну паузу, а не годину.
+  await delay(300);
+  n = fake.requests.length;
+  fs.writeFileSync(paceFile, JSON.stringify({ lastStart: Date.now() + 3_600_000 }));
+  const t3 = Date.now();
+  await client.getCard('1315-18', { fresh: true });
+  const waited = fake.requests[n].at - t3;
+  assert.ok(waited >= 280 && waited < 3000, `чекали ${waited} мс`);
+  assert.ok(lastOnDisk() <= Date.now());
+});
+
+test('пауза спільна і для окремих процесів (два процеси Node з однією текою кешу)', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'pace-procs-'));
+  const mod = (p) => JSON.stringify(new URL(p, import.meta.url).href);
+  const script = [
+    `const { loadConfig } = await import(${mod('../src/config.js')});`,
+    `const { RadaClient } = await import(${mod('../src/rada-client.js')});`,
+    'const client = new RadaClient(loadConfig(process.env));',
+    "for (let i = 0; i < 2; i++) await client.getCard('1315-18', { fresh: true });",
+  ].join('\n');
+  const childEnv = { ...process.env, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0.5', RADA_CACHE_DIR: dir };
+  const run = () =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: childEnv, stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      child.stderr.on('data', (d) => (stderr += d));
+      child.on('error', reject);
+      child.on('exit', (exitCode) => (exitCode === 0 ? resolve() : reject(new Error(`процес завершився з кодом ${exitCode}: ${stderr}`))));
+    });
+  const n0 = fake.requests.length;
+  await Promise.all([run(), run()]);
+  const reqs = fake.requests.slice(n0);
+  assert.equal(reqs.length, 4);
+  // Запас 70 мс на різну затримку між «почав запит» і «портал отримав запит» у різних процесах.
+  assertSpaced(reqs, 430);
 });
 
 test('картка і текст кешуються; редакція береться з картки', async () => {
