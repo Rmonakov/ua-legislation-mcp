@@ -247,6 +247,8 @@ export function parseTargets(phrase, { allowDup = false } = {}) {
       g.nums.push(n.num);
       continue;
     }
+    // Зайве тире в кінці фрази: «абзац другий – вважати відповідно абзацом третім».
+    if (DASH.test(w) && k === words.length - 1 && g.nums.length) continue;
     if (DASH.test(w)) {
       const prev = g.nums[g.nums.length - 1];
       let next = numOf(words[k + 1] || '');
@@ -653,6 +655,12 @@ export function parseInstructions(input, { codes = [] } = {}) {
     if (i === text.length || text[i] === '\n') {
       lines.push({ t: text.slice(s, i), at: s });
       s = i + 1;
+    }
+  }
+  // PDF переносить кінець перенумерації на новий рядок: «абзаци дев'ятий – дванадцятий вважати абзацами десятим» / «– тринадцятим.».
+  for (let li = lines.length - 2; li >= 0; li--) {
+    if (/\sвважати\s/iu.test(lines[li].t) && /\p{L}(?:им|ім|ою|ми)\s*$/u.test(lines[li].t) && /^\s*[-–—]\s*(?:(?:двадцять|тридцять)\s+)?[\p{L}'’ʼ]+(?:им|ім|ою|ми)(?!\p{L})/u.test(lines[li + 1].t)) {
+      lines.splice(li, 2, { t: `${lines[li].t.trimEnd()} ${lines[li + 1].t.trim()}`, at: lines[li].at });
     }
   }
 
@@ -1252,6 +1260,13 @@ export function parseInstructions(input, { codes = [] } = {}) {
         ins.reason = 'немає тексту нового елемента';
       }
     }
+  }
+  // PDF ставить надрядковий номер окремим рядком над інструкцією: «1» / «8. В абзаці шостому … пункту 48 …» (пункт 48¹).
+  // Лише підказка для supRetry, коли загублений номер можна відновити кількома способами.
+  const srcLines = src.split('\n');
+  for (const ins of out) {
+    const prev = ins.line > 1 ? String(srcLines[ins.line - 2] ?? '').trim() : '';
+    if (/^[1-9]\d?$/.test(prev)) ins.supHint = prev;
   }
   return { instructions: out, docAct: actView(docAct) };
 }
@@ -2235,7 +2250,7 @@ function supRetry(doc, ins, draft, renumber) {
         if (r0.error || !locate(doc, r0.ref).found) continue;
       }
       const r = applyInstruction(doc, alt, { draft, renumber });
-      if (r.status === 'ok') hits.push(r.path || toRef(alt.target));
+      if (r.status === 'ok') hits.push({ path: r.path || toRef(alt.target), sup: String(k) });
     }
     // Надрядковий номер злився з основним (PDF: «статтю 1481» = 148¹, «пункт 212» = 2¹² чи 21²): лише наявні елементи.
     const num = String(s.num);
@@ -2246,10 +2261,84 @@ function supRetry(doc, ins, draft, renumber) {
       const r0 = refFor(doc, alt, alt.target.slice(0, i + 1));
       if (r0.error || !locate(doc, r0.ref).found) continue;
       const r = applyInstruction(doc, alt, { draft, renumber });
-      if (r.status === 'ok') hits.push(r.path || toRef(alt.target));
+      if (r.status === 'ok') hits.push({ path: r.path || toRef(alt.target), sup: supN });
     }
   });
-  return hits.length === 1 ? hits[0] : null;
+  if (hits.length === 1) return hits[0].path;
+  // Кілька варіантів (48¹ і 48² однакові): цифра окремим рядком над інструкцією в PDF — це і є надрядковий номер.
+  const hinted = ins.supHint ? hits.filter((h) => h.sup === ins.supHint) : [];
+  return hinted.length === 1 ? hinted[0].path : null;
+}
+
+/** «двадцять перший» / «четвертий» → число або null. */
+function ordinalWords(words) {
+  const w = String(words).trim().split(/\s+/);
+  if (w.length === 1) return ordinalValue(w[0]);
+  if (w.length === 2 && /^(двадцять|тридцять)$/iu.test(w[0])) {
+    const u = ordinalValue(w[1]);
+    return u && u < 10 ? (/^дв/iu.test(w[0]) ? 20 : 30) + u : null;
+  }
+  return null;
+}
+
+// «{Абзац четвертий пункту 25 виключено …}», «{Абзаци четвертий і п'ятий … виключено}», «{Абзаци четвертий – шостий … виключено}».
+// Портал часто не називає номер: «{Абзац пункту 23 виключено …}» — тоді це абзац на цьому самому місці.
+const EXCLUDED_SUBPARA = /^\{\s*Абзац(и)?\s+(?:(.+?)\s+)?(?:пункту|підпункту|частини|статті|розділу|підрозділу|глави|додатка|примітки|преамбули)\s[^}]*?виключено/iu;
+
+/**
+ * Абзаци, виключені без перенумерації: у тексті бази від них лишилася примітка, а наступні абзаци примітки порталу (і
+ * проєкти) рахують разом із виключеними. Позиції виключених абзаців за такою лічбою (1-based); перевіряємо, що номер у
+ * примітці — саме наступна позиція, інакше лічба інша і нічого не повертаємо.
+ */
+function excludedSubparas(host) {
+  if (!host?.items || !host.own?.length) return [];
+  const out = [];
+  let pos = 0;
+  for (const it of host.items) {
+    if (it.kind === 'line') pos++;
+    if (it.kind !== 'note') continue;
+    const m = String(it.note?.text || '').match(EXCLUDED_SUBPARA);
+    if (!m) continue;
+    let nums = [];
+    if (!m[2]) nums = m[1] ? [] : [pos + 1];
+    else if (!m[1]) nums = [ordinalWords(m[2])];
+    else {
+      const r = m[2].split(/\s*[-–—]\s*/u);
+      const ab = m[2].split(/\s+(?:і|та)\s+|\s*,\s*/u);
+      if (r.length === 2) {
+        const [a, b] = r.map(ordinalWords);
+        if (a && b && b > a && b - a < 30) for (let k = a; k <= b; k++) nums.push(k);
+      } else nums = ab.map(ordinalWords);
+    }
+    if (!nums.length || nums.some((x) => !x) || nums.some((x, k) => x !== pos + 1 + k)) continue;
+    out.push(...nums);
+    pos += nums.length;
+  }
+  return out;
+}
+
+/**
+ * Помилка, що зникає, якщо рахувати виключені абзаци (як у примітках порталу): «абзац восьмий пункту 12» → чинний абзац 6.
+ * Не стверджуємо помилку проєкту: «перевірте, чи це той абзац», текст до і після зміни людина бачить.
+ */
+function excludedRetry(doc, ins, draft, renumber) {
+  const i = ins.target.map((s) => s.type).lastIndexOf('subpara');
+  if (i < 1 || !/^\d+$/.test(String(ins.target[i].num))) return null;
+  const r0 = refFor(doc, ins, ins.target.slice(0, i));
+  if (r0.error) return null;
+  const host = locate(doc, r0.ref);
+  if (!host.found) return null;
+  const ex = excludedSubparas(host.node);
+  const n = Number(ins.target[i].num);
+  if (!ex.length || ex.includes(n) || !ex.some((x) => x < n)) return null;
+  const m = n - ex.filter((x) => x < n).length;
+  const alt = { ...ins, target: ins.target.map((x, j) => (j === i ? { ...x, num: String(m) } : x)) };
+  const r = applyInstruction(doc, alt, { draft, renumber });
+  if (r.status !== 'ok') return null;
+  return result(ins, 'check_element', {
+    ...r, status: 'check_element', ok: false, label: 'перевірте лічбу абзаців', warning: true, edit: null,
+    problems: [...(r.problems || []), `у «${host.path || r0.label}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки; якщо рахувати їх, як у примітках порталу, ${nameOf('subpara', n)} — це чинний абзац ${m}, і зміна виконується; перевірте, чи це той абзац`],
+  });
 }
 
 export function applyAll(doc, instructions, { edition = null, draft = new Draft(doc) } = {}) {
@@ -2272,13 +2361,14 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     const renumber = instructions.find((x) => x.op === 'renumber' && x.status === 'parsed' && x.renumber?.after === ins.n) || null;
     let r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { draft, renumber });
     // Навіть якщо саму вставку сервер не перевірив («не розпізнано»), проєкт прямо каже, які номери що означають далі.
-    if (ins.op === 'renumber' && (r.status === 'ok' || r.status === 'unrecognized')) ins.renumber.to.forEach((to, k) => ins.renumber.from[k] && renamed.set(pathKey(to), ins.renumber.from[k]));
+    if (ins.op === 'renumber' && ['ok', 'unrecognized', 'check_element'].includes(r.status)) ins.renumber.to.forEach((to, k) => ins.renumber.from[k] && renamed.set(pathKey(to), ins.renumber.from[k]));
     if (ins !== ins0 && r.ref) r.ref = `${r.ref} (у тексті змін — ${toRef(ins0.target)}, з урахуванням перенумерації)`;
     // Помилка, яка зникає з надрядковим номером («у статті 115» → у статті 115¹ зміна виконується): у PDF загубився
     // надрядковий номер. Не стверджуємо помилку проєкту.
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
       const alt = supRetry(doc, ins, draft, renumber);
       if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `у «${alt}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер; перевірте номер вручну`] });
+      else r = excludedRetry(doc, ins, draft, renumber) || r;
     }
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила).
@@ -2373,6 +2463,22 @@ function checkRenumber(ins, byN) {
   const label = `${NOM[info.type]}и`.replace('абзаци', 'абзаци');
   const exp = expFrom.length ? `${label} ${span(expFrom[0], expFrom[expFrom.length - 1])} → ${span(expTo[0], expTo[expTo.length - 1])}` : 'перенумерація не потрібна';
   const problems = [`за текстом акта мало б бути: ${exp}; у тексті змін — ${span(from[0]?.num, from[from.length - 1]?.num)} → ${span(to[0]?.num, to[to.length - 1]?.num)}`];
+  // Абзаци, виключені без перенумерації (лишилися примітки): якщо рахувати їх, як у примітках порталу, перенумерація узгоджена.
+  if (prev.ins.op === 'insert_element' && info.type === 'subpara' && typeOk && !countBad.length) {
+    const ex = excludedSubparas(info.parent);
+    const exFrom = [];
+    const exTo = [];
+    for (let k = info.pos + 1; k <= info.total + ex.length; k++) {
+      exFrom.push(k);
+      exTo.push(k + info.count);
+    }
+    if (ex.length && same(from.map((x) => x.num), exFrom) && same(to.map((x) => x.num), exTo)) {
+      return result(ins, 'check_element', {
+        path: prev.r.path, label: 'перевірте лічбу абзаців', warning: true,
+        problems: [...problems, `але в «${prev.r.path}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки; якщо рахувати їх, як у примітках порталу, перенумерація узгоджена — перевірте, як рахувати абзаци`],
+      });
+    }
+  }
   problems.push(...countBad);
   return result(ins, 'numbering', { path: prev.r.path, problems });
 }
