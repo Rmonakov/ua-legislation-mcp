@@ -626,6 +626,12 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
     // «У статті 5 Закону України …» — елемент перед видом акта. Кілька елементів («Пункти 5, 6 частини третьої
     // статті 12 Закону …») — не область заголовка, а перелік для інструкції з номером блоку (scopeRaw).
     scopeText = act.elements?.length === 1 ? act.elements[0] : '';
+    // «Внести до пункту 256.9 статті 256 Податкового кодексу …»: крапкових номерів сервер посилань у ланцюжку не читає —
+    // крапкові елементи перед ним беремо з тексту.
+    const dottedPre = act.start > 0 && act.elements?.length === 1
+      ? text.slice(0, act.start).match(/((?:(?:під)?пункт\p{L}*\s+\d+[-¹²³⁴⁵⁶⁷⁸⁹⁰⁻\d]*(?:\s?\.\s?\d+[-¹²³⁴⁵⁶⁷⁸⁹⁰⁻\d]*)+\s+)+)$/u)
+      : null;
+    if (dottedPre) scopeText = `${dottedPre[1].trim()} ${act.elements[0]}`;
     if (act.elements?.length > 1) {
       const kw = text.search(/\s(?:Закону|Кодексу|Конституції|постанови|розпорядження|указу|наказу|Основ)(?=\s)/u);
       if (kw > 0) scopeRaw = text.slice(0, kw).replace(/^(?:\d+\.|[IVXІХ]+\.)\s*/u, '').trim();
@@ -1458,7 +1464,7 @@ const EID_PREFIX = { section: 'sec', subsection: 'subsec', chapter: 'chp', parag
  * з однаковим першим словом. Порівнюємо основи слів назви; лише однозначний збіг.
  */
 /** Ділить текст нової редакції за номерами елементів («2. …», «3. …» з нового рядка); не вийшло — null. */
-function splitByNumbers(text, nums, parentNum = null) {
+function splitByNumbers(text, nums, parentNum = null, marks = '.)') {
   // Крапкові номери теж: «доповнити пунктами 197.29, 197.30 такого змісту: «197.29. … 197.30. …»».
   if (!nums.every((n) => /^\d+(?:\.\d+)*$/.test(String(n ?? '')))) return null;
   const lines = text.split('\n');
@@ -1467,7 +1473,9 @@ function splitByNumbers(text, nums, parentNum = null) {
   const intro = parentNum != null && new RegExp(`^${String(parentNum).replace(/-/g, '[-‐]?')}[.)]\\s`, 'u').test(lines[0].trim());
   for (const n of nums) {
     // «статті 92-95 викласти: «Стаття 92. … Стаття 95. …»» — номер статті після слова «Стаття». PDF: «14.1.10 . …».
-    const re = new RegExp(`^(?:Стаття\\s+)?${String(n).replace(/\./g, '\\s?\\.')}\\s?[.)]\\s`, 'u');
+    // Нові пункти — «6. …», підпункти — «6) …»: «7) …» усередині нового пункту 6 не є початком пункту 7.
+    const mark = isDotted(n) ? '\\s?\\.' : `[${marks}]`;
+    const re = new RegExp(`^(?:Стаття\\s+)?${String(n).replace(/\./g, '\\s?\\.')}${mark}\\s`, 'u');
     const k = lines.findIndex((l, i) => i >= (at.length ? at[at.length - 1] + 1 : intro ? 1 : 0) && re.test(l.trim()));
     if (k < 0 || (!at.length && k !== 0 && !intro)) return null;
     at.push(k);
@@ -1680,6 +1688,11 @@ function find(doc, ins, steps) {
       return { found: false, error: `${loc.error} Якщо рахувати абзаци разом із рядками пунктів (1), 2) …), ${nameOf('subpara', lastStep.num)} — це «${text.slice(0, 80)}${text.length > 80 ? '…' : ''}»; сервер так не рахує — перевірте вручну.`, ref: r.label, special: true };
     }
   }
+  // Крапковий пункт із вкладеними крапковими («44.3» і «44.3.1» …): проєкти іноді рахують абзаци разом із ними.
+  if (lastStep?.type === 'subpara' && loc.at?.dotted && dottedDescendants(loc.at).length) {
+    const text = nestedSubparaText(doc, loc.at, Number(lastStep.num));
+    if (text != null) return { found: false, error: `${loc.error} ${nestedSubparaHint(lastStep.num, text)}`, ref: r.label, special: true };
+  }
   if (noPoint) return { found: false, error: `не названо пункт, у якому ${toRef(steps)} (мабуть, загублено «у пункті …» вище). ${loc.error}`, ref: r.label, special: true };
   // «абзац четвертий пункту 4»: у пункті 4 абзацу немає, а в пункті 4¹ є — найімовірніше, у тексті (PDF) загубився
   // надрядковий номер. Не стверджуємо помилку: «не розпізнано» з підказкою.
@@ -1689,6 +1702,15 @@ function find(doc, ins, steps) {
   }
   return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle };
 }
+
+/** Абзац n крапкового елемента, якщо рахувати разом із вкладеними крапковими підпунктами (текст рядка), або null. */
+function nestedSubparaText(doc, node, n) {
+  const own = dottedLines(node).length;
+  const all = nodeLines(node);
+  if (!(n > own && n <= all.length)) return null;
+  return doc.lines?.find((l) => l.n === all[n - 1])?.text?.trim() || '';
+}
+const nestedSubparaHint = (num, text) => `Якщо рахувати абзаци разом із вкладеними підпунктами, ${nameOf('subpara', num)} — це «${text.slice(0, 80)}${text.length > 80 ? '…' : ''}»; сервер так не рахує — перевірте вручну.`;
 
 /** Батьківський вузол для «доповнити …»: названий елемент, затверджений документ або основний текст. */
 function parentNode(doc, ins) {
@@ -1720,8 +1742,12 @@ const span = (a, b) => (String(a) === String(b) ? `${a}` : `${a}–${b}`);
 
 /** Номер на початку нового тексту: «8. …», «27⁵) …», «Стаття 5¹. …», «а) …», «14.1.286. …» (PDF: «14.1.10 . …»). */
 function leadingNum(content) {
-  const m = String(content ?? '').trim().match(/^(?:Стаття\s+)?((?:\d+(?:[-‐]\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:⁻[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*)(?:\s?\.\d+(?:[-‐]\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:⁻[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*)*|[а-щьюяєіїґ])\s?[.)]\s/u);
-  return m ? m[1].replace(/\s/g, '') : null;
+  const s = String(content ?? '').trim();
+  // Крапковий номер; PDF ставить пробіл перед крапкою («14.1.10 . …», «42 .2. …»).
+  const d = s.match(/^((?:\d+(?:[-‐]\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:⁻[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*)(?:\s?\.\d+(?:[-‐]\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:⁻[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*)+)\s?[.)]\s/u);
+  if (d) return d[1].replace(/\s/g, '');
+  const m = s.match(/^(?:Стаття\s+)?(\d+(?:[-‐]\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+(?:⁻[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*|[а-щьюяєіїґ])[.)]\s/u);
+  return m ? m[1] : null;
 }
 
 const result = (ins, status, extra = {}) => ({ n: ins.n, status, ok: status === 'ok', label: STATUS_LABEL[status], problems: [], ...extra });
@@ -2273,7 +2299,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const done = (edit, info) => result(ins, 'ok', { ...base, newText: draft.preview(edit, parent), edit, info });
   // Кілька нових елементів одним текстом у лапках — ділимо за їхніми номерами («197.29. … 197.30. …»), інакше за рядками.
   let given = ins.content || [];
-  if (given.length === 1 && count > 1 && nums.length === count) given = splitByNumbers(given[0], nums) || given;
+  if (given.length === 1 && count > 1 && nums.length === count) given = splitByNumbers(given[0], nums, null, ['point', 'para'].includes(type) ? '.' : ['subpoint', 'item'].includes(type) ? ')' : '.)') || given;
   const contents = splitContents(given, count);
   if (contents.length !== count) return result(ins, 'unrecognized', { ...base, problems: [`нових елементів ${count}, а текстів — ${contents.length}`] });
 
@@ -2284,6 +2310,8 @@ function applyInsert(doc, ins, draft, renumber = null) {
     if (after) {
       const a = after[after.length - 1];
       if (a.type !== 'subpara' || !plainInt(a.num) || Number(a.num) > total) {
+        const nested = a.type === 'subpara' && plainInt(a.num) && parent.dotted && dottedDescendants(parent).length ? nestedSubparaText(doc, parent, Number(a.num)) : null;
+        if (nested != null) return result(ins, 'unrecognized', { ...base, problems: [`у «${p.path}» абзаців: ${total}. ${nestedSubparaHint(a.num, nested)}`] });
         return result(ins, 'no_element', { ...base, problems: [`у «${p.path}» абзаців: ${total}; немає ${a.type === 'subpara' ? `абзацу ${a.num}` : nameOf(a.type, a.num)}`] });
       }
       pos = Number(a.num);
@@ -2349,6 +2377,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
     return done({ kind: 'before', line, add: contents }, { type, parent, nums, count, mid: true });
   }
   const problems = [];
+  const notes = [];
   let excluded = null;
   const wasExcluded = (num) => (excluded ??= excludedNums(parent, type)).has(String(num));
   for (const num of nums) {
@@ -2362,6 +2391,12 @@ function applyInsert(doc, ins, draft, renumber = null) {
       if (!has(sup[1]) && !wasExcluded(sup[1])) problems.push(`немає ${GEN[type]} ${sup[1]}, після якого вставляють ${nameOf(type, num)}`);
       else if (prev && !has(prev) && !nums.includes(prev)) problems.push(`немає ${GEN[type]} ${displayNum(prev)}`);
     } else if (plainInt(num)) {
+      // Номер виключеного елемента (лишилася примітка «{Пункт 6 виключено …}»), а далі є чинні: проєкт відновлює
+      // елемент на його місці — не помилка нумерації, але варто знати.
+      if (wasExcluded(num) && sibs.some((c) => !c.added && plainInt(c.num) > Number(num))) {
+        notes.push(`${nameOf(type, num)} у «${p.path}» раніше виключено; новий займає його номер`);
+        continue;
+      }
       const ints = sibs.map((c) => plainInt(c.num)).filter((x) => x != null);
       const earlier = nums.map(plainInt).filter((x) => x != null && x < Number(num));
       const last = Math.max(0, ...ints, ...earlier);
@@ -2372,7 +2407,12 @@ function applyInsert(doc, ins, draft, renumber = null) {
   }
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
   if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
-  return done({ kind: 'after', line: all[all.length - 1], add: contents }, { type, parent, nums, count });
+  // Відновлений на місці виключеного — перед першим чинним з більшим номером; інакше — у кінці.
+  const nextSib = notes.length ? sibs.find((c) => !c.added && plainInt(c.num) > plainInt(nums[0])) : null;
+  const nextLine = nextSib && nodeLines(nextSib)[0];
+  const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: all[all.length - 1], add: contents }, { type, parent, nums, count });
+  r.problems.push(...notes);
+  return r;
 }
 
 /** «абзаци п'ятий і шостий замінити абзацом такого змісту» — лише абзаци, що йдуть підряд в одному елементі. */
