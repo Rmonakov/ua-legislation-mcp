@@ -10,17 +10,17 @@ import { descendantsOfType, displayNum, locate, nodePath, normalizeNum, ordinalV
 
 const ELEM_KINDS = [
   ['підпункт', 'subpoint'], ['пункт', 'point'], ['підрозділ', 'subsection'], ['розділ', 'section'], ['статт', 'article'],
-  ['стате', 'article'], ['частин', 'para'], ['абзац', 'subpara'], ['глав', 'chapter'], ['примітк', 'note'], ['речен', 'sentence'],
+  ['стате', 'article'], ['частин', 'para'], ['абзац', 'subpara'], ['глав', 'chapter'], ['примітк', 'note'], ['речен', 'sentence'], ['параграф', 'paragraph'],
 ];
 const NOM = {
-  section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт',
+  paragraph: 'параграф', section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт',
   subpara: 'абзац', note: 'примітка', sentence: 'речення', title: 'назва', preamble: 'вступна частина', operative: 'постановляюча частина',
 };
 const GEN = {
-  section: 'розділу', subsection: 'підрозділу', chapter: 'глави', article: 'статті', para: 'частини', point: 'пункту', subpoint: 'підпункту', item: 'підпункту',
+  paragraph: 'параграфа', section: 'розділу', subsection: 'підрозділу', chapter: 'глави', article: 'статті', para: 'частини', point: 'пункту', subpoint: 'підпункту', item: 'підпункту',
   subpara: 'абзацу', note: 'примітки', sentence: 'речення', title: 'назви', preamble: 'вступної частини', operative: 'постановляючої частини',
 };
-const RANK = { section: 2, subsection: 3, chapter: 4, article: 6, para: 7, point: 8, subpoint: 9, item: 10, subpara: 11, note: 11, sentence: 12, heading: 12 };
+const RANK = { section: 2, paragraph: 5, subsection: 3, chapter: 4, article: 6, para: 7, point: 8, subpoint: 9, item: 10, subpara: 11, note: 11, sentence: 12, heading: 12 };
 // Назва (заголовок) є лише в статті, главі, розділі, підрозділі.
 const HAS_HEADING = new Set(['section', 'subsection', 'chapter', 'article']);
 // Частини акта без номера: назва, вступна й постановляюча частини постанови; назва затвердженого документа.
@@ -156,6 +156,7 @@ export function parseTargets(phrase, { allowDup = false } = {}) {
   // «у другому реченні абзацу першого» — номер речення перед словом: переставляємо («реченні другому абзацу першого»).
   const raw = String(phrase ?? '')
     .replace(/[’ʼ`´]/g, "'")
+    .replace(/§\s*(?=\d)/gu, 'параграф ') // «пункт 1 § 32» (Регламент Кабінету Міністрів)
     .trim()
     .replace(/^((?:у|в)\s+)?(\p{L}+)\s+(речен\p{L}*)(?=\s|$)/iu, (m, p, ord, w) => (ordinalValue(ord) ? `${p || ''}${w} ${ord}` : m));
   if (!raw) return { ok: false, error: 'немає елемента' };
@@ -572,6 +573,10 @@ const actView = (m) => (m ? { kind: m.kind, issuer: m.issuer, date: m.date, num:
  *   instruction: {n, line, raw, status: 'parsed'|'unrecognized'|'unsupported', reason?, op, act, attachment, target, targetRef,
  *     words?, content?, insert?, renumber?}
  */
+const GERUND_CHANGE = /^(.*?)[Вв]нести\s+(?:зміну|зміни)\s+до\s+((?:(?:абзацу|пункту|підпункту|статті|частини)\s+[^\s,]+\s+)+)((?:\p{Lu}|постанов|розпорядженн|наказ|указ)\S*\s.+?),\s*(доповнивши|виклавши|замінивши|виключивши)\s+(?:його|її)\s+(.+)$/u;
+const GERUND_INF = { доповнивши: 'доповнити', виклавши: 'викласти', замінивши: 'замінити', виключивши: 'виключити' };
+const TARGET_ACC = { пункту: 'пункт', підпункту: 'підпункт', абзацу: 'абзац', статті: 'статтю', частини: 'частину' };
+
 export function parseInstructions(input, { codes = [] } = {}) {
   const src = String(input ?? '');
   const { text, map } = prepareText(src);
@@ -605,6 +610,17 @@ export function parseInstructions(input, { codes = [] } = {}) {
       lines.push({ t: text.slice(s, i), at: s });
       s = i + 1;
     }
+  }
+
+  // «Внести зміну до пункту 18 Порядку …, затвердженого постановою …, доповнивши його після абзацу четвертого …» — те саме,
+  // що «Внести до пункту 18 Порядку … такі зміни:» + «пункт доповнити після абзацу четвертого …».
+  for (let li = lines.length - 1; li >= 0; li--) {
+    const m = lines[li].t.match(GERUND_CHANGE);
+    if (!m) continue;
+    const [, pre, target, act, verb, rest] = m;
+    const kind = TARGET_ACC[target.trim().split(/\s+/)[0].toLowerCase()];
+    if (!kind) continue;
+    lines.splice(li, 1, { t: `${pre}Внести до ${target.trim()} ${act} такі зміни:`, at: lines[li].at }, { t: `${kind} ${GERUND_INF[verb.toLowerCase()]} ${rest}`, at: lines[li].at });
   }
 
   const add = (base, extra) => {
@@ -1274,7 +1290,7 @@ export function findWords(text, words) {
 
 const BODY_WORD = { resolution: 'постанови', kmu_order: 'розпорядження', order: 'наказу', decree: 'указу', decision: 'рішення' };
 
-const EID_PREFIX = { section: 'sec', subsection: 'subsec', chapter: 'chp', article: 'art', para: 'para', point: 'point', subpoint: 'subpoint', item: 'item', subpara: 'subpara', note: 'note' };
+const EID_PREFIX = { section: 'sec', subsection: 'subsec', chapter: 'chp', paragraph: 'subchp', article: 'art', para: 'para', point: 'point', subpoint: 'subpoint', item: 'item', subpara: 'subpara', note: 'note' };
 
 /**
  * Затверджений документ за назвою із заголовка блоку («Порядку передачі, збереження …»): у постанові їх буває кілька
@@ -1556,7 +1572,17 @@ function ownLines(node) {
 
 /** Ділить один текст у лапках на кілька абзаців («…; …;» або рядки). */
 function splitContents(contents, count) {
-  if (contents.length === 1 && count > 1) return contents[0].split(/(?<=;)\s+|\n/).map((x) => x.trim()).filter(Boolean);
+  if (contents.length === 1 && count > 1) {
+    // Один текст у лапках на кілька абзаців: ділимо за рядками; якщо не сходиться — ще й за «;» (перелік в одному рядку)
+    // або лише за рядками, що закінчуються розділовим знаком (PDF переносить довгий абзац на кілька рядків).
+    const clean = (xs) => xs.map((x) => x.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
+    const ways = [
+      clean(contents[0].split(/\n/)),
+      clean(contents[0].split(/(?<=;)\s+|\n/)),
+      clean(contents[0].split(/(?<=[.;:!?»”])\s*\n/)),
+    ];
+    return ways.find((w) => w.length === count) || ways[1];
+  }
   return contents;
 }
 
@@ -1925,6 +1951,22 @@ function applyInsert(doc, ins, draft, renumber = null) {
     return done(edit, { type, parent, pos, count, total });
   }
 
+  // «Статтю 38 доповнити частиною такого змісту: «…»» у статті без нумерованих частин: номерів частин у тексті немає,
+  // нова частина стає в кінці статті (або після названої частини). Номер виводимо з місця — для «… вважати …» далі.
+  const paras = type === 'para' && parent.type === 'article' ? descendantsOfType(parent, 'para') : [];
+  if (!nums.length && paras.length && paras.every((c) => c.rawNum == null) && !contents.some((c) => /^\d+(?:-\d+)?\.\s/u.test(c))) {
+    let pos = paras.length;
+    if (after) {
+      const a = after[after.length - 1];
+      if (a.type !== 'para' || !plainInt(a.num) || Number(a.num) > paras.length) {
+        return result(ins, 'no_element', { ...base, problems: [`у «${p.path}» частин: ${paras.length}; немає ${nameOf(a.type, a.num)}`] });
+      }
+      pos = Number(a.num);
+    }
+    const lines = pos < paras.length ? nodeLines(paras[pos]) : all;
+    const edit = pos < paras.length ? { kind: 'before', line: lines[0], add: contents } : { kind: 'after', line: lines[lines.length - 1], add: contents };
+    return done(edit, { type, parent, nums: contents.map((_, k) => String(pos + 1 + k)), count, mid: pos < paras.length });
+  }
   // Нумеровані елементи: стаття, частина, пункт, підпункт.
   if (!nums.length) return result(ins, 'unrecognized', { ...base, problems: ['не названо номер нового елемента'] });
   // Елементи, додані попередніми змінами цього ж проєкту («доповнити підпунктом 6», далі «доповнити підпунктом 7»).

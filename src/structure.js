@@ -13,7 +13,7 @@
 import { classifyLines, normalizeArticleId } from './text.js';
 
 const CONTAINER_RANK = { book: 1, section: 2, subsection: 3, chapter: 4, paragraph: 5 };
-const CONTAINER_WORD = { книга: 'book', розділ: 'section', підрозділ: 'subsection', глава: 'chapter', параграф: 'paragraph' };
+const CONTAINER_WORD = { книга: 'book', розділ: 'section', підрозділ: 'subsection', глава: 'chapter', параграф: 'paragraph', '§': 'paragraph' };
 const PREFIX = {
   attachment: 'att',
   book: 'book',
@@ -35,7 +35,7 @@ const isContainer = (t) => t in CONTAINER_RANK;
 const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
 const POINT_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\)\s*/;
 const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
-const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф)\s+([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
+const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф|§)\s*([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
 const NOTE_RE = /^примітк[аи](?=[\s.:]|$)/i;
 const APPROVED_RE = /^затверджен[оі]$/i;
 const ANNEX_RE = /^Додаток\s*(?:№\s*)?(\d+(?:-\d+)?)?$/u;
@@ -450,7 +450,17 @@ export function parseStructure(text) {
       }
       if ((m = t.match(LETTER_RE)) && chain.some((x) => x.type === 'point')) {
         const parent = popTo((x) => x.type === 'point');
+        if (parent.rawNum != null && /^\p{L}/u.test(parent.rawNum) && parent.parent?.type === 'para') {
+          // Пункти з літерами в частині («що передбачає: а) …; б) …»): наступна літера — новий пункт, а не підпункт.
+          addLine(open('point', m[1], l.n, popTo((x) => x.type === 'para')), l);
+          continue;
+        }
         addLine(open('subpoint', m[1], l.n, parent), l);
+        continue;
+      }
+      // «Кожний громадянин має право на …, що передбачає: а) …; б) …» — пункти частини позначено літерами.
+      if ((m = t.match(LETTER_RE)) && top().type === 'para' && /:$/.test(top().lastText || '')) {
+        addLine(open('point', m[1], l.n, top()), l);
         continue;
       }
       // Ненумерований рядок у статті.
@@ -638,6 +648,7 @@ export function nodeLabel(node) {
   if (node.type === 'para' && /^\d+$/.test(n) && ORD_FEM[+n]) return `частина ${ORD_FEM[+n]}`;
   if (node.type === 'subpara' && /^\d+$/.test(n) && ORD_MASC[+n]) return `абзац ${ORD_MASC[+n]}`;
   if ((node.type === 'subpoint' || node.type === 'item') && /^\p{L}$/u.test(n)) return `підпункт «${n}»`;
+  if (node.type === 'point' && /^\p{L}$/u.test(n)) return `пункт «${n}»`;
   if (node.type === 'note') return 'примітка';
   const label = LABEL[node.type] || node.type;
   return `${node.type === 'article' || isContainer(node.type) ? label.charAt(0).toUpperCase() + label.slice(1) : label} ${n}`;
