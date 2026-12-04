@@ -357,7 +357,12 @@ function readRequisites(text, at, { issuer: withIssuer = true } = {}) {
 export function prepareCodes(codes) {
   return (codes || [])
     .map((c) => ({ ...c, stems: stems(c.title) }))
-    .filter((c) => c.stems.length >= 2);
+    .filter((c) => c.stems.length >= 2)
+    // «У Цивільному процесуальному кодексі (Відомості …)» — назву часто пишуть без «України» в кінці. Довша назва
+    // (з «України») однаково виграє, коли «України» є.
+    .flatMap((c) => (c.stems.length >= 3 && c.stems[c.stems.length - 1].startsWith('укра') && c.stems[c.stems.length - 2].startsWith('коде')
+      ? [c, { ...c, stems: c.stems.slice(0, -1) }]
+      : [c]));
 }
 
 // ─── Підготовка тексту ─────────────────────────────────────────────────────
@@ -655,16 +660,16 @@ export function findReferences(input, { codes = [] } = {}) {
     return mention;
   };
 
-  // 1. Кодекси й Конституція — за назвами з переліку документів, у будь-якому відмінку.
+  // 1. Кодекси, Конституція й «Основи законодавства …» — за назвами з переліку документів, у будь-якому відмінку.
   const prepared = prepareCodes(codes);
   const taken = [];
   if (prepared.length) {
     for (let k = 0; k < words.length; k++) {
       const st = words[k].st;
-      if (!st.startsWith('коде') && !st.startsWith('конс')) continue;
+      if (!st.startsWith('коде') && !st.startsWith('конс') && !st.startsWith('осно')) continue;
       let best = null;
       for (const c of prepared) {
-        const p = c.stems.findIndex((x) => x.startsWith('коде') || x.startsWith('конс'));
+        const p = c.stems.findIndex((x) => x.startsWith('коде') || x.startsWith('конс') || x.startsWith('осно'));
         if (p < 0) continue;
         const from = k - p;
         if (from < 0 || from + c.stems.length > words.length) continue;
@@ -681,7 +686,8 @@ export function findReferences(input, { codes = [] } = {}) {
       const s = words[best.from].s;
       const e = words[best.from + best.len - 1].e;
       if (inEu(s)) continue;
-      const kind = best.list[0].stems.some((x) => x.startsWith('конс')) && !best.list[0].stems.some((x) => x.startsWith('коде')) ? 'constitution' : 'code';
+      // «Основи законодавства України про …» у базі Ради — закони.
+      const kind = /^Основи /u.test(best.list[0].title) ? 'law' : best.list[0].stems.some((x) => x.startsWith('конс')) && !best.list[0].stems.some((x) => x.startsWith('коде')) ? 'constitution' : 'code';
       const req = readRequisites(text, e);
       const hasReq = req.date || req.num;
       addMention(

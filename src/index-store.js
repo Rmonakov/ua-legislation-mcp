@@ -288,7 +288,8 @@ export class IndexStore {
   codes() {
     if (!this.docs) return [];
     if (this._codes && this._codes.docs === this.docs) return this._codes.list;
-    const list = this.docs.filter((d) => !isArchiveTitle(d.title) && d.types.some((t) => t === 21 || t === 124 || t === 100 || t === 216));
+    // Кодекси й Конституція (види 21, 124, 100, 216), а також «Основи законодавства України про …» (вид «Закон») — назви без лапок.
+    const list = this.docs.filter((d) => !isArchiveTitle(d.title) && (d.types.some((t) => t === 21 || t === 124 || t === 100 || t === 216) || (d.types.includes(1) && /^Основи законодавства /u.test(d.title))));
     this._codes = { docs: this.docs, list };
     return list;
   }
