@@ -38,6 +38,7 @@ const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
 const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф)\s+([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
 const NOTE_RE = /^примітк[аи](?=[\s.:]|$)/i;
 const APPROVED_RE = /^затверджен[оі]$/i;
+const ANNEX_RE = /^Додаток\s*(?:№\s*)?(\d+(?:-\d+)?)?$/u;
 const ENDS_LIST = /[;:,]$/;
 const ACT_KIND_RE = /^(ПОСТАНОВА|РОЗПОРЯДЖЕННЯ|НАКАЗ|УКАЗ|РІШЕННЯ|ЗАКОН УКРАЇНИ)$/;
 const ENDS_SENTENCE = /[.;:,!?]$/;
@@ -128,11 +129,15 @@ function assignEids(node, scopeEId) {
 /** Остаточна нумерація: статті — наскрізно в межах документа, решта — серед сусідів одного виду. */
 function finalizeNumbers(scope) {
   const articles = [];
+  const containers = new Map(); // глави, розділи — наскрізно: «Глава 241.» між 24 і 25 у різних розділах = 24¹
   const walk = (n) => {
     const byType = new Map();
     for (const c of n.children) {
       if (c.type === 'article') articles.push(c);
-      else if (c.rawNum != null && !isContainer(c.type)) {
+      else if (isContainer(c.type) && c.rawNum != null) {
+        if (!containers.has(c.type)) containers.set(c.type, []);
+        containers.get(c.type).push(c);
+      } else if (c.rawNum != null && !isContainer(c.type)) {
         if (!byType.has(c.type)) byType.set(c.type, []);
         byType.get(c.type).push(c);
       }
@@ -142,6 +147,7 @@ function finalizeNumbers(scope) {
   };
   walk(scope);
   renumberSiblings(articles);
+  for (const list of containers.values()) renumberSiblings(list);
   assignEids(scope, scope.eId);
 }
 
@@ -183,15 +189,18 @@ function signatureLines(lines) {
   });
   ends.push(lines.length);
   for (const end of ends) {
-    let count = 0;
-    for (let i = end - 1; i >= 0 && count < 12; i--) {
+    const found = [];
+    let header = false;
+    for (let i = end - 1; i >= 0 && found.length < 12; i--) {
       const l = lines[i];
       const t = l.text.trim();
       if (!t || l.kind === 'meta') continue;
+      // Дійшли до «ЗАТВЕРДЖЕНО» — це шапка документа без тексту (типовий договір подано окремим файлом), а не підпис.
+      if (APPROVED_RE.test(t) || ANNEX_RE.test(t)) { header = true; break; }
       if (l.kind !== 'text' || ENDS_SENTENCE.test(t) || PARA_RE.test(t) || POINT_RE.test(t) || LETTER_RE.test(t)) break;
-      skip.add(i);
-      count += 1;
+      found.push(i);
     }
+    if (!header) for (const i of found) skip.add(i);
   }
   return skip;
 }
@@ -239,6 +248,28 @@ export function parseStructure(text) {
 
   const top = () => chain[chain.length - 1];
   const inArticle = () => chain.some((x) => x.type === 'article');
+  // Назва затвердженого документа з рядків шапки («ПОРЯДОК» + продовження). Шапка без тексту норми («ТИПОВИЙ ДОГОВІР» /
+  // «{Текст Типового договору з додатками}») — документ подано на порталі окремим файлом: позначаємо noText.
+  const closeHeader = () => {
+    const ti = header.findIndex(isUpperHeading);
+    if (ti >= 0) {
+      const word = header[ti];
+      const rest = header[ti + 1] && !isUpperHeading(header[ti + 1]) ? ` ${header[ti + 1]}` : '';
+      scope.heading = `${word.charAt(0)}${word.slice(1).toLowerCase()}${rest}`;
+      scope.nameKey = word.toLowerCase();
+    }
+    if (scope.annex != null) {
+      const title = `Додаток${scope.annex ? ` ${scope.annex}` : ''} до ${scope.annexTo}`;
+      scope.heading = scope.heading ? `${title} (${scope.heading})` : title;
+    }
+    header = null;
+  };
+  const closeEmpty = () => {
+    if (!header) return;
+    const short = header.length <= 8; // лише реквізити й назва, а не текст форми без нумерації
+    closeHeader();
+    if (short && scope.heading && !scope.children.length && !scope.own.length) scope.noText = true;
+  };
   const touch = (n) => {
     for (const x of chain) x.lineEnd = Math.max(x.lineEnd, n);
   };
@@ -263,6 +294,27 @@ export function parseStructure(text) {
     touch(l.n);
   };
 
+  // Рядки між пунктами «4)» і «5)» однієї частини («4) підставу …; / У разі … / У разі … / 5) вимоги …») — абзаци пункту 4,
+  // а не частини: перелік триває. Переносимо їх у попередній пункт, коли новий пункт іде за ним по порядку.
+  const adoptBetween = (parent, raw) => {
+    const prev = parent.children[parent.children.length - 1];
+    if (!prev || prev.type !== 'point' || !/^\d+$/.test(String(prev.rawNum)) || Number(raw) !== Number(prev.rawNum) + 1) return;
+    const at = parent.items.findIndex((it) => it.kind === 'child' && it.node === prev);
+    const tail = parent.items.slice(at + 1);
+    if (at < 0 || !tail.length || tail.some((it) => it.kind !== 'line' && it.kind !== 'note') || !tail.some((it) => it.kind === 'line')) return;
+    const moved = new Set(tail.filter((it) => it.kind === 'line').map((it) => it.n));
+    parent.items.splice(at + 1);
+    parent.own = parent.own.filter((x) => !moved.has(x.n));
+    const notes = new Set(tail.filter((it) => it.kind === 'note').map((it) => it.note));
+    parent.notes = parent.notes.filter((x) => !notes.has(x));
+    for (const it of tail) {
+      prev.items.push(it);
+      if (it.kind === 'line') prev.own.push({ n: it.n, text: it.text });
+      else prev.notes.push(it.note);
+      prev.lineEnd = Math.max(prev.lineEnd, it.n ?? it.note?.n ?? prev.lineEnd);
+    }
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const t = l.text.trim();
@@ -285,8 +337,25 @@ export function parseStructure(text) {
 
     // «ЗАТВЕРДЖЕНО» — початок затвердженого документа (порядок, положення).
     if (APPROVED_RE.test(t)) {
+      closeEmpty();
       scope = makeNode('attachment', doc.attachments.length + 1, null, l.n, null, null);
       scope.lines = [];
+      doc.attachments.push(scope);
+      chain = [scope];
+      header = [];
+      inNote = false;
+      continue;
+    }
+    // «Додаток 2» / «до Порядку і умов» — додаток (форма, примірний договір) без «ЗАТВЕРДЖЕНО»: окремий документ, щоб його
+    // пункти не змішувалися з пунктами Порядку.
+    const annex = l.kind === 'text' && t.match(ANNEX_RE);
+    const annexTo = annex && nextContent(lines, i)?.text.trim();
+    if (annex && /^до\s+\p{L}/u.test(annexTo || '')) {
+      closeEmpty();
+      scope = makeNode('attachment', doc.attachments.length + 1, null, l.n, null, null);
+      scope.lines = [];
+      scope.annex = annex[1] || '';
+      scope.annexTo = annexTo.replace(/^до\s+/u, '');
       doc.attachments.push(scope);
       chain = [scope];
       header = [];
@@ -301,14 +370,7 @@ export function parseStructure(text) {
         header.push(t);
         continue;
       }
-      const ti = header.findIndex(isUpperHeading);
-      if (ti >= 0) {
-        const word = header[ti];
-        const rest = header[ti + 1] && !isUpperHeading(header[ti + 1]) ? ` ${header[ti + 1]}` : '';
-        scope.heading = `${word.charAt(0)}${word.slice(1).toLowerCase()}${rest}`;
-        scope.nameKey = word.toLowerCase();
-      }
-      header = null;
+      closeHeader();
     }
 
     // Розділ, глава тощо.
@@ -382,6 +444,7 @@ export function parseStructure(text) {
       if ((m = t.match(POINT_RE))) {
         let parent = popTo((x) => x.type === 'para' || x.type === 'article');
         if (parent.type === 'article') parent = open('para', null, l.n, article);
+        adoptBetween(parent, m[1]);
         addLine(open('point', m[1], l.n, parent), l);
         continue;
       }
@@ -400,6 +463,10 @@ export function parseStructure(text) {
       if (numberedParts) {
         addLine(cur, l);
       } else if (cur.type === 'para' && /:$/.test(cur.lastText || '')) {
+        cur.listOpen = true;
+        addLine(cur, l);
+      } else if (cur.type === 'para' && cur.listOpen && /[;,]$/.test(cur.lastText || '') && /^\p{Ll}/u.test(t)) {
+        // Ненумерований перелік після двокрапки («зобов'язана: / забезпечити …; / дотримуватися …») — абзаци тієї самої частини.
         addLine(cur, l);
       } else {
         popTo((x) => x.type === 'article');
@@ -437,6 +504,7 @@ export function parseStructure(text) {
     }
     addLine(cur, l);
   }
+  closeEmpty();
   root.hasAttachments = doc.attachments.length > 0;
   finalizeNumbers(root);
   for (const a of doc.attachments) finalizeNumbers(a);
@@ -636,8 +704,22 @@ function locateIn(scopeNode, steps) {
   for (const step of steps) {
     if (step.type === 'subpara') {
       let own = cur.own;
-      // У статті без нумерованих частин кожен абзац — окрема частина.
-      if (!own.length && cur.type === 'article') own = cur.children.filter((c) => c.type === 'para').map((c) => c.own[0]).filter(Boolean);
+      let ownerOf = () => cur;
+      // У статті без нумерованих частин абзаци — усі рядки її частин по порядку (частина з рядком «…:» і переліком під
+      // ним має кілька абзаців: «абзац дванадцятий статті 1» рахує їх усі, а не лише перші рядки частин).
+      if (!own.length && cur.type === 'article') {
+        const owners = new Map();
+        const walk = (x) => {
+          for (const it of x.items) {
+            if (it.kind === 'child') walk(it.node);
+            else if (it.kind === 'line') owners.set(it, x);
+          }
+        };
+        for (const c of cur.children) if (c.type === 'para' && c.rawNum == null) walk(c);
+        own = [...owners.keys()].map((it) => ({ n: it.n, text: it.text }));
+        const byN = new Map([...owners].map(([it, x]) => [it.n, x]));
+        ownerOf = (line) => byN.get(line.n) || cur;
+      }
       const n = Number(step.num);
       if (!Number.isInteger(n) || n < 1 || n > own.length) {
         return { found: false, at: cur, want: step, reason: 'not_found', available: own.length ? `Абзаців у цьому елементі: ${own.length}` : 'Окремих абзаців немає' };
@@ -645,8 +727,9 @@ function locateIn(scopeNode, steps) {
       const line = own[n - 1];
       const items = [{ kind: 'line', n: line.n, text: line.text }];
       // Примітки про зміни, що стоять одразу після абзацу, стосуються саме його.
-      const at = cur.items.findIndex((it) => it.kind === 'line' && it.n === line.n);
-      for (let j = at + 1; at >= 0 && j < cur.items.length && cur.items[j].kind === 'note'; j++) items.push(cur.items[j]);
+      const host = ownerOf(line);
+      const at = host.items.findIndex((it) => it.kind === 'line' && it.n === line.n);
+      for (let j = at + 1; at >= 0 && j < host.items.length && host.items[j].kind === 'note'; j++) items.push(host.items[j]);
       const sub = {
         type: 'subpara', num: String(n), rawNum: null, eId: `${cur.eId}__subpara_${n}`, heading: null,
         lineStart: line.n, lineEnd: line.n, own: [line], items, children: [], notes: items.filter((it) => it.kind === 'note').map((it) => it.note), parent: cur,
@@ -709,7 +792,7 @@ export function locate(doc, ref) {
     if (!r.found) {
       const where = r.at.type === 'body' ? (doc.attachments.length ? 'В основному тексті' : 'У тексті') : `У «${nodePath(r.at)}»`;
       const what = r.reason === 'ambiguous' ? `${stepLabel(r.want)} — неоднозначно` : `немає: ${stepLabel(r.want)}`;
-      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at };
+      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, ambiguous: r.reason === 'ambiguous' };
     }
     const { text, notes } = renderNode(r.node);
     return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote: [scopeNote, r.note].filter(Boolean).join(' ') || undefined };
