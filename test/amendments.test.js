@@ -313,12 +313,12 @@ test('доповнити абзацами в кінці; нумерованим�
   assert.equal(p19.status, 'ok');
   assert.equal(p8.status, 'numbering');
   assert.match(p8.problems[0], /пункт 8 уже є/);
-  assert.equal(p20.status, 'numbering');
+  assert.equal(p20.status, 'ok'); // пункт 20 — після пункту 19, доданого попередньою зміною цього ж проєкту
   assert.equal(p14a.status, 'ok');
   const lawHead = 'Внести до Закону України «Про стандартизацію» (Відомості Верховної Ради України, 2014 р., № 31, ст. 1058) такі зміни:';
   const [c2, c3] = run(LAW, '1) статтю 5 доповнити частиною другою такого змісту:\n«2. Нова частина.»;\n2) статтю 5 доповнити частиною третьою такого змісту:\n«3. Нова частина.».', lawHead);
   assert.equal(c2.status, 'ok');
-  assert.equal(c3.status, 'numbering');
+  assert.equal(c3.status, 'ok'); // частина третя — після щойно доданої другої
 });
 
 test('виключення елемента і перенумерація; заміна абзаців одним', () => {

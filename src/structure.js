@@ -294,6 +294,27 @@ export function parseStructure(text) {
     touch(l.n);
   };
 
+  // Рядки між пунктами «4)» і «5)» однієї частини («4) підставу …; / У разі … / У разі … / 5) вимоги …») — абзаци пункту 4,
+  // а не частини: перелік триває. Переносимо їх у попередній пункт, коли новий пункт іде за ним по порядку.
+  const adoptBetween = (parent, raw) => {
+    const prev = parent.children[parent.children.length - 1];
+    if (!prev || prev.type !== 'point' || !/^\d+$/.test(String(prev.rawNum)) || Number(raw) !== Number(prev.rawNum) + 1) return;
+    const at = parent.items.findIndex((it) => it.kind === 'child' && it.node === prev);
+    const tail = parent.items.slice(at + 1);
+    if (at < 0 || !tail.length || tail.some((it) => it.kind !== 'line' && it.kind !== 'note') || !tail.some((it) => it.kind === 'line')) return;
+    const moved = new Set(tail.filter((it) => it.kind === 'line').map((it) => it.n));
+    parent.items.splice(at + 1);
+    parent.own = parent.own.filter((x) => !moved.has(x.n));
+    const notes = new Set(tail.filter((it) => it.kind === 'note').map((it) => it.note));
+    parent.notes = parent.notes.filter((x) => !notes.has(x));
+    for (const it of tail) {
+      prev.items.push(it);
+      if (it.kind === 'line') prev.own.push({ n: it.n, text: it.text });
+      else prev.notes.push(it.note);
+      prev.lineEnd = Math.max(prev.lineEnd, it.n ?? it.note?.n ?? prev.lineEnd);
+    }
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
     const t = l.text.trim();
@@ -423,6 +444,7 @@ export function parseStructure(text) {
       if ((m = t.match(POINT_RE))) {
         let parent = popTo((x) => x.type === 'para' || x.type === 'article');
         if (parent.type === 'article') parent = open('para', null, l.n, article);
+        adoptBetween(parent, m[1]);
         addLine(open('point', m[1], l.n, parent), l);
         continue;
       }
@@ -441,6 +463,10 @@ export function parseStructure(text) {
       if (numberedParts) {
         addLine(cur, l);
       } else if (cur.type === 'para' && /:$/.test(cur.lastText || '')) {
+        cur.listOpen = true;
+        addLine(cur, l);
+      } else if (cur.type === 'para' && cur.listOpen && /[;,]$/.test(cur.lastText || '') && /^\p{Ll}/u.test(t)) {
+        // Ненумерований перелік після двокрапки («зобов'язана: / забезпечити …; / дотримуватися …») — абзаци тієї самої частини.
         addLine(cur, l);
       } else {
         popTo((x) => x.type === 'article');
