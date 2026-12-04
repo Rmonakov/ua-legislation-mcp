@@ -85,6 +85,76 @@ test('зрозумілі помилки: невідомий акт, невідо
   await assert.rejects(lim.client.getCard('254к/96-вр'), (e) => e.kind === 'daily_limit');
 });
 
+test('добовий лічильник спільний для кількох процесів з однією текою кешу', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'shared-'));
+  const env = { RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir, RADA_DAILY_LIMIT: '4' };
+  const a = new RadaClient(loadConfig(env));
+  const b = new RadaClient(loadConfig(env));
+  const usageFile = path.join(dir, 'usage.json');
+  const onDisk = () => JSON.parse(fs.readFileSync(usageFile, 'utf8'));
+
+  // Клієнти по черзі роблять запити; кожен додає свої до спільного числа, а не затирає чуже.
+  let prevBytes = 0;
+  for (const [i, c] of [a, b, a, b].entries()) {
+    await c.getCard('1315-18', { fresh: true });
+    const u = onDisk();
+    assert.equal(u.requests, i + 1, `після запиту ${i + 1}`);
+    assert.ok(u.bytes > prevBytes, `обсяг росте: ${prevBytes} → ${u.bytes}`);
+    prevBytes = u.bytes;
+  }
+  assert.equal(a.usageInfo().requests, 4);
+  assert.equal(b.usageInfo().requests, 4);
+
+  // Ліміт (4) спрацьовує на спільному числі, хоча кожен клієнт сам зробив лише 2 запити.
+  const n0 = fake.requests.length;
+  await assert.rejects(a.getCard('254к/96-вр', { fresh: true }), (e) => e.kind === 'daily_limit');
+  await assert.rejects(b.getCard('254к/96-вр', { fresh: true }), (e) => e.kind === 'daily_limit');
+  assert.equal(fake.requests.length, n0, 'після ліміту до порталу не звертаємося');
+  assert.equal(onDisk().requests, 4);
+
+  // Обсяг (байти) теж спільний: ліміт 1 МБ, другий процес уже «використав» майже весь.
+  const dir2 = fs.mkdtempSync(path.join(tmp, 'shared-mb-'));
+  const env2 = { RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir2, RADA_DAILY_MB: '1' };
+  const c = new RadaClient(loadConfig(env2));
+  await c.getCard('1315-18', { fresh: true });
+  const u2 = JSON.parse(fs.readFileSync(path.join(dir2, 'usage.json'), 'utf8'));
+  fs.writeFileSync(path.join(dir2, 'usage.json'), JSON.stringify({ ...u2, bytes: 1024 * 1024 }));
+  await assert.rejects(c.getCard('1315-18', { fresh: true }), (e) => e.kind === 'daily_limit' && /МБ/.test(e.message));
+});
+
+test('чужий запис зі старішим числом не зменшує лічильник; новий день — з нуля', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'stale-'));
+  const env = { RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir };
+  const usageFile = path.join(dir, 'usage.json');
+  const onDisk = () => JSON.parse(fs.readFileSync(usageFile, 'utf8'));
+  const client = new RadaClient(loadConfig(env));
+  await client.getCard('1315-18', { fresh: true });
+  await client.getCard('1315-18', { fresh: true });
+  const u = onDisk();
+  assert.equal(u.requests, 2);
+
+  // Стара версія сервера в іншому процесі записала своє менше число — беремо більше і додаємо.
+  fs.writeFileSync(usageFile, JSON.stringify({ day: u.day, requests: 1, bytes: 1 }));
+  await client.getCard('1315-18', { fresh: true });
+  assert.equal(onDisk().requests, 3);
+  assert.ok(onDisk().bytes > u.bytes);
+
+  // Інший процес уже накрутив більше — новий клієнт і цей бачать його число.
+  fs.writeFileSync(usageFile, JSON.stringify({ day: u.day, requests: 50, bytes: u.bytes }));
+  assert.equal(client.usageInfo().requests, 50);
+  assert.equal(new RadaClient(loadConfig(env)).usageInfo().requests, 50);
+
+  // Учорашній запис у файлі не рахується; пошкоджений файл — теж.
+  fs.writeFileSync(usageFile, JSON.stringify({ day: '20000101', requests: 1999, bytes: 1 }));
+  const fresh = new RadaClient(loadConfig(env));
+  assert.equal(fresh.usageInfo().requests, 0);
+  await fresh.getCard('1315-18', { fresh: true });
+  assert.equal(onDisk().requests, 1);
+  assert.equal(onDisk().day, u.day);
+  fs.writeFileSync(usageFile, '{не json');
+  assert.equal(new RadaClient(loadConfig(env)).usageInfo().requests, 0);
+});
+
 test('недоступний сервер → пояснення про українську IP-адресу', async () => {
   const cfg = loadConfig({ RADA_BASE_URL: 'http://127.0.0.1:9', RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: fs.mkdtempSync(path.join(tmp, 'n-')), RADA_TIMEOUT_SECONDS: '10' });
   const client = new RadaClient(cfg);
