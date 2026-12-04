@@ -17,6 +17,16 @@ export class RadaError extends Error {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Замок pace.lock тримають кілька мілісекунд (прочитати й записати pace.json).
+ * Старіший замок лишився від процесу, що аварійно завершився, — його прибираємо.
+ */
+const PACE_LOCK_STALE_MS = 5_000;
+const PACE_LOCK_RETRY_MS = 10;
+/** Windows відповідає «зайнято», поки файл замка видаляється; стільки чекаємо, перш ніж обійтися без замка. */
+const PACE_LOCK_BUSY_MS = 1_000;
+const BUSY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
 function readJson(file) {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -76,12 +86,17 @@ export class RadaClient {
       this.cacheWarning = `Тека кешу «${cfg.cacheDir}» недоступна для запису; використовується ${fallback}.`;
       log(this.cacheWarning);
       cfg.cacheDir = fallback;
-      if (!isWritableDir(fallback)) this.cacheWarning += ' Тимчасова тека теж недоступна — кеш вимкнено.';
+      if (!isWritableDir(fallback)) {
+        this.cacheWarning += ' Тимчасова тека теж недоступна — кеш вимкнено.';
+        this._noDisk = true;
+      }
     }
     this.dir = cfg.cacheDir;
     this._chain = Promise.resolve();
     this._lastStart = 0;
     this._cooldownUntil = 0;
+    this._paceFile = path.join(this.dir, 'pace.json');
+    this._paceLock = path.join(this.dir, 'pace.lock');
     this._usageFile = path.join(this.dir, 'usage.json');
     this.usage = { day: todayYmd(), requests: 0, bytes: 0 };
     this._syncUsage();
@@ -139,25 +154,121 @@ export class RadaClient {
   }
 
   /**
+   * Виконує fn (коротку і синхронну) під замком, спільним для всіх процесів з цією текою кешу.
+   * Замок — файл pace.lock, створений з прапорцем «лише якщо його ще немає» ('wx'):
+   * це атомарно і у Windows, і в macOS/Linux, тож fn у двох процесах не виконується водночас.
+   * Якщо замок неможливий (тека недоступна для запису), fn виконується без нього.
+   */
+  async _withPaceLock(fn) {
+    if (this._noDisk) return fn();
+    const started = Date.now();
+    for (;;) {
+      let fd;
+      try {
+        fd = fs.openSync(this._paceLock, 'wx');
+      } catch (err) {
+        if (err.code === 'EEXIST') {
+          if (this._breakStalePaceLock()) continue;
+        } else if (!BUSY_CODES.has(err.code) || Date.now() - started > PACE_LOCK_BUSY_MS) {
+          this.log(`pace.lock: ${err.code || err.message}; пауза без замка`);
+          return fn();
+        }
+        await sleep(PACE_LOCK_RETRY_MS);
+        continue;
+      }
+      try {
+        return fn();
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          /* уже закрито */
+        }
+        try {
+          fs.unlinkSync(this._paceLock);
+        } catch {
+          /* уже прибрано */
+        }
+      }
+    }
+  }
+
+  /** Прибирає pace.lock, що лишився від аварійно завершеного процесу. true — можна одразу пробувати знову. */
+  _breakStalePaceLock() {
+    try {
+      const st = fs.statSync(this._paceLock);
+      // abs — на випадок переведення годинника: замок «з майбутнього» теж не живий.
+      if (Math.abs(Date.now() - st.mtimeMs) <= PACE_LOCK_STALE_MS) return false;
+      fs.unlinkSync(this._paceLock);
+      this.log('pace.lock: прибрано застарілий замок');
+      return true;
+    } catch {
+      return false; // замок щойно зник або саме видаляється — спробуємо за мить
+    }
+  }
+
+  /**
+   * Чекає своєї черги до порталу. Пауза спільна для всіх процесів з тією самою текою кешу
+   * (сервер у Claude Desktop, сервер у Claude Code, скрипт): час початку останнього запиту
+   * лежить у pace.json. Під замком беремо пізніший з двох часів (файл і пам'ять). Якщо пауза
+   * ще не минула — відпускаємо замок, чекаємо і перевіряємо знову (поки ми чекали, інший процес
+   * міг почати свій запит). Якщо минула — записуємо свій час і лише тоді йдемо на портал.
+   */
+  async _waitTurn() {
+    const claim = (t) => {
+      this._lastStart = t;
+      try {
+        writeFileAtomic(this._paceFile, JSON.stringify({ lastStart: t }));
+      } catch {
+        /* тека недоступна — пауза лише в межах цього процесу */
+      }
+    };
+    for (;;) {
+      const wait = await this._withPaceLock(() => {
+        const now = Date.now();
+        const disk = readJson(this._paceFile);
+        const onDisk = disk && Number.isFinite(disk.lastStart) ? disk.lastStart : 0;
+        const last = Math.max(this._lastStart, onDisk);
+        if (last > now) {
+          // Час «з майбутнього» буває лише після переведення годинника назад.
+          // Вважаємо, що запит почався щойно: чекаємо повну паузу, а не години.
+          claim(now);
+          return this.cfg.paceMs;
+        }
+        const left = last + this.cfg.paceMs - now;
+        if (left <= 0) claim(now);
+        return left;
+      });
+      if (wait <= 0) return;
+      await sleep(wait);
+    }
+  }
+
+  /** Перевіряє паузу після 429 і добові ліміти (лічильник спільний для всіх процесів). */
+  _checkLimits() {
+    this._syncUsage();
+    if (Date.now() < this._cooldownUntil) {
+      const s = Math.ceil((this._cooldownUntil - Date.now()) / 1000);
+      throw new RadaError('rate_limited', `Портал попросив зменшити частоту запитів. Повторіть приблизно через ${s} с.`, 429);
+    }
+    if (this.usage.requests >= this.cfg.dailyRequestLimit) {
+      throw new RadaError('daily_limit', `Досягнуто добового ліміту запитів (${this.cfg.dailyRequestLimit}). Ліміт оновиться завтра; змінити його можна змінною RADA_DAILY_LIMIT.`);
+    }
+    if (this.usage.bytes >= this.cfg.dailyByteLimit) {
+      throw new RadaError('daily_limit', `Досягнуто добового ліміту обсягу (${Math.round(this.cfg.dailyByteLimit / 1048576)} МБ).`);
+    }
+  }
+
+  /**
    * Один запит до порталу. Додаткові заголовки (умовні If-None-Match / If-Modified-Since)
    * дозволені, але User-Agent завжди рівно «OpenData».
    */
   async _fetch(pathname, { followRedirects = true, headers = {} } = {}) {
     return this._enqueue(async () => {
-      this._syncUsage();
-      if (Date.now() < this._cooldownUntil) {
-        const s = Math.ceil((this._cooldownUntil - Date.now()) / 1000);
-        throw new RadaError('rate_limited', `Портал попросив зменшити частоту запитів. Повторіть приблизно через ${s} с.`, 429);
-      }
-      if (this.usage.requests >= this.cfg.dailyRequestLimit) {
-        throw new RadaError('daily_limit', `Досягнуто добового ліміту запитів (${this.cfg.dailyRequestLimit}). Ліміт оновиться завтра; змінити його можна змінною RADA_DAILY_LIMIT.`);
-      }
-      if (this.usage.bytes >= this.cfg.dailyByteLimit) {
-        throw new RadaError('daily_limit', `Досягнуто добового ліміту обсягу (${Math.round(this.cfg.dailyByteLimit / 1048576)} МБ).`);
-      }
-      const wait = this._lastStart + this.cfg.paceMs - Date.now();
-      if (wait > 0) await sleep(wait);
-      this._lastStart = Date.now();
+      this._checkLimits();
+      await this._waitTurn();
+      // Поки ми чекали, інші процеси могли вичерпати спільний добовий ліміт.
+      this._checkLimits();
 
       const url = this.cfg.baseUrl + pathname;
       this.log(`GET ${url}`);
