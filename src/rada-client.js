@@ -83,18 +83,35 @@ export class RadaClient {
     this._lastStart = 0;
     this._cooldownUntil = 0;
     this._usageFile = path.join(this.dir, 'usage.json');
-    this.usage = readJson(this._usageFile) || { day: todayYmd(), requests: 0, bytes: 0 };
+    this.usage = { day: todayYmd(), requests: 0, bytes: 0 };
+    this._syncUsage();
     this._memo = new Map();
   }
 
   // ---------- черга, паузи, ліміти ----------
 
-  _rollDay() {
+  /**
+   * Добовий лічильник спільний для всіх процесів з тією самою текою кешу
+   * (сервер у Claude Desktop, другий сервер, скрипт): перед кожною перевіркою ліміту
+   * перечитуємо usage.json. За той самий день беремо більше з двох значень (файл і пам'ять),
+   * щоб чужий запис зі старішим числом не зменшив лічильник; новий день — з нуля.
+   */
+  _syncUsage() {
     const day = todayYmd();
-    if (this.usage.day !== day) this.usage = { day, requests: 0, bytes: 0 };
+    const disk = readJson(this._usageFile);
+    const count = (u, key) => (u && u.day === day && Number.isFinite(u[key]) && u[key] > 0 ? u[key] : 0);
+    this.usage = {
+      day,
+      requests: Math.max(count(disk, 'requests'), count(this.usage, 'requests')),
+      bytes: Math.max(count(disk, 'bytes'), count(this.usage, 'bytes')),
+    };
   }
 
-  _saveUsage() {
+  /** Додає свої запити й байти до спільного лічильника (а не перезаписує його своїм числом). */
+  _addUsage(requests, bytes = 0) {
+    this._syncUsage();
+    this.usage.requests += requests;
+    this.usage.bytes += bytes;
     try {
       writeFileAtomic(this._usageFile, JSON.stringify(this.usage));
     } catch {
@@ -103,7 +120,7 @@ export class RadaClient {
   }
 
   usageInfo() {
-    this._rollDay();
+    this._syncUsage();
     return {
       day: this.usage.day,
       requests: this.usage.requests,
@@ -127,7 +144,7 @@ export class RadaClient {
    */
   async _fetch(pathname, { followRedirects = true, headers = {} } = {}) {
     return this._enqueue(async () => {
-      this._rollDay();
+      this._syncUsage();
       if (Date.now() < this._cooldownUntil) {
         const s = Math.ceil((this._cooldownUntil - Date.now()) / 1000);
         throw new RadaError('rate_limited', `Портал попросив зменшити частоту запитів. Повторіть приблизно через ${s} с.`, 429);
@@ -148,17 +165,14 @@ export class RadaClient {
       try {
         res = await httpGet(url, { headers: { ...headers, 'User-Agent': USER_AGENT }, timeoutMs: this.cfg.timeoutMs });
       } catch (err) {
-        this.usage.requests += 1;
-        this._saveUsage();
+        this._addUsage(1);
         throw new RadaError(
           'network',
           `Сервер ${new URL(this.cfg.baseUrl).host} не відповів (${err.code || err.message}). ` +
             'Сервер Ради може не приймати з\'єднань з-за кордону: запускайте цей MCP-сервер на комп\'ютері або сервері з українською IP-адресою.',
         );
       }
-      this.usage.requests += 1;
-      this.usage.bytes += res.wireBytes || res.body.length;
-      this._saveUsage();
+      this._addUsage(1, res.wireBytes || res.body.length);
 
       if (res.status === 429) {
         this._cooldownUntil = Date.now() + 60_000;
