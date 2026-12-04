@@ -2005,6 +2005,33 @@ function applySentence(ins, loc, draft, base) {
   return result(ins, 'ok', { ...base, newText: draft.preview(edit, loc.node), edit });
 }
 
+// Виключений елемент часто лишається в тексті бази лише приміткою: «{Підпункт 258 пункту 4 виключено на підставі …}».
+// Слово — у називному чи знахідному відмінку («пункту 4» у тій самій примітці — не той елемент).
+const EXCLUDED_WORD = { subpoint: 'підпункт(?:и)?', item: 'підпункт(?:и)?', point: 'пункт(?:и)?', article: 'статт[юі]|стаття' };
+
+/** Номери елементів виду type, які примітки в межах parent називають виключеними. */
+function excludedNums(parent, type) {
+  const out = new Set();
+  const w = EXCLUDED_WORD[type];
+  if (!w) return out;
+  const re = new RegExp(`(?:^|[\\s{])(?:${w})\\s+(\\d+(?:\\s*(?:[-–—,]|і|та)\\s*\\d+)*)(?=[\\s,])[^{};]*?виключ`, 'giu');
+  const walk = (node) => {
+    for (const note of node.notes || []) {
+      for (const m of String(note.text || '').matchAll(re)) {
+        for (const part of m[1].split(/\s*(?:,|\sі\s|\sта\s)\s*/u)) {
+          const r = part.match(/^(\d+)\s*[-–—]\s*(\d+)$/);
+          if (r && Number(r[2]) > Number(r[1]) && Number(r[2]) - Number(r[1]) < 200) {
+            for (let k = Number(r[1]); k <= Number(r[2]); k++) out.add(String(k));
+          } else if (/^\d+$/.test(part)) out.add(part);
+        }
+      }
+    }
+    for (const c of node.children || []) walk(c);
+  };
+  walk(parent);
+  return out;
+}
+
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
@@ -2087,6 +2114,8 @@ function applyInsert(doc, ins, draft, renumber = null) {
     return done({ kind: 'before', line, add: contents }, { type, parent, nums, count, mid: true });
   }
   const problems = [];
+  let excluded = null;
+  const wasExcluded = (num) => (excluded ??= excludedNums(parent, type)).has(String(num));
   for (const num of nums) {
     if (has(num)) {
       problems.push(`${nameOf(type, num)} уже є в «${p.path}»`);
@@ -2095,12 +2124,15 @@ function applyInsert(doc, ins, draft, renumber = null) {
     const sup = String(num).match(/^(\d+)-(\d+)$/);
     if (sup) {
       const prev = Number(sup[2]) > 1 ? `${sup[1]}-${Number(sup[2]) - 1}` : null;
-      if (!has(sup[1])) problems.push(`немає ${GEN[type]} ${sup[1]}, після якого вставляють ${nameOf(type, num)}`);
+      if (!has(sup[1]) && !wasExcluded(sup[1])) problems.push(`немає ${GEN[type]} ${sup[1]}, після якого вставляють ${nameOf(type, num)}`);
       else if (prev && !has(prev) && !nums.includes(prev)) problems.push(`немає ${GEN[type]} ${displayNum(prev)}`);
     } else if (plainInt(num)) {
       const ints = sibs.map((c) => plainInt(c.num)).filter((x) => x != null);
-      const last = Math.max(0, ...ints, ...nums.map(plainInt).filter((x) => x != null && x < Number(num)));
-      if (Number(num) !== last + 1) problems.push(`останній ${NOM[type]} у «${p.path}» має номер ${last}; новий мав би бути ${last + 1}, а не ${num}`);
+      const earlier = nums.map(plainInt).filter((x) => x != null && x < Number(num));
+      const last = Math.max(0, ...ints, ...earlier);
+      // Останні елементи виключено й лишилися лише примітки: новий іде після виключеного.
+      const lastEx = () => Math.max(last, ...[...(excluded ??= excludedNums(parent, type))].map(Number));
+      if (Number(num) !== last + 1 && Number(num) !== lastEx() + 1) problems.push(`останній ${NOM[type]} у «${p.path}» має номер ${last}; новий мав би бути ${last + 1}, а не ${num}`);
     }
   }
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
