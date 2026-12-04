@@ -295,10 +295,11 @@ export function parseStructure(text) {
   };
 
   // Рядки між пунктами «4)» і «5)» однієї частини («4) підставу …; / У разі … / У разі … / 5) вимоги …») — абзаци пункту 4,
-  // а не частини: перелік триває. Переносимо їх у попередній пункт, коли новий пункт іде за ним по порядку.
+  // а не частини: перелік триває. Переносимо їх у попередній пункт, коли новий пункт іде за ним по порядку. Так само
+  // з підпунктами в порядку чи положенні («16) … ст. 4493). / Невід'ємною частиною … / - вид … / 17) …»).
   const adoptBetween = (parent, raw) => {
     const prev = parent.children[parent.children.length - 1];
-    if (!prev || prev.type !== 'point' || !/^\d+$/.test(String(prev.rawNum)) || Number(raw) !== Number(prev.rawNum) + 1) return;
+    if (!prev || (prev.type !== 'point' && prev.type !== 'subpoint') || !/^\d+$/.test(String(prev.rawNum)) || Number(raw) !== Number(prev.rawNum) + 1) return;
     const at = parent.items.findIndex((it) => it.kind === 'child' && it.node === prev);
     const tail = parent.items.slice(at + 1);
     if (at < 0 || !tail.length || tail.some((it) => it.kind !== 'line' && it.kind !== 'note') || !tail.some((it) => it.kind === 'line')) return;
@@ -494,6 +495,7 @@ export function parseStructure(text) {
     }
     if ((m = t.match(POINT_RE)) && chain.some((x) => x.type === 'point')) {
       const parent = popTo((x) => x.type === 'point');
+      adoptBetween(parent, m[1]);
       addLine(open('subpoint', m[1], l.n, parent), l);
       continue;
     }
