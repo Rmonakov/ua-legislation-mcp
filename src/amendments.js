@@ -496,7 +496,12 @@ function parseRenumber(clause) {
 // ─── Заголовки (акт, затверджений документ, область) ───────────────────────
 
 // «у типовому договорі …, затвердженому зазначеною постановою» — теж затверджений документ.
-const ATTACH_WORD = /^(поряд|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн|догов|критері)\p{L}*$/iu;
+const ATTACH_WORD = /^(поряд|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|технічн|догов|критері|умов)\p{L}*$/iu;
+// «…, затверджених цією (зазначеною) постановою», «…, затвердженому постановою …» — перед цим точно назва затвердженого
+// документа, навіть якщо її першого слова немає в ATTACH_WORD («У Тарифах …», «У Номенклатурі …»).
+const APPROVED_BY = /^,\s*затверджен\p{L}*\s+(?:(?:цією|цим|даною|даним|зазначен\p{L}*|вказан\p{L}*|наведен\p{L}*|тією|тим)\s+)?(?:постанов|розпорядженн|наказ|указ|рішенн)/iu;
+const NOT_DOC_NAME = /^(?:Кабінет\p{L}*|Міністр\p{L}*|Україн\p{L}*|Закон\p{L}*|Кодекс\p{L}*|Конституці\p{L}*|Верховн\p{L}*|Президент\p{L}*|постанов\p{L}*|розпорядженн\p{L}*|наказ\p{L}*|указ\p{L}*)$/iu;
+const ELEMENT_WORD = /^(?:пункт|підпункт|абзац|розділ|підрозділ|глав|частин|стат|додат|назв|граф|позиці|рядк|примітк|тексті|речен)/iu;
 // «У постанові», «у розпорядженні» — сам акт без реквізитів.
 const KIND_ONLY = /^(?:у|в|до)\s+(постанов|розпорядженн|закон|указ|наказ)\p{L}*$/iu;
 const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu_order', закон: 'law', указ: 'decree', наказ: 'order' };
@@ -556,6 +561,25 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
       const start = at > 0 && /^\p{Lu}/u.test(before[at - 1]) && !/^(У|В|До)$/.test(before[at - 1]) ? at - 1 : at;
       attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase() };
       scopeText = before.slice(0, start).join(' ');
+    } else if (APPROVED_BY.test(text.slice(appr))) {
+      // Невідома назва затвердженого документа («У Тарифах …», «В особливостях …», «В абзаці першому пункту 17 схеми …,
+      // затвердженої постановою …»): назва — після слів елемента. Не вийшло — не розпізнаємо: інакше пункти документа
+      // шукалися б серед пунктів постанови.
+      const lead = /^(?:\d+\.|[IVXІХ]+\.)$/u.test(before[0] || '') ? 1 : 0;
+      let k = lead + (/^(?:у|в|до)$/iu.test(before[lead] || '') ? 1 : 0);
+      for (let e = before.length - 1; e > k; e--) {
+        const p = parseTargets(before.slice(lead, e).join(' '));
+        if (p.ok && p.list.length === 1 && p.list[0].every((s) => s.num)) {
+          k = e;
+          break;
+        }
+      }
+      if (/^тексті$/iu.test(before[k] || '')) k++;
+      const first = (before[k] || '').replace(/[^\p{L}']/gu, '');
+      if (!first || ELEMENT_WORD.test(first) || NOT_DOC_NAME.test(first)) return null;
+      const w = first.toLowerCase();
+      attachment = { name: before.slice(k).join(' '), word: w.length <= 5 ? w.slice(0, -1) : w };
+      scopeText = before.slice(0, k).join(' ');
     }
   } else if (act === ctxAct && act) {
     // «У пункті 3 зазначеної постанови» — елемент перед відсилкою; «У постанові» — без елемента.
@@ -763,7 +787,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
       if (mark) {
         c = c.slice(mark[0].length);
         level = itemMark ? 1 : 2;
-        if (sub && sub.level >= level) sub = null;
+        while (sub && sub.level >= level) sub = sub.parent || null;
       }
       let body = c.replace(/[\s.;,]+$/u, '');
       if (/:\s*$/.test(c) && !open && (!VERB_RE.test(c) || /такі\s+зміни\s*:\s*$/iu.test(c))) {
@@ -775,9 +799,11 @@ export function parseInstructions(input, { codes = [] } = {}) {
           sub = null;
         } else if (h?.scope.length) {
           // Заголовок без маркера — всередині поточного пункту; глибший заголовок уточнює попередній
-          // («л) у статті 287: … у частині третій: … у пункті 2: …» → пункт 2 частини 3 статті 287).
+          // («л) у статті 287: … у частині третій: … у пункті 2: …» → пункт 2 частини 3 статті 287). Заголовок з маркером
+          // уточнює заданий вище («10. У частині першій статті 255:» → «1) у пункті 1:» → пункт 1 частини 1 статті 255),
+          // а наступний маркер того самого рівня повертає до нього («2) в абзаці другому пункту 9 …» — теж у статті 255).
           const lv = blockMark ? 0 : mark ? level : level + 0.5;
-          sub = { scope: sub && !mark && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv };
+          sub = { scope: sub && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv, parent: blockMark ? null : sub };
         } else if (docAct && docAttachment && sameAttachment(c.replace(/:\s*$/, ''), docAttachment)) {
           // «1. У Порядку:» у «ЗМІНАХ, що вносяться до Порядку …» — документ, названий у постанові («Внести до Порядку …,
           // затвердженого постановою …, зміни, що додаються»).
@@ -1250,7 +1276,7 @@ const SHORT_ELEMENT_WORDS = 8;
  * надрядкові цифри → звичайні, дефіс між цифрами прибрано («26-5», «26⁵» і злите «265» збігаються).
  * @returns {{t: string, map: number[]}} map[i] — позиція i-го символу у вихідному рядку
  */
-export function normalizeForMatch(s) {
+export function normalizeForMatch(s, { looseDash = false } = {}) {
   const src = String(s ?? '');
   const out = [];
   const map = [];
@@ -1278,6 +1304,14 @@ export function normalizeForMatch(s) {
         while (k < src.length && /\s/u.test(src[k])) k++;
         if (/\d/.test(src[k] || '')) continue;
       }
+      // looseDash: «Господарсько- фінансовим», «Господарсько - фінансовим» (PDF) = «Господарсько-фінансовим» — пробіли біля
+      // дефіса чи тире між літерами не важать. Лише як друга спроба пошуку слів (findWords).
+      if (looseDash && prev === '-' && /\p{L}/u.test(out[out.length - 2] || '') && /\p{L}/u.test(src[j] || '')) continue;
+      if (looseDash && /\p{L}/u.test(prev) && DASH.includes(src[j] || 'x')) {
+        let k = j + 1;
+        while (k < src.length && /\s/u.test(src[k])) k++;
+        if (/\p{L}/u.test(src[k] || '')) continue;
+      }
       c = ' ';
     }
     out.push(c);
@@ -1300,9 +1334,9 @@ export function normalizeForMatch(s) {
 const isWordCh = (c) => c != null && /[\p{L}\d']/u.test(c);
 
 /** Входження слів у текст (цілими словами) → позиції у вихідному тексті. */
-export function findWords(text, words) {
-  const T = normalizeForMatch(text);
-  const P = normalizeForMatch(words).t.trim();
+export function findWords(text, words, { looseDash = false } = {}) {
+  const T = normalizeForMatch(text, { looseDash });
+  const P = normalizeForMatch(words, { looseDash }).t.trim();
   if (!P) return [];
   const hits = [];
   for (let i = T.t.indexOf(P); i >= 0; i = T.t.indexOf(P, i + 1)) {
@@ -1311,6 +1345,8 @@ export function findWords(text, words) {
     if (isWordCh(P[P.length - 1]) && isWordCh(T.t[end])) continue;
     hits.push({ start: T.map[i], end: T.map[end - 1] + 1 });
   }
+  // Дослівно немає — друга спроба без пробілів біля дефіса між літерами (PDF: «Господарсько- фінансовим»).
+  if (!hits.length && !looseDash && /\p{L}\s*[-–—‐‑―⁻]\s*\p{L}/u.test(words)) return findWords(text, words, { looseDash: true });
   return hits;
 }
 
@@ -2131,6 +2167,17 @@ function supRetry(doc, ins, draft, renumber) {
       const r = applyInstruction(doc, alt, { draft, renumber });
       if (r.status === 'ok') hits.push(r.path || toRef(alt.target));
     }
+    // Надрядковий номер злився з основним (PDF: «статтю 1481» = 148¹, «пункт 212» = 2¹² чи 21²): лише наявні елементи.
+    const num = String(s.num);
+    for (let j = num.length - 1; j >= 1; j--) {
+      const supN = num.slice(j);
+      if (supN[0] === '0' || Number(supN) > 40) continue;
+      const alt = { ...ins, target: ins.target.map((x, t) => (t === i ? { ...x, num: `${num.slice(0, j)}-${supN}` } : x)) };
+      const r0 = refFor(doc, alt, alt.target.slice(0, i + 1));
+      if (r0.error || !locate(doc, r0.ref).found) continue;
+      const r = applyInstruction(doc, alt, { draft, renumber });
+      if (r.status === 'ok') hits.push(r.path || toRef(alt.target));
+    }
   });
   return hits.length === 1 ? hits[0] : null;
 }
@@ -2161,7 +2208,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // надрядковий номер. Не стверджуємо помилку проєкту.
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
       const alt = supRetry(doc, ins, draft, renumber);
-      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `у «${alt}» ця зміна виконується — можливо, у тексті загубився надрядковий номер; перевірте номер вручну`] });
+      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `у «${alt}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер; перевірте номер вручну`] });
     }
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила).
