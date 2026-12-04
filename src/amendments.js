@@ -487,7 +487,7 @@ function parseInsert(rest) {
  * Різна кількість елементів до і після — не відмова: це помилка нумерації, її покаже checkRenumber.
  */
 function parseRenumber(clause) {
-  const m = clause.match(/^(?:у\s+зв'язку\s+з\s+цим\s+)?(.+?)\s+вважати\s+(?:відповідно\s+)?(.+?)(?:,?\s+відповідно)?$/iu);
+  const m = clause.match(/^(?:у\s+зв'язку\s+з\s+цим,?\s+)?(?:відповідно,?\s+)?(.+?)\s+вважати\s+(?:відповідно\s+)?(.+?)(?:,?\s+відповідно)?$/iu);
   if (!m) return null;
   const from = parseTargets(m[1]);
   const to = parseTargets(m[2]);
