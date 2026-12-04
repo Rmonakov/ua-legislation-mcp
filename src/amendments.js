@@ -945,7 +945,11 @@ export function parseInstructions(input, { codes = [] } = {}) {
       const bare = targetText ? bareKind(targetText) : null;
       // «назву статті викласти …», «у назві статті слова …» під «у статті 292:» — назва статті із заголовка.
       const bareHead = targetText.match(/^(?:(?:у|в)\s+)?назв\p{L}*\s+(статті|глави|розділу|підрозділу)$/iu);
-      if (bareHead) {
+      const wholeAct = /^доповнити\s/iu.test(rest) && targetText.match(/^(?:постанов|розпорядженн)\p{L}*$/iu);
+      if (wholeAct) {
+        // «постанову після пункту 1 доповнити новим пунктом 2 …» — те саме, що «доповнити постанову після пункту 1 …».
+        base.attachment = null;
+      } else if (bareHead) {
         const s = scopeUpTo(scope, elemKind(bareHead[1]));
         if (!s) {
           fail('unrecognized', `не названо номер елемента («${targetText}»)`);
@@ -975,6 +979,15 @@ export function parseInstructions(input, { codes = [] } = {}) {
           else if (!base.attachment) base.attachment = { name: owner, word: owner.toLowerCase().replace(/[^\p{L}']/gu, '') };
           targets = special.list;
         } else targets = p.list.map((x) => Object.assign(headingOf(compose(scope, x)), { lostSup: x.lostSup }));
+        // «У назві та пункті 1 слова …» у постанові (розпорядженні): «назва» без статті чи глави — назва самої постанови
+        // або затвердженого документа з заголовка блоку.
+        if (['resolution', 'kmu_order'].includes(act?.kind)) {
+          targets = targets.map((tg) => (tg.length === 1 && tg[0].type === 'heading' && !tg[0].num
+            ? [base.attachment
+              ? { type: 'title', num: '', of: 'attachment', owner: String(base.attachment.name || '').split(/\s+/)[0] }
+              : { type: 'title', num: '', of: 'act', owner: act.kind === 'kmu_order' ? 'розпорядження' : 'постанови' }]
+            : tg));
+        }
       }
       // Елемент переліку з цифрою, яку PDF переніс із надрядкового номера («пункті 7 частини 1 другої статті 40»):
       // лише він — «не розпізнано», решта переліку перевіряється.
@@ -987,6 +1000,11 @@ export function parseInstructions(input, { codes = [] } = {}) {
         targets = targets.filter((tg) => !tg.lostSup);
       }
 
+      // «Постановляючу частину постанови після пункту 1 доповнити новим пунктом 2 …» — пункти постановляючої частини —
+      // це пункти самої постанови.
+      if (/^доповнити\s/iu.test(rest) && targets.length === 1 && targets[0].length === 1 && targets[0][0].type === 'operative' && targets[0][0].of === 'act') {
+        targets = [[]];
+      }
       // Доповнення елементом.
       if (/^доповнити\s/iu.test(rest) && /такого\s+змісту/iu.test(rest)) {
         const r = parseInsert(rest + (open ? ' ' : ''));
@@ -1276,7 +1294,7 @@ const SHORT_ELEMENT_WORDS = 8;
  * надрядкові цифри → звичайні, дефіс між цифрами прибрано («26-5», «26⁵» і злите «265» збігаються).
  * @returns {{t: string, map: number[]}} map[i] — позиція i-го символу у вихідному рядку
  */
-export function normalizeForMatch(s, { looseDash = false } = {}) {
+export function normalizeForMatch(s, { loose = false } = {}) {
   const src = String(s ?? '');
   const out = [];
   const map = [];
@@ -1304,10 +1322,19 @@ export function normalizeForMatch(s, { looseDash = false } = {}) {
         while (k < src.length && /\s/u.test(src[k])) k++;
         if (/\d/.test(src[k] || '')) continue;
       }
-      // looseDash: «Господарсько- фінансовим», «Господарсько - фінансовим» (PDF) = «Господарсько-фінансовим» — пробіли біля
+      // loose: «ім ’ я», «п' ять» (PDF) = «ім’я», «п’ять» — пробіли біля апострофа між літерами не важать (лише друга
+      // спроба пошуку слів, щоб не зачепити одинарні лапки).
+      const APOS = "'’ʼ`´‘";
+      if (loose && prev === "'" && /\p{L}/u.test(out[out.length - 2] || '') && /\p{L}/u.test(src[j] || '')) continue;
+      if (loose && /\p{L}/u.test(prev) && APOS.includes(src[j] || 'x')) {
+        let k = j + 1;
+        while (k < src.length && /\s/u.test(src[k])) k++;
+        if (/\p{L}/u.test(src[k] || '')) continue;
+      }
+      // loose: «Господарсько- фінансовим», «Господарсько - фінансовим» (PDF) = «Господарсько-фінансовим» — пробіли біля
       // дефіса чи тире між літерами не важать. Лише як друга спроба пошуку слів (findWords).
-      if (looseDash && prev === '-' && /\p{L}/u.test(out[out.length - 2] || '') && /\p{L}/u.test(src[j] || '')) continue;
-      if (looseDash && /\p{L}/u.test(prev) && DASH.includes(src[j] || 'x')) {
+      if (loose && prev === '-' && /\p{L}/u.test(out[out.length - 2] || '') && /\p{L}/u.test(src[j] || '')) continue;
+      if (loose && /\p{L}/u.test(prev) && DASH.includes(src[j] || 'x')) {
         let k = j + 1;
         while (k < src.length && /\s/u.test(src[k])) k++;
         if (/\p{L}/u.test(src[k] || '')) continue;
@@ -1334,9 +1361,9 @@ export function normalizeForMatch(s, { looseDash = false } = {}) {
 const isWordCh = (c) => c != null && /[\p{L}\d']/u.test(c);
 
 /** Входження слів у текст (цілими словами) → позиції у вихідному тексті. */
-export function findWords(text, words, { looseDash = false } = {}) {
-  const T = normalizeForMatch(text, { looseDash });
-  const P = normalizeForMatch(words, { looseDash }).t.trim();
+export function findWords(text, words, { loose = false } = {}) {
+  const T = normalizeForMatch(text, { loose });
+  const P = normalizeForMatch(words, { loose }).t.trim();
   if (!P) return [];
   const hits = [];
   for (let i = T.t.indexOf(P); i >= 0; i = T.t.indexOf(P, i + 1)) {
@@ -1346,7 +1373,7 @@ export function findWords(text, words, { looseDash = false } = {}) {
     hits.push({ start: T.map[i], end: T.map[end - 1] + 1 });
   }
   // Дослівно немає — друга спроба без пробілів біля дефіса між літерами (PDF: «Господарсько- фінансовим»).
-  if (!hits.length && !looseDash && /\p{L}\s*[-–—‐‑―⁻]\s*\p{L}/u.test(words)) return findWords(text, words, { looseDash: true });
+  if (!hits.length && !loose && /\p{L}\s*[-–—‐‑―⁻'’ʼ`´‘]\s*\p{L}/u.test(words)) return findWords(text, words, { loose: true });
   return hits;
 }
 
@@ -1818,6 +1845,17 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   }
   const look = ins.op === 'insert_after_words' ? w.after : w.old;
   let hits = findWords(oldText, look);
+  // «у пункті 12 цифри «12» замінити …»: номер самого пункту («12)», «Стаття 12.») — не входження цифр у тексті.
+  if (hits.length && /^[\d\s.,-]+$/u.test(String(look ?? ''))) {
+    const marks = [];
+    let pos = 0;
+    for (const line of oldText.split('\n')) {
+      const m = line.match(/^\s*(?:Стаття\s+)?\d+(?:[-.]\d+)*[.)]?\s/u);
+      if (m) marks.push([pos, pos + m[0].length]);
+      pos += line.length + 1;
+    }
+    hits = hits.filter((h) => !marks.some(([a, b]) => h.start >= a && h.end <= b));
+  }
   if (loc.sentence) {
     // «у другому реченні абзацу першого»: слова шукаємо лише в цьому реченні.
     const spans = sentenceSpans(oldText);
