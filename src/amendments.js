@@ -508,6 +508,17 @@ const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu
 const ANNEX_HEAD = /^(?:\d+\.\s*)?(?:(?:у|в)\s+додатку|додаток)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s+(.+?)\s*$/iu;
 const annexOf = (num, of) => ({ annex: num || '', name: `додаток${num ? ` ${num}` : ''} до ${of}`.replace(/\s+/g, ' '), word: 'додаток', of });
 
+/** «У Порядку», «У Порядку здійснення …» — той самий затверджений документ, що й attachment (перше слово й початок назви). */
+function sameAttachment(head, attachment) {
+  const m = head.match(/^(?:у|в)\s+(\p{L}+)(.*)$/iu);
+  if (!m || !ATTACH_WORD.test(m[1])) return false;
+  const stem = (w) => w.toLowerCase().slice(0, 5);
+  const name = String(attachment.name || '').toLowerCase().replace(/\s+/gu, ' ');
+  if (stem(m[1]) !== stem(name.split(' ')[0] || '')) return false;
+  const rest = m[2].trim().toLowerCase().split(/\s+/u).filter(Boolean).slice(0, 3);
+  return rest.every((w) => name.includes(w.replace(/[,.;:]+$/u, '')));
+}
+
 function parseHeader(head, quotes, codes, ctxAct = null) {
   const text = head.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
   const all = findReferences(text, { codes }).mentions;
@@ -519,15 +530,24 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
   if (!act && ctxAct) {
     anaphor = all.find((m) => m.anaphor && (!m.kind || !ctxAct.kind || m.kind === ctxAct.kind)) || null;
     const kindOnly = text.trim().match(KIND_ONLY);
-    if (anaphor || (kindOnly && KIND_OF[kindOnly[1].toLowerCase()] === ctxAct.kind)) act = ctxAct;
+    // «У Порядку …, затвердженому цією постановою:» у «ЗМІНАХ, що вносяться до постанови …» — та сама постанова
+    // (посилання на себе сервер посилань не вважає згадкою акта).
+    const self = text.match(/затвердж\p{L}*\s+(?:цією|цим|даною|даним)\s+(постанов|розпорядженн|наказ|указ)\p{L}*/iu);
+    if (anaphor || (kindOnly && KIND_OF[kindOnly[1].toLowerCase()] === ctxAct.kind) || (self && KIND_OF[self[1].toLowerCase()] === ctxAct.kind)) act = ctxAct;
   }
   // «У додатку 2 до Порядку і умов:», «Додаток до Положення» — додаток (форма, примірний договір) до документа, названого раніше.
   const annexM = !act && ctxAct ? text.trim().match(ANNEX_HEAD) : null;
   if (annexM) return { act: ctxAct, attachment: annexOf(annexM[1], annexM[2]), scope: [], scopeRaw: '' };
   let attachment = null;
+  // «Внести до додатка (у додаток) до розпорядження …», «У додатку 2 до постанови …:» — зміни в додатку до самого акта
+  // (перелік, форма), а не в його тексті: без цього пункти додатка шукалися б серед пунктів розпорядження.
+  const annexBefore = act && !act.anaphor && act.start > 0
+    ? text.slice(0, act.start).match(/(?:^|[\s(])додат(?:ок|ку|ка)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s*$/iu)
+    : null;
+  if (annexBefore) attachment = annexOf(annexBefore[1], act.raw);
   let scopeText = '';
   let scopeRaw = '';
-  const appr = text.search(/,?\s+затверджен\p{L}*\s/iu);
+  const appr = annexBefore ? -1 : text.search(/,?\s+затверджен\p{L}*\s/iu);
   const words = text.split(/\s+/).filter(Boolean);
   if (act && appr >= 0) {
     const before = text.slice(0, appr).split(/\s+/).filter(Boolean);
@@ -758,6 +778,12 @@ export function parseInstructions(input, { codes = [] } = {}) {
           // («л) у статті 287: … у частині третій: … у пункті 2: …» → пункт 2 частини 3 статті 287).
           const lv = blockMark ? 0 : mark ? level : level + 0.5;
           sub = { scope: sub && !mark && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv };
+        } else if (docAct && docAttachment && sameAttachment(c.replace(/:\s*$/, ''), docAttachment)) {
+          // «1. У Порядку:» у «ЗМІНАХ, що вносяться до Порядку …» — документ, названий у постанові («Внести до Порядку …,
+          // затвердженого постановою …, зміни, що додаються»).
+          block = { act: docAct, attachment: docAttachment, scope: [] };
+          lastAct = docAct;
+          sub = null;
         } else if (blockMark || /^(?:у|в)\s+\p{Lu}/u.test(c)) {
           // Новий блок, акт якого не визначено: не успадковуємо акт попереднього блоку.
           block = { act: null, attachment: null, scope: [], unknown: true };
@@ -2094,8 +2120,14 @@ function supRetry(doc, ins, draft, renumber) {
   const hits = [];
   ins.target.forEach((s, i) => {
     if (!/^\d+$/.test(String(s.num))) return;
-    for (let k = 1; k <= 3; k++) {
+    for (let k = 1; k <= 40; k++) {
       const alt = { ...ins, target: ins.target.map((x, j) => (j === i ? { ...x, num: `${x.num}-${k}` } : x)) };
+      // Надрядкові номери бувають двозначні (пункт 2²¹ у Правилах із десятками вставок): далі за ³ — лише якщо такий
+      // елемент є, щоб не застосовувати зміну 40 разів.
+      if (k > 3) {
+        const r0 = refFor(doc, alt, alt.target.slice(0, i + 1));
+        if (r0.error || !locate(doc, r0.ref).found) continue;
+      }
       const r = applyInstruction(doc, alt, { draft, renumber });
       if (r.status === 'ok') hits.push(r.path || toRef(alt.target));
     }
