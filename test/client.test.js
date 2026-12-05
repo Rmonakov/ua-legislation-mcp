@@ -32,25 +32,50 @@ test('усі запити йдуть з User-Agent OpenData; gzip розпако
   assert.ok(fake.requests.every((r) => r.ua === 'OpenData'));
 });
 
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Пауза гарантується між моментами, коли клієнт зайняв чергу до порталу (час, який він записує
+ * в pace.json і одразу після якого надсилає запит). Тому тести міряють саме ці моменти.
+ * Час, коли запит дійшов до імітації порталу, на завантажених машинах CI відстає від них
+ * на різну величину (траплялося 40–220 мс), і тест на інтервалах між надходженнями був нестабільним.
+ * Цей запис (той самий код — у скрипті дочірніх процесів нижче) додає час кожної зайнятої черги в starts.
+ */
+const recordStarts = (client, starts) => {
+  const waitTurn = client._waitTurn.bind(client);
+  client._waitTurn = async () => {
+    await waitTurn();
+    starts.push(client._lastStart);
+  };
+};
+const assertPaced = (starts, reqs, paceMs) => {
+  assert.equal(starts.length, reqs.length, 'кожен запит пройшов через спільну чергу');
+  const s = [...starts].sort((x, y) => x - y);
+  const at = reqs.map((r) => r.at).sort((x, y) => x - y);
+  for (let i = 1; i < s.length; i++) assert.ok(s[i] - s[i - 1] >= paceMs, `інтервал ${i}: ${s[i] - s[i - 1]} мс (потрібно ≥ ${paceMs})`);
+  // Жоден запит не дійшов до порталу раніше, ніж клієнт зайняв для нього чергу.
+  for (let i = 0; i < s.length; i++) assert.ok(at[i] >= s[i], `запит ${i + 1} надійшов на ${s[i] - at[i]} мс раніше за свою чергу`);
+};
+
 test('пауза між запитами витримується і запити йдуть по черзі', async () => {
   const { client } = mk({ RADA_PACE_SECONDS: '0.3' });
+  const starts = [];
+  recordStarts(client, starts);
   const start = fake.requests.length;
   await Promise.all([client.getCard('1315-18', { fresh: true }), client.getCard('254к/96-вр', { fresh: true }), client.getUpdates()]);
   const reqs = fake.requests.slice(start);
   assert.equal(reqs.length, 3);
-  for (let i = 1; i < reqs.length; i++) assert.ok(reqs[i].at - reqs[i - 1].at >= 280, `інтервал ${reqs[i].at - reqs[i - 1].at} мс`);
+  assertPaced(starts, reqs, 300);
 });
-
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const assertSpaced = (reqs, minMs) => {
-  for (let i = 1; i < reqs.length; i++) assert.ok(reqs[i].at - reqs[i - 1].at >= minMs, `інтервал ${i}: ${reqs[i].at - reqs[i - 1].at} мс (потрібно ≥ ${minMs})`);
-};
 
 test('пауза спільна для кількох клієнтів з однією текою кешу', async () => {
   const dir = fs.mkdtempSync(path.join(tmp, 'pace-shared-'));
   const env = { RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0.3', RADA_CACHE_DIR: dir };
   const a = new RadaClient(loadConfig(env));
   const b = new RadaClient(loadConfig(env));
+  const starts = [];
+  recordStarts(a, starts);
+  recordStarts(b, starts);
   const n0 = fake.requests.length;
   // Кожен клієнт сам по собі витримує паузу; разом вони теж не частіше одного запиту на 0,3 с.
   await Promise.all([
@@ -61,10 +86,7 @@ test('пауза спільна для кількох клієнтів з одн
   ]);
   const reqs = fake.requests.slice(n0);
   assert.equal(reqs.length, 4);
-  // Імітація порталу бачить час отримання запиту, а пауза рахується від початку запиту: у різних клієнтів (різні
-  // з'єднання) затримка між ними різна — на завантаженій машині CI до кількох десятків мс. Без спільної паузи
-  // інтервал був би близький до нуля, тож запас 100 мс не ховає помилки.
-  assertSpaced(reqs, 200);
+  assertPaced(starts, reqs, 300);
   assert.ok(!fs.existsSync(path.join(dir, 'pace.lock')), 'замок відпущено');
 });
 
@@ -122,24 +144,28 @@ test('пауза спільна і для окремих процесів (дв�
     `const { loadConfig } = await import(${mod('../src/config.js')});`,
     `const { RadaClient } = await import(${mod('../src/rada-client.js')});`,
     'const client = new RadaClient(loadConfig(process.env));',
+    'const starts = [];',
+    'const waitTurn = client._waitTurn.bind(client);',
+    'client._waitTurn = async () => { await waitTurn(); starts.push(client._lastStart); };',
     "for (let i = 0; i < 2; i++) await client.getCard('1315-18', { fresh: true });",
+    'process.stdout.write(JSON.stringify(starts));',
   ].join('\n');
   const childEnv = { ...process.env, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0.5', RADA_CACHE_DIR: dir };
   const run = () =>
     new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: childEnv, stdio: ['ignore', 'ignore', 'pipe'] });
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = '';
       let stderr = '';
+      child.stdout.on('data', (d) => (stdout += d));
       child.stderr.on('data', (d) => (stderr += d));
       child.on('error', reject);
-      child.on('exit', (exitCode) => (exitCode === 0 ? resolve() : reject(new Error(`процес завершився з кодом ${exitCode}: ${stderr}`))));
+      child.on('close', (exitCode) => (exitCode === 0 ? resolve(JSON.parse(stdout)) : reject(new Error(`процес завершився з кодом ${exitCode}: ${stderr}`))));
     });
   const n0 = fake.requests.length;
-  await Promise.all([run(), run()]);
+  const starts = (await Promise.all([run(), run()])).flat();
   const reqs = fake.requests.slice(n0);
   assert.equal(reqs.length, 4);
-  // Запас 150 мс на різну затримку між «почав запит» і «портал отримав запит» у різних процесах (без спільної паузи
-  // інтервал був би близький до нуля).
-  assertSpaced(reqs, 350);
+  assertPaced(starts, reqs, 500);
 });
 
 test('картка і текст кешуються; редакція береться з картки', async () => {
