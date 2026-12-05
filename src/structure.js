@@ -33,6 +33,8 @@ const TYPE_BY_PREFIX = Object.fromEntries(Object.entries(PREFIX).map(([t, p]) =>
 const isContainer = (t) => t in CONTAINER_RANK;
 
 const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
+// Крапкова нумерація (Податковий кодекс, накази): «73.1.», «73.3.1.», «14.1.286.1.» — номер сам каже, де елемент.
+const DOTTED_RE = /^(\d+(?:\.\d+)+)\.?(?=\s|$)/;
 const POINT_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\)\s*/;
 const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
 const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф|§)\s*([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
@@ -92,8 +94,10 @@ const leadingInt = (s) => {
  * Номер «141» після базового 14 вважається надрядковим, лише якщо після нього (і подібних) послідовність
  * продовжується з 15 — інакше це звичайний номер (статті 1, 2, 23 лишаються 1, 2, 23).
  */
-function renumberSiblings(nodes) {
+function renumberSiblings(nodes, { tail = false } = {}) {
   let base = null;
+  let baseAt = -1;
+  const orig = nodes.map((x) => normalizeNum(x.num));
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     const s = normalizeNum(node.num);
@@ -109,12 +113,16 @@ function renumberSiblings(nodes) {
       let j = i + 1;
       while (j < nodes.length && candidate(normalizeNum(nodes[j].num))) j++;
       const next = j < nodes.length ? leadingInt(normalizeNum(nodes[j].num)) : null;
-      if (next === base + 1) {
+      // Крапкові номери («14.1.284», «14.1.2841», «14.1.2842», далі 14.1.286 чи нічого): у кінці переліку чи перед
+      // пропущеним номером — надрядкові, якщо після базового йдуть 1, 2, 3… підряд.
+      const tailSup = tail && (next == null || next > base) && orig.slice(baseAt + 1, j).every((x, k) => x.match(/^\d+/)[0] === `${bs}${k + 1}`);
+      if (next === base + 1 || tailSup) {
         node.num = `${base}-${lead.slice(bs.length)}${s.slice(lead.length)}`;
         continue;
       }
     }
     base = Number(lead);
+    baseAt = i;
   }
 }
 
@@ -128,17 +136,42 @@ function assignEids(node, scopeEId) {
   }
 }
 
+/**
+ * Крапкові номери після відновлення надрядкових: останню частину («14.1.711» після «14.1.71» = 14.1.71¹) відновлюємо серед
+ * сусідів, а префікс беремо з остаточного номера батька — так «191.1.1» у статті 191 (= 19¹) стає «19-1.1.1».
+ */
+function renumberDotted(list) {
+  const proxies = list.map((c) => ({ num: c.num.split('.').pop() }));
+  renumberSiblings(proxies, { tail: true });
+  list.forEach((c, k) => {
+    c.lastNum = proxies[k].num;
+  });
+}
+
+function fixDottedPrefixes(node) {
+  for (const c of node.children) {
+    if (c.dotted && c.lastNum != null) {
+      const prefix = c.viaPrefix && node.num ? node.num : c.num.slice(0, c.num.lastIndexOf('.'));
+      c.num = `${prefix}.${c.lastNum}`;
+    }
+    fixDottedPrefixes(c);
+  }
+}
+
 /** Остаточна нумерація: статті — наскрізно в межах документа, решта — серед сусідів одного виду. */
 function finalizeNumbers(scope) {
   const articles = [];
   const containers = new Map(); // глави, розділи — наскрізно: «Глава 241.» між 24 і 25 у різних розділах = 24¹
   const walk = (n) => {
     const byType = new Map();
+    const dotted = [];
     for (const c of n.children) {
       if (c.type === 'article') articles.push(c);
       else if (isContainer(c.type) && c.rawNum != null) {
         if (!containers.has(c.type)) containers.set(c.type, []);
         containers.get(c.type).push(c);
+      } else if (c.dotted) {
+        dotted.push(c);
       } else if (c.rawNum != null && !isContainer(c.type)) {
         if (!byType.has(c.type)) byType.set(c.type, []);
         byType.get(c.type).push(c);
@@ -146,10 +179,12 @@ function finalizeNumbers(scope) {
       walk(c);
     }
     for (const list of byType.values()) renumberSiblings(list);
+    if (dotted.length) renumberDotted(dotted);
   };
   walk(scope);
   renumberSiblings(articles);
   for (const list of containers.values()) renumberSiblings(list);
+  fixDottedPrefixes(scope);
   assignEids(scope, scope.eId);
 }
 
@@ -225,6 +260,8 @@ function articleHasNumberedParts(lines, i) {
     if (l.kind !== 'text' || !t) continue;
     if (NOTE_RE.test(t)) return false;
     if (APPROVED_RE.test(t)) return false;
+    // Стаття з крапковою нумерацією («73.1.») — без частин «1.»: «1.» у тексті пункту — рядок переліку.
+    if (DOTTED_RE.test(t)) return false;
     if (PARA_RE.test(t)) return true;
   }
   return false;
@@ -301,7 +338,7 @@ export function parseStructure(text) {
   // з підпунктами в порядку чи положенні («16) … ст. 4493). / Невід'ємною частиною … / - вид … / 17) …»).
   const adoptBetween = (parent, raw) => {
     const prev = parent.children[parent.children.length - 1];
-    if (!prev || (prev.type !== 'point' && prev.type !== 'subpoint') || !/^\d+$/.test(String(prev.rawNum)) || Number(raw) !== Number(prev.rawNum) + 1) return;
+    if (!prev || !['point', 'subpoint', 'item'].includes(prev.type) || !/^\d+$/.test(String(prev.rawNum)) || Number(raw) !== Number(prev.rawNum) + 1) return;
     const at = parent.items.findIndex((it) => it.kind === 'child' && it.node === prev);
     const tail = parent.items.slice(at + 1);
     if (at < 0 || !tail.length || tail.some((it) => it.kind !== 'line' && it.kind !== 'note') || !tail.some((it) => it.kind === 'line')) return;
@@ -316,6 +353,69 @@ export function parseStructure(text) {
       else prev.notes.push(it.note);
       prev.lineEnd = Math.max(prev.lineEnd, it.n ?? it.note?.n ?? prev.lineEnd);
     }
+  };
+
+  // ─── Крапкова нумерація ───
+  // «73.3.1.» у статті 73: перша частина номера — номер статті; батько — відкритий крапковий елемент, номер якого є
+  // початком цього («73.3»). Поза статтями («97.1.» у розділі «Перехідні положення», «1.1.» у наказі) — лише під пунктом,
+  // номер якого є початком («97.», «1.»): інакше рядок з датою чи числом на початку став би елементом.
+  // Вид за глибиною: у статті «73.1» — пункт, «73.3.1» — підпункт, глибше — теж підпункт (item); під пунктом «97.» — підпункт.
+  const deepestDotted = () => {
+    for (let k = chain.length - 1; k >= 0; k--) if (chain[k].dotted) return chain[k];
+    return null;
+  };
+  const childType = (p) => (p.type === 'article' ? 'point' : p.type === 'point' ? 'subpoint' : 'item');
+  const prefixOf = (num) => num.slice(0, num.lastIndexOf('.'));
+  // → {parent, viaPrefix} або null. viaPrefix — початок номера взято з номера батька (його й оновлюємо, коли номер батька
+  // відновлено: «191.1» у статті 19¹). Інакше номер місцевий: «16¹. …» / «1.1. Платниками збору є:» / «1.2. …» у
+  // «Перехідних положеннях» — підпункти 1.1, 1.2 пункту 16¹.
+  const dottedParent = (num) => {
+    const article = chain.find((x) => x.type === 'article');
+    if (article && num.split('.')[0] !== String(article.rawNum)) return null;
+    for (let k = chain.length - 1; k >= 0; k--) {
+      const x = chain[k];
+      if (x === article || x === scope || isContainer(x.type)) break;
+      const own = x.dotted || (!article && (x.type === 'point' || x.type === 'subpoint'));
+      if (own && x.rawNum != null && num.startsWith(`${normalizeNum(x.rawNum)}.`)) return { parent: x, viaPrefix: true };
+    }
+    if (article) return { parent: article, viaPrefix: num.split('.').length === 2 };
+    const dot = deepestDotted();
+    if (dot && !dot.viaPrefix && prefixOf(dot.rawNum) === prefixOf(num)) return { parent: dot.parent, viaPrefix: false };
+    const point = chain.slice().reverse().find((x) => x.type === 'point' && !x.dotted);
+    if (point && num.split('.').length === 2 && /\.1$/.test(num)) return { parent: point, viaPrefix: false };
+    return null;
+  };
+  const openDotted = (num, l) => {
+    const r = dottedParent(num);
+    if (!r) return false;
+    const { parent } = r;
+    popTo((x) => x === parent);
+    const node = open(childType(parent), num, l.n, parent);
+    node.dotted = true;
+    node.viaPrefix = r.viaPrefix;
+    addLine(node, l);
+    inNote = false;
+    return true;
+  };
+  // «1)», «а)» усередині крапкового елемента — його підпункти: «підпункт 9 підпункту 73.3.1», «підпункт «б» пункту 136.1».
+  const openInDotted = (raw, l, letter) => {
+    const dot = deepestDotted();
+    const cur = top();
+    let parent = dot;
+    if (letter && cur !== dot && !cur.dotted) {
+      if (/^\p{L}/u.test(cur.rawNum || '')) parent = cur.parent; // «б)» після «а)»
+      else if (/:$/.test(cur.lastText || '')) parent = cur; // «1) … такі: а) …»
+    }
+    popTo((x) => x === parent);
+    if (!letter) adoptBetween(parent, raw);
+    addLine(open(childType(parent), raw, l.n, parent), l);
+  };
+  // Ненумерований рядок у крапковому елементі: продовження переліку «1) …;» або абзац самого елемента.
+  const lineInDotted = (l) => {
+    const dot = deepestDotted();
+    const cur = top();
+    if (cur !== dot && !cur.dotted && ENDS_LIST.test(cur.lastText || '')) addLine(cur, l);
+    else addLine(popTo((x) => x === dot), l);
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -426,6 +526,14 @@ export function parseStructure(text) {
 
     if (inArticle()) {
       const article = chain.find((x) => x.type === 'article');
+      let m;
+      if ((m = t.match(DOTTED_RE)) && openDotted(m[1], l)) continue;
+      if (deepestDotted() && !inNote && !NOTE_RE.test(t)) {
+        if ((m = t.match(POINT_RE))) openInDotted(m[1], l, false);
+        else if ((m = t.match(LETTER_RE))) openInDotted(m[1], l, true);
+        else lineInDotted(l);
+        continue;
+      }
       if (inNote) {
         addLine(top(), l);
         continue;
@@ -438,7 +546,6 @@ export function parseStructure(text) {
         inNote = true;
         continue;
       }
-      let m;
       if (numberedParts && (m = t.match(PARA_RE))) {
         popTo((x) => x.type === 'article');
         addLine(open('para', m[1], l.n, article), l);
@@ -490,6 +597,15 @@ export function parseStructure(text) {
 
     // Поза статтями: постанова, затверджений документ, розділ «Прикінцеві положення».
     let m;
+    if ((m = t.match(DOTTED_RE)) && openDotted(m[1], l)) continue;
+    if (deepestDotted() && (m = t.match(POINT_RE))) {
+      openInDotted(m[1], l, false);
+      continue;
+    }
+    if (deepestDotted() && (m = t.match(LETTER_RE))) {
+      openInDotted(m[1], l, true);
+      continue;
+    }
     if ((m = t.match(PARA_RE))) {
       const parent = popTo((x) => x === scope || isContainer(x.type));
       addLine(open('point', m[1], l.n, parent), l);
@@ -513,8 +629,9 @@ export function parseStructure(text) {
       continue;
     }
     let cur = top();
-    if ((cur.type === 'subpoint' || cur.type === 'item') && !ENDS_LIST.test(cur.lastText || '')) {
-      cur = popTo((x) => x.type === 'point' || x === scope || isContainer(x.type));
+    if ((cur.type === 'subpoint' || cur.type === 'item') && !cur.dotted && !ENDS_LIST.test(cur.lastText || '')) {
+      // Крапковий елемент («97.1.») тримає свої абзаци; «1)» у ньому — до нього, а не до пункту «97.».
+      cur = popTo((x) => x.dotted || x.type === 'point' || x === scope || isContainer(x.type));
     }
     addLine(cur, l);
   }
@@ -559,8 +676,8 @@ function readNumber(words, k, type) {
   if (quoted) return { num: normalizeNum(quoted[1]), used: 1 };
   const w = stripPunct(w0);
   if (/^[ivxlcdm]+$/i.test(w) && (type === 'section' || type === 'book' || type === 'subsection')) return { num: w.toUpperCase(), used: 1 };
-  // «23», «23-1», «23¹», «172-1-1», «172¹⁻¹», «13-А».
-  if (/^\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*(?:-[а-яґєіїa-z])?$/i.test(w)) return { num: normalizeNum(w), used: 1 };
+  // «23», «23-1», «23¹», «172-1-1», «172¹⁻¹», «13-А»; крапкові «73.3.1», «19¹.1».
+  if (/^\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*(?:\.\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*(?:-[а-яґєіїa-z])?$/i.test(w)) return { num: normalizeNum(w), used: 1 };
   if (/^[а-щьюяєіїґ]$/i.test(w)) return { num: w.toLowerCase(), used: 1 };
   const low = w.toLowerCase();
   if (low === 'двадцять' || low === 'тридцять') {
@@ -638,6 +755,7 @@ const toSup = (digits) => [...digits].map((d) => SUP_DIGITS[+d]).join('');
 /** Номер для людини, як пишуть у документах: «14-1» → «14¹», «172-1-1» → «172¹⁻¹». Ідентифікатори eId не змінюються. */
 export function displayNum(num) {
   const s = String(num ?? '');
+  if (/^\d[\d-]*(?:\.\d[\d-]*)+$/.test(s)) return s.split('.').map(displayNum).join('.'); // «19-1.1.71-1» → «19¹.1.71¹»
   const m = s.match(/^(\d+)((?:-\d+)+)$/);
   if (!m) return s;
   const parts = m[2].slice(1).split('-');
@@ -688,9 +806,64 @@ export function descendantsOfType(node, type) {
 /** «Стаття 3. {Статтю 3 виключено…}» — заголовок без тексту норми. */
 const isDeletedStub = (n) => n.own.length === 0 && n.children.length === 0 && /^\{/.test(n.heading || '');
 
+/**
+ * Абзаци крапкового елемента так, як їх рахує Податковий кодекс: усі рядки елемента разом із рядками «1)», «а)»
+ * (стаття 73: «абзацами першим – п'ятим пункту 73.3» — вступ, ще один рядок і «1)»–«3)»), без вкладених крапкових
+ * елементів («73.3.1» — окремий підпункт). → [{it, x}] — рядок і вузол, якому він належить.
+ */
+export function dottedLines(node) {
+  const out = [];
+  const walk = (x) => {
+    for (const it of x.items) {
+      if (it.kind === 'line') out.push({ it, x });
+      else if (it.kind === 'child' && !it.node.dotted) walk(it.node);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+/** Крапкові елементи в межах вузла на будь-якій глибині. */
+export function dottedDescendants(node) {
+  const out = [];
+  const walk = (n) => {
+    for (const c of n.children) {
+      if (c.dotted) out.push(c);
+      walk(c);
+    }
+  };
+  walk(node);
+  return out;
+}
+
+/** Від виключеного крапкового елемента портал лишає рядок «14.1.167. виключено;». */
+export const isDottedStub = (c) => c.own.length === 1 && !c.children.length && /^\S+\s+виключено\s*[.;]?$/iu.test(c.own[0].text);
+
+/**
+ * Крапковий номер («73.3.1», «14.1.144») сам визначає місце елемента: шукаємо на будь-якій глибині й незалежно від того,
+ * як його названо («пункт 97.1» чи «підпункт 97.1»). Для підказки — сусіди з тим самим початком номера.
+ */
+function findDotted(node, want) {
+  const all = dottedDescendants(node);
+  let found = all.filter((c) => c.num === want);
+  if (!found.length) found = all.filter((c) => normalizeNum(c.rawNum) === want);
+  // «14.1.71¹» = «14.1.71-1», а портал пише «14.1.711»; якщо номер не вдалося відновити — шукаємо злитий.
+  if (!found.length && /-/.test(want)) found = all.filter((c) => c.num.replace(/-/g, '') === want.replace(/-/g, ''));
+  // Портал лишає і виключений, і новий елемент з тим самим номером: «14.1.167. виключено;» / «14.1.167. операція РЕПО …».
+  if (found.length > 1) {
+    const live = found.filter((c) => !isDottedStub(c));
+    if (live.length === 1) found = live;
+  }
+  const prefix = want.slice(0, want.lastIndexOf('.') + 1);
+  const depth = want.split('.').length;
+  const near = all.filter((c) => c.num.startsWith(prefix) && c.num.split('.').length === depth);
+  return { all: near, found };
+}
+
 function findChild(node, step) {
-  const all = descendantsOfType(node, step.type);
   const want = normalizeNum(step.num);
+  if (/^\d[\d-]*(?:\.\d[\d-]*)+$/.test(want)) return findDotted(node, want);
+  const all = descendantsOfType(node, step.type);
   let found = all.filter((c) => normalizeNum(c.num) === want);
   if (!found.length) found = all.filter((c) => c.rawNum != null && normalizeNum(c.rawNum) === want);
   // «32¹» = «32-1», а портал пише «321»; якщо номер не вдалося відновити (останній у переліку) — шукаємо злитий.
@@ -733,6 +906,11 @@ function locateIn(scopeNode, steps) {
         for (const c of cur.children) if (c.type === 'para' && c.rawNum == null) walk(c);
         own = [...owners.keys()].map((it) => ({ n: it.n, text: it.text }));
         const byN = new Map([...owners].map(([it, x]) => [it.n, x]));
+        ownerOf = (line) => byN.get(line.n) || cur;
+      } else if (cur.dotted) {
+        const lines = dottedLines(cur);
+        own = lines.map(({ it }) => ({ n: it.n, text: it.text }));
+        const byN = new Map(lines.map(({ it, x }) => [it.n, x]));
         ownerOf = (line) => byN.get(line.n) || cur;
       }
       const n = Number(step.num);
