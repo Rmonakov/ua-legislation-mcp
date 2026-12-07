@@ -13,6 +13,7 @@ test('Dockerfile: точна версія базового образу, npm ci 
   assert.match(df, /RADA_CACHE_DIR=\/data/);
   assert.match(df, /HOST=0\.0\.0\.0/);
   assert.match(df, /RADA_REQUIRE_SECRET=1/, 'без секрету контейнер не запускається');
+  assert.match(df, /^RUN mkdir -p \/data \/keys && chown node:node \/data \/keys$/m, 'тека для файлу ключів належить користувачу контейнера');
   assert.match(df, /^EXPOSE 8000$/m);
   assert.match(df, /^ENTRYPOINT \["node", "bin\/cli\.js"\]$/m);
   assert.match(df, /^CMD \["--http"\]$/m);

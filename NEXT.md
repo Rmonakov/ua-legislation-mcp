@@ -42,7 +42,19 @@
   публічним (07.12.2026) — серверу не потрібен ключ до ghcr.io. Перша публікація впала з «denied» на записі маніфесту
   (пакет створився, записався лише attestation); повторний запуск job `image` пройшов.
 
+- Особисті ключі доступу (гілка `personal-keys`, ще не випущено): `src/keys.js` (файл `RADA_KEYS_FILE`: id, label, sha256,
+  created, disabled; атомарний запис tmp+rename, 600; `KeyStore` перечитує файл за stat — розмір, mtime, inode — перед
+  кожною перевіркою, бо `fs.watch` губить файл після rename і ненадійний на томах Docker; пошкоджений файл — жоден ключ не
+  приймається), `src/access.js` (ключ у шляху `/mcp/<ключ>` або `Authorization: Bearer`; спільний секрет — як `secret`;
+  відмова — 404 без `WWW-Authenticate`; сюди ж підуть квоти), `keys add|list|disable` у `bin/cli.js`, журнал звернень
+  у stdout (`RADA_ACCESS_LOG`, типово on з файлом ключів): JSON-рядок — час, key (id), method, tool, ms, status, result.
+  `RADA_REQUIRE_SECRET=1`: досить секрету або ≥1 активного ключа. В образі — тека `/keys` (uid 1000); job `docker` перевіряє
+  `keys add` у контейнері `--read-only` і вхід за ключем. Тести — `test/keys.test.js`.
+
 ## Далі
+- Реліз з особистими ключами — номер погодити з власником (пропозиція 0.3.7).
+- Наступний крок HTTP-режиму для кількох користувачів: добова квота на ключ (`RADA_KEY_DAILY_LIMIT`, поле в записі файлу ключів;
+  лічильники в теці кешу) і справедлива черга до порталу по колу між ключами — у `src/access.js` і `RadaClient._enqueue`.
 - Dockerfile: збірка попереджає `SecretsUsedInArgOrEnv` через назву `RADA_REQUIRE_SECRET` (хибна тривога: там лише «1»).
   Прибрати рядком `# check=skip=SecretsUsedInArgOrEnv` на початку Dockerfile або перейменувати змінну.
 - Якщо job `image` знову впаде з «denied» — спробувати `--provenance=false` або `docker buildx build --push`.

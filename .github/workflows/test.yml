@@ -60,6 +60,42 @@ jobs:
           test "$code" = "404"
           if docker logs mcp 2>&1 | grep -q 'недоступна для запису'; then echo 'кеш не пишеться в /data'; exit 1; fi
           if docker logs mcp 2>&1 | grep -q 'ci-secret'; then echo 'секрет потрапив у журнал'; exit 1; fi
+      - name: Особисті ключі в контейнері лише для читання (uid 1000)
+        run: |
+          mkdir -p keys && sudo chown 1000:1000 keys && sudo chmod 700 keys
+          run_keys() { docker run --rm --read-only --tmpfs /tmp --cap-drop ALL -v "$PWD/keys:/keys" -e RADA_KEYS_FILE=/keys/keys.json ua-legislation-mcp:ci keys "$@"; }
+          run_keys add "CI 1" > add1.txt
+          run_keys add "CI 2" > add2.txt
+          key1="$(grep -E '^[0-9a-f]{64}$' add1.txt)"
+          key2="$(grep -E '^[0-9a-f]{64}$' add2.txt)"
+          test -n "$key1" && test -n "$key2"
+          # Ключ ніколи не передається аргументом програми (sudo й auditd записують командні рядки):
+          # лише через printf (вбудована команда bash) у stdin — curl -K -, grep -Ff -.
+          run_keys list | tee list.txt
+          grep -q 'Ключів: 2, активних: 2' list.txt
+          if printf '%s\n' "$key1" | grep -qFf - list.txt; then echo 'list показує ключ'; exit 1; fi
+          test "$(sudo stat -c '%u %a' keys/keys.json)" = "1000 600"
+          if printf '%s\n' "$key1" | sudo grep -qFf - keys/keys.json; then echo 'ключ у файлі'; exit 1; fi
+          docker run -d --name mcpkeys --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -p 127.0.0.1:8001:8000 -v "$PWD/cache:/data" -v "$PWD/keys:/keys" -e RADA_KEYS_FILE=/keys/keys.json \
+            ua-legislation-mcp:ci
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8001/health && break; sleep 1; done
+          echo
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}'
+          # Код відповіді на initialize; ключ — у конфігурації curl зі stdin (curl -K -), не в argv.
+          by_path() { printf 'url = "http://127.0.0.1:8001/mcp/%s"\n' "$1" | curl -s -o /dev/null -w '%{http_code}' -K - -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$init"; }
+          by_header() { printf 'header = "Authorization: Bearer %s"\n' "$1" | curl -s -o /dev/null -w '%{http_code}' -K - http://127.0.0.1:8001/mcp -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$init"; }
+          test "$(by_path "$key1")" = "200"
+          test "$(by_header "$key2")" = "200"
+          test "$(by_path "$(printf 'f%.0s' $(seq 64))")" = "404"
+          run_keys disable k1
+          test "$(by_path "$key1")" = "404"
+          test "$(by_path "$key2")" = "200"
+          docker logs mcpkeys > keys-logs.txt 2>&1
+          # Спершу перевірка, потім показ: інакше ключ, якби потрапив у журнал, опинився б у журналі CI.
+          if printf '%s\n%s\n' "$key1" "$key2" | grep -qFf - keys-logs.txt; then echo 'ключ потрапив у журнал'; exit 1; fi
+          cat keys-logs.txt
+          grep -q '"key":"k1"' keys-logs.txt
       - name: Без RADA_MCP_SECRET контейнер не запускається
         run: |
           set +e
