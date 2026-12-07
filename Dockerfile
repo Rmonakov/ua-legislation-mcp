@@ -6,10 +6,12 @@
 # - пише лише в /data (кеш, лічильник запитів до порталу) і /tmp, тож контейнер можна запускати
 #   з файловою системою лише для читання (--read-only --tmpfs /tmp) і без привілеїв (--cap-drop ALL);
 # - журнали — у stderr; секретів в образі немає: секретний шлях задають змінною RADA_MCP_SECRET під час запуску;
-#   без неї сервер не запускається (RADA_REQUIRE_SECRET=1), а сам секрет у журнал не виводиться.
+#   або особисті ключі — файлом RADA_KEYS_FILE (типово тека /keys, монтується окремо; у файлі лише хеші ключів);
+#   без секрету чи ключів сервер не запускається (RADA_REQUIRE_SECRET=1), а самі секрет і ключі в журнал не виводяться.
 #
 # Запуск:  docker run -d -p 127.0.0.1:8000:8000 -v <тека кешу>:/data -e RADA_MCP_SECRET=<рядок> <образ>
 # Перевірка доступу до порталу (один запит):  docker run --rm -v <тека кешу>:/data <образ> --check
+# Особистий ключ:  docker run --rm --read-only -v <тека ключів>:/keys -e RADA_KEYS_FILE=/keys/keys.json <образ> keys add "<підпис>"
 ARG NODE_IMAGE=node:22.23.5-alpine3.25
 FROM ${NODE_IMAGE}
 
@@ -26,7 +28,7 @@ COPY bin ./bin
 COPY src ./src
 COPY LICENSE ./
 
-RUN mkdir -p /data && chown node:node /data
+RUN mkdir -p /data /keys && chown node:node /data /keys
 USER node
 VOLUME ["/data"]
 EXPOSE 8000

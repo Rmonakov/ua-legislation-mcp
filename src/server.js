@@ -138,9 +138,25 @@ async function futureEditionsCheck({ client, nreg, editions }, r) {
 /**
  * Створює екземпляр MCP-сервера. Клієнт порталу та індекс спільні для всіх підключень,
  * тож паузи й ліміти діють глобально.
+ * onToolResult({ tool, result }) — для журналу звернень HTTP-режиму: result 'ok' | 'error' | 'exception'
+ * (без аргументів і тексту відповіді).
  */
-export function createMcpServer({ client, index, compat = false }) {
+export function createMcpServer({ client, index, compat = false, onToolResult = null }) {
   const server = new McpServer({ name: 'ua-legislation', version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
+  if (onToolResult) {
+    const register = server.registerTool.bind(server);
+    server.registerTool = (name, config, handler) =>
+      register(name, config, async (...a) => {
+        try {
+          const r = await handler(...a);
+          onToolResult({ tool: name, result: r?.isError ? 'error' : 'ok' });
+          return r;
+        } catch (err) {
+          onToolResult({ tool: name, result: 'exception' });
+          throw err;
+        }
+      });
+  }
 
   async function searchActs(query, { limit = 10, inForceOnly = false } = {}) {
     const state = await index.ensure();

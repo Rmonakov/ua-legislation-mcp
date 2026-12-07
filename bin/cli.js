@@ -7,6 +7,8 @@ import { RadaClient } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
 import { createMcpServer } from '../src/server.js';
 import { fmtDate, statusLabel } from '../src/format.js';
+import { createAccess } from '../src/access.js';
+import { addKey, listKeys, disableKey } from '../src/keys.js';
 
 const HELP = `ua-legislation-mcp ${VERSION}
 MCP-сервер для офіційної бази «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua).
@@ -15,16 +17,22 @@ MCP-сервер для офіційної бази «Законодавство
   ua-legislation-mcp                      локальний режим (stdio) для Claude Desktop, Claude Code, Cursor, VS Code, Codex, Gemini CLI
   ua-legislation-mcp --http [опції]       HTTP-режим (Streamable HTTP) для ChatGPT, claude.ai та інших віддалених клієнтів
   ua-legislation-mcp --check              перевірити, чи доступний портал з цього комп'ютера
+  ua-legislation-mcp keys <команда>       особисті ключі доступу до HTTP-режиму (файл RADA_KEYS_FILE):
+      keys add "<підпис>"    створити ключ (показується один раз)
+      keys list              перелік: номер, підпис, дата, стан (без ключів)
+      keys disable <номер>   вимкнути ключ (сервер перестає його приймати без перезапуску)
 
 Опції HTTP-режиму:
   --port <n>        порт (типово 8787, або змінна PORT)
   --host <адреса>   адреса (типово 127.0.0.1; 0.0.0.0 — для сервера/контейнера)
-  --secret <рядок>  секретний шлях: кінцева точка стає /mcp/<рядок> (або змінна RADA_MCP_SECRET)
+  --secret <рядок>  спільний секрет: кінцева точка стає /mcp/<рядок> (або змінна RADA_MCP_SECRET)
+  Особисті ключі — змінна RADA_KEYS_FILE (шлях до файлу ключів): /mcp/<ключ> або заголовок Authorization: Bearer <ключ>.
 
 Змінні середовища: RADA_PACE_SECONDS (≥5, типово 6), RADA_DAILY_LIMIT (типово 2000),
 RADA_DAILY_MB (типово 150), RADA_CACHE_DIR, RADA_INDEX_MAX_AGE_DAYS (типово 7),
 RADA_COMPAT_TOOLS (auto|on|off — інструменти search/fetch для ChatGPT),
-RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету не запускається; так в образі Docker), RADA_DEBUG=1.`;
+RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету чи ключів не запускається; так в образі Docker),
+RADA_ACCESS_LOG (on|off — журнал звернень у stdout; типово on, якщо задано RADA_KEYS_FILE), RADA_DEBUG=1.`;
 
 function parseArgs(argv) {
   const a = { http: false, check: false, help: false, version: false, port: null, host: null, secret: null };
@@ -47,6 +55,57 @@ function parseArgs(argv) {
   }
   return a;
 }
+
+function runKeys(argv) {
+  const file = (process.env.RADA_KEYS_FILE || '').trim();
+  if (!file) {
+    console.error('Не задано файл ключів: укажіть шлях у змінній RADA_KEYS_FILE (наприклад, RADA_KEYS_FILE=/keys/keys.json).');
+    process.exit(2);
+  }
+  const [cmd, ...rest] = argv;
+  try {
+    if (cmd === 'add') {
+      if (rest.length !== 1) throw new Error('потрібен один підпис у лапках, наприклад: keys add "Юридичний департамент, працівник 1"');
+      const r = addKey(file, rest[0]);
+      console.log(
+        `Ключ ${r.id} створено: «${r.label}».\n` +
+          'Сам ключ показується лише зараз — збережіть його і передайте людині захищеним способом:\n\n' +
+          `${r.key}\n\n` +
+          'Адреса для підключення: https://<адреса сервера>/mcp/<ключ>\n' +
+          `Вимкнути ключ: keys disable ${r.id}. Сервер підхопить зміну без перезапуску.`,
+      );
+    } else if (cmd === 'list') {
+      if (rest.length) throw new Error('keys list не має параметрів');
+      const keys = listKeys(file);
+      if (!keys.length) {
+        console.log('Ключів ще немає. Створити: keys add "<підпис>"');
+      } else {
+        const active = keys.filter((k) => !k.disabled).length;
+        console.log(`Ключів: ${keys.length}, активних: ${active}.`);
+        for (const k of keys) {
+          console.log(`${k.id.padEnd(5)} ${(k.disabled ? 'вимкнено' : 'активний').padEnd(9)} ${String(k.created).slice(0, 10).padEnd(10)} ${k.label}`);
+        }
+      }
+    } else if (cmd === 'disable') {
+      if (rest.length !== 1) throw new Error('потрібен номер ключа, наприклад: keys disable k3');
+      const r = disableKey(file, rest[0]);
+      console.log(
+        r.already
+          ? `Ключ ${r.id} («${r.label}») уже вимкнено.`
+          : `Ключ ${r.id} («${r.label}») вимкнено. Сервер перестане його приймати з наступного запиту.`,
+      );
+    } else {
+      throw new Error(`невідома команда «${cmd || ''}». Є: keys add "<підпис>", keys list, keys disable <номер>`);
+    }
+    process.exit(0);
+  } catch (err) {
+    const denied = err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EROFS';
+    console.error(`Помилка: ${denied ? `немає права запису в теку файлу ключів (${err.message})` : err.message}`);
+    process.exit(1);
+  }
+}
+
+if (process.argv[2] === 'keys') runKeys(process.argv.slice(3));
 
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
@@ -113,18 +172,30 @@ async function runHttp() {
   const port = Number.isFinite(args.port) && args.port !== null ? args.port : Number(process.env.PORT) || 8787;
   const host = args.host || process.env.HOST || '127.0.0.1';
   const secret = (args.secret || process.env.RADA_MCP_SECRET || '').trim();
-  const mcpPath = secret ? `/mcp/${secret}` : '/mcp';
-  // В образі Docker (RADA_REQUIRE_SECRET=1) сервер без секрету не запускається:
+  const keysFile = (process.env.RADA_KEYS_FILE || '').trim();
+  const access = createAccess({ secret, keysFile, log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) });
+  // В образі Docker (RADA_REQUIRE_SECRET=1) сервер без секрету чи хоча б одного активного ключа не запускається:
   // інакше адресою міг би користуватися кожен, хто дійде до сервера.
-  if (!secret && process.env.RADA_REQUIRE_SECRET === '1') {
+  if (!secret && !(access.keys && access.keys.activeCount > 0) && process.env.RADA_REQUIRE_SECRET === '1') {
     process.stderr.write(
       'Секрет не задано: HTTP-сервер не запущено.\n' +
-        '  Задайте змінну RADA_MCP_SECRET (довгий випадковий рядок), наприклад: docker run … -e RADA_MCP_SECRET=<рядок> …\n' +
+        (keysFile
+          ? `  У файлі ключів RADA_KEYS_FILE немає жодного активного ключа${access.keys.error ? ` (${access.keys.error})` : ''}.\n` +
+            '  Створіть ключ: docker compose run --rm <служба> keys add "<підпис>" — або задайте RADA_MCP_SECRET.\n'
+          : '  Задайте змінну RADA_MCP_SECRET (довгий випадковий рядок), наприклад: docker run … -e RADA_MCP_SECRET=<рядок> …,\n' +
+            '  або файл особистих ключів RADA_KEYS_FILE (див. README, розділ про Docker).\n') +
         '  Без секрету адресою сервера міг би користуватися будь-хто.\n',
     );
     process.exit(2);
   }
   const compat = compatFor('http');
+  const accessLogEnv = (process.env.RADA_ACCESS_LOG || '').trim().toLowerCase();
+  const accessLog = accessLogEnv ? ['on', '1', 'stdout', 'true'].includes(accessLogEnv) : !!keysFile;
+  // Журнал звернень: один рядок JSON на запит у stdout — номер ключа (не сам ключ), метод, інструмент,
+  // тривалість, код відповіді, результат. Шляху запиту (у ньому ключ), аргументів і текстів у журналі немає.
+  const writeAccess = (entry) => {
+    if (accessLog) process.stdout.write(JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n');
+  };
 
   // CORS вимкнено за замовчуванням: інакше будь-яка вебсторінка могла б звертатися до локального сервера.
   const corsOrigin = (process.env.RADA_CORS_ORIGIN || '').trim();
@@ -148,12 +219,22 @@ async function runHttp() {
       sendJson(res, 200, { ok: true, name: 'ua-legislation-mcp', version: VERSION, usage: client.usageInfo() });
       return;
     }
-    const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-    const allowed = pathname === mcpPath || (secret && pathname === '/mcp' && bearer === secret);
-    if (!allowed) {
+    const started = Date.now();
+    const verdict = access.check(req, pathname);
+    if (!verdict.ok) {
+      // Без пояснень і без WWW-Authenticate: на 401 клієнти Claude і ChatGPT запускають OAuth.
+      if (pathname === '/mcp' || pathname.startsWith('/mcp/')) writeAccess({ key: null, status: 404, result: 'denied' });
       sendJson(res, 404, { error: 'not found' });
       return;
     }
+    const entry = { key: verdict.key, method: req.method, tool: undefined, ms: 0, status: 0, result: 'ok' };
+    let toolResult = null;
+    res.once('close', () => {
+      entry.ms = Date.now() - started;
+      entry.status = res.statusCode;
+      entry.result = toolResult || (res.statusCode < 400 ? 'ok' : 'error');
+      writeAccess(entry);
+    });
     if (req.method !== 'POST') {
       sendJson(res, 405, {
         jsonrpc: '2.0',
@@ -173,8 +254,11 @@ async function runHttp() {
       sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null });
       return;
     }
+    const first = Array.isArray(body) ? body[0] : body;
+    if (first && typeof first.method === 'string') entry.method = first.method;
+    if (first?.method === 'tools/call' && typeof first.params?.name === 'string') entry.tool = first.params.name.slice(0, 64);
     try {
-      const server = createMcpServer({ client, index, compat });
+      const server = createMcpServer({ client, index, compat, onToolResult: ({ result }) => (toolResult = result) });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on('close', () => {
         transport.close().catch(() => {});
@@ -190,14 +274,16 @@ async function runHttp() {
 
   httpServer.listen(port, host, () => {
     const addr = httpServer.address();
-    // Секрет у журнал не виводиться: журнали (docker logs тощо) читають не лише ті, хто знає секрет.
-    const shown = `http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}${secret ? '/mcp/<секрет>' : mcpPath}`;
+    // Секрет і ключі в журнал не виводяться: журнали (docker logs тощо) читають не лише ті, хто знає секрет.
+    const base = `http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}`;
+    const tail = keysFile && secret ? '/mcp/<ключ або секрет>' : keysFile ? '/mcp/<ключ>' : secret ? '/mcp/<секрет>' : '/mcp';
     process.stderr.write(
       `ua-legislation-mcp ${VERSION}: HTTP-сервер запущено.\n` +
-        `  MCP: ${shown}\n` +
+        `  MCP: ${base}${tail}\n` +
         (secret ? `  Секрет — значення ${args.secret ? '--secret' : 'RADA_MCP_SECRET'}; у журнал не виводиться.\n` : '') +
-        `  Стан: http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}/health\n` +
-        (secret ? '' : '  Порада: для публічної адреси (тунель, сервер) задайте --secret, щоб ніхто інший не користувався вашим підключенням.\n'),
+        (keysFile ? `  Особисті ключі — з файлу ${keysFile} (активних: ${access.keys.activeCount}); файл перечитується без перезапуску.\n` : '') +
+        `  Стан: ${base}/health\n` +
+        (access.open ? '  Порада: для публічної адреси (тунель, сервер) задайте --secret, щоб ніхто інший не користувався вашим підключенням.\n' : ''),
     );
   });
 

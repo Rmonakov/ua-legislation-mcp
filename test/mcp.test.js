@@ -23,9 +23,9 @@ after(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-// Секрет і RADA_REQUIRE_SECRET з оточення розробника на тести не впливають.
+// Секрет, ключі й RADA_REQUIRE_SECRET з оточення розробника на тести не впливають.
 const env = (dir) => {
-  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, ...rest } = process.env;
+  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_KEYS_FILE: _k, RADA_ACCESS_LOG: _l, ...rest } = process.env;
   return { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir };
 };
 const text = (r) => r.content.map((c) => c.text).join('\n');
