@@ -111,8 +111,9 @@ npx.cmd -y github:Rmonakov/ua-legislation-mcp --http --port 8787 --secret $s
 Очікувано:
 
 ```
-ua-legislation-mcp 0.2.0: HTTP-сервер запущено.
+ua-legislation-mcp <версія>: HTTP-сервер запущено.
   MCP: http://127.0.0.1:8787/mcp/<секрет>
+  Секрет — значення --secret; у журнал не виводиться.
   Стан: http://127.0.0.1:8787/health
 ```
 

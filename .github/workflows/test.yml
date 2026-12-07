@@ -59,6 +59,17 @@ jobs:
           echo "без секрету: $code"
           test "$code" = "404"
           if docker logs mcp 2>&1 | grep -q 'недоступна для запису'; then echo 'кеш не пишеться в /data'; exit 1; fi
+          if docker logs mcp 2>&1 | grep -q 'ci-secret'; then echo 'секрет потрапив у журнал'; exit 1; fi
+      - name: Без RADA_MCP_SECRET контейнер не запускається
+        run: |
+          set +e
+          docker run --rm --read-only --cap-drop ALL ua-legislation-mcp:ci > nosecret.log 2>&1
+          code=$?
+          set -e
+          cat nosecret.log
+          echo "код виходу: $code"
+          test "$code" = "2"
+          grep -q 'Секрет не задано' nosecret.log
       - name: Журнал контейнера
         if: always()
         run: docker logs mcp 2>&1 || true

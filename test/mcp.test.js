@@ -23,7 +23,11 @@ after(async () => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-const env = (dir) => ({ ...process.env, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir });
+// Секрет і RADA_REQUIRE_SECRET з оточення розробника на тести не впливають.
+const env = (dir) => {
+  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, ...rest } = process.env;
+  return { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir };
+};
 const text = (r) => r.content.map((c) => c.text).join('\n');
 
 test('stdio: інструменти, інструкції й робочі виклики', async () => {
@@ -185,23 +189,66 @@ test('stdio: інструменти, інструкції й робочі вик
   }
 });
 
-async function startHttp(dir, extraArgs = []) {
+async function startHttp(dir, extraArgs = [], extraEnv = {}) {
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port), ...extraArgs], { env: env(dir), stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port), ...extraArgs], { env: { ...env(dir), ...extraEnv }, stdio: ['ignore', 'ignore', 'pipe'] });
+  const out = { stderr: '' };
   await new Promise((resolve, reject) => {
-    let buf = '';
-    const t = setTimeout(() => reject(new Error(`HTTP server did not start: ${buf}`)), 10000);
+    const t = setTimeout(() => reject(new Error(`HTTP server did not start: ${out.stderr}`)), 10000);
     child.stderr.on('data', (d) => {
-      buf += d;
-      if (buf.includes('HTTP-сервер запущено')) {
+      out.stderr += d;
+      if (out.stderr.includes('HTTP-сервер запущено') && out.stderr.includes('Стан:')) {
         clearTimeout(t);
         resolve();
       }
     });
-    child.on('exit', (c) => reject(new Error(`exited ${c}: ${buf}`)));
+    child.on('exit', (c) => reject(new Error(`exited ${c}: ${out.stderr}`)));
   });
-  return { port, child };
+  return { port, child, out };
 }
+
+test('HTTP: секрет не друкується в журналі запуску', async () => {
+  const { child, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 'top-s3cr3t-value']);
+  try {
+    assert.doesNotMatch(out.stderr, /top-s3cr3t-value/);
+    assert.match(out.stderr, /MCP: http:\/\/127\.0\.0\.1:\d+\/mcp\/<секрет>/);
+    assert.match(out.stderr, /Секрет — значення --secret; у журнал не виводиться/);
+  } finally {
+    child.kill();
+  }
+  const r = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), [], { RADA_MCP_SECRET: 'env-s3cr3t-value', RADA_DEBUG: '1' });
+  try {
+    const ok = await fetch(`http://127.0.0.1:${r.port}/mcp/env-s3cr3t-value`);
+    assert.equal(ok.status, 405, 'секретний шлях працює');
+    const wrong = await fetch(`http://127.0.0.1:${r.port}/mcp/wrong`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(wrong.status, 404);
+    assert.doesNotMatch(r.out.stderr, /env-s3cr3t-value/);
+    assert.match(r.out.stderr, /Секрет — значення RADA_MCP_SECRET/);
+  } finally {
+    r.child.kill();
+  }
+});
+
+test('HTTP з RADA_REQUIRE_SECRET=1 (як в образі Docker): без секрету не запускається, із секретом — запускається', async () => {
+  const dir = fs.mkdtempSync(path.join(tmp, 'h-'));
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port)], { env: { ...env(dir), RADA_REQUIRE_SECRET: '1' }, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (d) => (stderr += d));
+  const code = await new Promise((resolve) => child.on('exit', resolve));
+  assert.equal(code, 2);
+  assert.match(stderr, /Секрет не задано: HTTP-сервер не запущено/);
+  assert.match(stderr, /RADA_MCP_SECRET/);
+  assert.doesNotMatch(stderr, /HTTP-сервер запущено\./);
+
+  const r = await startHttp(dir, [], { RADA_REQUIRE_SECRET: '1', RADA_MCP_SECRET: 'req-s3cr3t' });
+  try {
+    assert.equal((await fetch(`http://127.0.0.1:${r.port}/health`)).status, 200);
+    assert.doesNotMatch(r.out.stderr, /req-s3cr3t/);
+  } finally {
+    r.child.kill();
+  }
+});
 
 test('HTTP (для ChatGPT): секретний шлях, search/fetch, стан', async () => {
   const { port, child } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 's3cr3t']);
