@@ -50,6 +50,11 @@
   у stdout (`RADA_ACCESS_LOG`, типово on з файлом ключів): JSON-рядок — час, key (id), method, tool, ms, status, result.
   `RADA_REQUIRE_SECRET=1`: досить секрету або ≥1 активного ключа. В образі — тека `/keys` (uid 1000); job `docker` перевіряє
   `keys add` у контейнері `--read-only` і вхід за ключем. Тести — `test/keys.test.js`.
+  Ключ ніколи не передається аргументом команди (sudo/auditd пишуть командні рядки): перевірки — `printf … | curl -K -`,
+  `printf … | grep -Ff -`. Якщо драйвер журналів Docker — journald/syslog, `keys add` — через `docker run --log-driver none`.
+- Реліз v0.3.7 (08.12.2026): `.mcpb`, архіви навичок; образ
+  `ghcr.io/rmonakov/ua-legislation-mcp:0.3.7@sha256:d300adec60df2472470157626fb1f852ffafa462d8ae300d9e8d16030a437473`
+  (digest звірено в ghcr.io). Перехід сервера з одного ключа на особисті — поза цим репозиторієм.
 
 ## Далі
 - Наступний крок HTTP-режиму для кількох користувачів: добова квота на ключ (`RADA_KEY_DAILY_LIMIT`, поле в записі файлу ключів;
