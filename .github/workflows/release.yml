@@ -33,3 +33,32 @@ jobs:
             dist/*.mcpb
             dist/*.zip
           generate_release_notes: true
+
+  # Образ Docker для сервера: ghcr.io/<власник>/ua-legislation-mcp:<версія>. Лише точна версія, без latest.
+  image:
+    needs: mcpb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Версія з package.json збігається з тегом
+        run: node scripts/sync-version.mjs --expect "${GITHUB_REF_NAME#v}"
+      - name: Збірка і публікація образу
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/ua-legislation-mcp"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --pull \
+            --label org.opencontainers.image.source="https://github.com/$GITHUB_REPOSITORY" \
+            --label org.opencontainers.image.version="$VERSION" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.licenses=MIT \
+            -t "$IMAGE:$VERSION" .
+          docker push "$IMAGE:$VERSION"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION")"
+          echo "Образ: $digest" | tee -a "$GITHUB_STEP_SUMMARY"
+          docker logout ghcr.io

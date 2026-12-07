@@ -23,7 +23,8 @@ MCP-сервер для офіційної бази «Законодавство
 
 Змінні середовища: RADA_PACE_SECONDS (≥5, типово 6), RADA_DAILY_LIMIT (типово 2000),
 RADA_DAILY_MB (типово 150), RADA_CACHE_DIR, RADA_INDEX_MAX_AGE_DAYS (типово 7),
-RADA_COMPAT_TOOLS (auto|on|off — інструменти search/fetch для ChatGPT), RADA_DEBUG=1.`;
+RADA_COMPAT_TOOLS (auto|on|off — інструменти search/fetch для ChatGPT),
+RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету не запускається; так в образі Docker), RADA_DEBUG=1.`;
 
 function parseArgs(argv) {
   const a = { http: false, check: false, help: false, version: false, port: null, host: null, secret: null };
@@ -113,6 +114,16 @@ async function runHttp() {
   const host = args.host || process.env.HOST || '127.0.0.1';
   const secret = (args.secret || process.env.RADA_MCP_SECRET || '').trim();
   const mcpPath = secret ? `/mcp/${secret}` : '/mcp';
+  // В образі Docker (RADA_REQUIRE_SECRET=1) сервер без секрету не запускається:
+  // інакше адресою міг би користуватися кожен, хто дійде до сервера.
+  if (!secret && process.env.RADA_REQUIRE_SECRET === '1') {
+    process.stderr.write(
+      'Секрет не задано: HTTP-сервер не запущено.\n' +
+        '  Задайте змінну RADA_MCP_SECRET (довгий випадковий рядок), наприклад: docker run … -e RADA_MCP_SECRET=<рядок> …\n' +
+        '  Без секрету адресою сервера міг би користуватися будь-хто.\n',
+    );
+    process.exit(2);
+  }
   const compat = compatFor('http');
 
   // CORS вимкнено за замовчуванням: інакше будь-яка вебсторінка могла б звертатися до локального сервера.
@@ -179,10 +190,12 @@ async function runHttp() {
 
   httpServer.listen(port, host, () => {
     const addr = httpServer.address();
-    const shown = `http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}${mcpPath}`;
+    // Секрет у журнал не виводиться: журнали (docker logs тощо) читають не лише ті, хто знає секрет.
+    const shown = `http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}${secret ? '/mcp/<секрет>' : mcpPath}`;
     process.stderr.write(
       `ua-legislation-mcp ${VERSION}: HTTP-сервер запущено.\n` +
         `  MCP: ${shown}\n` +
+        (secret ? `  Секрет — значення ${args.secret ? '--secret' : 'RADA_MCP_SECRET'}; у журнал не виводиться.\n` : '') +
         `  Стан: http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}/health\n` +
         (secret ? '' : '  Порада: для публічної адреси (тунель, сервер) задайте --secret, щоб ніхто інший не користувався вашим підключенням.\n'),
     );

@@ -1,0 +1,7 @@
+# До образу потрапляє лише перелічене нижче; усе інше (зокрема private/, test/, docs/, .git) — ні.
+*
+!package.json
+!package-lock.json
+!bin/
+!src/
+!LICENSE
