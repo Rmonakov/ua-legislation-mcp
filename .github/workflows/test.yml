@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ${{ matrix.os }}
@@ -25,3 +27,38 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+
+  # Образ для сервера: збирається і запускається з тими обмеженнями, з якими його запускають на сервері
+  # (файлова система лише для читання, без привілеїв, кеш у /data); перевіряється запит initialize.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Збірка образу
+        run: docker build --pull -t ua-legislation-mcp:ci .
+      - name: Процес у контейнері працює не від root
+        run: |
+          uid="$(docker run --rm --entrypoint id ua-legislation-mcp:ci -u)"
+          echo "uid=$uid"
+          test "$uid" != "0"
+      - name: Запуск з обмеженнями і запит initialize
+        run: |
+          mkdir -p cache && sudo chown 1000:1000 cache
+          docker run -d --name mcp --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -p 127.0.0.1:8000:8000 -v "$PWD/cache:/data" -e RADA_MCP_SECRET=ci-secret -e RADA_DEBUG=1 \
+            ua-legislation-mcp:ci
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/health && break; sleep 1; done
+          echo
+          curl -fsS http://127.0.0.1:8000/mcp/ci-secret \
+            -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            | tee initialize.json
+          echo
+          grep -q '"serverInfo"' initialize.json
+          code="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/mcp)"
+          echo "без секрету: $code"
+          test "$code" = "404"
+          if docker logs mcp 2>&1 | grep -q 'недоступна для запису'; then echo 'кеш не пишеться в /data'; exit 1; fi
+      - name: Журнал контейнера
+        if: always()
+        run: docker logs mcp 2>&1 || true
