@@ -55,6 +55,13 @@ jobs:
             | tee initialize.json
           echo
           grep -q '"serverInfo"' initialize.json
+          # Методики (skills/) є в образі: get_guide повертає текст навички висновку.
+          curl -fsS http://127.0.0.1:8000/mcp/ci-secret \
+            -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_guide","arguments":{"topic":"vysnovok"}}}' \
+            > guide.json
+          grep -q 'погоджено із зауваженнями' guide.json
+          if grep -q '"isError":true' guide.json; then echo 'методики немає в образі'; exit 1; fi
           code="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/mcp)"
           echo "без секрету: $code"
           test "$code" = "404"

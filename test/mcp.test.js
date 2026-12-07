@@ -38,8 +38,18 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(client.getInstructions() || '', /Законодавство України/);
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_text', 'list_recent_updates', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_text', 'get_guide', 'list_recent_updates', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
+
+    // Методика висновку — для асистентів без навичок Claude (ChatGPT): текст навички без заголовка YAML.
+    const guide = text(await client.callTool({ name: 'get_guide', arguments: { topic: 'vysnovok' } }));
+    assert.match(guide, /^Методика: Висновок на проєкт акта/);
+    assert.ok(guide.includes('npa-ofitsiini-dzherela → get_guide(topic: "dzherela")'));
+    assert.ok(guide.includes('Допоміжний інструмент; не офіційний документ і не замінює фахової перевірки.'));
+    assert.match(guide, /погоджено із зауваженнями/);
+    assert.doesNotMatch(guide, /^name: "npa-vysnovok"/m);
+    const badGuide = await client.callTool({ name: 'get_guide', arguments: { topic: 'nope' } });
+    assert.ok(badGuide.isError, 'невідома тема — помилка');
 
     const s = await client.callTool({ name: 'search_acts', arguments: { query: 'про стандартизацію' } });
     assert.match(text(s), /1315-18 — Про стандартизацію/);
