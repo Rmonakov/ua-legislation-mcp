@@ -269,6 +269,38 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
   }
 });
 
+test('HTTP: службова проба ChatGPT server/discover — у журналі «unsupported», не «error»', async () => {
+  const file = path.join(newDir(), 'keys.json');
+  const a = addKey(file, 'A');
+  const r = await startHttp({ RADA_KEYS_FILE: file });
+  try {
+    const probe = await fetch(`${r.base}/mcp/${a.key}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'Mcp-Protocol-Version': '2099-01-01' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'server/discover', params: {} }),
+    });
+    assert.equal(probe.status, 400, 'сервер цієї проби не підтримує');
+    // Та сама відмова на звичайному запиті — і далі «error».
+    const bad = await fetch(`${r.base}/mcp/${a.key}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'Mcp-Protocol-Version': '2099-01-01' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+    });
+    assert.equal(bad.status, 400);
+    await waitFor(() => r.out.stdout.trim().split('\n').length >= 2);
+    const lines = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(
+      lines.map((l) => [l.key, l.method, l.status, l.result]),
+      [
+        ['k1', 'server/discover', 400, 'unsupported'],
+        ['k1', 'tools/list', 400, 'error'],
+      ],
+    );
+  } finally {
+    r.child.kill();
+  }
+});
+
 test('HTTP: спільний секрет і далі працює поруч із ключами; без файлу ключів журнал звернень вимкнено', async () => {
   const file = path.join(newDir(), 'keys.json');
   const a = addKey(file, 'A');
