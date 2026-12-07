@@ -7,6 +7,7 @@ import { changedFragment, diffLines, locate, parseStructure, topLevelSummary } f
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { extractArticle, findInText, outline, page } from './text.js';
+import { GUIDES, GUIDE_TOPICS, guideText } from './guides.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
 
@@ -20,6 +21,7 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 7. У кінці результату наведи перелік використаних актів: акт, nreg, статус, дата редакції, посилання; для майбутніх редакцій — чи зачіпають вони використані елементи.
 8. Щоб перевірити посилання на акти в тексті проєкту чи висновку (реквізити, назви, статус, чи існують згадані статті й пункти), передай текст у check_references, а не перевіряй акти по одному. Що сервер позначив «не перевірено» — так і подай; якщо він просить повторити виклик — повтори з тим самим текстом. Нерозпізнані згадки перевір окремо (search_acts, get_act_card).
 9. Якщо проєкт вносить зміни до актів («слова … замінити словами …», «викласти в такій редакції», «доповнити пунктом …», «виключити», «вважати відповідно …»), передай текст змін у check_amendments: сервер перевірить кожну інструкцію в офіційному тексті (чи є елемент, чи є слова рівно один раз, нумерацію) і попередить про майбутні редакції. «Перевірте, чи це той елемент» — покажи людині обидва тексти, рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
+10. Перш ніж готувати висновок на проєкт акта чи перевіряти проєкт змін, отримай методику: get_guide з topic «vysnovok» (висновок органу на чужий проєкт) або «perevirka» (перевірка проєкту змін), — якщо такої навички в тебе ще немає. Дотримуйся її порядку роботи і будови результату.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
 
 const CHECK_MAX_CHARS = 200000;
@@ -542,6 +544,27 @@ export function createMcpServer({ client, index, compat = false, onToolResult = 
           `Кеш: ${client.cfg.cacheDir}${client.cacheWarning ? ` (${client.cacheWarning})` : ''}`,
         ].join('\n'),
       );
+    },
+  );
+
+  server.registerTool(
+    'get_guide',
+    {
+      title: 'Методика роботи з проєктами актів',
+      description:
+        'Повертає методику (порядок роботи, будову результату, формулювання): ' +
+        GUIDE_TOPICS.map((t) => `«${t}» — ${GUIDES[t].title.toLowerCase()}`).join('; ') +
+        '. Виклич перед підготовкою висновку на проєкт акта чи перевіркою проєкту змін, якщо такої навички в тебе ще немає, і дотримуйся її. ' +
+        'До порталу не звертається.',
+      inputSchema: {
+        topic: z.enum(GUIDE_TOPICS).describe('vysnovok — висновок на чужий проєкт; perevirka — перевірка проєкту змін; dzherela — офіційні джерела й цитування'),
+      },
+      annotations: { title: 'Методика', ...READ_ONLY, openWorldHint: false },
+    },
+    async ({ topic }) => {
+      const text = guideText(topic);
+      if (text === null) return { content: [{ type: 'text', text: `Методику «${topic}» не знайдено в цій збірці сервера. Працюй за правилами з інструкцій сервера.` }], isError: true };
+      return ok(text);
     },
   );
 

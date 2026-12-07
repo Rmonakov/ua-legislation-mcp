@@ -284,6 +284,22 @@ test('навички й інструкції сервера: застереже�
   for (const s of ['npa-perevirka-proektu', 'npa-ofitsiini-dzherela', 'check_references', 'check_amendments', 'перевірено сервером', 'не перевірено', 'погоджено без зауважень', 'погоджено із зауваженнями', 'не підтримано']) assert.ok(vysnovok.includes(s), s);
 });
 
+test('методики в сервері: кожна навичка доступна через get_guide, без заголовка YAML', async () => {
+  const { GUIDES, GUIDE_TOPICS, guideText, readGuide } = await import('../src/guides.js');
+  const skills = fs.readdirSync(new URL('../skills/', import.meta.url)).sort();
+  assert.deepEqual(GUIDE_TOPICS.map((t) => GUIDES[t].skill).sort(), skills, 'кожна публічна навичка має тему get_guide');
+  for (const t of GUIDE_TOPICS) {
+    const body = readGuide(t);
+    assert.ok(body && !body.startsWith('---'), t);
+    assert.match(body, /^# /, t);
+    assert.match(guideText(t), /Допоміжний інструмент; не офіційний документ/, t);
+  }
+  assert.equal(readGuide('nope'), null);
+  assert.equal(guideText('nope'), null);
+  const { SERVER_INSTRUCTIONS } = await import('../src/server.js');
+  assert.match(SERVER_INSTRUCTIONS, /get_guide з topic «vysnovok»/);
+});
+
 test('реліз додає архів кожної навички', () => {
   const yml = fs.readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
   for (const name of fs.readdirSync(new URL('../skills/', import.meta.url))) assert.ok(yml.includes(`zip -r ../dist/${name}.zip ${name}`), name);

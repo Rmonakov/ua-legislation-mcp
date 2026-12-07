@@ -26,6 +26,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY bin ./bin
 COPY src ./src
+COPY skills ./skills
 COPY LICENSE ./
 
 RUN mkdir -p /data /keys && chown node:node /data /keys

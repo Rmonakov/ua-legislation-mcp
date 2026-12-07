@@ -22,14 +22,14 @@ test('Dockerfile: точна версія базового образу, npm ci 
   assert.doesNotMatch(instructions, /:latest\b/);
 });
 
-test('.dockerignore: до образу потрапляє лише код сервера (без private/, test/, docs/)', () => {
+test('.dockerignore: до образу потрапляє лише код сервера (і методики skills/; без private/, test/, docs/)', () => {
   const lines = read('../.dockerignore')
     .split('\n')
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#'));
   assert.equal(lines[0], '*', 'спершу виключено все');
   const allowed = lines.filter((l) => l.startsWith('!')).sort();
-  assert.deepEqual(allowed, ['!LICENSE', '!bin/', '!package-lock.json', '!package.json', '!src/']);
+  assert.deepEqual(allowed, ['!LICENSE', '!bin/', '!package-lock.json', '!package.json', '!skills/', '!src/']);
 });
 
 test('реліз публікує образ лише з точною версією', () => {
@@ -42,4 +42,5 @@ test('пакет .mcpb не містить файлів Docker', () => {
   const ignore = read('../.mcpbignore').split('\n');
   assert.ok(ignore.includes('/Dockerfile'));
   assert.ok(ignore.includes('/.dockerignore'));
+  assert.ok(!ignore.includes('/skills/'), 'методики (skills/) потрібні інструменту get_guide');
 });
