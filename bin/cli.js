@@ -197,6 +197,10 @@ async function runHttp() {
     if (accessLog) process.stdout.write(JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n');
   };
 
+  // Службові проби клієнтів, яких сервер не підтримує: ChatGPT перед кожним підключенням надсилає server/discover,
+  // отримує 400 і переходить до звичайного initialize. Це не збій — у журналі «unsupported», а не «error».
+  const PROBE_METHODS = new Set(['server/discover']);
+
   // CORS вимкнено за замовчуванням: інакше будь-яка вебсторінка могла б звертатися до локального сервера.
   const corsOrigin = (process.env.RADA_CORS_ORIGIN || '').trim();
 
@@ -232,7 +236,7 @@ async function runHttp() {
     res.once('close', () => {
       entry.ms = Date.now() - started;
       entry.status = res.statusCode;
-      entry.result = toolResult || (res.statusCode < 400 ? 'ok' : 'error');
+      entry.result = toolResult || (res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
       writeAccess(entry);
     });
     if (req.method !== 'POST') {
