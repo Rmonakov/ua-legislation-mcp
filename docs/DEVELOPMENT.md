@@ -68,6 +68,7 @@
 | `src/format.js` | розбір картки (`summarizeCard`), текст картки (`cardToText`), дати, статуси, підстави (`4196-20` → «№ 4196-IX»), опублікування (`publics`), майбутні редакції, посилання |
 | `src/cp1251.js` | декодування Windows-1251; `charsetOf` / `decodeText` — кодування за Content-Type з урахуванням опечатки порталу |
 | `src/links.js` | етап 0.3: `parseVidnosh`, `parseLinks` (links.csv → типізовані масиви з покажчиками за `from`/`to`), `relationsOf` (зв'язки з погляду документа, без дублів `p`/`z`), `groupRelations` / `RELATION_FILTERS`, `parseCardLinks` / `withCardCounts` (звірка з полем `links` картки), `LinksStore` (кеш `index/links.csv`, умовний запит раз на добу) |
+| `src/guides.js` | методики для `get_guide`: вбудовані — тексти `skills/*/SKILL.md` без YAML; методики органу — `loadExtraGuides(RADA_GUIDES_DIR)`: `<тема>/SKILL.md`, тема = назва теки (`[a-z0-9-]`, не вбудована), до 256 КБ; читаються в `createMcpServer` (HTTP — на кожне звернення), додаються в enum `get_guide`, у його опис, в інструкції сервера і в `service_status` |
 | `src/server.js` | реєстрація інструментів MCP (zod-схеми), тексти відповідей, `structuredContent`, метадані для `fetch` |
 | `scripts/sync-version.mjs` | версія з `package.json` → `manifest.json`; `--check`, `--expect X.Y.Z` (для релізу) |
 | `manifest.json` | маніфест пакета MCPB (manifest_version 0.3) з `user_config` (тека кешу, пауза, ліміти) |

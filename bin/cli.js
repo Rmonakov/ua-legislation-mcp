@@ -11,6 +11,7 @@ import { fmtDate, statusLabel } from '../src/format.js';
 import { createAccess } from '../src/access.js';
 import { addKey, listKeys, disableKey, parseLimit, setKeyLimit } from '../src/keys.js';
 import { runWithKey } from '../src/request-context.js';
+import { loadExtraGuides } from '../src/guides.js';
 
 const HELP = `ua-legislation-mcp ${VERSION}
 MCP-сервер для офіційної бази «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua).
@@ -36,7 +37,8 @@ RADA_DAILY_MB (типово 150), RADA_CACHE_DIR, RADA_INDEX_MAX_AGE_DAYS (ти�
 RADA_COMPAT_TOOLS (auto|on|off — інструменти search/fetch для ChatGPT),
 RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету чи ключів не запускається; так в образі Docker),
 RADA_ACCESS_LOG (on|off — журнал звернень у stdout; типово on, якщо задано RADA_KEYS_FILE),
-RADA_KEY_DAILY_LIMIT (типова добова квота запитів до порталу на особистий ключ; 0 — без квоти), RADA_DEBUG=1.`;
+RADA_KEY_DAILY_LIMIT (типова добова квота запитів до порталу на особистий ключ; 0 — без квоти),
+RADA_GUIDES_DIR (тека методик органу для get_guide: <тема>/SKILL.md), RADA_DEBUG=1.`;
 
 function parseArgs(argv) {
   const a = { http: false, check: false, help: false, version: false, port: null, host: null, secret: null };
@@ -306,6 +308,10 @@ async function runHttp() {
     const addr = httpServer.address();
     // Секрет і ключі в журнал не виводяться: журнали (docker logs тощо) читають не лише ті, хто знає секрет.
     const base = `http://${host === '0.0.0.0' ? 'localhost' : host}:${addr.port}`;
+    // Методики органу: при старті показуємо, що знайдено, і чому щось пропущено (журнал контейнера).
+    const guidesAtStart = loadExtraGuides(cfg.guidesDir, { log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) })
+      .map((g) => g.topic)
+      .join(', ');
     const tail = keysFile && secret ? '/mcp/<ключ або секрет>' : keysFile ? '/mcp/<ключ>' : secret ? '/mcp/<секрет>' : '/mcp';
     process.stderr.write(
       `ua-legislation-mcp ${VERSION}: HTTP-сервер запущено.\n` +
@@ -313,6 +319,7 @@ async function runHttp() {
         (secret ? `  Секрет — значення ${args.secret ? '--secret' : 'RADA_MCP_SECRET'}; у журнал не виводиться.\n` : '') +
         (keysFile ? `  Особисті ключі — з файлу ${keysFile} (активних: ${access.keys.activeCount}); файл перечитується без перезапуску.\n` : '') +
         (keysFile ? `  Квота на ключ за добу: ${cfg.keyDailyLimit ? `${cfg.keyDailyLimit} запитів до порталу` : 'не задано'} (власна — keys limit <номер> <N>).\n` : '') +
+        (cfg.guidesDir ? `  Методики органу (get_guide) з теки ${cfg.guidesDir}: ${guidesAtStart || 'немає'}; файли читаються без перезапуску.\n` : '') +
         `  Стан: ${base}/health\n` +
         (access.open ? '  Порада: для публічної адреси (тунель, сервер) задайте --secret, щоб ніхто інший не користувався вашим підключенням.\n' : ''),
     );

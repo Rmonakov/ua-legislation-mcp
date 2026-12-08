@@ -85,6 +85,8 @@ export function loadConfig(env = process.env) {
     linksMaxAgeMs: Math.max(1, num(env.RADA_LINKS_MAX_AGE_HOURS, 24)) * 3_600_000,
     // HTTP-режим: типова добова квота запитів до порталу на особистий ключ (0 — без квоти; для окремого ключа — daily_limit у файлі ключів).
     keyDailyLimit: Math.max(0, Math.floor(num(env.RADA_KEY_DAILY_LIMIT, 0))),
+    // Додаткові методики адміністратора сервера (get_guide): тека з підтеками <тема>/SKILL.md; порожньо — немає.
+    guidesDir: clean(env.RADA_GUIDES_DIR) ? path.resolve(clean(env.RADA_GUIDES_DIR)) : '',
     timeoutMs: Math.max(10, num(env.RADA_TIMEOUT_SECONDS, 120)) * 1000,
     // check_references: скільки секунд один виклик може чекати на нові запити до порталу (решта — у наступному виклику).
     checkBudgetMs: Math.max(10, Math.min(num(env.RADA_CHECK_BUDGET_SECONDS, 40), 600)) * 1000,
