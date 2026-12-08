@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { decodeCp1251 } from './cp1251.js';
+import { runInBackground } from './request-context.js';
 
 // Локальний індекс назв усіх документів бази — з офіційного дампу doc.txt порталу відкритих даних.
 // Колонки: dokid, nreg, nazva (може містити табуляції), status, types, organs, minjust, npix, poddat.
@@ -123,7 +124,8 @@ export class IndexStore {
     if (this._building) return this._building;
     // Після невдачі не завантажуємо ~50 МБ знову щонайменше 30 хвилин.
     if (this._failedAt && Date.now() - this._failedAt < 30 * 60_000) return Promise.resolve();
-    this._building = (async () => {
+    // Службова робота сервера: не рахується до квоти того, чий запит її запустив.
+    this._building = runInBackground(async () => {
       try {
         const r = await this.client.downloadDump(this.file);
         const buf = Buffer.isBuffer(r) ? r : r.body;
@@ -144,7 +146,7 @@ export class IndexStore {
       } finally {
         this._building = null;
       }
-    })();
+    });
     return this._building;
   }
 
