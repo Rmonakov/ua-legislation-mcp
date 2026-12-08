@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { VERSION } from './config.js';
@@ -26,6 +27,16 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 10. Щоб дізнатися, чим змінювався акт, що він змінює, що прийнято на його виконання, на виконання чого він прийнятий, що його скасувало чи визнало нечинним, — get_act_links (зв'язки з офіційного набору links.csv). Не виводь цього з тексту акта чи з пам'яті.
 11. Перш ніж готувати висновок на проєкт акта чи перевіряти проєкт змін, отримай методику: get_guide з topic «vysnovok» (висновок органу на чужий проєкт) або «perevirka» (перевірка проєкту змін), — якщо такої навички в тебе ще немає. Дотримуйся її порядку роботи і будови результату.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
+
+// Значок сервера (MCP 2025-11-25, serverInfo.icons) — вбудований data: URI, а не адреса: браузер користувача
+// сервера не бачить (на власному сервері вхід буває відкрито лише для хмар асистентів). Той самий файл — значок .mcpb.
+export const SERVER_ICON = (() => {
+  try {
+    return { src: `data:image/png;base64,${fs.readFileSync(new URL('./icon.png', import.meta.url)).toString('base64')}`, mimeType: 'image/png', sizes: ['512x512'] };
+  } catch {
+    return null;
+  }
+})();
 
 const CHECK_MAX_CHARS = 200000;
 
@@ -174,7 +185,7 @@ async function futureEditionsCheck({ client, nreg, editions }, r) {
  */
 export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null }) {
   const linkStore = links || linksFor(client);
-  const server = new McpServer({ name: 'ua-legislation', version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
+  const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions: SERVER_INSTRUCTIONS });
   if (onToolResult) {
     const register = server.registerTool.bind(server);
     server.registerTool = (name, config, handler) =>

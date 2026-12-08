@@ -70,11 +70,10 @@
   (digest звірено в ghcr.io).
 
 ## Далі
-- Разом із квотою (наступний реліз): значок сервера в `serverInfo.icons` (MCP 2025-11-25; SDK 1.32 підтримує) — data: URI
-  (SVG або PNG), без звернень до сервера: браузер користувача сервера не бачить (вхід лише з адрес OpenAI/Anthropic).
-  У ChatGPT значок конектора зараз розбитий: `<img src="data:image/svg+xml;utf8,connectors://<id застосунку>/logo?theme=light">`
-  — ChatGPT не підставляє логотип, бо його немає. Чи візьме ChatGPT `serverInfo.icons` — не перевірено; Claude.ai, за
-  повідомленнями (anthropics/claude-ai-mcp#152), їх поки ігнорує. Перевірити після релізу; запасний шлях — поле значка в налаштуваннях конектора ChatGPT, якщо є.
+- Не випущено (вийде з квотою): значок сервера — `src/icon.png` (PNG 512×512, ~6 КБ) у `serverInfo.icons` як data: URI
+  (`SERVER_ICON` у `src/server.js`) і `icon` у `manifest.json`. У ChatGPT значок конектора без логотипа розбитий
+  (`data:image/svg+xml;utf8,connectors://<id>/logo?theme=light`); форма плагіна ChatGPT приймає PNG ≥256×256 до 10 КБ —
+  той самий файл. Чи візьме ChatGPT / claude.ai `serverInfo.icons` самі — перевірити після релізу (anthropics/claude-ai-mcp#152).
 - Dockerfile: збірка попереджає `SecretsUsedInArgOrEnv` через назву `RADA_REQUIRE_SECRET` (хибна тривога: там лише «1»).
   Прибрати рядком `# check=skip=SecretsUsedInArgOrEnv` на початку Dockerfile або перейменувати змінну.
 - Якщо job `image` знову впаде з «denied» — спробувати `--provenance=false` або `docker buildx build --push`.
