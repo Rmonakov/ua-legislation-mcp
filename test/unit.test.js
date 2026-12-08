@@ -251,6 +251,9 @@ test('ідентифікатор розширення незмінний — і�
   const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
   assert.equal(manifest.name, 'ua-legislation-mcp');
   assert.equal(manifest.author?.name, 'Rmonakov');
+  // Значок розширення — той самий файл, що й значок сервера (serverInfo.icons).
+  assert.equal(manifest.icon, 'src/icon.png');
+  assert.ok(fs.existsSync(new URL('../src/icon.png', import.meta.url)));
 });
 
 test('навички й інструкції сервера: застереження і нові можливості', async () => {

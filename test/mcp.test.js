@@ -36,6 +36,15 @@ test('stdio: інструменти, інструкції й робочі вик
   await client.connect(transport);
   try {
     assert.match(client.getInstructions() || '', /Законодавство України/);
+    // Значок сервера — вбудований PNG 512×512 (data: URI), без звернень за адресою.
+    const icon = client.getServerVersion()?.icons?.[0];
+    assert.equal(icon?.mimeType, 'image/png');
+    assert.match(icon.src, /^data:image\/png;base64,/);
+    const png = Buffer.from(icon.src.split(',')[1], 'base64');
+    assert.deepEqual([...png.subarray(1, 4)], [0x50, 0x4e, 0x47], 'PNG');
+    assert.equal(png.readUInt32BE(16), 512);
+    assert.equal(png.readUInt32BE(20), 512);
+    assert.ok(png.length <= 10 * 1024, 'до 10 КБ — щоб той самий файл приймав ChatGPT');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_text', 'get_guide', 'list_recent_updates', 'search_acts', 'service_status']);
