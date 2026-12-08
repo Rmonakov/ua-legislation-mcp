@@ -9,7 +9,8 @@ import { LinksStore } from '../src/links.js';
 import { createMcpServer } from '../src/server.js';
 import { fmtDate, statusLabel } from '../src/format.js';
 import { createAccess } from '../src/access.js';
-import { addKey, listKeys, disableKey } from '../src/keys.js';
+import { addKey, listKeys, disableKey, parseLimit, setKeyLimit } from '../src/keys.js';
+import { runWithKey } from '../src/request-context.js';
 
 const HELP = `ua-legislation-mcp ${VERSION}
 MCP-сервер для офіційної бази «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua).
@@ -19,9 +20,10 @@ MCP-сервер для офіційної бази «Законодавство
   ua-legislation-mcp --http [опції]       HTTP-режим (Streamable HTTP) для ChatGPT, claude.ai та інших віддалених клієнтів
   ua-legislation-mcp --check              перевірити, чи доступний портал з цього комп'ютера
   ua-legislation-mcp keys <команда>       особисті ключі доступу до HTTP-режиму (файл RADA_KEYS_FILE):
-      keys add "<підпис>"    створити ключ (показується один раз)
-      keys list              перелік: номер, підпис, дата, стан (без ключів)
+      keys add "<підпис>" [--limit N]   створити ключ (показується один раз); N — добова квота запитів до порталу
+      keys list              перелік: номер, підпис, дата, стан, квота (без ключів)
       keys disable <номер>   вимкнути ключ (сервер перестає його приймати без перезапуску)
+      keys limit <номер> <N> задати ключу добову квоту (0 — типова, RADA_KEY_DAILY_LIMIT)
 
 Опції HTTP-режиму:
   --port <n>        порт (типово 8787, або змінна PORT)
@@ -33,7 +35,8 @@ MCP-сервер для офіційної бази «Законодавство
 RADA_DAILY_MB (типово 150), RADA_CACHE_DIR, RADA_INDEX_MAX_AGE_DAYS (типово 7),
 RADA_COMPAT_TOOLS (auto|on|off — інструменти search/fetch для ChatGPT),
 RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету чи ключів не запускається; так в образі Docker),
-RADA_ACCESS_LOG (on|off — журнал звернень у stdout; типово on, якщо задано RADA_KEYS_FILE), RADA_DEBUG=1.`;
+RADA_ACCESS_LOG (on|off — журнал звернень у stdout; типово on, якщо задано RADA_KEYS_FILE),
+RADA_KEY_DAILY_LIMIT (типова добова квота запитів до порталу на особистий ключ; 0 — без квоти), RADA_DEBUG=1.`;
 
 function parseArgs(argv) {
   const a = { http: false, check: false, help: false, version: false, port: null, host: null, secret: null };
@@ -66,13 +69,21 @@ function runKeys(argv) {
   const [cmd, ...rest] = argv;
   try {
     if (cmd === 'add') {
+      let limit = 0;
+      const li = rest.findIndex((x) => x === '--limit' || x.startsWith('--limit='));
+      if (li >= 0) {
+        const v = rest[li].startsWith('--limit=') ? rest[li].slice(8) : rest[li + 1];
+        limit = parseLimit(v);
+        rest.splice(li, rest[li].startsWith('--limit=') ? 1 : 2);
+      }
       if (rest.length !== 1) throw new Error('потрібен один підпис у лапках, наприклад: keys add "Юридичний департамент, працівник 1"');
-      const r = addKey(file, rest[0]);
+      const r = addKey(file, rest[0], { limit });
       console.log(
         `Ключ ${r.id} створено: «${r.label}».\n` +
           'Сам ключ показується лише зараз — збережіть його і передайте людині захищеним способом:\n\n' +
           `${r.key}\n\n` +
           'Адреса для підключення: https://<адреса сервера>/mcp/<ключ>\n' +
+          (limit ? `Добова квота: ${limit} запитів до порталу (з кешу — без обмежень).\n` : '') +
           `Вимкнути ключ: keys disable ${r.id}. Сервер підхопить зміну без перезапуску.`,
       );
     } else if (cmd === 'list') {
@@ -84,7 +95,8 @@ function runKeys(argv) {
         const active = keys.filter((k) => !k.disabled).length;
         console.log(`Ключів: ${keys.length}, активних: ${active}.`);
         for (const k of keys) {
-          console.log(`${k.id.padEnd(5)} ${(k.disabled ? 'вимкнено' : 'активний').padEnd(9)} ${String(k.created).slice(0, 10).padEnd(10)} ${k.label}`);
+          const quota = k.limit ? `квота ${k.limit}` : 'квота типова';
+          console.log(`${k.id.padEnd(5)} ${(k.disabled ? 'вимкнено' : 'активний').padEnd(9)} ${String(k.created).slice(0, 10).padEnd(10)} ${quota.padEnd(13)} ${k.label}`);
         }
       }
     } else if (cmd === 'disable') {
@@ -95,8 +107,16 @@ function runKeys(argv) {
           ? `Ключ ${r.id} («${r.label}») уже вимкнено.`
           : `Ключ ${r.id} («${r.label}») вимкнено. Сервер перестане його приймати з наступного запиту.`,
       );
+    } else if (cmd === 'limit') {
+      if (rest.length !== 2) throw new Error('потрібні номер ключа і квота, наприклад: keys limit k3 300 (0 — типова)');
+      const r = setKeyLimit(file, rest[0], parseLimit(rest[1]));
+      console.log(
+        r.limit
+          ? `Ключ ${r.id} («${r.label}»): добова квота — ${r.limit} запитів до порталу. Сервер підхопить зміну без перезапуску.`
+          : `Ключ ${r.id} («${r.label}»): власну квоту знято, діє типова (RADA_KEY_DAILY_LIMIT).`,
+      );
     } else {
-      throw new Error(`невідома команда «${cmd || ''}». Є: keys add "<підпис>", keys list, keys disable <номер>`);
+      throw new Error(`невідома команда «${cmd || ''}». Є: keys add "<підпис>" [--limit N], keys list, keys disable <номер>, keys limit <номер> <N>`);
     }
     process.exit(0);
   } catch (err) {
@@ -175,7 +195,8 @@ async function runHttp() {
   const host = args.host || process.env.HOST || '127.0.0.1';
   const secret = (args.secret || process.env.RADA_MCP_SECRET || '').trim();
   const keysFile = (process.env.RADA_KEYS_FILE || '').trim();
-  const access = createAccess({ secret, keysFile, log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) });
+  const access = createAccess({ secret, keysFile, keyDailyLimit: cfg.keyDailyLimit, log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) });
+  client.quotaFor = (key) => access.quotaFor(key);
   // В образі Docker (RADA_REQUIRE_SECRET=1) сервер без секрету чи хоча б одного активного ключа не запускається:
   // інакше адресою міг би користуватися кожен, хто дійде до сервера.
   if (!secret && !(access.keys && access.keys.activeCount > 0) && process.env.RADA_REQUIRE_SECRET === '1') {
@@ -222,7 +243,7 @@ async function runHttp() {
     const pathname = url.pathname.replace(/\/+$/, '') || '/';
 
     if (pathname === '/health') {
-      sendJson(res, 200, { ok: true, name: 'ua-legislation-mcp', version: VERSION, usage: client.usageInfo() });
+      sendJson(res, 200, { ok: true, name: 'ua-legislation-mcp', version: VERSION, usage: client.usageInfo(), queue: client.queueLength() });
       return;
     }
     const started = Date.now();
@@ -270,8 +291,11 @@ async function runHttp() {
         transport.close().catch(() => {});
         server.close().catch(() => {});
       });
-      await server.connect(transport);
-      await transport.handleRequest(req, res, body);
+      // Запити до порталу під час цього звернення — від імені ключа: квота і черга по колу між ключами.
+      await runWithKey(verdict.key, async () => {
+        await server.connect(transport);
+        await transport.handleRequest(req, res, body);
+      });
     } catch (err) {
       log(`request failed: ${err.stack || err.message}`);
       if (!res.headersSent) sendJson(res, 500, { jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
@@ -288,6 +312,7 @@ async function runHttp() {
         `  MCP: ${base}${tail}\n` +
         (secret ? `  Секрет — значення ${args.secret ? '--secret' : 'RADA_MCP_SECRET'}; у журнал не виводиться.\n` : '') +
         (keysFile ? `  Особисті ключі — з файлу ${keysFile} (активних: ${access.keys.activeCount}); файл перечитується без перезапуску.\n` : '') +
+        (keysFile ? `  Квота на ключ за добу: ${cfg.keyDailyLimit ? `${cfg.keyDailyLimit} запитів до порталу` : 'не задано'} (власна — keys limit <номер> <N>).\n` : '') +
         `  Стан: ${base}/health\n` +
         (access.open ? '  Порада: для публічної адреси (тунель, сервер) задайте --secret, щоб ніхто інший не користувався вашим підключенням.\n' : ''),
     );

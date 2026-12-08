@@ -12,9 +12,11 @@ import { KeyStore } from './keys.js';
  * Результат check(): { ok: true, key } — key: id особистого ключа, 'secret' для спільного секрету, null для відкритої адреси;
  * або { ok: false } — тоді сервер відповідає 404 без пояснень (на 401 клієнти Claude і ChatGPT запускають OAuth).
  *
- * Тут же з часом з'являться квоти на ключ: решта сервера бачить лише id ключа.
+ * quotaFor(key) — добова квота запитів до порталу для особистого ключа: власна з файлу ключів (daily_limit) або
+ * типова (keyDailyLimit, змінна RADA_KEY_DAILY_LIMIT); 0 — без квоти. Спільний секрет і відкрита адреса квоти не мають
+ * (там немає окремих людей), для них діє лише спільний добовий ліміт сервера.
  */
-export function createAccess({ secret = '', keysFile = '', log = () => {} } = {}) {
+export function createAccess({ secret = '', keysFile = '', keyDailyLimit = 0, log = () => {} } = {}) {
   const secretHash = secret ? crypto.createHash('sha256').update(secret, 'utf8').digest() : null;
   const keys = keysFile ? new KeyStore(keysFile, { log }) : null;
   const open = !secretHash && !keys;
@@ -53,10 +55,16 @@ export function createAccess({ secret = '', keysFile = '', log = () => {} } = {}
     return key ? { ok: true, key } : { ok: false };
   }
 
+  function quotaFor(key) {
+    if (!keys || !key || key === 'secret') return 0;
+    return keys.limitOf(key) || keyDailyLimit || 0;
+  }
+
   return {
     open,
     hasSecret: !!secretHash,
     keys,
     check,
+    quotaFor,
   };
 }

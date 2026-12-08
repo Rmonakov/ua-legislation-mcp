@@ -6,6 +6,7 @@ import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, safeName, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
+import { currentKey } from './request-context.js';
 
 export class RadaError extends Error {
   constructor(kind, message, status = 0) {
@@ -93,7 +94,9 @@ export class RadaClient {
       }
     }
     this.dir = cfg.cacheDir;
-    this._chain = Promise.resolve();
+    // Черга до порталу: підчерга на кожен ключ, запити беруться по колу (lanes — у порядку черги).
+    this._lanes = new Map();
+    this._pumping = false;
     this._lastStart = 0;
     this._cooldownUntil = 0;
     this._paceFile = path.join(this.dir, 'pace.json');
@@ -101,6 +104,11 @@ export class RadaClient {
     this._usageFile = path.join(this.dir, 'usage.json');
     this.usage = { day: todayYmd(), requests: 0, bytes: 0 };
     this._syncUsage();
+    // Добова квота на ключ HTTP-режиму: quotaFor(key) → ліміт запитів до порталу (0 — без квоти).
+    // Типово квоти немає; bin/cli.js підставляє ліміти з файлу ключів і RADA_KEY_DAILY_LIMIT.
+    this.quotaFor = () => 0;
+    this._keyUsageFile = path.join(this.dir, 'key-usage.json');
+    this.keyUsage = { day: todayYmd(), keys: {} };
     this._memo = new Map();
   }
 
@@ -135,6 +143,43 @@ export class RadaClient {
     }
   }
 
+  /** Лічильники ключів за добу — спільні для процесів з однією текою кешу (key-usage.json), як usage.json. */
+  _syncKeyUsage() {
+    const day = todayYmd();
+    const disk = readJson(this._keyUsageFile);
+    const keys = {};
+    const take = (u) => {
+      if (!u || u.day !== day || !u.keys || typeof u.keys !== 'object') return;
+      for (const [k, n] of Object.entries(u.keys)) if (Number.isFinite(n) && n > 0) keys[k] = Math.max(keys[k] || 0, n);
+    };
+    take(disk);
+    take(this.keyUsage);
+    this.keyUsage = { day, keys };
+  }
+
+  _addKeyUsage(key) {
+    this._syncKeyUsage();
+    this.keyUsage.keys[key] = (this.keyUsage.keys[key] || 0) + 1;
+    try {
+      writeFileAtomic(this._keyUsageFile, JSON.stringify(this.keyUsage));
+    } catch {
+      /* кеш недоступний — лічильник лише в пам'яті */
+    }
+  }
+
+  /** Квота ключа на сьогодні: { requests, limit } (limit 0 — без квоти). */
+  keyUsageInfo(key) {
+    this._syncKeyUsage();
+    return { requests: key ? this.keyUsage.keys[key] || 0 : 0, limit: key ? Number(this.quotaFor(key)) || 0 : 0 };
+  }
+
+  /** Скільки запитів чекає в черзі до порталу (для /health). */
+  queueLength() {
+    let n = 0;
+    for (const q of this._lanes.values()) n += q.length;
+    return n;
+  }
+
   usageInfo() {
     this._syncUsage();
     return {
@@ -147,11 +192,44 @@ export class RadaClient {
     };
   }
 
-  /** Ставить запит у чергу: одночасно виконується лише один. */
-  _enqueue(fn) {
-    const run = this._chain.then(fn, fn);
-    this._chain = run.catch(() => {});
-    return run;
+  /**
+   * Ставить запит у чергу: одночасно виконується лише один. Підчерга — на кожен ключ (lane), наступний запит
+   * береться по колу між ключами, тож довга перевірка однієї людини затримує іншу на один-два запити,
+   * а не на всю перевірку. Для одного ключа порядок — як був (першим прийшов — першим пішов).
+   */
+  _enqueue(fn, lane = '') {
+    return new Promise((resolve, reject) => {
+      let q = this._lanes.get(lane);
+      if (!q) {
+        q = [];
+        this._lanes.set(lane, q);
+      }
+      q.push({ fn, resolve, reject });
+      this._pump();
+    });
+  }
+
+  async _pump() {
+    if (this._pumping) return;
+    this._pumping = true;
+    try {
+      for (;;) {
+        const first = this._lanes.entries().next();
+        if (first.done) break;
+        const [lane, q] = first.value;
+        const job = q.shift();
+        // Підчерга йде в кінець кола (або зникає, якщо порожня).
+        this._lanes.delete(lane);
+        if (q.length) this._lanes.set(lane, q);
+        try {
+          job.resolve(await job.fn());
+        } catch (err) {
+          job.reject(err);
+        }
+      }
+    } finally {
+      this._pumping = false;
+    }
   }
 
   /**
@@ -245,8 +323,8 @@ export class RadaClient {
     }
   }
 
-  /** Перевіряє паузу після 429 і добові ліміти (лічильник спільний для всіх процесів). */
-  _checkLimits() {
+  /** Перевіряє паузу після 429, добові ліміти (лічильник спільний для всіх процесів) і квоту ключа. */
+  _checkLimits(key = null) {
     this._syncUsage();
     if (Date.now() < this._cooldownUntil) {
       const s = Math.ceil((this._cooldownUntil - Date.now()) / 1000);
@@ -258,6 +336,18 @@ export class RadaClient {
     if (this.usage.bytes >= this.cfg.dailyByteLimit) {
       throw new RadaError('daily_limit', `Досягнуто добового ліміту обсягу (${Math.round(this.cfg.dailyByteLimit / 1048576)} МБ).`);
     }
+    if (key) {
+      const limit = Number(this.quotaFor(key)) || 0;
+      if (limit > 0) {
+        this._syncKeyUsage();
+        if ((this.keyUsage.keys[key] || 0) >= limit) {
+          throw new RadaError(
+            'key_quota',
+            `Вичерпано вашу добову квоту звернень до порталу Ради (${limit}). Акти, які вже є в кеші сервера, і далі доступні; нові — завтра. Якщо квоти замало, зверніться до адміністратора сервера.`,
+          );
+        }
+      }
+    }
   }
 
   /**
@@ -265,11 +355,14 @@ export class RadaClient {
    * дозволені, але User-Agent завжди рівно «OpenData».
    */
   async _fetch(pathname, { followRedirects = true, headers = {} } = {}) {
+    // Ключ беремо тут, у контексті запиту: функцію з черги виконує той, хто саме обслуговує чергу.
+    const key = currentKey();
     return this._enqueue(async () => {
-      this._checkLimits();
+      this._checkLimits(key);
       await this._waitTurn();
       // Поки ми чекали, інші процеси могли вичерпати спільний добовий ліміт.
-      this._checkLimits();
+      this._checkLimits(key);
+      if (key && (Number(this.quotaFor(key)) || 0) > 0) this._addKeyUsage(key);
 
       const url = this.cfg.baseUrl + pathname;
       this.log(`GET ${url}`);
@@ -309,7 +402,7 @@ export class RadaClient {
       if (res.status === 404) throw new RadaError('not_found', 'Не знайдено (404).', 404);
       if (res.status >= 400) throw new RadaError('http', `Портал повернув помилку HTTP ${res.status}.`, res.status);
       return res;
-    });
+    }, key ?? '');
   }
 
   async _get(pathname, opts = {}) {

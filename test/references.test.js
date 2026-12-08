@@ -238,13 +238,13 @@ test('редакція на дату', () => {
 // ─── Перевірка: картки, елементи, обмеження часу ───────────────────────────
 
 /** Клієнт порталу без мережі: картки й тексти з імітації; кожен «запит» до порталу просуває годинник. */
-function stubClient({ clock, perRequestMs = 0, failOn = null, cached = new Set() } = {}) {
+function stubClient({ clock, perRequestMs = 0, failOn = null, failErr = null, cached = new Set() } = {}) {
   const cards = { '1315-18': CARD_1315, ...Object.fromEntries(Object.entries(EXTRA_ACTS).map(([k, v]) => [k, v.card])) };
   const texts = { '1315-18@20250828': TEXT_1315_CURRENT };
   for (const [k, v] of Object.entries(EXTRA_ACTS)) for (const [ed, t] of Object.entries(v.texts)) texts[`${k}@${ed}`] = t;
   const requests = [];
   const hit = (what) => {
-    if (failOn && what.startsWith(failOn)) throw new RadaError('daily_limit', 'Досягнуто добового ліміту запитів до порталу.');
+    if (failOn && what.startsWith(failOn)) throw failErr || new RadaError('daily_limit', 'Досягнуто добового ліміту запитів до порталу.');
     requests.push(what);
     if (clock) clock.t += perRequestMs;
   };
@@ -347,6 +347,18 @@ test('добовий ліміт: решту не запитуємо, кажем�
   assert.match(row.elements, /не вдалося перевірити/);
   // акти після помилки ліміту не запитуються
   assert.ok(v.skipped.every((s) => /ліміт/.test(s.reason)));
+});
+
+test('квота ключа вичерпана: решту не запитуємо, кажемо прямо', async () => {
+  const idx = makeIndex();
+  const failErr = new RadaError('key_quota', 'Вичерпано вашу добову квоту звернень до порталу Ради (5).');
+  const client = stubClient({ failOn: 'card 376', failErr });
+  const v = reportView(await checkReferences({ text: PROJECT, client, index: idx, dicts: DICTS, budgetMs: 40000 }));
+  const row = v.items.find((x) => x.nreg === '376-2001-п');
+  assert.match(row.issues.join(), /не вдалося перевірити: Вичерпано вашу добову квоту/);
+  assert.ok(v.skipped.length > 0, 'наступні акти пропущено, а не запитано');
+  assert.ok(v.skipped.every((s) => /квоту/.test(s.reason)));
+  assert.ok(!client.requests.some((r) => r.startsWith('card 8073')), 'після вичерпання квоти портал не запитується');
 });
 
 test('перевірка на дату: редакція, чинна на ту дату', async () => {
