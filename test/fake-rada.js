@@ -50,6 +50,22 @@ export const ORGANS_TXT =
 // Фрагмент довідника видань pubs.txt (коди, що трапляються в полі publics картки).
 export const PUBS_TXT = "1\tВідомості Верховної Ради України\r\n8\tГолос України\r\n9\tУрядовий кур'єр\r\n19\tОфіційний вісник України\r\n";
 
+// Зв'язки links.csv — тестові (вигадані) рядки у справжньому форматі `from,to,typ,vid` (docs/DEVELOPMENT.md, розділ 3.10);
+// from і to — dokid з DOC_TXT вище (1 — 1315-18, 2 — Конституція, 3 — 1178-2022-п, 6 — 2939-17, 7 — 999-18, 14 — 4888-20).
+export const LINKS_CSV = [
+  'from,to,typ,vid',
+  '999999,1,p,6', // документ, якого ще немає в doc.txt
+  '14,1,p,1', // 4888-20 змінює 1315-18
+  '7,1,z,22', // дзеркало рядка 1,7,p,22 — той самий зв'язок
+  '6,1,p,6', // 2939-17 відсилає до 1315-18
+  '3,1,z,2', // 1178-2022-п прийнята на виконання 1315-18
+  '1,7,p,22', // 1315-18 визнає нечинним 999-18
+  '1,4,x,6', // невідомий тип запису — не вгадуємо
+  '1,2,p,6', // 1315-18 відсилає до Конституції
+].join('\n');
+// Довідник видів відношень — справжній (test/fixtures/vidnosh.txt, UTF-8; портал віддає Windows-1251).
+export const VIDNOSH_TXT = fs.readFileSync(new URL('./fixtures/vidnosh.txt', import.meta.url), 'utf8');
+
 /** Справжня картка /laws/card/1315-18.json (is_archive, eds[].comment, hist[].comments, publics, anots, projs). */
 export const CARD_1315 = JSON.parse(fs.readFileSync(new URL('./fixtures/1315-18.card.json', import.meta.url), 'utf8'));
 
@@ -135,6 +151,7 @@ export function startFakeRada({ gzip = true } = {}) {
   const state = {
     docTxt: DOC_TXT,
     rTsv: R_TSV,
+    linksCsv: LINKS_CSV,
     rTsvCharset: 'utf-8', // 'utf-8' | 'widows-1251' (так пише портал) | null — без charset
     etag: true,
     lastModified: new Date('2026-07-27T07:57:35Z'),
@@ -205,6 +222,8 @@ export function startFakeRada({ gzip = true } = {}) {
     if (p === '/ogd/zak/laws/data/csv/doc.txt') return sendConditional(encodeCp1251(state.docTxt), 'text/plain; charset=widows-1251');
     if (p === '/ogd/zak/laws/data/csv/typ.txt') return sendConditional(encodeCp1251(TYP_TXT), 'text/plain; charset=widows-1251');
     if (p === '/ogd/zak/laws/data/csv/organs.txt') return sendConditional(encodeCp1251(ORGANS_TXT), 'text/plain; charset=widows-1251');
+    if (p === '/ogd/zak/laws/data/csv/links.csv') return sendConditional(state.linksCsv, 'text/csv');
+    if (p === '/ogd/zak/laws/data/csv/vidnosh.txt') return sendConditional(encodeCp1251(VIDNOSH_TXT), 'text/plain; charset=widows-1251');
     if (p === '/ogd/zak/laws/data/csv/pubs.txt') return sendConditional(encodeCp1251(PUBS_TXT), 'text/plain; charset=widows-1251');
     if (p === '/laws/find/a') {
       const text = url.searchParams.get('text') || '';

@@ -47,7 +47,7 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.ok(png.length <= 10 * 1024, 'до 10 КБ — щоб той самий файл приймав ChatGPT');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_text', 'get_guide', 'list_recent_updates', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
 
     // Методика висновку — для асистентів без навичок Claude (ChatGPT): текст навички без заголовка YAML.
