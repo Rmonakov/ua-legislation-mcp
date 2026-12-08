@@ -8,6 +8,7 @@ import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, guideText } from './guides.js';
+import { LinksStore, RELATION_FILTERS, RELATION_NAMES, groupRelations, parseCardLinks, relationsOf, withCardCounts } from './links.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
 
@@ -21,10 +22,37 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 7. У кінці результату наведи перелік використаних актів: акт, nreg, статус, дата редакції, посилання; для майбутніх редакцій — чи зачіпають вони використані елементи.
 8. Щоб перевірити посилання на акти в тексті проєкту чи висновку (реквізити, назви, статус, чи існують згадані статті й пункти), передай текст у check_references, а не перевіряй акти по одному. Що сервер позначив «не перевірено» — так і подай; якщо він просить повторити виклик — повтори з тим самим текстом. Нерозпізнані згадки перевір окремо (search_acts, get_act_card).
 9. Якщо проєкт вносить зміни до актів («слова … замінити словами …», «викласти в такій редакції», «доповнити пунктом …», «виключити», «вважати відповідно …»), передай текст змін у check_amendments: сервер перевірить кожну інструкцію в офіційному тексті (чи є елемент, чи є слова рівно один раз, нумерацію) і попередить про майбутні редакції. «Перевірте, чи це той елемент» — покажи людині обидва тексти, рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
-10. Перш ніж готувати висновок на проєкт акта чи перевіряти проєкт змін, отримай методику: get_guide з topic «vysnovok» (висновок органу на чужий проєкт) або «perevirka» (перевірка проєкту змін), — якщо такої навички в тебе ще немає. Дотримуйся її порядку роботи і будови результату.
+10. Щоб дізнатися, чим змінювався акт, що він змінює, що прийнято на його виконання, на виконання чого він прийнятий, що його скасувало чи визнало нечинним, — get_act_links (зв'язки з офіційного набору links.csv). Не виводь цього з тексту акта чи з пам'яті.
+11. Перш ніж готувати висновок на проєкт акта чи перевіряти проєкт змін, отримай методику: get_guide з topic «vysnovok» (висновок органу на чужий проєкт) або «perevirka» (перевірка проєкту змін), — якщо такої навички в тебе ще немає. Дотримуйся її порядку роботи і будови результату.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
 
 const CHECK_MAX_CHARS = 200000;
+
+// Одна таблиця зв'язків (~25 МБ) на клієнт порталу: у HTTP-режимі сервер створюється на кожне підключення.
+const DEFAULT_LINKS = new WeakMap();
+function linksFor(client) {
+  if (!DEFAULT_LINKS.has(client)) DEFAULT_LINKS.set(client, new LinksStore(client, client.cfg, { log: client.log }));
+  return DEFAULT_LINKS.get(client);
+}
+
+const LINKS_DEFAULT_PER_GROUP = 10;
+const LINKS_DEFAULT_ONE = 50;
+
+/** Рядок про пов'язаний документ: nreg — назва, вид, реквізити, статус, посилання; або чесне «немає в переліку». */
+function linkedDocLine(d, dokid, dicts) {
+  if (!d) return `  • документ із внутрішнім номером ${dokid} — немає в локальному переліку документів (doc.txt), імовірно новий; повторіть пізніше`;
+  const org = d.organs[0];
+  const meta = [];
+  const type = dicts?.types && d.types[0] ? dicts.types.get(d.types[0]) : null;
+  if (type) meta.push(type);
+  if (org?.date || org?.num) meta.push([org.date ? `від ${fmtDate(org.date)}` : '', org.num ? `№ ${org.num}` : ''].filter(Boolean).join(' '));
+  meta.push(statusLabel(d.status).toLowerCase());
+  return `  • ${d.nreg} — ${d.title}\n    ${meta.join(' | ')} | ${siteLink(d.nreg, d.edition || null)}`;
+}
+
+/** Найраніша дата прийняття документа (РРРРММДД) — для порядку «новіші першими». */
+const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0] || '';
+
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
@@ -143,7 +171,8 @@ async function futureEditionsCheck({ client, nreg, editions }, r) {
  * onToolResult({ tool, result }) — для журналу звернень HTTP-режиму: result 'ok' | 'error' | 'exception'
  * (без аргументів і тексту відповіді).
  */
-export function createMcpServer({ client, index, compat = false, onToolResult = null }) {
+export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null }) {
+  const linkStore = links || linksFor(client);
   const server = new McpServer({ name: 'ua-legislation', version: VERSION }, { instructions: SERVER_INSTRUCTIONS });
   if (onToolResult) {
     const register = server.registerTool.bind(server);
@@ -222,6 +251,125 @@ export function createMcpServer({ client, index, compat = false, onToolResult = 
         const card = await client.getCard(ref.nreg);
         const dicts = await client.getDicts();
         return ok(cardToText(summarizeCard(card, { dicts })));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'get_act_links',
+    {
+      title: "Зв'язки акта: зміни, виконання, чинність",
+      description:
+        "Показує зв'язки акта з іншими документами за офіційним набором відкритих даних links.csv: чим змінювався, що він змінює, " +
+        'що прийнято на його виконання, на виконання чого прийнятий, що його скасувало чи визнало нечинним, що вводить його в дію, хто на нього посилається. ' +
+        'Для кожного документа — nreg, назва, реквізити, статус і офіційне посилання; новіші — першими. ' +
+        "Перший виклик завантажує набір зв'язків (~25 МБ) і перелік документів (~50 МБ) — може тривати до хвилини.",
+      inputSchema: {
+        nreg: z.string().min(1).describe('Код документа nreg (напр. 1315-18, 1178-2022-п) або посилання zakon.rada.gov.ua'),
+        relation: z
+          .enum(RELATION_NAMES)
+          .optional()
+          .describe(
+            "Які зв'язки: all — усі (типово, по кілька в кожній групі); " +
+              Object.entries(RELATION_FILTERS)
+                .map(([k, v]) => `${k} — ${v.label}`)
+                .join('; '),
+          ),
+        limit: z
+          .number()
+          .int()
+          .min(1)
+          .max(500)
+          .optional()
+          .describe(`Скільки документів показати в кожній групі (типово ${LINKS_DEFAULT_PER_GROUP} для all, ${LINKS_DEFAULT_ONE} для одного виду)`),
+      },
+      annotations: { title: "Зв'язки акта", ...READ_ONLY },
+    },
+    async ({ nreg, relation, limit }) => {
+      try {
+        const rel = relation || 'all';
+        const ref = parseDocRef(nreg);
+        const [idxState, linkState] = await Promise.all([index.ensure(), linkStore.ensure()]);
+        if (linkState !== 'ready') {
+          if (linkState === 'building') return ok("Набір зв'язків links.csv ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.");
+          const why = linkStore.lastError ? ` (${linkStore.lastError.message})` : '';
+          return {
+            content: [{ type: 'text', text: `Не вдалося отримати офіційний набір зв'язків links.csv${why}. Зв'язків не показано — не робіть висновків про зміни акта без них; перевірте картку (get_act_card).` }],
+            isError: true,
+          };
+        }
+        if (idxState !== 'ready') return ok('Локальний перелік документів ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.');
+
+        const doc = index.byNreg(ref.nreg);
+        let dokid = doc?.dokid;
+        let title = doc?.title;
+        let status = doc ? statusLabel(doc.status) : null;
+        let edition = doc?.edition || null;
+        // Картка — для звірки кількості зв'язків (поле links) і точної дати редакції; без неї перелік не звіряємо.
+        let card = null;
+        let cardError = null;
+        try {
+          card = await client.getCard(ref.nreg);
+        } catch (err) {
+          if (!dokid) throw err;
+          cardError = err;
+        }
+        if (card) {
+          const s = summarizeCard(card);
+          title = s.title || title;
+          status = s.status.label;
+          edition = s.currentEdition || edition;
+          // Документа немає в локальному переліку (новий або архівна копія) — внутрішній номер беремо з картки.
+          if (!dokid) dokid = Number(card.dokid);
+          if (!dokid) return fail(new Error(`У картці ${ref.nreg} немає внутрішнього номера документа — зв'язки знайти не вдалося.`));
+        }
+
+        const [vidnosh, dicts] = await Promise.all([client.getVidnosh().catch(() => null), client.getDicts()]);
+        const { relations, unknown } = relationsOf(linkStore.table, dokid);
+        const counts = card ? parseCardLinks(card.links) : null;
+        const groups = withCardCounts(groupRelations(relations, vidnosh, rel), counts, vidnosh, rel);
+        const per = limit ?? (rel === 'all' ? LINKS_DEFAULT_PER_GROUP : LINKS_DEFAULT_ONE);
+        const dataDate = linkStore.dataDate();
+        const out = [
+          title || ref.nreg,
+          `nreg: ${ref.nreg} | Статус: ${status || 'невідомо'}${edition ? ` | Редакція від ${fmtDate(edition)}` : ''}`,
+          `Офіційний текст: ${siteLink(ref.nreg, edition)}`,
+          `Джерело зв'язків: офіційний набір links.csv порталу відкритих даних ВРУ${dataDate ? ` (оновлено ${dataDate.toISOString().slice(0, 10)})` : ''}; назви відношень — довідник vidnosh.`,
+        ];
+        if (!vidnosh) out.push('Увага: довідник видів відношень (vidnosh) недоступний — замість назв показано коди.');
+        if (cardError) out.push(`Увага: кількість зв'язків з карткою акта не звірено (${cardError.message}) — перелік може бути неповним.`);
+        else if (card && !counts) out.push("Увага: у картці акта немає лічильників зв'язків — кількість не звірено, перелік може бути неповним.");
+        out.push('---');
+        if (!groups.length) {
+          const what = rel === 'all' ? "зв'язків" : `зв'язків виду «${RELATION_FILTERS[rel].label}»`;
+          out.push(counts ? `Ні в наборі links.csv, ні в картці акта ${what} для цього документа немає.` : `У наборі links.csv ${what} для цього документа немає.`);
+          return ok(out.join('\n'));
+        }
+        let incomplete = false;
+        for (const g of groups) {
+          if (!g.items.length) {
+            incomplete = true;
+            out.push(`${g.label} — у картці акта ${g.card}; у відкритому наборі links.csv цих документів немає.`);
+            continue;
+          }
+          const docs = g.items.map((id) => ({ id, d: index.byDokid(id) }));
+          docs.sort((a, b) => adoptDate(b.d).localeCompare(adoptDate(a.d)) || b.id - a.id);
+          const more = g.card > docs.length;
+          if (more) incomplete = true;
+          out.push(`${g.label} — ${docs.length}${more ? ` (у картці акта — ${g.card}; решти документів у відкритому наборі links.csv немає)` : ''}:`);
+          for (const x of docs.slice(0, per)) out.push(linkedDocLine(x.d, x.id, dicts));
+          if (docs.length > per) {
+            const name = Object.entries(RELATION_FILTERS).find(([, v]) => v.dir === g.dir && v.vids.includes(g.vid))?.[0];
+            const hint = docs.length > 500 ? `понад 500 — інструмент покаже не більше 500 (${name ? `relation=${name}, ` : ''}limit=500); решта — на сторінці акта` : `усі: ${name ? `relation=${name}, ` : ''}limit=${docs.length}`;
+            out.push(`  … ще ${docs.length - per} (${hint})`);
+          }
+        }
+        if (unknown) out.push(`Не враховано рядків з невідомим типом запису: ${unknown}.`);
+        if (incomplete) out.push(`Де в картці більше, ніж у переліку, перелік неповний: у відкритому наборі links.csv є не всі зв'язки, які рахує картка (імовірно, бракує документів поза відкритим переліком). Не подавайте такий перелік як повний; решту людина знайде на сторінці акта: ${siteLink(ref.nreg)}`);
+        out.push('', "Чинність і зміст пов'язаних документів перевіряйте через get_act_card і get_act_text.");
+        return ok(out.join('\n'));
       } catch (err) {
         return fail(err);
       }
@@ -541,6 +689,7 @@ export function createMcpServer({ client, index, compat = false, onToolResult = 
           `Запитів сьогодні: ${u.requests} з ${u.requestLimit}; обсяг: ${u.megabytes} з ${u.megabyteLimit} МБ`,
           `Пауза між запитами: ${u.paceSeconds} с`,
           `Локальний перелік документів: ${docs}${index.lastError ? `; остання помилка: ${index.lastError.message}` : ''}`,
+          `Набір зв'язків links.csv: ${linkStore.table ? `${linkStore.table.count} зв'язків${linkStore.dataDate() ? ` (оновлено ${linkStore.dataDate().toISOString().slice(0, 10)})` : ''}` : linkStore.building ? 'завантажується' : 'ще не завантажено'}${linkStore.lastError ? `; остання помилка: ${linkStore.lastError.message}` : ''}`,
           `Кеш: ${client.cfg.cacheDir}${client.cacheWarning ? ` (${client.cacheWarning})` : ''}`,
         ].join('\n'),
       );
