@@ -267,7 +267,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       }
     } catch (err) {
       a.error = err instanceof RadaError ? err.message : String(err?.message || err);
-      if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
+      if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
     }
     done++;
   }

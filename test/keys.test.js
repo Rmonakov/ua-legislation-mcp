@@ -100,7 +100,7 @@ test('файл ключів: add / list / disable; у файлі лише хеш
   assert.deepEqual(fs.readdirSync(path.dirname(file)), ['keys.json'], 'тимчасових файлів не лишилося');
 
   const listed = listKeys(file);
-  assert.deepEqual(Object.keys(listed[0]).sort(), ['created', 'disabled', 'id', 'label']);
+  assert.deepEqual(Object.keys(listed[0]).sort(), ['created', 'disabled', 'id', 'label', 'limit']);
   assert.ok(!JSON.stringify(listed).includes(data.keys[0].sha256), 'у переліку немає хешів');
 
   assert.deepEqual(disableKey(file, 'k1'), { id: 'k1', label: 'Працівник 1', already: false });
@@ -193,8 +193,22 @@ test('CLI keys add / list / disable', async () => {
   const list = await runCli(['keys', 'list'], e);
   assert.equal(list.code, 0);
   assert.match(list.stdout, /Ключів: 1, активних: 1\./);
-  assert.match(list.stdout, /k1\s+активний\s+\d{4}-\d{2}-\d{2} Юридичний департамент, працівник 1/);
+  assert.match(list.stdout, /k1\s+активний\s+\d{4}-\d{2}-\d{2}\s+квота типова\s+Юридичний департамент, працівник 1/);
   assert.ok(!list.stdout.includes(key) && !list.stdout.includes(sha256Hex(key)), 'list не показує ні ключа, ні хешу');
+
+  // Добова квота: при створенні і окремою командою.
+  const add2 = await runCli(['keys', 'add', 'Працівник 2', '--limit', '50'], e);
+  assert.equal(add2.code, 0, add2.stderr);
+  assert.match(add2.stdout, /Добова квота: 50 запитів до порталу/);
+  assert.equal(readKeysFile(file).keys[1].daily_limit, 50);
+  const lim = await runCli(['keys', 'limit', 'k1', '300'], e);
+  assert.equal(lim.code, 0, lim.stderr);
+  assert.match(lim.stdout, /Ключ k1 .*добова квота — 300/);
+  assert.match((await runCli(['keys', 'list'], e)).stdout, /k1\s+активний\s+\S+\s+квота 300\s+/);
+  assert.match((await runCli(['keys', 'limit', 'k2', '0'], e)).stdout, /власну квоту знято/);
+  assert.equal(readKeysFile(file).keys[1].daily_limit, undefined);
+  assert.equal((await runCli(['keys', 'limit', 'k1', 'багато'], e)).code, 1);
+  assert.equal((await runCli(['keys', 'limit', 'k9', '5'], e)).code, 1);
 
   const dis = await runCli(['keys', 'disable', 'k1'], e);
   assert.equal(dis.code, 0);

@@ -8,6 +8,7 @@ import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, guideText } from './guides.js';
+import { currentKey } from './request-context.js';
 import { LinksStore, RELATION_FILTERS, RELATION_NAMES, groupRelations, parseCardLinks, relationsOf, withCardCounts } from './links.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
@@ -681,12 +682,14 @@ export function createMcpServer({ client, index, links = null, compat = false, o
     },
     async () => {
       const u = client.usageInfo();
+      const q = client.keyUsageInfo(currentKey());
       const docs = index.docs ? `${index.docs.length} документів (файл від ${index.loadedFrom?.toISOString().slice(0, 10)})` : index._building ? 'завантажується' : 'ще не завантажено';
       return ok(
         [
           `ua-legislation-mcp ${VERSION}`,
           `Портал: ${client.cfg.baseUrl}`,
           `Запитів сьогодні: ${u.requests} з ${u.requestLimit}; обсяг: ${u.megabytes} з ${u.megabyteLimit} МБ`,
+          ...(q.limit ? [`Ваша квота на сьогодні: ${q.requests} з ${q.limit} запитів до порталу (те, що вже є в кеші, — без обмежень)`] : []),
           `Пауза між запитами: ${u.paceSeconds} с`,
           `Локальний перелік документів: ${docs}${index.lastError ? `; остання помилка: ${index.lastError.message}` : ''}`,
           `Набір зв'язків links.csv: ${linkStore.table ? `${linkStore.table.count} зв'язків${linkStore.dataDate() ? ` (оновлено ${linkStore.dataDate().toISOString().slice(0, 10)})` : ''}` : linkStore.building ? 'завантажується' : 'ще не завантажено'}${linkStore.lastError ? `; остання помилка: ${linkStore.lastError.message}` : ''}`,

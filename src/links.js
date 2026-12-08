@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { runInBackground } from './request-context.js';
 
 // Зв'язки між документами — з офіційного набору links.csv порталу відкритих даних і довідника видів відношень vidnosh.
 // Формат (docs/DEVELOPMENT.md, розділ 3.10): CSV `from,to,typ,vid`; from і to — внутрішні номери документів (dokid,
@@ -223,7 +224,8 @@ export class LinksStore {
     if (this._building) return this._building;
     // Після невдачі не завантажуємо ~25 МБ знову щонайменше 30 хвилин.
     if (this._failedAt && Date.now() - this._failedAt < 30 * 60_000) return Promise.resolve();
-    this._building = (async () => {
+    // Службова робота сервера: не рахується до квоти того, чий запит її запустив.
+    this._building = runInBackground(async () => {
       try {
         const r = await this.client.downloadLinks(this.file);
         if (r.notModified && this.table) {
@@ -241,7 +243,7 @@ export class LinksStore {
       } finally {
         this._building = null;
       }
-    })();
+    });
     return this._building;
   }
 

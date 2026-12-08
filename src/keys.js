@@ -7,8 +7,9 @@ import path from 'node:path';
  *
  * Самих ключів у файлі немає — лише їхні SHA-256. Формат:
  *   { "version": 1, "keys": [ { "id": "k1", "label": "…", "sha256": "<64 hex>",
- *                               "created": "2026-12-07T10:00:00.000Z", "disabled": false } ] }
- * Інші поля запису (на майбутнє — добова квота) зберігаються як є.
+ *                               "created": "2026-12-07T10:00:00.000Z", "disabled": false, "daily_limit": 300 } ] }
+ * daily_limit — необов'язкова добова квота запитів до порталу для цього ключа (0 або немає — типова, RADA_KEY_DAILY_LIMIT).
+ * Інші поля запису зберігаються як є.
  */
 
 export const KEYS_FILE_VERSION = 1;
@@ -42,6 +43,7 @@ export function parseKeysJson(raw) {
     if (seen.has(k.id)) throw new Error(`id «${k.id}» повторюється`);
     seen.add(k.id);
     if (typeof k.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(k.sha256)) throw new Error(`у ключа ${k.id} немає коректного "sha256"`);
+    if (k.daily_limit !== undefined && !(Number.isInteger(k.daily_limit) && k.daily_limit >= 0)) throw new Error(`у ключа ${k.id} "daily_limit" — не ціле невід'ємне число`);
   }
   return data;
 }
@@ -96,8 +98,15 @@ function nextId(keys) {
   return `k${max + 1}`;
 }
 
+/** Квота з командного рядка: ціле число ≥ 0 (0 — типова квота сервера). */
+export function parseLimit(value) {
+  const s = String(value ?? '').trim();
+  if (!/^\d{1,7}$/.test(s)) throw new Error(`квота — ціле число запитів на добу (0 — типова), а не «${s}»`);
+  return Number(s);
+}
+
 /** Створює ключ і записує його хеш. Повертає { id, label, key } — key показують людині один раз. */
-export function addKey(file, label, { now = new Date() } = {}) {
+export function addKey(file, label, { now = new Date(), limit = 0 } = {}) {
   const lbl = String(label ?? '').trim();
   if (!lbl) throw new Error('потрібен підпис ключа, наприклад: keys add "Юридичний департамент, працівник 1"');
   if (lbl.length > 200) throw new Error('підпис задовгий (понад 200 символів)');
@@ -105,14 +114,27 @@ export function addKey(file, label, { now = new Date() } = {}) {
   const key = generateKey();
   const id = nextId(data.keys);
   data.version = data.version || KEYS_FILE_VERSION;
-  data.keys.push({ id, label: lbl, sha256: sha256Hex(key), created: now.toISOString(), disabled: false });
+  const rec = { id, label: lbl, sha256: sha256Hex(key), created: now.toISOString(), disabled: false };
+  if (limit > 0) rec.daily_limit = limit;
+  data.keys.push(rec);
   writeKeysFile(file, data);
   return { id, label: lbl, key };
 }
 
 /** Перелік без ключів і хешів. */
 export function listKeys(file) {
-  return readKeysFile(file).keys.map((k) => ({ id: k.id, label: k.label || '', created: k.created || '', disabled: k.disabled === true }));
+  return readKeysFile(file).keys.map((k) => ({ id: k.id, label: k.label || '', created: k.created || '', disabled: k.disabled === true, limit: k.daily_limit || 0 }));
+}
+
+/** Задає ключу добову квоту (0 — типова квота сервера). Повертає { id, label, limit }. */
+export function setKeyLimit(file, id, limit) {
+  const data = readKeysFile(file);
+  const k = data.keys.find((x) => x.id === id);
+  if (!k) throw new Error(`ключа з номером «${id}» немає (перелік: keys list)`);
+  if (limit > 0) k.daily_limit = limit;
+  else delete k.daily_limit;
+  writeKeysFile(file, data);
+  return { id: k.id, label: k.label || '', limit };
 }
 
 /** Вимикає ключ. Повертає { id, label, already } або кидає помилку, якщо такого id немає. */
@@ -162,7 +184,7 @@ export class KeyStore {
     this._sig = sig;
     try {
       const data = parseKeysJson(fs.readFileSync(this.file, 'utf8'));
-      this._active = data.keys.filter((k) => k.disabled !== true).map((k) => ({ id: k.id, hash: Buffer.from(k.sha256, 'hex') }));
+      this._active = data.keys.filter((k) => k.disabled !== true).map((k) => ({ id: k.id, hash: Buffer.from(k.sha256, 'hex'), limit: k.daily_limit || 0 }));
       this.error = null;
       this.log(`Файл ключів прочитано: активних ключів — ${this._active.length}.`);
     } catch (err) {
@@ -174,6 +196,12 @@ export class KeyStore {
 
   get activeCount() {
     return this._active.length;
+  }
+
+  /** Власна квота ключа з файлу (0 — не задано). */
+  limitOf(id) {
+    this.refresh();
+    return this._active.find((k) => k.id === id)?.limit || 0;
   }
 
   /** id ключа або null. Порівнюються хеші (timingSafeEqual), перебираються всі записи. */
