@@ -8,7 +8,7 @@ import { changedFragment, diffLines, locate, parseStructure, topLevelSummary } f
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { extractArticle, findInText, outline, page } from './text.js';
-import { GUIDES, GUIDE_TOPICS, guideText } from './guides.js';
+import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
 import { LinksStore, RELATION_FILTERS, RELATION_NAMES, groupRelations, parseCardLinks, relationsOf, withCardCounts } from './links.js';
 
@@ -185,7 +185,12 @@ async function futureEditionsCheck({ client, nreg, editions }, r) {
  */
 export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null }) {
   const linkStore = links || linksFor(client);
-  const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions: SERVER_INSTRUCTIONS });
+  // Методики органу (RADA_GUIDES_DIR) читаються під час створення сервера: у HTTP-режимі — на кожне звернення,
+  // тож новий чи змінений файл діє без перезапуску.
+  const extraGuides = loadExtraGuides(client.cfg?.guidesDir, { log: client.log });
+  const extraNote = extraGuidesInstruction(extraGuides);
+  const instructions = extraNote ? `${SERVER_INSTRUCTIONS}\n${extraNote}` : SERVER_INSTRUCTIONS;
+  const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions });
   if (onToolResult) {
     const register = server.registerTool.bind(server);
     server.registerTool = (name, config, handler) =>
@@ -704,6 +709,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           `Пауза між запитами: ${u.paceSeconds} с`,
           `Локальний перелік документів: ${docs}${index.lastError ? `; остання помилка: ${index.lastError.message}` : ''}`,
           `Набір зв'язків links.csv: ${linkStore.table ? `${linkStore.table.count} зв'язків${linkStore.dataDate() ? ` (оновлено ${linkStore.dataDate().toISOString().slice(0, 10)})` : ''}` : linkStore.building ? 'завантажується' : 'ще не завантажено'}${linkStore.lastError ? `; остання помилка: ${linkStore.lastError.message}` : ''}`,
+          ...(extraGuides.length ? [`Методики органу (get_guide): ${extraGuides.map((g) => g.topic).join(', ')}`] : []),
           `Кеш: ${client.cfg.cacheDir}${client.cacheWarning ? ` (${client.cacheWarning})` : ''}`,
         ].join('\n'),
       );
@@ -717,15 +723,21 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       description:
         'Повертає методику (порядок роботи, будову результату, формулювання): ' +
         GUIDE_TOPICS.map((t) => `«${t}» — ${GUIDES[t].title.toLowerCase()}`).join('; ') +
+        (extraGuides.length ? `; методики органу на цьому сервері: ${extraGuides.map((g) => `«${g.topic}» — ${g.title}`).join('; ')}` : '') +
         '. Виклич перед підготовкою висновку на проєкт акта чи перевіркою проєкту змін, якщо такої навички в тебе ще немає, і дотримуйся її. ' +
         'До порталу не звертається.',
       inputSchema: {
-        topic: z.enum(GUIDE_TOPICS).describe('vysnovok — висновок на чужий проєкт; perevirka — перевірка проєкту змін; dzherela — офіційні джерела й цитування'),
+        topic: z
+          .enum([...GUIDE_TOPICS, ...extraGuides.map((g) => g.topic)])
+          .describe(
+            'vysnovok — висновок на чужий проєкт; perevirka — перевірка проєкту змін; dzherela — офіційні джерела й цитування' +
+              (extraGuides.length ? `; ${extraGuides.map((g) => `${g.topic} — методика органу: ${g.title}`).join('; ')}` : ''),
+          ),
       },
       annotations: { title: 'Методика', ...READ_ONLY, openWorldHint: false },
     },
     async ({ topic }) => {
-      const text = guideText(topic);
+      const text = guideText(topic, extraGuides);
       if (text === null) return { content: [{ type: 'text', text: `Методику «${topic}» не знайдено в цій збірці сервера. Працюй за правилами з інструкцій сервера.` }], isError: true };
       return ok(text);
     },
