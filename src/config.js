@@ -81,6 +81,8 @@ export function loadConfig(env = process.env) {
     updatesTtlMs: 30 * 60_000,
     dictTtlMs: 30 * 86_400_000,
     indexMaxAgeMs: Math.max(1, num(env.RADA_INDEX_MAX_AGE_DAYS, 7)) * 86_400_000,
+    // links.csv (~25 МБ) портал оновлює щодня; копія перевіряється умовним запитом не частіше цього строку.
+    linksMaxAgeMs: Math.max(1, num(env.RADA_LINKS_MAX_AGE_HOURS, 24)) * 3_600_000,
     timeoutMs: Math.max(10, num(env.RADA_TIMEOUT_SECONDS, 120)) * 1000,
     // check_references: скільки секунд один виклик може чекати на нові запити до порталу (решта — у наступному виклику).
     checkBudgetMs: Math.max(10, Math.min(num(env.RADA_CHECK_BUDGET_SECONDS, 40), 600)) * 1000,

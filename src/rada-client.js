@@ -5,6 +5,7 @@ import { USER_AGENT } from './config.js';
 import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, safeName, todayYmd } from './format.js';
+import { parseVidnosh } from './links.js';
 
 export class RadaError extends Error {
   constructor(kind, message, status = 0) {
@@ -571,6 +572,24 @@ export class RadaClient {
   async downloadDump(targetFile) {
     const r = await this._getConditional('/ogd/zak/laws/data/csv/doc.txt', targetFile, 0);
     return { body: r.body, notModified: r.notModified };
+  }
+
+  /**
+   * Зв'язки між документами (links.csv, ~25 МБ, оновлюється щодня) — для get_act_links.
+   * Умовний запит, на 304 — наявна копія. Повертає { body, notModified }.
+   */
+  async downloadLinks(targetFile) {
+    const r = await this._getConditional('/ogd/zak/laws/data/csv/links.csv', targetFile, 0);
+    return { body: r.body, notModified: r.notModified };
+  }
+
+  /** Довідник видів відношень vidnosh: Map код → { direct, reverse } (три колонки, тому не getDict). Кеш 30 днів. */
+  async getVidnosh() {
+    if (this._memo.has('vidnosh')) return this._memo.get('vidnosh');
+    const { body } = await this._getConditional('/ogd/zak/laws/data/csv/vidnosh.txt', this._cachePath('dicts', 'vidnosh.txt'), this.cfg.dictTtlMs);
+    const map = parseVidnosh(decodeCp1251(body));
+    this._memo.set('vidnosh', map);
+    return map;
   }
 
   /** Офіційний пошук за назвою: /laws/find/a?text=… (перенаправлення = однозначний збіг). */

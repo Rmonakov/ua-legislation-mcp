@@ -5,6 +5,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { loadConfig, VERSION } from '../src/config.js';
 import { RadaClient } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
+import { LinksStore } from '../src/links.js';
 import { createMcpServer } from '../src/server.js';
 import { fmtDate, statusLabel } from '../src/format.js';
 import { createAccess } from '../src/access.js';
@@ -124,6 +125,7 @@ const log = (msg) => {
 };
 const client = new RadaClient(cfg, { log });
 const index = new IndexStore(client, cfg, { log });
+const links = new LinksStore(client, cfg, { log });
 const compatFor = (mode) => (cfg.compatTools === 'on' ? true : cfg.compatTools === 'off' ? false : mode === 'http');
 
 async function runCheck() {
@@ -140,7 +142,7 @@ async function runCheck() {
 }
 
 async function runStdio() {
-  const server = createMcpServer({ client, index, compat: compatFor('stdio') });
+  const server = createMcpServer({ client, index, links, compat: compatFor('stdio') });
   await server.connect(new StdioServerTransport());
   log(`stdio server started, cache: ${cfg.cacheDir}`);
 }
@@ -262,7 +264,7 @@ async function runHttp() {
     if (first && typeof first.method === 'string') entry.method = first.method;
     if (first?.method === 'tools/call' && typeof first.params?.name === 'string') entry.tool = first.params.name.slice(0, 64);
     try {
-      const server = createMcpServer({ client, index, compat, onToolResult: ({ result }) => (toolResult = result) });
+      const server = createMcpServer({ client, index, links, compat, onToolResult: ({ result }) => (toolResult = result) });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on('close', () => {
         transport.close().catch(() => {});

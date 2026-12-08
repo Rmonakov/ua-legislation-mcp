@@ -49,6 +49,7 @@ export function parseDocLine(line) {
   const n = f.length;
   const title = f.slice(2, n - 6).join(' ').trim();
   return {
+    dokid,
     nreg,
     title,
     status: Number(f[n - 6]) || 0,
@@ -166,7 +167,9 @@ export class IndexStore {
     if (age > this.cfg.indexMaxAgeMs && !memFresh) {
       const p = this._startBuild();
       if (!this.docs) {
-        await Promise.race([p, new Promise((r) => setTimeout(r, waitMs))]);
+        let timer;
+        await Promise.race([p, new Promise((r) => (timer = setTimeout(r, waitMs)))]);
+        clearTimeout(timer); // інакше таймер тримає процес до кінця очікування
       }
     }
     return this.docs ? 'ready' : this._building ? 'building' : 'unavailable';
@@ -231,6 +234,7 @@ export class IndexStore {
     const byMinjust = new Map();
     const byDate = new Map();
     const byNreg = new Map();
+    const byDokid = new Map();
     const add = (map, key, d) => {
       if (!key) return;
       const list = map.get(key);
@@ -240,6 +244,7 @@ export class IndexStore {
       } else map.set(key, [d]);
     };
     for (const d of this.docs || []) {
+      byDokid.set(d.dokid, d);
       if (isArchiveTitle(d.title)) continue;
       byNreg.set(d.nreg, d);
       for (const o of d.organs) {
@@ -250,7 +255,7 @@ export class IndexStore {
       const mj = d.minjust.split(':');
       if (mj.length >= 3) add(byMinjust, foldNum(mj.slice(2).join(':')), d);
     }
-    this._lookup = { docs: this.docs, byNum, byTitle, byMinjust, byDate, byNreg };
+    this._lookup = { docs: this.docs, byNum, byTitle, byMinjust, byDate, byNreg, byDokid };
     return this._lookup;
   }
 
@@ -276,6 +281,12 @@ export class IndexStore {
   byNreg(nreg) {
     if (!this.docs) return null;
     return this._lookups().byNreg.get(nreg) || null;
+  }
+
+  /** Запис переліку за внутрішнім номером dokid (як у links.csv), архівні копії теж. */
+  byDokid(dokid) {
+    if (!this.docs) return null;
+    return this._lookups().byDokid.get(Number(dokid)) || null;
   }
 
   /** Документ за номером державної реєстрації в Мін'юсті («1736/45142»). */
