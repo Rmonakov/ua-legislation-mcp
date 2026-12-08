@@ -284,7 +284,7 @@ test('навички й інструкції сервера: застереже�
   // 0.2г: навичка висновку спирається на обидві навички, розрізняє перевірене сервером і оцінки, дає позиції за Регламентом.
   const vysnovok = fs.readFileSync(new URL('npa-vysnovok/SKILL.md', dir), 'utf8');
   assert.match(vysnovok, /^---\r?\nname: "npa-vysnovok"\r?\n/);
-  for (const s of ['npa-perevirka-proektu', 'npa-ofitsiini-dzherela', 'check_references', 'check_amendments', 'перевірено сервером', 'не перевірено', 'погоджено без зауважень', 'погоджено із зауваженнями', 'не підтримано']) assert.ok(vysnovok.includes(s), s);
+  for (const s of ['npa-perevirka-proektu', 'npa-ofitsiini-dzherela', '§ 33 п. 5', 'форми, яку встановив цей орган', 'check_references', 'check_amendments', 'перевірено сервером', 'не перевірено', 'погоджено без зауважень', 'погоджено із зауваженнями', 'не підтримано']) assert.ok(vysnovok.includes(s), s);
 });
 
 test('методики в сервері: кожна навичка доступна через get_guide, без заголовка YAML', async () => {
