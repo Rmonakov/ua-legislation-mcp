@@ -173,6 +173,19 @@ export class RadaClient {
     return { requests: key ? this.keyUsage.keys[key] || 0 : 0, limit: key ? Number(this.quotaFor(key)) || 0 : 0 };
   }
 
+  /**
+   * Орієнтовно, скільки мілісекунд мине, доки виконаються ще `requests` запитів до порталу: залишок поточної паузи,
+   * черга інших звернень і власні запити — кожен через паузу. Для часового бюджету check_references і check_amendments:
+   * акт, який уже не встигне, краще лишити на наступний виклик, ніж змусити клієнта чекати понад бюджет.
+   */
+  estimateWaitMs(requests = 1) {
+    if (requests <= 0) return 0;
+    const disk = readJson(this._paceFile);
+    const last = Math.max(this._lastStart, disk && Number.isFinite(disk.lastStart) ? disk.lastStart : 0);
+    const first = Math.max(0, Math.min(last + this.cfg.paceMs - Date.now(), this.cfg.paceMs));
+    return first + (this.queueLength() + requests - 1) * this.cfg.paceMs;
+  }
+
   /** Скільки запитів чекає в черзі до порталу (для /health). */
   queueLength() {
     let n = 0;

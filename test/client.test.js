@@ -496,3 +496,15 @@ test('індекс: застарілий перелік перевіряєтьс
   assert.ok(idx._fileAge() < 60_000, 'строк локальної копії подовжено');
   assert.ok(Date.now() - idx._loadedAt < 60_000);
 });
+
+test('estimateWaitMs: залишок паузи, черга і власні запити — кожен через паузу', async () => {
+  const { client } = mk({ RADA_PACE_SECONDS: '6' });
+  assert.equal(client.estimateWaitMs(0), 0);
+  // Портал ще не запитували: перший запит — одразу, кожен наступний — через 6 с.
+  assert.equal(client.estimateWaitMs(1), 0);
+  assert.equal(client.estimateWaitMs(3), 12000);
+  // Щойно почався запит: спершу дочекатися кінця паузи.
+  client._lastStart = Date.now();
+  const w = client.estimateWaitMs(2);
+  assert.ok(w > 11000 && w <= 12000, `очікування ${w} мс`);
+});

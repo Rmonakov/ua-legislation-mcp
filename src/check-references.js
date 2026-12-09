@@ -243,12 +243,19 @@ export async function checkReferences({ text, date = null, client, index, dicts 
 
   let stopReason = null;
   let done = 0;
+  let fetched = 0;
+  // Скільки запитів до порталу потрібно акту: картка і, якщо згадано елементи, текст редакції.
+  const need = (a) => (client.peekCard(a.nreg) ? 0 : 1) + (a.needsText ? 1 : 0);
+  // Бюджет перевіряється з урахуванням того, скільки ще чекати порталу: акт, що не встигне, — у наступний виклик
+  // (перший акт виклику — завжди, щоб повторні виклики просувалися навіть при довгій черзі).
+  const overBudget = (a) => now() - started + (client.estimateWaitMs?.(need(a)) ?? 0) > budgetMs;
   for (const { a, cached } of order) {
     onProgress(done, order.length, `Перевірка: ${a.doc.title.slice(0, 80)}`);
-    if (!cached && (stopReason || now() - started > budgetMs)) {
+    if (!cached && (stopReason || (fetched > 0 && overBudget(a)))) {
       a.skipped = stopReason || 'time';
       continue;
     }
+    if (!cached) fetched++;
     try {
       const card = await client.getCard(a.nreg);
       const s = summarizeCard(card);

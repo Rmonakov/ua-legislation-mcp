@@ -327,3 +327,36 @@ test('--check повідомляє про доступність порталу'
   assert.equal(badRun.code, 1);
   assert.match(badRun.out, /НЕ ВДАЛОСЯ/);
 });
+
+test('HTTP (як ChatGPT): довгий текст з повідомленнями про хід роботи — цілісна відповідь; завеликий запит — 413 з поясненням', async () => {
+  const { port, child, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 's3cr3t-progress']);
+  try {
+    const client = new Client({ name: 'test-progress', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp/s3cr3t-progress`)));
+    // ~150 тис. знаків кирилиці з кількома згадками акта (у JSON — сотні КБ).
+    const para = 'Відповідно до частини першої статті 23 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію» встановлено вимоги. ';
+    const filler = 'Текст пояснення без посилань на акти, що займає місце в документі. '.repeat(40);
+    const text = Array.from({ length: 50 }, () => para + filler).join('\n');
+    assert.ok(text.length > 140000 && text.length < 200000, `довжина ${text.length}`);
+    const progress = [];
+    for (const name of ['check_references', 'check_amendments']) {
+      const r = await client.callTool({ name, arguments: { text } }, undefined, { onprogress: (p) => progress.push(p), timeout: 60000 });
+      assert.ok(!r.isError, `${name}: ${r.content?.[0]?.text?.slice(0, 200)}`);
+      assert.ok(r.content[0].text.length > 0);
+    }
+    await client.close();
+
+    // Понад 4 МБ: зрозуміла відповідь 413, а не обрив з'єднання (проксі перед сервером показав би 502).
+    const big = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'check_references', arguments: { text: 'а'.repeat(2.2 * 1024 * 1024) } } });
+    const res = await fetch(`http://127.0.0.1:${port}/mcp/s3cr3t-progress`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: big,
+    });
+    assert.equal(res.status, 413);
+    assert.match((await res.json()).error.message, /Запит завеликий \(понад 4 МБ\)/);
+    assert.doesNotMatch(out.stderr, /s3cr3t-progress/);
+  } finally {
+    child.kill();
+  }
+});
