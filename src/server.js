@@ -26,6 +26,7 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 9. Якщо проєкт вносить зміни до актів («слова … замінити словами …», «викласти в такій редакції», «доповнити пунктом …», «виключити», «вважати відповідно …»), передай текст змін у check_amendments: сервер перевірить кожну інструкцію в офіційному тексті (чи є елемент, чи є слова рівно один раз, нумерацію) і попередить про майбутні редакції. «Перевірте, чи це той елемент» — покажи людині обидва тексти, рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
 10. Щоб дізнатися, чим змінювався акт, що він змінює, що прийнято на його виконання, на виконання чого він прийнятий, що його скасувало чи визнало нечинним, — get_act_links (зв'язки з офіційного набору links.csv). Не виводь цього з тексту акта чи з пам'яті.
 11. Перш ніж готувати висновок на проєкт акта чи перевіряти проєкт змін, отримай методику: get_guide з topic «vysnovok» (висновок органу на чужий проєкт) або «perevirka» (перевірка проєкту змін), — якщо такої навички в тебе ще немає. Дотримуйся її порядку роботи і будови результату.
+12. search_acts шукає лише в назвах актів (слова — і в інших відмінкових формах, за основою слова). Порожній результат чи «найближчі за частиною слів» не доводять, що акта немає: так і скажи людині й спробуй номер, дату чи інші слова з назви.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
 
 // Значок сервера (MCP 2025-11-25, serverInfo.icons) — вбудований data: URI, а не адреса: браузер користувача
@@ -79,6 +80,27 @@ function fail(err) {
 
 function json(obj) {
   return { content: [{ type: 'text', text: JSON.stringify(obj) }], structuredContent: obj };
+}
+
+/** Порожній результат search_acts: що саме перевірено і чому це ще не означає, що акта немає. */
+function notFoundText(query, r, inForceOnly) {
+  const asOf = r.asOf instanceof Date && !Number.isNaN(r.asOf.getTime())
+    ? `перелік станом на ${String(r.asOf.getDate()).padStart(2, '0')}.${String(r.asOf.getMonth() + 1).padStart(2, '0')}.${r.asOf.getFullYear()}`
+    : '';
+  const count = String(r.searched ?? 0).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+  const what = r.requisites?.length ? 'назви, номери й дати' : 'назви';
+  const note = [asOf, 'без архівних копій давніх редакцій'].filter(Boolean).join('; ');
+  const lines = [
+    `За запитом «${query}» у назвах актів нічого не знайдено.`,
+    `Що перевірено: ${what} ${count} ${inForceOnly ? 'чинних ' : ''}документів бази «Законодавство України» (${note}).`,
+  ];
+  if (r.words?.length) {
+    const forms = r.formWords ?? r.words;
+    const tail = forms.length < r.words.length ? ` (в інших формах — лише перші ${forms.length})` : '';
+    lines.push(`Слова запиту шукали як є і в інших формах (за основою слова; слова до 3 літер — лише як є): ${r.words.map((w) => `«${w}»`).join(', ')}${tail}.`);
+  }
+  lines.push('Це не означає, що такого акта немає: пошук іде лише за назвою, а не за текстом, і назва в базі може звучати інакше («Про затвердження …», «Деякі питання …»). Спробуйте номер або дату акта, інші чи коротші слова з назви.');
+  return lines.join('\n');
 }
 
 function docLine(d, dicts) {
@@ -206,10 +228,11 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       });
   }
 
-  async function searchActs(query, { limit = 10, inForceOnly = false } = {}) {
+  // partial — повертати «найближчі за частиною слів», коли повного збігу немає (лише там, де їх позначено як неповні).
+  async function searchActs(query, { limit = 10, inForceOnly = false, partial = false } = {}) {
     const state = await index.ensure();
     if (state === 'ready') {
-      return { mode: 'index', docs: index.search(query, { limit, inForceOnly }) };
+      return { mode: 'index', ...index.searchEx(query, { limit, inForceOnly, partial }), asOf: index.loadedFrom };
     }
     // Індекс ще завантажується — офіційний пошук порталу за назвою.
     const r = await client.findByName(query);
@@ -221,7 +244,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
     {
       title: 'Пошук нормативно-правових актів',
       description:
-        'Шукає акти в базі «Законодавство України» за словами назви, номером (1315-VII, 1178-2022-п), датою прийняття (05.06.2014) або роком. ' +
+        'Шукає акти в базі «Законодавство України» за словами назви (і в інших формах слова: «стратегія» знайде «Про Стратегію …»), номером (1315-VII, 1178-2022-п), датою прийняття (05.06.2014) або роком. ' +
+        'Шукає лише в назвах, не в тексті: порожній результат не означає, що акта немає. ' +
         'Повертає код документа nreg, статус, реквізити й дату поточної редакції. nreg потрібен для решти інструментів. ' +
         'Перший пошук завантажує офіційний перелік документів (~50 МБ) і може тривати до хвилини.',
       inputSchema: {
@@ -233,10 +257,19 @@ export function createMcpServer({ client, index, links = null, compat = false, o
     },
     async ({ query, in_force_only, limit }) => {
       try {
-        const r = await searchActs(query, { limit: limit ?? 10, inForceOnly: !!in_force_only });
+        const r = await searchActs(query, { limit: limit ?? 10, inForceOnly: !!in_force_only, partial: true });
         if (r.mode === 'index') {
-          if (!r.docs.length) return ok(`За запитом «${query}» нічого не знайдено. Спробуйте інші слова з назви або номер акта.`);
+          if (!r.docs.length) return ok(notFoundText(query, r, !!in_force_only));
           const dicts = await client.getDicts();
+          if (r.partial) {
+            return ok([
+              `Акта, у назві якого є всі слова запиту «${query}» (як є чи в іншій формі${r.formWords.length < r.words.length ? `; в інших формах — лише перші ${r.formWords.length} слів` : ''}), не знайдено.`,
+              `Найближчі за частиною слів (${r.docs.length}) — перевірте, чи це потрібний акт:`,
+              ...r.docs.map((d) => `${docLine(d, dicts)}\n  немає в назві: ${r.missing.get(d.nreg).map((w) => `«${w}»`).join(', ')}`),
+              '',
+              'Порожній чи неповний результат пошуку не означає, що акта немає: пошук іде лише за назвою. Спробуйте номер або дату акта, інші слова з назви.',
+            ].join('\n'));
+          }
           return ok([`Знайдено (${r.docs.length}):`, ...r.docs.map((d) => docLine(d, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.'].join('\n'));
         }
         const note = r.state === 'building' ? 'Локальний перелік документів ще завантажується; результат з офіційного пошуку порталу.' : 'Локальний перелік документів недоступний; результат з офіційного пошуку порталу.';
