@@ -44,6 +44,8 @@ const ANNEX_RE = /^Додаток\s*(?:№\s*)?(\d+(?:-\d+)?)?$/u;
 const ENDS_LIST = /[;:,]$/;
 const ACT_KIND_RE = /^(ПОСТАНОВА|РОЗПОРЯДЖЕННЯ|НАКАЗ|УКАЗ|РІШЕННЯ|ЗАКОН УКРАЇНИ)$/;
 const ENDS_SENTENCE = /[.;:,!?]$/;
+// Санкція статті окремим рядком: «тягне за собою …», «тягнуть за собою …», «тягне накладення …».
+const SANCTION_RE = /^тягн(?:е|уть)\s/u;
 
 // Формула великими літерами («РЦ = ЗЦОД/КDDD,», «НЦ1 + НЦ2 + НЦ3») — не заголовок: інакше вона закривала б пункт
 // і наступні підпункти губилися.
@@ -283,6 +285,7 @@ export function parseStructure(text) {
   let numberedParts = false;
   let inNote = false;
   let header = null; // заголовок затвердженого документа, що збирається
+  let headerLines = []; // ті самі рядки з номерами — для опису без нумерованих пунктів
   let lastNote = null;
 
   const top = () => chain[chain.length - 1];
@@ -306,7 +309,13 @@ export function parseStructure(text) {
   const closeEmpty = () => {
     if (!header) return;
     const short = header.length <= 8; // лише реквізити й назва, а не текст форми без нумерації
+    // «ОПИС» / «Подяки …» / абзаци без номерів до кінця документа: рядки після назви — абзаци самого документа
+    // (інакше «абзац третій Опису» не знайти).
+    const ti = header.findIndex(isUpperHeading);
+    const body = ti >= 0 && scope !== root && !scope.children.length && !scope.own.length && /^ОПИС$/u.test(header[ti]) ? headerLines.slice(ti + 2) : [];
     closeHeader();
+    for (const l of body) addLine(scope, l);
+    if (body.length) return;
     if (short && scope.heading && !scope.children.length && !scope.own.length) scope.noText = true;
   };
   const touch = (n) => {
@@ -446,6 +455,7 @@ export function parseStructure(text) {
       doc.attachments.push(scope);
       chain = [scope];
       header = [];
+      headerLines = [];
       inNote = false;
       continue;
     }
@@ -462,6 +472,7 @@ export function parseStructure(text) {
       doc.attachments.push(scope);
       chain = [scope];
       header = [];
+      headerLines = [];
       inNote = false;
       continue;
     }
@@ -471,6 +482,7 @@ export function parseStructure(text) {
       const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isUpperHeading) && !afterWord);
       if (!isStart) {
         header.push(t);
+        headerLines.push(l);
         continue;
       }
       closeHeader();
@@ -478,7 +490,8 @@ export function parseStructure(text) {
 
     // Розділ, глава тощо.
     if (l.kind === 'section') {
-      const m = t.match(CONTAINER_RE);
+      // «ІІ. Реєстрація господарства» — розділ без слова «Розділ» (classifyLines).
+      const m = l.bareSection ? [t, 'розділ', l.bareSection, t.replace(/^\S+\.\s*/u, '')] : t.match(CONTAINER_RE);
       if (m) {
         const type = CONTAINER_WORD[m[1].toLowerCase()];
         const rank = CONTAINER_RANK[type];
@@ -587,6 +600,10 @@ export function parseStructure(text) {
         addLine(cur, l);
       } else if (cur.type === 'para' && cur.listOpen && /[;,]$/.test(cur.lastText || '') && /^\p{Ll}/u.test(t)) {
         // Ненумерований перелік після двокрапки («зобов'язана: / забезпечити …; / дотримуватися …») — абзаци тієї самої частини.
+        addLine(cur, l);
+      } else if (cur.type === 'para' && SANCTION_RE.test(t)) {
+        // Кодекс про адмінправопорушення: «Порушення … -» / «тягне за собою накладення штрафу …» — санкція є абзацом другим
+        // тієї самої частини, а не окремою частиною.
         addLine(cur, l);
       } else {
         popTo((x) => x.type === 'article');
