@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { decodeCp1251 } from './cp1251.js';
 import { runInBackground } from './request-context.js';
+import { splitWords, stemCandidates } from './stem.js';
 
 // Локальний індекс назв усіх документів бази — з офіційного дампу doc.txt порталу відкритих даних.
 // Колонки: dokid, nreg, nazva (може містити табуляції), status, types, organs, minjust, npix, poddat.
@@ -76,6 +77,9 @@ export function foldNum(s) {
 export function isArchiveTitle(title) {
   return /\(редакц[іїя][^)]*до\s/i.test(String(title ?? ''));
 }
+
+/** Скільки слів запиту шукати й в інших формах (довгий вставлений текст не займе сервер надовго). */
+export const MAX_FORM_WORDS = 12;
 
 export class IndexStore {
   constructor(client, cfg, { log = () => {} } = {}) {
@@ -178,10 +182,73 @@ export class IndexStore {
   }
 
   /** Пошук за словами назви або за номером акта (1315-VII, 1178-2022-п). */
-  search(query, { limit = 10, inForceOnly = false, includeArchive = false } = {}) {
-    if (!this.docs) return [];
+  search(query, opts = {}) {
+    return this.searchEx(query, opts).docs;
+  }
+
+  /**
+   * Слова всіх назв (будуються один раз, коли знадобляться): кожне різне слово — номер і можливі основи,
+   * кожна назва — послідовність номерів своїх слів (toks від starts[k] до starts[k + 1]).
+   */
+  _words() {
+    if (this._wi && this._wi.docs === this.docs) return this._wi;
+    const ids = new Map();
+    const cands = [];
+    const starts = new Uint32Array(this.docs.length + 1);
+    let toks = new Uint32Array(1 << 20);
+    let n = 0;
+    for (let k = 0; k < this.docs.length; k++) {
+      starts[k] = n;
+      for (const w of splitWords(this.docs[k].norm)) {
+        let id = ids.get(w);
+        if (id === undefined) {
+          id = cands.length;
+          ids.set(w, id);
+          cands.push(stemCandidates(w));
+        }
+        if (n === toks.length) {
+          const grown = new Uint32Array(toks.length * 2);
+          grown.set(toks);
+          toks = grown;
+        }
+        toks[n++] = id;
+      }
+    }
+    starts[this.docs.length] = n;
+    this._wi = { docs: this.docs, ids, cands, starts, toks: toks.slice(0, n) };
+    return this._wi;
+  }
+
+  /** Які слова назв — форми цього слова запиту (позначка для кожного номера слова). */
+  _formsOf(word) {
+    const { cands } = this._words();
+    const want = new Set(stemCandidates(word));
+    const mark = new Uint8Array(cands.length);
+    for (let id = 0; id < cands.length; id++) {
+      const c = cands[id];
+      for (let j = 0; j < c.length; j++) {
+        if (want.has(c[j])) {
+          mark[id] = 1;
+          break;
+        }
+      }
+    }
+    return mark;
+  }
+
+  /**
+   * Пошук з подробицями. Слово запиту збігається, якщо воно є в назві як є (частина слова теж) або в іншій
+   * формі («стратегія» — «Про Стратегію …»). docs — назви з усіма словами запиту.
+   * partial: true — якщо таких немає, docs — найближчі за частиною слів (щонайменше половина),
+   * а missing (nreg → слова) каже, яких слів у назві немає. words — слова запиту, за якими шукали (formWords —
+   * ті з них, що шукали й в інших формах), requisites — номери, роки й дати з запиту, searched — скільки документів
+   * переглянуто.
+   */
+  searchEx(query, { limit = 10, inForceOnly = false, includeArchive = false, partial = false } = {}) {
+    const none = { docs: [], partial: false, missing: new Map(), words: [] };
+    if (!this.docs) return none;
     const q = normalizeForSearch(query);
-    if (!q) return [];
+    if (!q) return none;
     const rawTokens = q.split(/[\s,;:()]+/).map((t) => t.replace(/^[.]+|[.]+$/g, '')).filter(Boolean);
     const yearTokens = rawTokens.filter((t) => /^(19|20)\d{2}$/.test(t));
     const dateTokens = rawTokens
@@ -202,30 +269,98 @@ export class IndexStore {
       d.nreg.toLowerCase() === t ||
       d.nreg.toLowerCase().startsWith(`${t}-`);
 
-    const results = [];
-    for (const d of this.docs) {
-      if (inForceOnly && d.status !== 5) continue;
-      if (!includeArchive && isArchiveTitle(d.title)) continue;
-      let numHit = false;
-      if (numberTokens.length) {
-        numHit = numberTokens.every((t) => numMatch(d, t));
-        if (!numHit) continue;
+    const wi = wordTokens.length ? this._words() : null;
+    // Форми — для перших MAX_FORM_WORDS слів (кожне — прохід словником); решта слів довгого запиту — лише як є.
+    const forms = wordTokens.slice(0, MAX_FORM_WORDS).map((t) => this._formsOf(t.replace(/[^\p{L}\p{N}'-]/gu, '')));
+    const exact = (d, i) => d.norm.includes(wordTokens[i]);
+    const inForm = (k, i) => {
+      if (!forms[i]) return false;
+      for (let p = wi.starts[k]; p < wi.starts[k + 1]; p++) if (forms[i][wi.toks[p]]) return true;
+      return false;
+    };
+    // Запит як фраза (послідовні слова назви, кожне — як є чи в іншій формі); рахується лише для знайдених.
+    let phraseForms = null;
+    const phraseAt = (k) => {
+      if (phraseForms === null) {
+        const pw = splitWords(phrase);
+        phraseForms = pw.length <= MAX_FORM_WORDS ? pw.map((w) => this._formsOf(w)) : [];
       }
-      if (yearTokens.length && !yearTokens.every((y) => d.organs.some((o) => o.date.startsWith(y)))) continue;
-      if (dateTokens.length && !dateTokens.every((dt) => d.organs.some((o) => o.date === dt))) continue;
-      if (wordTokens.length && !wordTokens.every((t) => d.norm.includes(t))) continue;
-      if (!numberTokens.length && !wordTokens.length && !dateTokens.length) continue;
-      let score = 0;
-      if (d.status === 5) score += 100;
-      else if (d.status === 1) score -= 30;
-      if (numHit) score += 200;
-      if (phrase && d.norm.includes(phrase)) score += 60;
-      if (phrase && (d.norm === phrase || d.norm === `про ${phrase}`)) score += 80;
-      score -= Math.min(40, d.norm.length / 25);
-      results.push({ d, score });
+      const m = phraseForms.length;
+      if (!m) return { any: false, whole: false };
+      const from = wi.starts[k];
+      const len = wi.starts[k + 1] - from;
+      const at = (p) => phraseForms.every((f, j) => f[wi.toks[from + p + j]]);
+      let any = false;
+      for (let p = 0; p + m <= len && !any; p++) any = at(p);
+      const whole = any && (len === m ? at(0) : len === m + 1 && wi.cands[wi.toks[from]][0] === 'про' && at(1));
+      return { any, whole };
+    };
+
+    let searched = 0; // скільки документів переглянуто (без архівних копій і, за потреби, нечинних)
+    const scan = (near) => {
+      const out = [];
+      searched = 0;
+      for (let k = 0; k < this.docs.length; k++) {
+        const d = this.docs[k];
+        if (inForceOnly && d.status !== 5) continue;
+        if (!includeArchive && isArchiveTitle(d.title)) continue;
+        searched++;
+        let numHit = false;
+        if (numberTokens.length) {
+          numHit = numberTokens.every((t) => numMatch(d, t));
+          if (!numHit) continue;
+        }
+        if (yearTokens.length && !yearTokens.every((y) => d.organs.some((o) => o.date.startsWith(y)))) continue;
+        if (dateTokens.length && !dateTokens.every((dt) => d.organs.some((o) => o.date === dt))) continue;
+        if (!numberTokens.length && !wordTokens.length && !dateTokens.length) continue;
+        let missing = null;
+        let exactHits = 0;
+        if (near) {
+          missing = wordTokens.filter((_, i) => !exact(d, i) && !inForm(k, i));
+          if (!missing.length || (wordTokens.length - missing.length) * 2 < wordTokens.length) continue;
+        } else {
+          let all = true;
+          for (let i = 0; i < wordTokens.length && all; i++) {
+            if (exact(d, i)) exactHits++;
+            else all = inForm(k, i);
+          }
+          if (!all) continue;
+        }
+        let score = 0;
+        if (d.status === 5) score += 100;
+        else if (d.status === 1) score -= 30;
+        if (numHit) score += 200;
+        if (missing) score += 50 * (wordTokens.length - missing.length);
+        score += 3 * exactHits; // точна форма слова — трохи вище
+        if (phrase) {
+          const inText = d.norm.includes(phrase);
+          const same = d.norm === phrase || d.norm === `про ${phrase}`;
+          const forms = wi && !same ? phraseAt(k) : { any: false, whole: false };
+          if (inText || forms.any) score += 60;
+          if (same || forms.whole) score += 80;
+        }
+        score -= Math.min(40, d.norm.length / 25);
+        out.push({ d, score, missing });
+      }
+      out.sort((a, b) => b.score - a.score || b.d.edition.localeCompare(a.d.edition));
+      return out.slice(0, limit);
+    };
+
+    let found = scan(false);
+    let isPartial = false;
+    if (!found.length && partial && wordTokens.length >= 2) {
+      found = scan(true);
+      isPartial = found.length > 0;
     }
-    results.sort((a, b) => b.score - a.score || b.d.edition.localeCompare(a.d.edition));
-    return results.slice(0, limit).map((r) => r.d);
+    return {
+      docs: found.map((r) => r.d),
+      partial: isPartial,
+      missing: new Map(isPartial ? found.map((r) => [r.d.nreg, r.missing]) : []),
+      words: wordTokens,
+      formWords: wordTokens.slice(0, MAX_FORM_WORDS),
+      requisites: [...numberTokens, ...yearTokens, ...rawTokens.filter(isDate)],
+      searched,
+    };
   }
 
   /** Покажчики для точного пошуку за реквізитами (будуються один раз після завантаження індексу). */

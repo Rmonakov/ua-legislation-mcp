@@ -63,6 +63,23 @@ test('stdio: інструменти, інструкції й робочі вик
     const s = await client.callTool({ name: 'search_acts', arguments: { query: 'про стандартизацію' } });
     assert.match(text(s), /1315-18 — Про стандартизацію/);
     assert.match(text(s), /Закон \| Верховна Рада України \| від 05\.06\.2014 № 1315-VII/);
+    // слово в іншій формі, ніж у назві
+    assert.match(text(await client.callTool({ name: 'search_acts', arguments: { query: 'стандартизація' } })), /^Знайдено[\s\S]*1315-18 — Про стандартизацію/);
+    // повного збігу немає — найближчі за частиною слів, з тим, яких слів немає
+    const near = text(await client.callTool({ name: 'search_acts', arguments: { query: 'порядок тестування бджіл' } }));
+    assert.match(near, /у назві якого є всі слова запиту «порядок тестування бджіл» \(як є чи в іншій формі\), не знайдено/);
+    assert.match(near, /1178-2022-п — Про затвердження Порядку тестування[\s\S]*немає в назві: «бджіл»/);
+    assert.match(near, /не означає, що акта немає/);
+    // нічого — сказано, що перевірено і що це не доказ відсутності акта
+    const none = text(await client.callTool({ name: 'search_acts', arguments: { query: 'зовсім вигадана назва' } }));
+    assert.match(none, /у назвах актів нічого не знайдено/);
+    // 15 документів, один із них — архівна копія давньої редакції
+    assert.match(none, /Що перевірено: назви 14 документів бази «Законодавство України» \(перелік станом на \d\d\.\d\d\.\d{4}; без архівних копій давніх редакцій\)\./);
+    assert.match(none, /Слова запиту шукали як є і в інших формах \(за основою слова; слова до 3 літер — лише як є\): «зовсім», «вигадана», «назва»\./);
+    const noneNum = text(await client.callTool({ name: 'search_acts', arguments: { query: '9999-IX', in_force_only: true } }));
+    assert.match(noneNum, /Що перевірено: назви, номери й дати \d+ чинних документів/);
+    assert.doesNotMatch(noneNum, /Слова запиту/);
+    assert.match(none, /Це не означає, що такого акта немає/);
 
     const card = await client.callTool({ name: 'get_act_card', arguments: { nreg: 'https://zakon.rada.gov.ua/laws/show/1315-18' } });
     const ct = text(card);
@@ -292,6 +309,9 @@ test('HTTP (для ChatGPT): секретний шлях, search/fetch, стан
     const first = s.structuredContent.results[0];
     assert.equal(first.id, '1315-18');
     assert.equal(first.url, 'https://zakon.rada.gov.ua/laws/show/1315-18/ed20250828');
+    // слово в іншій формі знаходиться; неповних збігів search не віддає (їх ніде позначити як неповні)
+    assert.equal((await client.callTool({ name: 'search', arguments: { query: 'стандартизація' } })).structuredContent.results[0].id, '1315-18');
+    assert.deepEqual((await client.callTool({ name: 'search', arguments: { query: 'порядок тестування бджіл' } })).structuredContent.results, []);
 
     const f = await client.callTool({ name: 'fetch', arguments: { id: '1315-18@20200419' } });
     assert.equal(f.structuredContent.id, '1315-18@20200419');
