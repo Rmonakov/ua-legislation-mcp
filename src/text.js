@@ -46,6 +46,7 @@ export function classifyLines(text) {
     }
     out.push({ n: i + 1, text: raw, kind, articleId });
   }
+  markBareSections(out);
   // Назва розділу великими літерами одразу після «Розділ II» — частина заголовка розділу.
   for (let i = 0; i < out.length; i++) {
     if (out[i].kind !== 'section') continue;
@@ -55,6 +56,51 @@ export function classifyLines(text) {
     if (out[j] && out[j].kind === 'text' && /\p{Lu}/u.test(t) && !/\p{Ll}/u.test(t)) out[j].kind = 'section_title';
   }
   return out;
+}
+
+// Розділ без слова «Розділ» (накази, порядки, положення): «І. Загальні положення», «ІІ. Реєстрація …». Римські цифри
+// бувають і кириличними («І», «Х»), і змішаними («ІV», «VІ»).
+const BARE_SECTION_RE = /^([IVXLІХ]{1,7})\.\s+(\p{Lu}.*)$/u;
+const ROMAN = { I: 1, V: 5, X: 10, L: 50 };
+
+/** «ІV» → 4; не римське число → null. */
+export function romanValue(s) {
+  const r = String(s).replace(/І/g, 'I').replace(/Х/g, 'X');
+  if (!/^[IVXL]+$/.test(r) || !/^(?:XL|L?X{0,3})(?:IX|IV|V?I{0,3})$/.test(r)) return null;
+  let v = 0;
+  for (let i = 0; i < r.length; i++) {
+    const a = ROMAN[r[i]];
+    const b = ROMAN[r[i + 1]] || 0;
+    v += a < b ? -a : a;
+  }
+  return v || null;
+}
+
+/**
+ * Позначає рядки «І. Назва», «ІІ. Назва» як розділи, лише коли вони йдуть послідовністю, що починається з І, ІІ (далі
+ * можливі пропуски до двох номерів — виключені розділи): поодинокий «І. Петренко» (ініціал у підписі) розділом не стає.
+ */
+function markBareSections(out) {
+  const cand = [];
+  for (const [i, l] of out.entries()) {
+    if (l.kind !== 'text') continue;
+    const m = l.text.trim().match(BARE_SECTION_RE);
+    if (!m || /[;,:]$/.test(m[2]) || m[2].length > 300) continue;
+    const v = romanValue(m[1]);
+    if (v) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X') });
+  }
+  let run = [];
+  const flush = () => {
+    if (run.length >= 2) for (const c of run) Object.assign(out[c.i], { kind: 'section', bareSection: c.num });
+    run = [];
+  };
+  for (const c of cand) {
+    if (c.v === 1) {
+      flush();
+      run = [c];
+    } else if (run.length && c.v > run[run.length - 1].v && c.v - run[run.length - 1].v <= (run.length === 1 ? 1 : 3)) run.push(c);
+  }
+  flush();
 }
 
 const isBoundary = (l) => l.kind === 'article' || l.kind === 'section' || l.kind === 'section_title';
