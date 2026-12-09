@@ -599,6 +599,12 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
       const start = at > 0 && /^\p{Lu}/u.test(before[at - 1]) && !/^(У|В|До)$/.test(before[at - 1]) ? at - 1 : at;
       attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase() };
       scopeText = before.slice(0, start).join(' ');
+      // «Внести у Додаток до Порядку …, затвердженого постановою …» — зміни в додатку до Порядку, а не в самому Порядку.
+      const annexOfDoc = scopeText.match(/(?:^|\s)додат(?:ок|ку|ка)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до$/iu);
+      if (annexOfDoc) {
+        attachment = annexOf(annexOfDoc[1], attachment.name);
+        scopeText = scopeText.slice(0, annexOfDoc.index).trim();
+      }
     } else if (APPROVED_BY.test(text.slice(appr))) {
       // Невідома назва затвердженого документа («У Тарифах …», «В особливостях …», «В абзаці першому пункту 17 схеми …,
       // затвердженої постановою …»): назва — після слів елемента. Не вийшло — не розпізнаємо: інакше пункти документа
@@ -689,6 +695,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
   let block = null; // {act, attachment, scope} — заголовок рівня акта
   let sub = null; // {scope, level} — заголовок рівня елемента («у пункті 9:»)
   let level = 0; // рівень останнього маркера: 0 — «1.», 1 — «1)», 2 — «а)»
+  let column = null; // «у графі «…»:» — зміни нижче стосуються графи таблиці (цифри стоять в окремій клітинці рядка)
   let pending = null; // інструкція, що чекає тексту нового змісту
   let lastInsert = null;
 
@@ -840,13 +847,21 @@ export function parseInstructions(input, { codes = [] } = {}) {
       const itemMark = c.match(/^\d+(?:[-¹²³⁴⁵⁶⁷⁸⁹]\d*)?\)\s*/u);
       const letterMark = itemMark ? null : c.match(/^[а-щьюяєіїґ]\)\s+/u);
       const mark = itemMark || letterMark;
-      if (blockMark) level = 0;
+      if (blockMark) {
+        level = 0;
+        column = null;
+      }
       if (mark) {
         c = c.slice(mark[0].length);
         level = itemMark ? 1 : 2;
         while (sub && sub.level >= level) sub = sub.parent || null;
       }
       let body = c.replace(/[\s.;,]+$/u, '');
+      if (/:\s*$/.test(c) && !open && /^(?:у|в)\s+граф(?:і|ах)\s/iu.test(c)) {
+        column = c.replace(/:\s*$/, '').replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
+        pending = null;
+        continue;
+      }
       if (/:\s*$/.test(c) && !open && (!VERB_RE.test(c) || /такі\s+зміни\s*:\s*$/iu.test(c))) {
         if (blockMark) c = c.slice(blockMark[0].length);
         const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes, lastAct || docAct);
@@ -909,6 +924,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
         raw: c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`) + (open ? ` «${open.slice(0, 60)}…` : ''),
         act: actView(act),
         attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
+        ...(column ? { column } : {}),
       };
       const scope = compose(block?.scope, sub?.scope) || [];
       const fail = (status, reason) => {
@@ -1372,10 +1388,15 @@ const SHORT_ELEMENT_WORDS = 8;
  * надрядкові цифри → звичайні, дефіс між цифрами прибрано («26-5», «26⁵» і злите «265» збігаються).
  * @returns {{t: string, map: number[]}} map[i] — позиція i-го символу у вихідному рядку
  */
+// Число з пробілами між розрядами, яке не сплутати з двома числами поруч: щонайменше дві групи («1 250 000») або дробова
+// частина («12 500,50»). «пункт 2 100 гривень» не є числом 2100.
+const GROUPED_NUMBER = /(?<![\d,])\d{1,3}(?:[  ]\d{3}){2,}(?:,\d+)?(?![\d ]\d)|(?<![\d,])\d{1,3}(?:[  ]\d{3})+,\d+/gu;
 export function normalizeForMatch(s, { loose = false } = {}) {
   const src = String(s ?? '');
   const out = [];
   const map = [];
+  const grouped = loose ? [...src.matchAll(GROUPED_NUMBER)].map((m) => [m.index, m.index + m[0].length]) : [];
+  const inGrouped = (i) => grouped.some(([a, b]) => i > a && i < b);
   for (let i = 0; i < src.length; i++) {
     let c = src[i];
     const sup = SUP_DIGITS.indexOf(c);
@@ -1402,6 +1423,8 @@ export function normalizeForMatch(s, { loose = false } = {}) {
       }
       // loose: «ім ’ я», «п' ять» (PDF) = «ім’я», «п’ять» — пробіли біля апострофа між літерами не важать (лише друга
       // спроба пошуку слів, щоб не зачепити одинарні лапки).
+      // loose: «1 250 000,50» = «1250000,50» — пробіли між розрядами числа не важать (друга спроба пошуку слів).
+      if (loose && inGrouped(i)) continue;
       const APOS = "'’ʼ`´‘";
       if (loose && prev === "'" && /\p{L}/u.test(out[out.length - 2] || '') && /\p{L}/u.test(src[j] || '')) continue;
       if (loose && /\p{L}/u.test(prev) && APOS.includes(src[j] || 'x')) {
@@ -1451,7 +1474,9 @@ export function findWords(text, words, { loose = false } = {}) {
     hits.push({ start: T.map[i], end: T.map[end - 1] + 1 });
   }
   // Дослівно немає — друга спроба без пробілів біля дефіса між літерами (PDF: «Господарсько- фінансовим»).
-  if (!hits.length && !loose && /\p{L}\s*[-–—‐‑―⁻'’ʼ`´‘]\s*\p{L}/u.test(words)) return findWords(text, words, { loose: true });
+  // Так само для чисел із пробілами між розрядами («1 250 000,50» у проєкті й «1250000,50» в акті — або навпаки).
+  const grouped = (x) => new RegExp(GROUPED_NUMBER.source, 'u').test(x);
+  if (!hits.length && !loose && (/\p{L}\s*[-–—‐‑―⁻'’ʼ`´‘]\s*\p{L}/u.test(words) || (/\d/.test(words) && (grouped(words) || grouped(text))))) return findWords(text, words, { loose: true });
   return hits;
 }
 
@@ -1464,20 +1489,21 @@ const EID_PREFIX = { section: 'sec', subsection: 'subsec', chapter: 'chp', parag
  * з однаковим першим словом. Порівнюємо основи слів назви; лише однозначний збіг.
  */
 /** Ділить текст нової редакції за номерами елементів («2. …», «3. …» з нового рядка); не вийшло — null. */
-function splitByNumbers(text, nums, parentNum = null, marks = '.)') {
+function splitByNumbers(text, nums, parentNum = null, marks = '.)', noIntro = false) {
   // Крапкові номери теж: «доповнити пунктами 197.29, 197.30 такого змісту: «197.29. … 197.30. …»».
   if (!nums.every((n) => /^\d+(?:\.\d+)*$/.test(String(n ?? '')))) return null;
   const lines = text.split('\n');
   const at = [];
   // «підпункти 1–3 пункту 3 викласти: «3. … забезпечити: 1) … 2) … 3) …»» — перед підпунктами повторено вступ пункту 3.
-  const intro = parentNum != null && new RegExp(`^${String(parentNum).replace(/-/g, '[-‐]?')}[.)]\\s`, 'u').test(lines[0].trim());
+  // Але «у пункті 1 підпункти 1, 2 викласти: «1) … 2) …»» — «1)» тут перший підпункт, а не вступ пункту 1 (noIntro).
+  const intro = !noIntro && parentNum != null && new RegExp(`^${String(parentNum).replace(/-/g, '[-‐]?')}[.)]\\s`, 'u').test(lines[0].trim());
   for (const n of nums) {
     // «статті 92-95 викласти: «Стаття 92. … Стаття 95. …»» — номер статті після слова «Стаття». PDF: «14.1.10 . …».
     // Нові пункти — «6. …», підпункти — «6) …»: «7) …» усередині нового пункту 6 не є початком пункту 7.
     const mark = isDotted(n) ? '\\s?\\.' : `[${marks}]`;
     const re = new RegExp(`^(?:Стаття\\s+)?${String(n).replace(/\./g, '\\s?\\.')}${mark}\\s`, 'u');
     const k = lines.findIndex((l, i) => i >= (at.length ? at[at.length - 1] + 1 : intro ? 1 : 0) && re.test(l.trim()));
-    if (k < 0 || (!at.length && k !== 0 && !intro)) return null;
+    if (k < 0 || (!at.length && k !== 0 && !intro)) return intro ? splitByNumbers(text, nums, parentNum, marks, true) : null;
     at.push(k);
   }
   const parts = at.map((k, i) => lines.slice(k, at[i + 1] ?? lines.length).join('\n'));
@@ -1857,6 +1883,46 @@ export class Draft {
 }
 
 const WORD_OPS = new Set(['replace_words', 'delete_words', 'insert_after_words']);
+
+/**
+ * «абзац другий пункту 3 частини 5», а в пункті 3 абзац один: рядок після останнього пункту («5. …: 1) …; 2) …; 3) ….
+ * Перелік оприлюднюють …») у тексті акта належить частині, а проєкт вважає його абзацом останнього пункту. Обидва прочитання
+ * трапляються в практиці — не стверджуємо помилку: «перевірте, чи це той абзац», текст до і після зміни людина бачить.
+ */
+/** Рядки батьківського елемента після останнього дочірнього x (без нових дочірніх після нього) або null. */
+function trailingLines(x) {
+  const parent = x?.parent;
+  if (!parent?.items || !x.children || x.children.length) return null;
+  const at = parent.items.findIndex((it) => it.kind === 'child' && it.node === x);
+  if (at < 0 || parent.items.slice(at + 1).some((it) => it.kind === 'child')) return null;
+  const lines = parent.items.slice(at + 1).filter((it) => it.kind === 'line');
+  return lines.length ? lines : null;
+}
+
+function trailingRetry(doc, ins, draft, renumber) {
+  const i = ins.target.map((s) => s.type).lastIndexOf('subpara');
+  if (i < 1 || i !== ins.target.length - 1 || !/^\d+$/.test(String(ins.target[i].num))) return null;
+  const r0 = refFor(doc, ins, ins.target.slice(0, i));
+  if (r0.error) return null;
+  const host = locate(doc, r0.ref);
+  const x = host.found ? host.node : null;
+  // Лише останній дочірній елемент свого виду, і після нього в батьківському — рядки без нових дочірніх елементів.
+  const trailing = trailingLines(x);
+  if (!trailing) return null;
+  const parent = x.parent;
+  const n = Number(ins.target[i].num);
+  const k = n - x.own.length; // котрий рядок після пункту
+  if (k < 1 || k > trailing.length) return null;
+  const m = parent.own.findIndex((it) => it.n === trailing[k - 1].n) + 1;
+  if (m < 1) return null;
+  const alt = { ...ins, target: [...ins.target.slice(0, i - 1), { type: 'subpara', num: String(m) }] };
+  const r = applyInstruction(doc, alt, { draft, renumber });
+  if (r.status !== 'ok') return null;
+  return result(ins, 'check_element', {
+    ...r, status: 'check_element', ok: false, label: 'перевірте, чи це той абзац', warning: true, edit: null,
+    problems: [...(r.problems || []), `у тексті акта ${nameOf(x.type, x.num)} має ${x.own.length === 1 ? 'один абзац' : `абзаців: ${x.own.length}`}, а рядок після нього належить «${nodePath(parent)}» (там це абзац ${m}); якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`],
+  });
+}
 
 export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = null } = {}) {
   if (ins.status === 'unsupported') return result(ins, 'unsupported', { problems: [ins.reason] });
@@ -2563,7 +2629,8 @@ function supRetry(doc, ins, draft, renumber) {
         if (r0.error || !locate(doc, r0.ref).found) continue;
       }
       const r = applyInstruction(doc, alt, { draft, renumber });
-      if (r.status === 'ok') hits.push({ path: r.path || toRef(alt.target), sup: String(k) });
+      // З надрядковим номером зміна виконується, якщо рядок після останнього пункту вважати його абзацом (trailingRetry).
+      if (r.status === 'ok' || (ERROR_STATUS.has(r.status) && trailingRetry(doc, alt, draft, renumber))) hits.push({ path: r.path || toRef(alt.target), sup: String(k) });
     }
     // Надрядковий номер злився з основним (PDF: «статтю 1481» = 148¹, «пункт 212» = 2¹² чи 21²): лише наявні елементи.
     const num = String(s.num);
@@ -2661,6 +2728,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   // «частини другу і третю вважати відповідно частинами четвертою і п'ятою; у частині четвертій слова …» — далі в тексті
   // змін нові номери: «частина четверта» — це чинна частина друга.
   const renamed = new Map();
+  // Вставки, які сервер не застосував: після них номери в тому самому елементі могли змінитися (проєкт рахує з ними).
+  const unappliedInserts = [];
   for (const ins0 of instructions) {
     let ins = ins0;
     if (renamed.size && ins.target?.length) {
@@ -2682,8 +2751,26 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
       const alt = supRetry(doc, ins, draft, renumber);
       if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `у «${alt}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер; перевірте номер вручну`] });
-      else r = excludedRetry(doc, ins, draft, renumber) || r;
+      else r = excludedRetry(doc, ins, draft, renumber) || trailingRetry(doc, ins, draft, renumber) || r;
     }
+    // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
+    // окремо від рядка таблиці (або його немає зовсім): відсутність цифр у рядку ще не помилка проєкту.
+    if (ins.column && r.status === 'no_words') {
+      r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, oldText: r.oldText, problems: [...(r.problems || []), `зміна в графі таблиці (${ins.column}): значення граф у тексті бази Ради можуть стояти окремо від рядка — перевірте вручну за таблицею`] });
+    }
+    // «У пункті першому додатку до Порядку … слово … замінити …», а додаток — таблиця, у якій сервер не виділив жодного
+    // пункту: рядки таблиці він не розбирає, тож це не «немає такого елемента».
+    if (ins.attachment?.annex != null && r.status === 'no_element' && (r.problems || []).some((p) => / тут не виділено/u.test(p))) {
+      r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), 'додаток, імовірно, таблиця: її рядки сервер не розбирає на пункти — перевірте вручну'] });
+    }
+    // «2) після частини другої доповнити новими частинами …» не застосовано, далі «4) після частини п'ятої доповнити …»:
+    // частини п'ятої ще немає саме тому, що не застосовано попередню вставку, — це не помилка проєкту.
+    if ((r.status === 'no_element' || r.status === 'numbering') && ins.target?.length) {
+      const dep = unappliedInserts.find((p) => p.target.length <= ins.target.length && pathKey(ins.target.slice(0, p.target.length)) === pathKey(p.target));
+      if (dep) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню вставку (зміна № ${dep.n}) не застосовано, а з нею номери в цьому елементі змінюються`] });
+    }
+    // Лише вставки, яких сервер не зміг перевірити: вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
+    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported') && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила).
     if (r.ok && r.edit) draft.apply(r.edit);
@@ -2785,6 +2872,22 @@ function checkRenumber(ins, byN) {
     for (let k = info.pos + 1; k <= info.total + ex.length; k++) {
       exFrom.push(k);
       exTo.push(k + info.count);
+    }
+    // Рядки після останнього підпункту в тексті акта належать пункту, а проєкт вважає їх абзацами підпункту.
+    const tail = trailingLines(info.parent);
+    if (tail && !ex.length) {
+      const tFrom = [];
+      const tTo = [];
+      for (let k = info.pos + 1; k <= info.total + tail.length; k++) {
+        tFrom.push(k);
+        tTo.push(k + info.count);
+      }
+      if (same(from.map((x) => x.num), tFrom) && same(to.map((x) => x.num), tTo)) {
+        return result(ins, 'check_element', {
+          path: prev.r.path, label: 'перевірте лічбу абзаців', warning: true,
+          problems: [...problems, `але рядки після «${prev.r.path}» (${tail.length}) у тексті акта належать «${nodePath(info.parent.parent)}»; якщо вважати їх абзацами цього елемента, як у проєкті, перенумерація узгоджена — перевірте, як рахувати абзаци`],
+        });
+      }
     }
     if (ex.length && same(from.map((x) => x.num), exFrom) && same(to.map((x) => x.num), exTo)) {
       return result(ins, 'check_element', {
