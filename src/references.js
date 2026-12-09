@@ -120,6 +120,7 @@ const ELEM_RE = /^(підпункт|пункт|підрозділ|розділ|�
 const ELEM_ABBR = { 'ст.': 'статті', 'ч.': 'частини', 'п.': 'пункту', 'пп.': 'підпункту', 'підп.': 'підпункту', 'абз.': 'абзацу', 'розд.': 'розділу' };
 const ATTACH_RE = /^(Порядк|Положенн|Правил|Інструкці|Перелік|Статут|Регламент|Методик|Вимог|Технічн)\p{L}*$/u;
 const APPROVED_RE = /^затверджен\p{L}*$/iu;
+const APPROVED_PART_RE = /^затверджен(?:ий|ого|ому|им|ім|а|ої|ій|у|ою|е|і|их|ими)$/iu;
 const CONNECT = new Set(['і', 'та', 'й', ',', 'або', 'чи']);
 const RANGE_DASH = /^[–—-]$/;
 
@@ -167,6 +168,11 @@ export function elementsBefore(text, pos) {
     // назва затвердженого документа починається зі слова з великої літери одразу після номера елемента.
     let nameStart = -1;
     for (let k = i - 1; k >= Math.max(1, i - 40); k--) {
+      // Інше «затверджених …» між назвою й цим актом — то вже чужий документ («пункт 7 Змін, затверджених цією
+      // постановою, … до додатка 1 до Положення, затвердженого постановою …»): його елементи до цього акта не належать.
+      // Лише дієприкметник («затверджених», «затвердженого»), не іменник у назві («Порядку затвердження …»).
+      // Повтор слова поруч («затвердженому затвердженого») — описка, а не інший документ.
+      if (k < i - 1 && APPROVED_PART_RE.test(stripEdge(tokens[k].t))) return none;
       if (/^\p{Lu}/u.test(tokens[k].t) && numToken(tokens[k - 1].t) && !ELEM_RE.test(stripEdge(tokens[k].t))) {
         nameStart = k;
         break;
@@ -514,7 +520,9 @@ export function prepareText(input) {
     const nextFirst = next.trimStart()[0] || '';
     const gap = n > k + 1;
     const pageGap = gap && lines.slice(k + 1, n).some((_, x) => pageNum[k + 1 + x]);
-    const terminal = /[.;:!?]/.test(lastChar);
+    // «від 23 квітня 2001 р.» + новий рядок «№ 376»: крапка скорочення «р.», а не кінець речення — реквізити тривають.
+    const yearAbbr = lastChar === '.' && /\d\s*р$/u.test(out.slice(Math.max(0, j - 6), j).join('')) && /^(?:№|N\s*\d)/u.test(next.trimStart());
+    const terminal = /[.;:!?]/.test(lastChar) && !yearAbbr;
     const lower = /\p{Ll}/u.test(nextFirst);
     let soft = false;
     if (!LIST_START.test(next)) soft = gap ? pageGap && (!terminal || lower) : !terminal || lower;

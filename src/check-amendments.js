@@ -77,11 +77,16 @@ export async function checkAmendments({ text, table = null, date = null, client,
   let stopReason = null;
   let done = 0;
   const overBudget = () => now() - started > budgetMs;
+  let fetched = 0;
+  // Як у check_references: акт, якому ще чекати порталу довше, ніж лишилося бюджету, — у наступний виклик
+  // (перший акт виклику — завжди). Потрібні запити: картка, якщо її немає в кеші, і текст редакції.
+  const wouldOverrun = (a) => now() - started + (client.estimateWaitMs?.((client.peekCard(a.nreg) ? 0 : 1) + 1) ?? 0) > budgetMs;
   for (const { a, cached } of order) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
-    if (!cached && (stopReason || overBudget())) {
+    if (!cached && (stopReason || (fetched > 0 && wouldOverrun(a)))) {
       a.skipped = stopReason || 'time';
     } else {
+      if (!cached) fetched++;
       try {
         const s = summarizeCard(await client.getCard(a.nreg));
         a.summary = s;

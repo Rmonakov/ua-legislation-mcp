@@ -238,7 +238,7 @@ test('редакція на дату', () => {
 // ─── Перевірка: картки, елементи, обмеження часу ───────────────────────────
 
 /** Клієнт порталу без мережі: картки й тексти з імітації; кожен «запит» до порталу просуває годинник. */
-function stubClient({ clock, perRequestMs = 0, failOn = null, failErr = null, cached = new Set() } = {}) {
+function stubClient({ clock, perRequestMs = 0, failOn = null, failErr = null, cached = new Set(), estimate = false } = {}) {
   const cards = { '1315-18': CARD_1315, ...Object.fromEntries(Object.entries(EXTRA_ACTS).map(([k, v]) => [k, v.card])) };
   const texts = { '1315-18@20250828': TEXT_1315_CURRENT };
   for (const [k, v] of Object.entries(EXTRA_ACTS)) for (const [ed, t] of Object.entries(v.texts)) texts[`${k}@${ed}`] = t;
@@ -252,6 +252,8 @@ function stubClient({ clock, perRequestMs = 0, failOn = null, failErr = null, ca
     requests,
     cfg: { checkBudgetMs: 40000 },
     peekCard: (n) => (cached.has(n) ? cards[n] : null),
+    // Як RadaClient.estimateWaitMs: кожен запит — через паузу perRequestMs.
+    ...(estimate ? { estimateWaitMs: (n) => n * perRequestMs } : {}),
     hasText: (n, ed) => cached.has(n) && Boolean(texts[`${n}@${ed}`]),
     async getCard(n) {
       if (!cached.has(n)) hit(`card ${n}`);
@@ -336,6 +338,46 @@ test('обмеження часу: решта актів — у наступно
   assert.equal(v2.skipped.length, 0);
   assert.equal(v2.checkedActs, 3);
   assert.equal(client2.requests.length, 2);
+});
+
+test('обмеження часу: акт, що вже не встигне за бюджет, не починається (але перший акт виклику — завжди)', async () => {
+  const idx = makeIndex();
+  const clock = { t: 0 };
+  const client = stubClient({ clock, perRequestMs: 15000, estimate: true });
+  const v = reportView(await checkReferences({ text: PROJECT, client, index: idx, dicts: DICTS, budgetMs: 40000, now: () => clock.t }));
+  // 1-й акт: картка й текст — 30 с. Кожному наступному теж треба 2 запити по 15 с — до 60 с, понад бюджет 40 с,
+  // тому вони лишаються на наступний виклик (без оцінки очікування виклик тягнувся б до 60 с).
+  assert.equal(v.checkedActs, 1);
+  assert.equal(v.skipped.length, 2);
+  assert.ok(clock.t <= 40000, `виклик тривав ${clock.t} мс — понад бюджет: ${client.requests.join(", ")}`);
+  // Навіть якщо черга порталу довша за бюджет, один акт за виклик перевіряється — повтори просуваються.
+  const clock2 = { t: 0 };
+  const slow = stubClient({ clock: clock2, perRequestMs: 60000, estimate: true });
+  const v2 = reportView(await checkReferences({ text: PROJECT, client: slow, index: idx, dicts: DICTS, budgetMs: 40000, now: () => clock2.t }));
+  assert.equal(v2.checkedActs, 1);
+});
+
+test('реквізити, розірвані переходом рядка після «р.»: номер на новому рядку', () => {
+  const [m] = one('Внести зміни до Положення, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р.\n№ 376, що додаються.');
+  assert.deepEqual([m.kind, m.date, m.num], ['resolution', '20010423', '376']);
+  const [n] = one('постановою Кабінету Міністрів України від 23 квітня 2001 р.\nN 376');
+  assert.equal(n.num, '376');
+  // Звичайний кінець речення після року лишається кінцем речення.
+  const t = normalizeInput('Закон набрав чинності у 2013 р.\nНаступне речення.');
+  assert.match(t, /2013 р\.\nНаступне/);
+});
+
+test('елементи іншого затвердженого документа («Змін, затверджених цією постановою») не чіпляються до наступного акта', () => {
+  const [m] = one(
+    'пункт 7 Змін, затверджених цією постановою, застосовується разом із змінами до додатка 1 до Положення, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376.',
+  );
+  assert.deepEqual([m.num, m.elements], ['376', []]);
+  // Іменник «затвердження» в назві документа — не межа: пункт належить цьому Порядку.
+  const [p] = one('Внести зміни до пункту 5 Порядку затвердження мінімально допустимих експортних цін, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376.');
+  assert.deepEqual(p.elements, ['пункту 5 Порядку']);
+  // Описка-повтор «затвердженому затвердженого» — теж не межа.
+  const [q] = one('до пункту 2 Порядку видачі висновку, затвердженому затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376');
+  assert.deepEqual(q.elements, ['пункту 2 Порядку']);
 });
 
 test('добовий ліміт: решту не запитуємо, кажемо прямо', async () => {

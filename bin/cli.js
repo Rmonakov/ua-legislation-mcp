@@ -145,6 +145,13 @@ const debug = process.env.RADA_DEBUG === '1';
 const log = (msg) => {
   if (debug) process.stderr.write(`[ua-legislation-mcp] ${msg}\n`);
 };
+// Збої обробки запиту пишуться завжди (не лише з RADA_DEBUG): без них причину помилки клієнта не знайти.
+// Ключ доступу з шляху чи заголовка, якщо він потрапив у текст помилки, маскується.
+const maskSecrets = (s) =>
+  String(s)
+    .replace(/\/mcp\/[^\s/"'?#]+/g, '/mcp/***')
+    .replace(/(Bearer\s+)[^\s"']+/gi, '$1***');
+const logError = (msg) => process.stderr.write(`[ua-legislation-mcp] ${maskSecrets(msg)}\n`);
 const client = new RadaClient(cfg, { log });
 const index = new IndexStore(client, cfg, { log });
 const links = new LinksStore(client, cfg, { log });
@@ -169,20 +176,31 @@ async function runStdio() {
   log(`stdio server started, cache: ${cfg.cacheDir}`);
 }
 
-function readBody(req, limit = 1024 * 1024) {
+// Тексти до 200 000 знаків: клієнти (ChatGPT) можуть записувати кожну літеру кирилиці як \uXXXX (6 байтів), а check_amendments
+// приймає ще й таблицю — тому запас у кілька МБ. Проксі перед сервером (nginx client_max_body_size) має пропускати не менше.
+const BODY_LIMIT_MB = 4;
+
+/** Тіло запиту як рядок; null — якщо більше за ліміт (решту дочитуємо без збереження, щоб клієнт отримав відповідь 413, а не обрив). */
+function readBody(req, limit = BODY_LIMIT_MB * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
       if (size > limit) {
-        reject(new Error('body too large'));
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
+        // Зовсім великий потік не дочитуємо.
+        if (size > limit * 4) {
+          req.destroy();
+          resolve(null);
+        }
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => resolve(tooLarge ? null : Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -260,8 +278,15 @@ async function runHttp() {
     let toolResult = null;
     res.once('close', () => {
       entry.ms = Date.now() - started;
-      entry.status = res.statusCode;
-      entry.result = toolResult || (res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
+      if (!res.writableFinished) {
+        // З'єднання закрилося, а відповідь не дописано (клієнт чи проксі не дочекалися, обрив) — це не «ok».
+        entry.status = res.headersSent ? res.statusCode : 0;
+        entry.result = 'aborted';
+        logError(`response not finished: ${entry.method}${entry.tool ? ` ${entry.tool}` : ''}, ${entry.ms} ms, headers ${res.headersSent ? 'sent' : 'not sent'}`);
+      } else {
+        entry.status = res.statusCode;
+        entry.result = toolResult || (res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
+      }
       writeAccess(entry);
     });
     if (req.method !== 'POST') {
@@ -278,6 +303,14 @@ async function runHttp() {
     let body;
     try {
       const raw = await readBody(req);
+      if (raw === null) {
+        sendJson(res, 413, {
+          jsonrpc: '2.0',
+          error: { code: -32600, message: `Запит завеликий (понад ${BODY_LIMIT_MB} МБ). Передайте текст частинами — наприклад, по розділах. / Request too large.` },
+          id: null,
+        });
+        return;
+      }
       body = raw ? JSON.parse(raw) : undefined;
     } catch {
       sendJson(res, 400, { jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' }, id: null });
@@ -299,7 +332,7 @@ async function runHttp() {
         await transport.handleRequest(req, res, body);
       });
     } catch (err) {
-      log(`request failed: ${err.stack || err.message}`);
+      logError(`request failed: ${entry.method}${entry.tool ? ` ${entry.tool}` : ''}: ${err.stack || err.message}`);
       if (!res.headersSent) sendJson(res, 500, { jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
     }
   });
