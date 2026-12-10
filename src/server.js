@@ -7,6 +7,7 @@ import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, 
 import { changedFragment, diffLines, locate, parseStructure, topLevelSummary } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
+import { makeComparisonTable, tableReportText, tableReportView } from './make-table.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
@@ -26,7 +27,8 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 9. Якщо проєкт вносить зміни до актів («слова … замінити словами …», «викласти в такій редакції», «доповнити пунктом …», «виключити», «вважати відповідно …»), передай текст змін у check_amendments: сервер перевірить кожну інструкцію в офіційному тексті (чи є елемент, чи є слова рівно один раз, нумерацію) і попередить про майбутні редакції. «Перевірте, чи це той елемент» — покажи людині обидва тексти, рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
 10. Щоб дізнатися, чим змінювався акт, що він змінює, що прийнято на його виконання, на виконання чого він прийнятий, що його скасувало чи визнало нечинним, — get_act_links (зв'язки з офіційного набору links.csv). Не виводь цього з тексту акта чи з пам'яті.
 11. Перш ніж готувати висновок на проєкт акта чи перевіряти проєкт змін, отримай методику: get_guide з topic «vysnovok» (висновок органу на чужий проєкт) або «perevirka» (перевірка проєкту змін), — якщо такої навички в тебе ще немає. Дотримуйся її порядку роботи і будови результату.
-12. search_acts шукає лише в назвах актів (слова — і в інших відмінкових формах, за основою слова). Порожній результат чи «найближчі за частиною слів» не доводять, що акта немає: так і скажи людині й спробуй номер, дату чи інші слова з назви.
+12. Щоб скласти порівняльну таблицю до проєкту змін (колонки «Зміст положення акта законодавства» і «Зміст відповідного положення проєкту акта»), передай текст змін у make_comparison_table і покажи таблицю людині без змін: ліву колонку сервер бере з офіційного тексту, праву — застосовуючи зміни. Рядки «Не складено автоматично» і зміни «до таблиці не увійшли» людина заповнює сама — не дописуй їх із пам'яті чи з тексту змін.
+13. search_acts шукає лише в назвах актів (слова — і в інших відмінкових формах, за основою слова). Порожній результат чи «найближчі за частиною слів» не доводять, що акта немає: так і скажи людині й спробуй номер, дату чи інші слова з назви.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
 
 // Значок сервера (MCP 2025-11-25, serverInfo.icons) — вбудований data: URI, а не адреса: браузер користувача
@@ -675,6 +677,58 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const rep = await amend.checkAmendments({ text, table: table || null, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
         const view = amend.reportView(rep);
         return { content: [{ type: 'text', text: amend.reportText(view) }], structuredContent: view };
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'make_comparison_table',
+    {
+      title: 'Порівняльна таблиця до проєкту акта',
+      description:
+        'Складає порівняльну таблицю до проєкту акта, що вносить зміни до інших актів: колонка «Зміст положення акта законодавства» — офіційний текст чинної редакції ' +
+        '(або редакції на date), колонка «Зміст відповідного положення проєкту акта» — той самий текст після застосування змін із проєкту; змінені слова виділено жирним, ' +
+        'незмінені абзаци замінено «…», нове положення — «Положення відсутнє», виключене — «Положення виключено». Зміни, які сервер не зміг застосувати (немає елемента чи слів, ' +
+        'не розпізнано), не вигадуються: рядок з офіційним текстом і позначкою «Не складено автоматично», нерозпізнане — переліком під таблицею. ' +
+        'Розбір і застосування змін — ті самі, що в check_amendments. Один виклик опрацьовує стільки актів, скільки встигає (~40 с); якщо щось не опрацьовано, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом.',
+      inputSchema: {
+        text: z.string().min(1).describe('Текст змін (наприклад «ЗМІНИ, що вносяться до …» або розділ проєкту з інструкціями змін), до 200 000 символів'),
+        date: z.string().optional().describe('Дата набрання чинності змінами (ДД.ММ.РРРР або РРРРММДД): ліва колонка — редакція, чинна на цю дату. Без неї — поточна редакція'),
+        title: z.string().optional().describe('Назва проєкту для заголовка таблиці в родовому відмінку, наприклад «постанови Кабінету Міністрів України «Про внесення змін до …»»'),
+      },
+      annotations: { title: 'Порівняльна таблиця', ...READ_ONLY },
+    },
+    async ({ text, date, title }, extra) => {
+      try {
+        if (text.length > CHECK_MAX_CHARS) {
+          return ok(`Текст змін задовгий: ${text.length} символів (найбільше ${CHECK_MAX_CHARS}). Передайте його частинами — наприклад, по актах, до яких вносяться зміни.`);
+        }
+        let ymd = null;
+        try {
+          ymd = date ? normalizeEdition(date) : null;
+        } catch {
+          ymd = null;
+        }
+        if (date && !ymd) return ok(`Не вдалося прочитати дату «${date}». Вкажіть її як ДД.ММ.РРРР або РРРРММДД.`);
+        const state = await index.ensure();
+        if (state !== 'ready') {
+          return ok(
+            state === 'building'
+              ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
+              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього таблицю скласти не можна.`,
+          );
+        }
+        const dicts = await client.getDicts();
+        const token = extra?._meta?.progressToken;
+        const onProgress = (done, total, message) => {
+          if (token === undefined || !extra?.sendNotification) return;
+          extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
+        };
+        const rep = await makeComparisonTable({ text, title: title || null, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const view = tableReportView(rep);
+        return { content: [{ type: 'text', text: tableReportText(view) }], structuredContent: view };
       } catch (err) {
         return fail(err);
       }

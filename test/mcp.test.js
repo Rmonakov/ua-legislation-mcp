@@ -47,7 +47,7 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.ok(png.length <= 10 * 1024, 'до 10 КБ — щоб той самий файл приймав ChatGPT');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
 
     // Методика висновку — для асистентів без навичок Claude (ChatGPT): текст навички без заголовка YAML.
@@ -183,6 +183,26 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(cat, /рядок 6 — статтю 1 переставити: вид зміни не розпізнано/);
     assert.equal(ca.structuredContent.items.length, 3);
     assert.equal(ca.structuredContent.items[0].eId, 'art_23__para_1');
+
+    // make_comparison_table: порівняльна таблиця з офіційного тексту й тих самих змін; незастосоване — не вигадано.
+    const mt = await client.callTool({ name: 'make_comparison_table', arguments: { text: amendText } });
+    const mtt = text(mt);
+    assert.notEqual(mt.isError, true);
+    assert.match(mtt, /^ПОРІВНЯЛЬНА ТАБЛИЦЯ\nдо проєкту акта\n\n\| Зміст положення акта законодавства \| Зміст відповідного положення проєкту акта \|/);
+    assert.match(mtt, /\| \*\*Закон України «Про стандартизацію»\*\* \| \|\n\| Стаття 23\. Тестова стаття<br>1\. Національні стандарти застосовуються добровільно\.<br>/);
+    assert.match(mtt, /застосовуються добровільно, \*\*якщо інше не встановлено законом\*\*\.<br>2\. Друга частина тестової статті \*\*зі змінами\*\*\. \|/);
+    assert.match(mtt, /\| \[У чинній редакції не знайдено: стаття 99\] \| \*\*\[Не складено автоматично: зміна № 3 — немає такого елемента/);
+    assert.match(mtt, /• 1315-18 — Про стандартизацію \(Чинний\); редакція від 28\.08\.2025: https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/1315-18\/ed20250828/);
+    assert.match(mtt, /До таблиці не увійшли .*:\n• рядок 6 — статтю 1 переставити: вид зміни не розпізнано/);
+    // Майбутня редакція змінює частину 2 статті 23 — попередження.
+    assert.match(mtt, /Увага: майбутні редакції змінюють положення з цієї таблиці:\n• 1315-18: .* — змінюються положень: 1\./);
+    assert.equal(mt.structuredContent.blocks[0].rows.length, 2);
+    assert.equal(mt.structuredContent.applied, 2);
+    // Дата набрання чинності — як у check_amendments; нечитана дата і задовгий текст — пояснення без звернень до порталу.
+    const mtd = await client.callTool({ name: 'make_comparison_table', arguments: { text: amendText, date: '01.09.2025' } });
+    assert.match(text(mtd), /редакції, чинні на 01\.09\.2025/);
+    assert.match(text(await client.callTool({ name: 'make_comparison_table', arguments: { text: amendText, date: 'вчора' } })), /Не вдалося прочитати дату «вчора»/);
+    assert.match(text(await client.callTool({ name: 'make_comparison_table', arguments: { text: 'а'.repeat(200001) } })), /Текст змін задовгий: 200001 символів/);
 
     // check_amendments з таблицею (текст із Word: клітинки через табуляцію).
     const tbl = [
