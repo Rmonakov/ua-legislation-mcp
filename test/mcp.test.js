@@ -47,7 +47,7 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.ok(png.length <= 10 * 1024, 'до 10 КБ — щоб той самий файл приймав ChatGPT');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'check_amendments', 'check_references', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_amendment_effects', 'check_amendments', 'check_references', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
 
     // Методика висновку — для асистентів без навичок Claude (ChatGPT): текст навички без заголовка YAML.
@@ -183,6 +183,18 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(cat, /рядок 6 — статтю 1 переставити: вид зміни не розпізнано/);
     assert.equal(ca.structuredContent.items.length, 3);
     assert.equal(ca.structuredContent.items[0].eId, 'art_23__para_1');
+    assert.match(cat, /виклич check_amendment_effects з тим самим текстом/);
+
+    // check_amendment_effects: частина 2 статті 23 викладається наново — посилання на неї; перелік зв'язків неповний (картка — 2124).
+    const ef = await client.callTool({ name: 'check_amendment_effects', arguments: { text: amendText } });
+    const eft = text(ef);
+    assert.notEqual(ef.isError, true);
+    assert.match(eft, /^Наслідки змін для інших актів/);
+    assert.match(eft, /викладаються в новій редакції — 1/);
+    assert.match(eft, /перелік зв'язків неповний \(у картці акта — 2124, у відкритому наборі — 2\)/);
+    assert.match(eft, /Висновку «інших посилань немає» зробити не можна/);
+    assert.doesNotMatch(eft, /в усіх актах/);
+    assert.equal(ef.structuredContent.acts[0].complete, false);
 
     // make_comparison_table: порівняльна таблиця з офіційного тексту й тих самих змін; незастосоване — не вигадано.
     const mt = await client.callTool({ name: 'make_comparison_table', arguments: { text: amendText } });

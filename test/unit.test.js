@@ -294,6 +294,13 @@ test('навички й інструкції сервера: застереже�
   // 0.2г: навичка висновку спирається на обидві навички, розрізняє перевірене сервером і оцінки, дає позиції за Регламентом.
   const vysnovok = fs.readFileSync(new URL('npa-vysnovok/SKILL.md', dir), 'utf8');
   assert.match(vysnovok, /^---\r?\nname: "npa-vysnovok"\r?\n/);
+  // 0.2д, пункт 2: наслідки змін — у всіх навичках і в інструкціях сервера, з правилом «не писати «посилань немає»».
+  assert.match(SERVER_INSTRUCTIONS, /check_amendment_effects/);
+  assert.match(SERVER_INSTRUCTIONS, /не кажи людині, що посилань немає/);
+  assert.match(base, /check_amendment_effects/);
+  assert.match(check, /check_amendment_effects/);
+  assert.match(check, /Це не означає, що посилань немає/);
+  assert.match(vysnovok, /check_amendment_effects/);
   for (const s of ['npa-perevirka-proektu', 'npa-ofitsiini-dzherela', '§ 33 п. 5', 'форми, яку встановив цей орган', 'check_references', 'check_amendments', 'перевірено сервером', 'не перевірено', 'погоджено без зауважень', 'погоджено із зауваженнями', 'не підтримано']) assert.ok(vysnovok.includes(s), s);
 });
 

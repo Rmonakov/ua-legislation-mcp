@@ -1697,6 +1697,11 @@ function supAlternative(doc, ins, steps) {
   return found.length === 1 ? found[0] : null;
 }
 
+/** Елемент інструкції в тексті акта (з урахуванням затвердженого документа з заголовка блоку) — для наслідків змін. */
+export function findTarget(doc, ins, steps) {
+  return find(doc, ins, steps);
+}
+
 function find(doc, ins, steps) {
   const last = steps[steps.length - 1];
   if (last?.type === 'sentence') {

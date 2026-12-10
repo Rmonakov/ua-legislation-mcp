@@ -7,6 +7,7 @@ import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, 
 import { changedFragment, diffLines, locate, parseStructure, topLevelSummary } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
+import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
 import { makeComparisonTable, tableReportText, tableReportView } from './make-table.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
@@ -29,6 +30,7 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 11. Перш ніж готувати висновок на проєкт акта чи перевіряти проєкт змін, отримай методику: get_guide з topic «vysnovok» (висновок органу на чужий проєкт) або «perevirka» (перевірка проєкту змін), — якщо такої навички в тебе ще немає. Дотримуйся її порядку роботи і будови результату.
 12. Щоб скласти порівняльну таблицю до проєкту змін (колонки «Зміст положення акта законодавства» і «Зміст відповідного положення проєкту акта»), передай текст змін у make_comparison_table і покажи таблицю людині без змін: ліву колонку сервер бере з офіційного тексту, праву — застосовуючи зміни. Рядки «Не складено автоматично» і зміни «до таблиці не увійшли» людина заповнює сама — не дописуй їх із пам'яті чи з тексту змін.
 13. search_acts шукає лише в назвах актів (слова — і в інших відмінкових формах, за основою слова). Порожній результат чи «найближчі за частиною слів» не доводять, що акта немає: так і скажи людині й спробуй номер, дату чи інші слова з назви.
+14. Якщо проєкт виключає, перенумеровує («вважати відповідно …») чи викладає в новій редакції елементи акта (check_amendments про це підкаже), виклич check_amendment_effects з тим самим текстом: сервер покаже, де саме посилаються на ці елементи — у самому акті й в інших актах (з офіційного набору зв'язків links.csv). Такі посилання стануть битими чи вказуватимуть не на той пункт — це зауваження до проєкту. Якщо сервер пише, що переглянуто не все (ліміт часу, межа кількості, неповний перелік зв'язків), не кажи людині, що посилань немає; на прохання повторити виклик — повтори з тим самим текстом.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
 
 // Значок сервера (MCP 2025-11-25, serverInfo.icons) — вбудований data: URI, а не адреса: браузер користувача
@@ -679,6 +681,58 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const rep = await amend.checkAmendments({ text, table: table || null, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
         const view = amend.reportView(rep);
         return { content: [{ type: 'text', text: amend.reportText(view) }], structuredContent: view };
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'check_amendment_effects',
+    {
+      title: 'Наслідки змін для інших актів',
+      description:
+        'Для елементів, які проєкт виключає, перенумеровує («вважати відповідно …») чи викладає в новій редакції, показує посилання на них: у самому змінюваному акті ' +
+        "та в актах, що на нього посилаються за офіційним набором зв'язків links.csv (у всій базі не шукає). Для кожного посилання — акт, статус, дата редакції з посиланням, " +
+        'місце в акті та уривок. Розбір змін — той самий, що в check_amendments (враховано лише зміни, які сервер зміг застосувати). ' +
+        `Переглядає не більше ${PER_ACT_LIMIT} пов'язаних актів на змінюваний акт і ${TOTAL_LIMIT} на весь текст змін: спершу з кешу, далі чинні (новіші першими), потім ще не чинні; нечинні лише рахує. ` +
+        "Що не переглянуто (ліміт часу, межа, неповний перелік зв'язків), відповідь називає окремо і тоді не стверджує, що посилань немає. " +
+        'Один виклик переглядає стільки актів, скільки встигає (~40 с); якщо щось не переглянуто через час, виклич інструмент ще раз з тим самим текстом — переглянуте береться з кешу.',
+      inputSchema: {
+        text: z.string().min(1).describe('Текст змін (той самий, що для check_amendments), до 200 000 символів'),
+        date: z.string().optional().describe('Дата набрання чинності змінами (ДД.ММ.РРРР або РРРРММДД): змінюваний акт — у редакції, чинній на цю дату. Без неї — поточна редакція'),
+      },
+      annotations: { title: 'Наслідки змін', ...READ_ONLY },
+    },
+    async ({ text, date }, extra) => {
+      try {
+        if (text.length > CHECK_MAX_CHARS) {
+          return ok(`Текст змін задовгий: ${text.length} символів (найбільше ${CHECK_MAX_CHARS}). Передайте його частинами — наприклад, по актах, до яких вносяться зміни.`);
+        }
+        let ymd = null;
+        try {
+          ymd = date ? normalizeEdition(date) : null;
+        } catch {
+          ymd = null;
+        }
+        if (date && !ymd) return ok(`Не вдалося прочитати дату «${date}». Вкажіть її як ДД.ММ.РРРР або РРРРММДД.`);
+        const [state, linksState] = await Promise.all([index.ensure(), linkStore.ensure({ waitMs: 20000 }).catch(() => 'failed')]);
+        if (state !== 'ready') {
+          return ok(
+            state === 'building'
+              ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
+              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього наслідки змін перевірити не можна.`,
+          );
+        }
+        const dicts = await client.getDicts();
+        const token = extra?._meta?.progressToken;
+        const onProgress = (done, total, message) => {
+          if (token === undefined || !extra?.sendNotification) return;
+          extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
+        };
+        const res = await checkAmendmentEffects({ text, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const view = effectsView(res);
+        return { content: [{ type: 'text', text: effectsText(view) }], structuredContent: view };
       } catch (err) {
         return fail(err);
       }
