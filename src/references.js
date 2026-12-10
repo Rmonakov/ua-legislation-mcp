@@ -601,7 +601,8 @@ const ALIAS_KIND = /^(Закон|Кодекс|Постанов|Указ|Нака
  * Знаходить згадки актів України.
  * @param {string} input
  * @param {{codes?: Array<{nreg, title, status}>}} opts — кодекси й Конституція з переліку документів (для назв у відмінках)
- * @returns {{mentions: Array, selfRefs: Array, drafts: Array, euActs: Array}}
+ * @returns {{mentions: Array, selfRefs: Array, drafts: Array, euActs: Array, text: string, lineAt: (pos:number)=>number}}
+ *   text — текст після prepareText (у його координатах start/end згадок), lineAt — номер рядка вихідного тексту за позицією в text
  *   mention: {kind, start, end, line, raw, issuer, date, num, title, minjust, elements, elementsRaw, anaphor, aliasOf?, codeCandidates?}
  */
 export function findReferences(input, { codes = [] } = {}) {
@@ -840,5 +841,5 @@ export function findReferences(input, { codes = [] } = {}) {
   }
 
   mentions.sort((a, b) => a.start - b.start);
-  return { mentions, selfRefs, drafts, euActs };
+  return { mentions, selfRefs, drafts, euActs, text, lineAt: (pos) => lineOf(text, pos) };
 }
