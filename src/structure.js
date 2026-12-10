@@ -1041,6 +1041,19 @@ export function locate(doc, ref) {
 }
 
 /**
+ * Елемент за українським посиланням у межах вузла scope (затвердженого документа чи основного тексту): «пункт 5» у тексті
+ * Порядку — пункт 5 саме цього Порядку, а не постанови. Посилання з назвою документа («пункт 5 Порядку») — як locate.
+ */
+export function locateScoped(doc, scope, ref) {
+  const parsed = parseReference(ref);
+  if (!parsed.ok) return { found: false, error: parsed.error };
+  if (!scope || ['attachment', 'body'].includes(parsed.steps[0].type)) return locate(doc, ref);
+  const r = locateIn(scope, parsed.steps);
+  if (!r.found) return { found: false };
+  return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node) };
+}
+
+/**
  * Текст для порівняння редакцій. Поточна редакція на порталі пише надрядкові номери злито й апостроф «'»
  * («статтями 411 - 413», «Стаття 1721-1»), майбутні — через дефіс і «’» («41-1 - 41-3», «172-1-1»).
  * Дефіс між цифрами прибираємо з lookbehind, інакше «172-1-1» не збігається з «1721-1». Лише для порівняння —

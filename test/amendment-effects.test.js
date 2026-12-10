@@ -1,0 +1,297 @@
+// check_amendment_effects (етап 0.2д, пункт 2): посилання на елементи, які проєкт виключає, перенумеровує чи викладає наново.
+// Без мережі: усі акти, номери й тексти — вигадані (номери постанов 9001… не існують); зв'язки — рядки у форматі links.csv.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { IndexStore } from '../src/index-store.js';
+import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
+import { reportText, reportView, checkAmendments } from '../src/check-amendments.js';
+import { parseLinks } from '../src/links.js';
+import { RadaError } from '../src/rada-client.js';
+import { ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
+
+const DOC_TXT = [
+  '101\t9001-2023-п\tПро затвердження Порядку ведення реєстру зразків\t5\t2\t2:20230301:9001\t\t0\t20250605',
+  '102\t9002-2024-п\tПро затвердження Методики оцінювання зразків\t5\t2\t2:20240312:9002\t\t0\t20260312',
+  '103\t9003-2025-п\tПро затвердження форми заяви про внесення зразка\t5\t2\t2:20250202:9003\t\t0\t20260202',
+  '104\t9004-2019-п\tПро затвердження тимчасового порядку (втратив чинність)\t1\t2\t2:20190101:9004\t\t0\t20200101',
+  '105\t9005-2022-п\tПро затвердження Плану заходів щодо реєстру зразків\t5\t2\t2:20220505:9005\t\t0\t20220505',
+  '106\t9006-2026-п\tПро внесення змін до Порядку ведення реєстру зразків\t5\t2\t2:20260101:9006\t\t0\t20260101',
+].join('\r\n');
+
+const TARGET = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ',
+  'ПОСТАНОВА',
+  'від 1 березня 2023 р. № 9001',
+  'Київ',
+  'Про затвердження Порядку ведення реєстру зразків',
+  'Кабінет Міністрів України постановляє:',
+  '1. Затвердити Порядок ведення реєстру зразків, що додається.',
+  '2. Тестовому міністерству забезпечити внесення зразків у строк, визначений пунктом 5 Порядку, затвердженого цією постановою.',
+  "Прем'єр-міністр України ТЕСТ",
+  'ЗАТВЕРДЖЕНО',
+  'постановою Кабінету Міністрів України',
+  'від 1 березня 2023 р. № 9001',
+  'ПОРЯДОК',
+  'ведення реєстру зразків',
+  '1. Цей Порядок визначає тестові правила ведення реєстру зразків.',
+  '2. Реєстр веде тестовий орган.',
+  '3. Зразки вносяться до реєстру за заявою.',
+  '4. Заява розглядається безоплатно.',
+  "5. Зразок вноситься до реєстру протягом п'яти робочих днів.",
+  '6. Строк, визначений пунктом 5 цього Порядку, може бути продовжено.',
+  // Примітка в дужках, розірвана на два рядки (так буває в текстах бази): парсер бере її рядки як текст пункту.
+  '(Пункт 6 із змінами, внесеними відповідно до пункту 5;',
+  'в редакції Постанови КМ № 9006 від 01.01.2026)',
+  '7. Відомості реєстру відкриті.',
+  '8. Форму заяви затверджує тестовий орган.',
+  '9. Заява за формою, зазначеною в пункті 8, подається особисто.',
+  '10. Реєстр ведеться в електронній формі.',
+  '11. Відомості оновлюються щодня.',
+  '12. Зразок виключається з реєстру за рішенням тестового органу.',
+].join('\n');
+
+const METHOD = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ',
+  'ПОСТАНОВА',
+  'від 12 березня 2024 р. № 9002',
+  'Про затвердження Методики оцінювання зразків',
+  'Кабінет Міністрів України постановляє:',
+  '1. Затвердити Методику оцінювання зразків, що додається.',
+  "Прем'єр-міністр України ТЕСТ",
+  'ЗАТВЕРДЖЕНО',
+  'постановою Кабінету Міністрів України',
+  'від 12 березня 2024 р. № 9002',
+  'МЕТОДИКА',
+  'оцінювання зразків',
+  '1. Ця Методика визначає тестові правила оцінювання.',
+  '2. Оцінювання проводиться після виключення зразка відповідно до пункту 12 та за заявою, поданою згідно з пунктом 3 Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001.',
+  '3. Оцінювання завершується у строк, визначений пунктом 5 Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001.',
+  '{Пункт 4 виключено на підставі Постанови КМ № 9001 від 01.03.2023}',
+].join('\n');
+
+const FORM = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ',
+  'ПОСТАНОВА',
+  'від 2 лютого 2025 р. № 9003',
+  'Про затвердження форми заяви про внесення зразка',
+  '1. Затвердити форму заяви, передбачену пунктом 8 Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001.',
+  '2. Ця постанова набирає чинності з дня її опублікування.',
+].join('\n');
+
+const PLAN = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ',
+  'ПОСТАНОВА',
+  'від 5 травня 2022 р. № 9005',
+  'Про затвердження Плану заходів щодо реєстру зразків',
+  '1. Затвердити План заходів, спрямованих на виконання постанови Кабінету Міністрів України від 1 березня 2023 р. № 9001.',
+].join('\n');
+
+// Акт, що сам змінював Порядок: згадка пункту 5 — інструкція змін, а не посилання.
+const AMENDING = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ',
+  'ПОСТАНОВА',
+  'від 1 січня 2026 р. № 9006',
+  'Про внесення змін до Порядку ведення реєстру зразків',
+  '1. Пункт 5 Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001, викласти в такій редакції: «5. Зразок вноситься до реєстру протягом п\'яти робочих днів.»',
+].join('\n');
+
+const card = (nreg, title, ed, extra = {}) => ({ nreg, nazva: title, status: 5, poddat: Number(ed), types: '2', org: 2, eds: [{ datred: Number(ed) }], ...extra });
+const CARDS = {
+  // Картка рахує 5 документів, що посилаються (вид 6); у links.csv — лише 4 з них.
+  '9001-2023-п': card('9001-2023-п', 'Про затвердження Порядку ведення реєстру зразків', '20250605', { dokid: 101, links: '1000##6:5#' }),
+  '9002-2024-п': card('9002-2024-п', 'Про затвердження Методики оцінювання зразків', '20260312'),
+  '9003-2025-п': card('9003-2025-п', 'Про затвердження форми заяви про внесення зразка', '20260202'),
+  '9005-2022-п': card('9005-2022-п', 'Про затвердження Плану заходів щодо реєстру зразків', '20220505'),
+  '9006-2026-п': card('9006-2026-п', 'Про внесення змін до Порядку ведення реєстру зразків', '20260101'),
+};
+const TEXTS = {
+  '9001-2023-п@20250605': TARGET,
+  '9002-2024-п@20260312': METHOD,
+  '9003-2025-п@20260202': FORM,
+  '9005-2022-п@20220505': PLAN,
+  '9006-2026-п@20260101': AMENDING,
+};
+// 102, 103, 105, 106 посилаються на 101; 104 — нечинний; 777 — немає в переліку документів; 101 → 102 — у зворотний бік.
+const LINKS = parseLinks(Buffer.from(['from,to,typ,vid', '102,101,p,6', '103,101,p,6', '105,101,p,6', '106,101,p,6', '106,101,p,1', '104,101,p,6', '777,101,p,6', '101,102,p,6'].join('\n')));
+
+function makeIndex() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-eff-'));
+  const idx = new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 7 * 86400000 });
+  idx._load(encodeCp1251(DOC_TXT));
+  return idx;
+}
+const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+const DICTS = { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) };
+
+function stubClient({ clock, perRequestMs = 0, failText = null } = {}) {
+  const requests = [];
+  const got = new Set();
+  const hit = (key) => {
+    if (got.has(key)) return;
+    requests.push(key);
+    got.add(key);
+    if (clock) clock.t += perRequestMs;
+  };
+  return {
+    requests,
+    estimateWaitMs: () => 0,
+    peekCard: (n) => (got.has(`card ${n}`) ? CARDS[n] : null),
+    hasText: (n, ed) => got.has(`text ${n}@${ed}`),
+    async getCard(n) {
+      hit(`card ${n}`);
+      if (!CARDS[n]) throw new RadaError('not_found', `Документ з кодом «${n}» не знайдено в базі.`);
+      return CARDS[n];
+    },
+    async getText(n, ed) {
+      if (failText === n) throw new RadaError('daily_limit', 'Досягнуто добового ліміту запитів до порталу.');
+      hit(`text ${n}@${ed}`);
+      const t = TEXTS[`${n}@${ed}`];
+      if (!t) throw new RadaError('not_found', `немає тексту ${n}@${ed}`);
+      return { text: t, edition: ed };
+    },
+  };
+}
+
+const PROJECT = [
+  'ЗМІНИ, що вносяться до Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001',
+  '1. Пункт 5 виключити.',
+  '2. У зв\'язку з цим пункти 6–12 вважати відповідно пунктами 5–11.',
+  '3. Пункт 3 викласти в такій редакції:',
+  '«3. Зразки вносяться до реєстру за заявою, поданою в електронній формі.»',
+].join('\n');
+
+const run = (opts = {}) => {
+  const index = makeIndex();
+  const client = opts.client || stubClient();
+  return checkAmendmentEffects({ text: opts.text || PROJECT, client, index, links: { table: LINKS }, linksState: opts.linksState || 'ready', dicts: DICTS, ...opts.extra });
+};
+
+test('наслідки змін: виключення, перенумерація, нова редакція — посилання в самому акті й в інших актах', async () => {
+  const client = stubClient();
+  const v = effectsView(await run({ client }));
+  const a = v.acts[0];
+  assert.equal(a.nreg, '9001-2023-п');
+  const kinds = a.targets.map((t) => `${t.kind}:${t.element}`);
+  assert.ok(kinds.includes('delete:Порядок ведення реєстру зразків → пункт 5'), kinds.join('; '));
+  assert.ok(kinds.some((k) => k.startsWith('renumber:') && k.endsWith('пункт 8')));
+  assert.ok(kinds.some((k) => k.startsWith('restate:') && k.endsWith('пункт 3')));
+  assert.equal(a.targets.find((t) => t.eId.endsWith('point_12')).kind, 'renumber');
+
+  const p5 = a.targets.find((t) => t.kind === 'delete');
+  const p5hits = p5.hits.map((h) => `${h.self ? 'self' : h.nreg}|${h.where}`);
+  // У постанові: «пунктом 5 Порядку, затвердженого цією постановою»; у Порядку — «пунктом 5 цього Порядку» (пункт 6).
+  assert.ok(p5hits.includes('self|пункт 2'), p5hits.join('; '));
+  assert.ok(p5hits.includes('self|Порядок ведення реєстру зразків → пункт 6'), p5hits.join('; '));
+  assert.ok(p5hits.includes('9002-2024-п|Методика оцінювання зразків → пункт 3'), p5hits.join('; '));
+  // Примітка в дужках «(Пункт 6 із змінами … пункту 5 …)» — не посилання.
+  assert.equal(p5.hits.length, 3, p5hits.join('; '));
+  // Інструкція змін в іншому акті («пункт 5 … викласти») — не посилання.
+  assert.ok(!p5hits.some((h) => h.startsWith('9006-2026-п')));
+
+  const p8 = a.targets.find((t) => t.kind === 'renumber' && t.eId.endsWith('point_8'));
+  assert.equal(p8.newLabel, 'пункт 7');
+  const p8hits = p8.hits.map((h) => `${h.self ? 'self' : h.nreg}|${h.where}`);
+  // «у пункті 8» без назви документа в тексті Порядку — посилання на його ж пункт 8.
+  assert.ok(p8hits.includes('self|Порядок ведення реєстру зразків → пункт 9'), p8hits.join('; '));
+  assert.ok(p8hits.includes('9003-2025-п|пункт 1'), p8hits.join('; '));
+  // «відповідно до пункту 12 та … згідно з пунктом 3 Порядку …» — перелік елементів одного акта.
+  const p3 = a.targets.find((t) => t.kind === 'restate');
+  assert.deepEqual(p3.hits.map((h) => h.nreg), ['9002-2024-п']);
+  // Посилання з посиланням на редакцію і уривком.
+  const h = p5.hits.find((x) => x.nreg === '9002-2024-п');
+  assert.equal(h.link, 'https://zakon.rada.gov.ua/laws/show/9002-2024-п/ed20260312');
+  assert.match(h.snippet, /пунктом 5 Порядку ведення реєстру зразків/);
+  assert.ok(h.snippet.length <= 230);
+
+  // Перелік неповний: картка рахує 5, у links.csv — 6 (з них 1 нечинний, 1 поза переліком).
+  assert.equal(a.linked.inLinks, 6);
+  assert.equal(a.linked.inactive, 1);
+  assert.equal(a.linked.notInIndex, 1);
+  assert.equal(a.linked.eligible, 4);
+  assert.equal(a.linked.reviewed.length, 4);
+  assert.equal(a.complete, false, 'документ поза переліком — переглянуто не все');
+  // Нечинний акт не запитували.
+  assert.ok(!client.requests.some((r) => r.includes('9004')));
+
+  const t = effectsText(v);
+  assert.match(t, /Пункт 5 ВИКЛЮЧАЄТЬСЯ|пункт 5 ВИКЛЮЧАЄТЬСЯ/);
+  assert.match(t, /СТАЄ: пункт 7/);
+  assert.match(t, /→ після змін: пункт 7/);
+  assert.match(t, /пункт 3 ВИКЛАДАЄТЬСЯ В НОВІЙ РЕДАКЦІЇ \(зміна № 3, рядок 4\) — посилання залишаться/);
+  assert.match(t, /• У самому акті, пункт 2: «Тестовому міністерству/);
+  assert.match(t, /Висновку «інших посилань немає» зробити не можна/);
+  assert.match(t, /нечинних: 1 — не переглядали/);
+  assert.match(t, /немає в локальному переліку документів/);
+  assert.doesNotMatch(t, /в усіх актах/i);
+});
+
+test('наслідки змін: межа кількості актів і ліміт часу — «не переглянуто», без висновку «посилань немає»', async () => {
+  const limited = effectsView(await run({ extra: { perActLimit: 1 } }));
+  const l = limited.acts[0].linked;
+  assert.equal(l.reviewed.length, 1);
+  assert.equal(l.overLimit.length, 3);
+  const t = effectsText(limited);
+  assert.match(t, /понад межу перегляду: 3 \(1 актів на змінюваний акт, 30 — на весь текст змін\)/);
+  assert.match(t, /Це не означає, що посилань немає/);
+
+  // Ліміт часу: кожен запит — 10 с, бюджет 25 с; решта — «викличте ще раз».
+  const clock = { t: 0 };
+  const client = stubClient({ clock, perRequestMs: 10000 });
+  const index = makeIndex();
+  const args = { text: PROJECT, client, index, links: { table: LINKS }, dicts: DICTS, budgetMs: 25000, now: () => clock.t };
+  const first = effectsView(await checkAmendmentEffects(args));
+  assert.ok(first.acts[0].linked.notReviewedTime > 0);
+  assert.match(effectsText(first), /через ліміт часу цього виклику: \d+\. Викличте check_amendment_effects ще раз/);
+  // Повторні виклики просуваються: переглянуте береться з кешу, нових запитів на нього немає.
+  let v = first;
+  for (let k = 0; k < 6 && v.acts[0].linked.notReviewedTime; k++) {
+    clock.t = 0;
+    v = effectsView(await checkAmendmentEffects(args));
+  }
+  assert.equal(v.acts[0].linked.notReviewedTime, 0);
+  assert.equal(v.acts[0].linked.reviewed.length, 4);
+  assert.equal(new Set(client.requests).size, client.requests.length, 'жоден документ не запитано двічі');
+});
+
+test('наслідки змін: повний перелік переглянуто — «у всіх N актах не знайдено»; добовий ліміт зупиняє перегляд', async () => {
+  const links = parseLinks(Buffer.from(['from,to,typ,vid', '105,101,p,6'].join('\n')));
+  const saved = CARDS['9001-2023-п'].links;
+  CARDS['9001-2023-п'].links = '1000##6:1#';
+  try {
+    const v = effectsView(await checkAmendmentEffects({ text: PROJECT, client: stubClient(), index: makeIndex(), links: { table: links }, dicts: DICTS }));
+    assert.equal(v.acts[0].complete, true);
+    assert.match(effectsText(v), /в усіх чинних і ще не чинних актах \(1\), що за офіційним набором зв'язків посилаються на нього, посилань не знайдено на: Порядок ведення реєстру зразків: пункт 6 \(стає: пункт 5\),.* пункт 3 \(нова редакція\)\./);
+
+    const stop = effectsView(await checkAmendmentEffects({ text: PROJECT, client: stubClient({ failText: '9005-2022-п' }), index: makeIndex(), links: { table: links }, dicts: DICTS }));
+    assert.equal(stop.acts[0].complete, false);
+    assert.match(effectsText(stop), /9005-2022-п — не вдалося отримати текст: Досягнуто добового ліміту/);
+    assert.match(effectsText(stop), /Перегляд зупинено/);
+    assert.doesNotMatch(effectsText(stop), /через ліміт часу/);
+  } finally {
+    CARDS['9001-2023-п'].links = saved;
+  }
+});
+
+test('наслідки змін: набір зв\'язків ще завантажується — лише сам акт, так і сказано', async () => {
+  const v = effectsView(await run({ linksState: 'building' }));
+  assert.ok(v.selfHits > 0);
+  assert.equal(v.hits, v.selfHits);
+  assert.match(effectsText(v), /набір зв'язків links\.csv ще завантажується — повторіть виклик/);
+  assert.equal(v.acts[0].complete, false);
+});
+
+test('наслідки змін: немає виключень, перенумерації чи нової редакції — так і сказано; check_amendments підказує інструмент', async () => {
+  const words = 'ЗМІНИ, що вносяться до Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001\n1. У пункті 7 слово «відкриті» замінити словом «публічні».';
+  const v = effectsView(await run({ text: words }));
+  assert.equal(v.targets, 0);
+  assert.match(effectsText(v), /немає виключення, перенумерації чи нової редакції елементів/);
+
+  const index = makeIndex();
+  const rep = await checkAmendments({ text: PROJECT, client: stubClient(), index, dicts: DICTS });
+  assert.match(reportText(reportView(rep)), /check_amendment_effects з тим самим текстом/);
+  const rep2 = await checkAmendments({ text: words, client: stubClient(), index, dicts: DICTS });
+  assert.doesNotMatch(reportText(reportView(rep2)), /check_amendment_effects/);
+});

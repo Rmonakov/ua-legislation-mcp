@@ -1,0 +1,559 @@
+// Інструмент check_amendment_effects (етап 0.2д, пункт 2): наслідки змін для інших актів.
+// Елементи, які проєкт виключає, перенумеровує («вважати відповідно …») чи викладає в новій редакції, — з результату
+// check_amendments. Посилання на них: у самому змінюваному акті (текст уже отримано) і в актах, що посилаються на нього за
+// офіційним набором зв'язків links.csv (лише вони — у всій базі не шукаємо). Кожен текст — через RadaClient (черга, пауза,
+// кеш), з межею кількості актів і тим самим лімітом часу, що в check_references. Що не переглянуто — так і кажемо;
+// «посилань немає» — лише коли переглянуто всі акти повного переліку (правило 8 CLAUDE.md). Форму погодив власник 10.12.2026.
+
+import { findTarget, toRef } from './amendments.js';
+import { checkAmendments } from './check-amendments.js';
+import { resolveAll } from './check-references.js';
+import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
+import { parseCardLinks, relationsOf } from './links.js';
+import { RadaError } from './rada-client.js';
+import { elementsBefore, findReferences } from './references.js';
+import { locate, locateScoped, parseStructure } from './structure.js';
+
+/** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
+export const PER_ACT_LIMIT = 15;
+export const TOTAL_LIMIT = 30;
+/** Види відношень «посилається» (довідник vidnosh: 0 — має посилання в тексті, 6 — відсилає до). */
+const REF_VIDS = new Set([0, 6]);
+/** Нечинні — не переглядаємо: посилання в них ні на що не впливають (довідник stan: 1 — втратив чинність, 7 — не застосовується). */
+const INACTIVE = new Set([1, 7]);
+/** Порядок перегляду за станом: чинні, частково чинні, зупинені, невідомі, ще не чинні. */
+const STATUS_RANK = { 5: 0, 4: 0, 8: 1, 9: 1, 3: 2, 0: 3, 2: 4, 6: 4 };
+const SNIPPET = 220;
+
+const KIND_ORDER = { delete: 0, renumber: 1, restate: 2 };
+const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0] || '';
+
+/**
+ * @param {object} p — як у checkAmendments, а також:
+ * @param {object|null} p.links — LinksStore (уже завантажений) або null, якщо набір зв'язків недоступний
+ * @param {string|null} p.linksState — 'ready' | 'building' | 'failed'
+ */
+export async function checkAmendmentEffects({
+  text, date = null, client, index, links = null, linksState = 'ready', dicts = null, budgetMs = 40000,
+  perActLimit = PER_ACT_LIMIT, totalLimit = TOTAL_LIMIT, onProgress = () => {}, now = () => Date.now(),
+}) {
+  const started = now();
+  const rep = await checkAmendments({ text, date, client, index, dicts, budgetMs, now, onProgress });
+  const codes = index.codes();
+  const acts = [];
+  for (const a of rep.acts.values()) {
+    const e = { nreg: a.nreg, title: a.summary?.title || a.doc.title, status: a.summary?.status?.label || null, edition: a.edition || null, a };
+    acts.push(e);
+    if (!a.structure) {
+      e.notChecked = a.skipped ? 'time' : a.error ? `error: ${a.error}` : 'no_edition';
+      continue;
+    }
+    e.targets = collectTargets(a);
+    if (!e.targets.length) continue;
+    // Посилання в самому акті: текст уже є, запитів до порталу немає.
+    for (const h of internalHits(a.structure, e.targets)) h.target.hits.push(h);
+  }
+
+  // Пов'язані акти за links.csv: спершу з кешу, далі чинні (новіші першими), ще не чинні; нечинні лише рахуємо.
+  let stopReason = null;
+  let fetched = 0;
+  let total = 0;
+  const overBudget = () => now() - started > budgetMs;
+  const wouldOverrun = (need) => now() - started + (client.estimateWaitMs?.(need) ?? 0) > budgetMs;
+  const withTargets = acts.filter((e) => e.targets?.length);
+  for (const e of withTargets) {
+    const l = (e.linked = { state: linksState, ids: 0, inCard: null, notInIndex: 0, inactive: 0, eligible: 0, reviewed: [], skipped: 0, stopped: 0, overLimit: [], errors: [] });
+    if (linksState !== 'ready' || !links?.table) continue;
+    const self = index.byNreg(e.nreg)?.dokid ?? Number(client.peekCard(e.nreg)?.dokid || 0);
+    if (!self) {
+      l.state = 'no_dokid';
+      continue;
+    }
+    const ids = [...new Set(relationsOf(links.table, self).relations.filter((r) => r.dir === 'reverse' && REF_VIDS.has(r.vid)).map((r) => r.other))].filter((id) => id !== self);
+    l.ids = ids.length;
+    const counts = parseCardLinks(client.peekCard(e.nreg)?.links);
+    if (counts) l.inCard = [...REF_VIDS].reduce((s, v) => s + (counts.reverse.get(v) || 0), 0);
+    const docs = [];
+    for (const id of ids) {
+      const d = index.byDokid(id);
+      if (!d) l.notInIndex++;
+      else if (INACTIVE.has(d.status)) l.inactive++;
+      else docs.push(d);
+    }
+    l.eligible = docs.length;
+    const cached = (d) => Boolean(client.peekCard(d.nreg)) && client.hasText(d.nreg, currentEdition(client.peekCard(d.nreg), d));
+    const order = docs
+      .map((d) => ({ d, cached: cached(d) }))
+      .sort((x, y) => Number(y.cached) - Number(x.cached) || (STATUS_RANK[x.d.status] ?? 3) - (STATUS_RANK[y.d.status] ?? 3) || adoptDate(y.d).localeCompare(adoptDate(x.d)) || y.d.dokid - x.d.dokid);
+    let taken = 0;
+    for (const { d, cached: inCache } of order) {
+      if (taken >= perActLimit || total >= totalLimit) {
+        l.overLimit.push(d);
+        continue;
+      }
+      taken++;
+      total++;
+      const need = (client.peekCard(d.nreg) ? 0 : 1) + (inCache ? 0 : 1);
+      if (!inCache && stopReason) {
+        l.stopped++;
+        continue;
+      }
+      if (!inCache && (overBudget() || (fetched > 0 && wouldOverrun(need)))) {
+        l.skipped++;
+        continue;
+      }
+      if (!inCache) fetched++;
+      onProgress(0, 1, `Наслідки змін: ${d.title.slice(0, 80)}`);
+      try {
+        const card = await client.getCard(d.nreg);
+        const s = summarizeCard(card);
+        const ed = s.currentEdition;
+        if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
+        const { text: t } = await client.getText(d.nreg, ed);
+        const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed };
+        l.reviewed.push(r);
+        for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
+          h.target.hits.push({ ...h, act: r });
+        }
+      } catch (err) {
+        const msg = err instanceof RadaError ? err.message : String(err?.message || err);
+        l.errors.push({ nreg: d.nreg, title: d.title, message: msg });
+        if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = msg;
+      }
+    }
+  }
+  return { date, rep, acts, stopReason, limits: { perAct: perActLimit, total: totalLimit } };
+}
+
+/** Поточна редакція документа: з картки (якщо є) або з переліку документів. */
+function currentEdition(card, d) {
+  if (card) return summarizeCard(card).currentEdition;
+  return d?.edition || null;
+}
+
+/**
+ * Змінювані елементи з результату check_amendments: лише застосовні зміни («можна застосувати»).
+ * Один елемент — один запис; виключення важливіше за перенумерацію, а та — за нову редакцію.
+ */
+export function collectTargets(a) {
+  const doc = a.structure;
+  const byEid = new Map();
+  const add = (t) => {
+    if (!t.eId) return;
+    const was = byEid.get(t.eId);
+    if (!was || KIND_ORDER[t.kind] < KIND_ORDER[was.kind]) byEid.set(t.eId, t);
+  };
+  a.list.forEach((ins, k) => {
+    const r = a.results?.[k];
+    if (!r || r.status !== 'ok') return;
+    if (ins.op === 'delete_element' || ins.op === 'restate') {
+      const last = ins.target?.[ins.target.length - 1];
+      // Назва, речення, вступна частина — на них не посилаються як на елемент.
+      if (!r.eId || /__heading$/.test(r.eId) || ['sentence', 'heading', 'title', 'preamble', 'operative', 'parts'].includes(last?.type)) return;
+      add({ kind: ins.op === 'delete_element' ? 'delete' : 'restate', eId: r.eId, path: r.path || r.ref, n: ins.n, line: ins.line, hits: [] });
+      return;
+    }
+    if (ins.op === 'renumber') {
+      const { from = [], to = [] } = ins.renumber || {};
+      from.forEach((steps, j) => {
+        if (!to[j]) return;
+        const loc = findTarget(doc, ins, steps);
+        if (!loc.found || !loc.eId) return;
+        add({ kind: 'renumber', eId: loc.eId, path: loc.path, newLabel: toRef(to[j]), n: ins.n, line: ins.line, hits: [] });
+      });
+    }
+  });
+  return [...byEid.values()].sort((x, y) => KIND_ORDER[x.kind] - KIND_ORDER[y.kind] || x.n - y.n);
+}
+
+/** Рядки, що не є текстом норми: примітки бази «{…}» і такі самі примітки в дужках («(Абзац перший пункту 2 із змінами, внесеними згідно з …»). */
+const NOTE_LINE = /^\s*\((?:[^)]{0,200}?)(?:із змінами|зі змінами|згідно з|згідно із|в редакції|виключено|доповнено|втратив чинність)/iu;
+const noteLines = (doc) => new Set(doc.lines.filter((l) => l.kind === 'meta' || NOTE_LINE.test(l.text)).map((l) => l.n));
+
+const within = (eId, target) => eId === target || eId.startsWith(`${target}__`);
+
+/** Найглибший елемент для кожного рядка тексту. */
+function lineOwners(doc) {
+  const map = new Map();
+  const seen = new Set();
+  const walk = (node) => {
+    if (!node || seen.has(node)) return;
+    seen.add(node);
+    for (const it of node.items || []) {
+      if (it.kind === 'child') walk(it.node);
+      else if (it.n != null) map.set(it.n, node);
+    }
+  };
+  walk(doc.root);
+  for (const a of doc.attachments || []) walk(a);
+  return map;
+}
+
+/** Номер рядка (з 1) для позиції у вихідному тексті — так само, як рахує classifyLines. */
+function lineIndex(text) {
+  const starts = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+  return (pos) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (starts[mid] <= pos) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+}
+
+/** Речення навколо згадки, не довше SNIPPET символів. */
+function snippet(text, s, e) {
+  let a = s;
+  while (a > 0 && s - a < 140 && !/[\n;]/.test(text[a - 1]) && !(text[a - 1] === ' ' && text[a - 2] === '.' && /\p{Lu}/u.test(text[a] || ''))) a--;
+  let b = e;
+  while (b < text.length && b - e < 140 && !/[\n;]/.test(text[b]) && !(text[b] === '.' && (b + 1 >= text.length || /\s/.test(text[b + 1])))) b++;
+  let out = text.slice(a, b + (text[b] === '.' || text[b] === ';' ? 1 : 0)).replace(/\s+/g, ' ').trim();
+  if (out.length > SNIPPET) {
+    const mid = text.slice(s, e).replace(/\s+/g, ' ').trim();
+    const at = Math.max(0, out.indexOf(mid));
+    let from = Math.max(0, Math.min(at - 60, out.length - SNIPPET));
+    if (from > 0) from = out.indexOf(' ', from) + 1 || from;
+    let to = Math.min(out.length, from + SNIPPET);
+    if (to < out.length) to = out.lastIndexOf(' ', to) > from ? out.lastIndexOf(' ', to) : to;
+    out = `${from > 0 ? '…' : ''}${out.slice(from, to).trim()}${to < out.length ? '…' : ''}`;
+  } else {
+    if (s - a >= 140) out = `…${out}`;
+    if (b - e >= 140) out = `${out}…`;
+  }
+  return out;
+}
+
+/** Згадка — частина інструкції змін («пункт 5 … виключити»), а не посилання: такі не рахуємо. */
+const AMEND_VERB = /(?<![\p{L}])(?:викласти|виключити|замінити|доповнити|вважати|внести)(?![\p{L}])/iu;
+function inAmendment(text, s, e) {
+  const end = text.slice(e, e + 400).search(/[\n;]|\.\s/);
+  const tail = text.slice(e, end < 0 ? e + 400 : e + end);
+  return AMEND_VERB.test(tail);
+}
+
+function matchTargets(loc, targets, ownerEid) {
+  const out = [];
+  if (!loc.found || !loc.eId) return out;
+  for (const t of targets) {
+    if (!within(loc.eId, t.eId)) continue;
+    // Посилання всередині виключеного чи викладеного наново елемента зникає разом із ним.
+    if (ownerEid != null && t.kind !== 'renumber' && within(ownerEid, t.eId)) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+/** «пункт 5 Порядку» — у посиланні вже названо затверджений документ (elementsBefore додає його слово в кінці). */
+const namesDocument = (ref) => {
+  const last = ref.slice(ref.lastIndexOf(' ') + 1);
+  return /^\p{Lu}/u.test(last) && !/^[IVXLCІХ]+$/u.test(last);
+};
+
+const SELF_SCAN = /(?<![\p{L}'’])(?:цього|цієї|цим|цією|цьому|цій|даного|даної|даним|даною)\s+(?:Порядк|Положенн|Закон|Кодекс|Інструкці|Правил|Методик|Регламент|Статут|Перелік|Вимог|Умов|Програм|Стратегі|Концепці|постанов|наказ|указ|розпорядженн|рішенн)\p{L}*/gu;
+const CHAIN_SCAN = /(?<![\p{L}'’])(?:підпункт|пункт|абзац|стат|частин|розділ|підрозділ|глав)\p{L}*\s+(?:\d+(?:[.\-–—]\d+)*[¹²³⁴⁵⁶⁷⁸⁹⁰]*|[IVXLC]+|[а-яієїґ]+(?:ому|ого|ій|ої|им|ою|ий|а|у|і))(?=[\s,;.)]|$)/giu;
+const NEXT_ELEM = /^\s*(?:,\s*|і\s+|та\s+|й\s+|або\s+|[–—-]\s*)?(?:підпункт|пункт|абзац|стат|частин|розділ|підрозділ|глав|\d)/iu;
+const NEXT_OTHER = /^\s*(?:цього|цієї|цим|цією|цьому|цій|даного|даної|зазначен|вказан|назван|вищезазначен|Закон|Кодекс|Конституці|Порядк|Положенн|Інструкці|Правил|Методик|Регламент|Статут|Перелік|Вимог|Умов|Програм|постанов|наказ|указ|розпорядженн|рішенн|Директив|Угод|Конвенці|додатк|таблиц|форм)/iu;
+
+/**
+ * Посилання в самому змінюваному акті: «пунктом 5 цього Порядку», «пункту 5 Порядку, затвердженого цією постановою» і
+ * «відповідно до пункту 5» без назви документа (тоді — у межах того самого затвердженого документа). Відносні посилання
+ * («абзацом другим цього пункту», «частиною першою цієї статті») не розбираються.
+ */
+export function internalHits(doc, targets) {
+  const text = doc.lines.map((l) => l.text).join('\n');
+  const lineAt = lineIndex(text);
+  const owners = lineOwners(doc);
+  const meta = noteLines(doc);
+  const scopeOf = (node) => {
+    let x = node;
+    while (x && x.type !== 'attachment' && x.type !== 'body') x = x.parent;
+    return x || doc.root;
+  };
+  const hits = [];
+  const seen = new Set();
+  const consider = (pos, refs, start, scoped) => {
+    const line = lineAt(start);
+    if (meta.has(line)) return;
+    const owner = owners.get(line);
+    for (const ref of refs) {
+      const loc = scoped ? locateScoped(doc, scopeOf(owner), ref) : locate(doc, ref);
+      for (const t of matchTargets(loc, targets, owner?.eId ?? null)) {
+        const key = `${t.eId}|${start}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        hits.push({ target: t, self: true, where: owner ? nodePathOf(owner) : '', ref, snippet: snippet(text, start, pos) });
+      }
+    }
+  };
+  for (const m of text.matchAll(SELF_SCAN)) {
+    const el = elementsBefore(text, m.index);
+    if (!el.refs.length || el.start == null) continue;
+    if (inAmendment(text, el.start, m.index + m[0].length)) continue;
+    // «пункту 5 Порядку, затвердженого цією постановою» — у ref уже є документ; «пункту 5 цього Порядку» — у межах свого документа.
+    consider(m.index + m[0].length, el.refs, el.start, !el.refs.some(namesDocument));
+  }
+  for (const m of text.matchAll(CHAIN_SCAN)) {
+    const end = m.index + m[0].length;
+    const rest = text.slice(end, end + 60);
+    if (NEXT_ELEM.test(rest) || NEXT_OTHER.test(rest)) continue;
+    const el = elementsBefore(text, end);
+    if (!el.refs.length || el.start == null) continue;
+    if (inAmendment(text, el.start, end)) continue;
+    consider(end, el.refs, el.start, true);
+  }
+  return hits;
+}
+
+function nodePathOf(node) {
+  const parts = [];
+  for (let x = node; x && x.type !== 'body'; x = x.parent) parts.unshift(x);
+  return parts.length ? parts.map(labelOf).join(' → ') : '';
+}
+
+const LABEL = { section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт', subpara: 'абзац' };
+function labelOf(x) {
+  if (x.type === 'attachment') return x.heading || 'додаток';
+  const word = LABEL[x.type] || x.type;
+  return `${word} ${x.num}`;
+}
+
+/** Посилання на змінювані елементи в тексті іншого акта (згадки змінюваного акта з елементом). */
+export function externalHits({ text, doc, nreg, targets, index, dicts, codes }) {
+  const found = findReferences(text, { codes });
+  const rows = resolveAll(found.mentions, index, dicts).filter((x) => x.r.state === 'found' && x.r.doc.nreg === nreg && x.m.elements.length);
+  if (!rows.length) return [];
+  const other = parseStructure(text);
+  const owners = lineOwners(other);
+  const meta = noteLines(other);
+  const hits = [];
+  const seen = new Set();
+  for (const { m } of rows) {
+    if (meta.has(m.line)) continue;
+    if (inAmendment(found.text, m.start, m.end)) continue;
+    const owner = owners.get(m.line);
+    for (const ref of m.elements) {
+      for (const t of matchTargets(locate(doc, ref), targets, null)) {
+        const key = `${t.eId}|${m.start}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        hits.push({ target: t, self: false, where: owner ? nodePathOf(owner) : '', ref, snippet: snippet(found.text, m.start, m.end) });
+      }
+    }
+  }
+  return hits;
+}
+
+// ─── Подання результату ────────────────────────────────────────────────────
+
+const KIND_TEXT = {
+  delete: { head: 'ВИКЛЮЧАЄТЬСЯ', tail: 'посилання стануть битими' },
+  renumber: { head: 'ПЕРЕНУМЕРОВУЄТЬСЯ', tail: 'посилання вказуватимуть не на той елемент' },
+  restate: { head: 'ВИКЛАДАЄТЬСЯ В НОВІЙ РЕДАКЦІЇ', tail: 'посилання залишаться; перевірте, чи вони досі слушні' },
+};
+const short = (s, n = 120) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+/** Звіт як структура (для structuredContent). */
+export function effectsView(res) {
+  const acts = res.acts.map((e) => {
+    const l = e.linked || null;
+    const targets = (e.targets || []).map((t) => ({
+      kind: t.kind,
+      element: t.path,
+      eId: t.eId,
+      newLabel: t.newLabel || null,
+      instruction: t.n,
+      line: t.line,
+      hits: t.hits.map((h) => ({
+        self: h.self,
+        nreg: h.self ? e.nreg : h.act.nreg,
+        title: h.self ? null : h.act.title,
+        status: h.self ? null : h.act.status,
+        edition: h.self ? e.edition : h.act.edition,
+        link: siteLink(h.self ? e.nreg : h.act.nreg, h.self ? e.edition : h.act.edition),
+        where: h.where || null,
+        snippet: h.snippet,
+      })),
+    }));
+    const linked = l
+      ? {
+          state: l.state,
+          inLinks: l.ids,
+          inCard: l.inCard,
+          listIncomplete: l.inCard != null && l.inCard > l.ids,
+          cardUnknown: l.inCard == null,
+          notInIndex: l.notInIndex,
+          inactive: l.inactive,
+          eligible: l.eligible,
+          reviewed: l.reviewed.map((r) => ({ nreg: r.nreg, title: r.title, status: r.status, edition: r.edition, link: siteLink(r.nreg, r.edition) })),
+          notReviewedTime: l.skipped,
+          notReviewedStopped: l.stopped,
+          overLimit: l.overLimit.map((d) => ({ nreg: d.nreg, title: d.title, status: statusLabel(d.status), link: siteLink(d.nreg) })),
+          errors: l.errors,
+        }
+      : null;
+    // «Посилань не знайдено» — лише якщо переглянуто всі акти повного переліку.
+    const complete = Boolean(
+      linked && linked.state === 'ready' && !linked.cardUnknown && !linked.listIncomplete && !linked.notInIndex &&
+        linked.reviewed.length === linked.eligible && !linked.errors.length,
+    );
+    return {
+      nreg: e.nreg,
+      title: e.title,
+      status: e.status,
+      edition: e.edition,
+      link: e.edition ? siteLink(e.nreg, e.edition) : null,
+      notChecked: e.notChecked || null,
+      targets,
+      linked,
+      complete,
+    };
+  });
+  const all = acts.flatMap((a) => a.targets);
+  const hits = all.flatMap((t) => t.hits);
+  return {
+    date: res.date,
+    targets: all.length,
+    hits: hits.length,
+    selfHits: hits.filter((h) => h.self).length,
+    acts,
+    instructions: res.rep.results.length,
+    notChecked: res.rep.results.filter((x) => x.r.status === 'not_checked').length,
+    stopReason: res.stopReason || null,
+    limits: res.limits,
+  };
+}
+
+const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»`;
+
+export function effectsText(v) {
+  const out = ['Наслідки змін для інших актів — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)'];
+  out.push(v.date ? `Змінювані акти — у редакції, чинній на ${fmtDate(v.date)}; пов'язані акти — у поточній редакції.` : 'Редакції: поточні.');
+  if (!v.instructions) {
+    out.push('', 'У тексті не знайдено інструкцій змін («виключити», «вважати відповідно …», «викласти в такій редакції» тощо). Перевірте текст через check_amendments.');
+    return out.join('\n');
+  }
+  if (!v.targets) {
+    out.push('', 'Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів — посилань для перевірки немає.');
+    const pending = v.acts.filter((a) => a.notChecked);
+    if (pending.length || v.notChecked) out.push(...notCheckedActs(v));
+    out.push('', 'Зміни, які сервер не застосував (помилки, «не розпізнано»), тут не враховано — дивіться check_amendments.');
+    return out.join('\n');
+  }
+
+  // Підсумок і повнота.
+  const counts = v.acts.flatMap((a) => a.targets).reduce((s, t) => ({ ...s, [t.kind]: (s[t.kind] || 0) + 1 }), {});
+  const sev = (counts.delete || 0) + (counts.renumber || 0);
+  out.push('', `Підсумок: виключаються чи перенумеровуються елементів — ${sev}; викладаються в новій редакції — ${counts.restate || 0}.`);
+  out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).`);
+  for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a)}`);
+
+  for (const a of v.acts) {
+    if (!a.targets.length) continue;
+    out.push('', `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}: ${a.link}`);
+    let k = 0;
+    for (const t of a.targets) {
+      if (!t.hits.length) continue;
+      k++;
+      const kt = KIND_TEXT[t.kind];
+      const what = t.kind === 'renumber' ? `${t.element} СТАЄ: ${t.newLabel}` : `${t.element} ${kt.head}`;
+      out.push(`${k}. ${what} (зміна № ${t.instruction}, рядок ${t.line}) — ${kt.tail}:`);
+      const byAct = new Map();
+      for (const h of t.hits) {
+        const key = h.self ? '' : h.nreg;
+        if (!byAct.has(key)) byAct.set(key, []);
+        byAct.get(key).push(h);
+      }
+      for (const [key, hs] of byAct) {
+        if (!key) {
+          for (const h of hs) out.push(`   • У самому акті, ${hitLine(h)}${t.kind === 'renumber' ? ` → після змін: ${t.newLabel}` : ''}`);
+          continue;
+        }
+        const h0 = hs[0];
+        out.push(`   • ${h0.nreg} — ${short(h0.title, 110)} (${String(h0.status || '').toLowerCase()}), редакція від ${fmtDate(h0.edition)}: ${h0.link}`);
+        for (const h of hs) out.push(`     ${hitLine(h)}${t.kind === 'renumber' ? ` → після змін: ${t.newLabel}` : ''}`);
+      }
+    }
+    const none = a.targets.filter((t) => !t.hits.length);
+    if (none.length) {
+      const list = shortList(none);
+      const n = a.linked?.reviewed.length ?? 0;
+      if (a.complete) {
+        out.push(`У самому акті і в усіх чинних і ще не чинних актах (${n}), що за офіційним набором зв'язків посилаються на нього, посилань не знайдено на: ${list}.`);
+      } else {
+        out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, 'Це не означає, що посилань немає: переглянуто не все (див. «Не переглянуто»).');
+      }
+    }
+    out.push(...notReviewed(a, v.limits));
+  }
+  if (v.acts.some((a) => a.notChecked) || v.notChecked) out.push(...notCheckedActs(v));
+  if (v.stopReason) out.push('', `Перегляд зупинено: ${v.stopReason}`);
+  out.push(
+    '',
+    'Сервер шукає згадки з назвою чи реквізитами змінюваного акта, а в самому акті — «цього Порядку (Закону …)» і посилання без назви документа.',
+    'Згадки, записані інакше (наприклад, «зазначеного Порядку» далеко від назви, «цього пункту», «цієї статті»), можуть лишитися непоміченими. Посилання в інструкціях змін («… виключити», «… викласти») не враховуються.',
+    'Враховано лише зміни, які сервер зміг застосувати; виклад усього акта чи документа в новій редакції тут не аналізується — перевірте вручну.',
+  );
+  return out.join('\n');
+}
+
+/** «Порядок …: пункт 6 (стає пункт 5), пункт 7 (стає пункт 6)» — елементи одного документа разом. */
+function shortList(targets) {
+  const groups = new Map();
+  for (const t of targets) {
+    // Назва затвердженого документа — першою частиною шляху; елементи всередині нього — разом.
+    const parts = t.element.split(' → ');
+    const named = parts.length > 1 && !/^(?:розділ|підрозділ|глава|стаття|частина|пункт|підпункт|абзац)\b/iu.test(parts[0]);
+    const doc = named ? parts[0] : '';
+    const own = named ? parts.slice(1).join(' → ') : t.element;
+    const note = t.kind === 'delete' ? 'виключається' : t.kind === 'renumber' ? `стає: ${t.newLabel}` : 'нова редакція';
+    if (!groups.has(doc)) groups.set(doc, []);
+    groups.get(doc).push(`${own} (${note})`);
+  }
+  return [...groups].map(([doc, list]) => (doc ? `${doc}: ${list.join(', ')}` : list.join(', '))).join('; ');
+}
+
+function completeness(a) {
+  const l = a.linked;
+  if (!l) return 'пов\'язані акти не переглядались.';
+  if (l.state === 'no_dokid') return 'не вдалося визначити внутрішній номер акта — інші акти не переглянуто.';
+  if (l.state === 'building') return "набір зв'язків links.csv ще завантажується — повторіть виклик за хвилину; поки переглянуто лише сам акт.";
+  if (l.state !== 'ready') return "офіційний набір зв'язків links.csv недоступний — інші акти не переглянуто, переглянуто лише сам акт.";
+  const parts = [`переглянуто ${l.reviewed.length} з ${l.eligible} чинних і ще не чинних актів, що посилаються на нього за links.csv`];
+  if (l.listIncomplete) parts.push(`перелік зв'язків неповний (у картці акта — ${l.inCard}, у відкритому наборі — ${l.inLinks})`);
+  else if (l.cardUnknown) parts.push("кількість зв'язків з карткою акта не звірено — перелік може бути неповним");
+  return `${parts.join('; ')}.${a.complete ? '' : ' Висновку «інших посилань немає» зробити не можна.'}`;
+}
+
+function notReviewed(a, limits) {
+  const l = a.linked;
+  if (!l || l.state !== 'ready') return [];
+  const out = [];
+  if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}. Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.`);
+  if (l.stopped) out.push(`• після зупинки на ліміті порталу: ${l.stopped} — повторіть виклик пізніше (після скидання добового ліміту).`);
+  if (l.overLimit.length) {
+    const shown = l.overLimit.slice(0, 10).map((d) => `${d.nreg} (${d.status.toLowerCase()})`).join(', ');
+    out.push(`• понад межу перегляду: ${l.overLimit.length} (${limits.perAct} актів на змінюваний акт, ${limits.total} — на весь текст змін); перевірте вручну: ${shown}${l.overLimit.length > 10 ? ` і ще ${l.overLimit.length - 10}` : ''}.`);
+  }
+  for (const e of l.errors) out.push(`• ${e.nreg} — не вдалося отримати текст: ${e.message}`);
+  if (l.inactive) out.push(`• нечинних: ${l.inactive} — не переглядали: посилання в нечинних актах ні на що не впливають.`);
+  if (l.notInIndex) out.push(`• немає в локальному переліку документів (імовірно, нові): ${l.notInIndex}; повторіть пізніше.`);
+  if (l.listIncomplete) out.push(`• рахує картка акта, але немає у відкритому наборі: ${l.inCard - l.inLinks} — сервер їх не бачить. Повний перелік — на сторінці акта: ${siteLink(a.nreg)}`);
+  return out.length ? ['Не переглянуто:', ...out] : [];
+}
+
+function notCheckedActs(v) {
+  const out = [];
+  for (const a of v.acts.filter((x) => x.notChecked)) {
+    const why = a.notChecked === 'time' ? 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом' : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
+    out.push(`• Змінюваний акт ${a.nreg} — ${why}; його наслідки не перевірено.`);
+  }
+  if (v.notChecked && !out.length) out.push(`• Інструкцій, не перевірених у цьому виклику: ${v.notChecked} — викличте ще раз з тим самим текстом.`);
+  return out.length ? ['', 'Не перевірено:', ...out] : [];
+}

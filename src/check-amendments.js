@@ -230,6 +230,8 @@ export function reportView(rep) {
     errors: ['no_element', 'no_words', 'many_words', 'numbering'].reduce((s, st) => s + count(st), 0),
     notChecked: count('not_checked'),
     unrecognizedCount: unrecognized.length,
+    // Виключення, перенумерація, нова редакція: на ці елементи можуть посилатися інші акти (check_amendment_effects).
+    effects: items.filter((x) => x.status === 'ok' && ['delete_element', 'renumber', 'restate'].includes(rep.results.find((y) => y.ins.n === x.n)?.ins.op)).length,
     acts,
     items,
     unrecognized,
@@ -352,6 +354,9 @@ export function reportText(v) {
     out.push('', `Акт не визначено — «${short(u.act, 160)}»: ${u.reason}.${u.candidates.length ? ` Можливо: ${u.candidates.join('; ')}.` : ''} Інструкції № ${u.instructions.join(', ')} не перевірено.`);
   }
   if (v.table) out.push(...tableText(v.table));
+  if (v.effects) {
+    out.push('', `Проєкт виключає, перенумеровує чи викладає в новій редакції елементи (${v.effects}). Щоб побачити, які акти посилаються саме на них, виклич check_amendment_effects з тим самим текстом${v.date ? ' і датою' : ''}.`);
+  }
   if (v.notChecked) {
     out.push('', 'Частину актів не перевірено в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте check_amendments ще раз з тим самим текстом — уже отримане береться з кешу.');
   }
