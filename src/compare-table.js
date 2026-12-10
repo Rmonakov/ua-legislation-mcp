@@ -12,6 +12,9 @@ export const COLUMN_NEW = 'Зміст відповідного положенн�
 
 const COLUMN_HEAD = /зміст\s+(?:відповідного\s+)?положення\s+(?:акта|проєкту|проекту)/iu;
 const PLACEHOLDER = /^(?:[.…\s]+|(?:(?:абзац|пункт|підпункт|частина|стаття|положення|норма|речення|слова)\s+)?(?:відсутн|виключен)\p{L}*)[.;]?$/iu;
+// Позначки таблиці, яку склав сам сервер (make_comparison_table): це не текст положення.
+const SERVER_MARK = /^\[(?:Не складено автоматично|У чинній редакції не знайдено)[^\]]*\]$/u;
+const BR = /<br\s*\/?>/iu;
 const HEADING_START = /^(?:Порядок|Положення|Правила|Інструкція|Перелік|Статут|Регламент|Методика|Обов|Вимоги|Технічн|Закон|Кодекс|Конституція|Постанова|Указ|Наказ|Розпорядження)/u;
 // «Господарський процесуальний кодекс України» — назва кодексу, що не починається словом «Кодекс».
 const CODE_TITLE = /^\p{Lu}[\p{Ll}'’-]+\s+(?:[\p{Ll}'’-]+\s+){0,2}кодекс\s+України$/u;
@@ -29,7 +32,7 @@ export function parseTable(text, { codes = [] } = {}) {
   const lines = stripStamps(String(text ?? '')).split(/\r?\n/);
   const add = (t, side, line) => {
     const s = t.replace(/\s+/g, ' ').trim();
-    if (!s || PLACEHOLDER.test(s) || !/\p{L}.*\p{L}/u.test(s)) return;
+    if (!s || PLACEHOLDER.test(s) || SERVER_MARK.test(s) || !/\p{L}.*\p{L}/u.test(s)) return;
     if (!block) {
       orphans++;
       return;
@@ -39,10 +42,16 @@ export function parseTable(text, { codes = [] } = {}) {
   for (let k = 0; k < lines.length; k++) {
     let raw = lines[k];
     const line = k + 1;
+    // Назва акта в таблиці сервера — «| **назва** | |»: жирна перша клітинка, друга порожня (будь-яка назва документа).
+    let boldHead = false;
     // Таблиця з «|» між клітинками (Markdown, копія з деяких редакторів): «| старий текст | новий текст |».
+    // Markdown-таблиця сервера (make_comparison_table): абзаци клітинки — через <br>, змінені слова — **жирним**.
     if (!raw.includes('\t') && /\S\s*\|\s*\S|^\s*\|/.test(raw)) {
       if (/^\s*\|?\s*:?-{3,}/.test(raw)) continue;
-      raw = raw.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|').join('\t');
+      raw = raw.replace(/^\s*\|/, '').replace(/(?<!\\)\|\s*$/, '').split(/(?<!\\)\|/).join('\t');
+      const [c0, ...rest] = raw.split('\t');
+      boldHead = /^\s*\*\*[^*][\s\S]*\*\*\s*$/.test(c0) && !c0.trim().slice(2, -2).includes('**') && rest.every((c) => !c.trim());
+      raw = raw.replace(/\*\*/g, '').replace(/\\([\\*|])/g, '$1').replace(/&lt;/g, '<');
     }
     const cells = raw.split('\t');
     const nonEmpty = cells.filter((c) => c.trim());
@@ -55,7 +64,7 @@ export function parseTable(text, { codes = [] } = {}) {
       const t = (nonEmpty[0] || '').trim();
       // Рядок з однієї клітинки, що називає акт: «Порядок …, затверджений постановою … від … № …».
       // Word розбиває назву на кілька рядків («Положення про …,» / «затверджене постановою …») — пробуємо з наступними.
-      if (HEADING_START.test(t) || CODE_TITLE.test(t)) {
+      if (HEADING_START.test(t) || CODE_TITLE.test(t) || boldHead) {
         let joined = t;
         let used = 0;
         let h = parseActHeading(joined, { codes });
@@ -72,12 +81,14 @@ export function parseTable(text, { codes = [] } = {}) {
           continue;
         }
       }
-      if (cells.length === 2) add(t, cells[0].trim() ? 'left' : 'right', line);
-      else add(t, 'unknown', line);
+      for (const p of t.split(BR)) {
+        if (cells.length === 2) add(p, cells[0].trim() ? 'left' : 'right', line);
+        else add(p, 'unknown', line);
+      }
       continue;
     }
-    add(cells[0], 'left', line);
-    add(cells.slice(1).join(' '), 'right', line);
+    for (const p of cells[0].split(BR)) add(p, 'left', line);
+    for (const p of cells.slice(1).join(' ').split(BR)) add(p, 'right', line);
   }
   return { blocks, wide, orphans };
 }

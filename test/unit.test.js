@@ -274,11 +274,17 @@ test('навички й інструкції сервера: застереже�
   assert.match(SERVER_INSTRUCTIONS, /check_references/);
   // 0.2в: і коли викликати check_amendments.
   assert.match(SERVER_INSTRUCTIONS, /check_amendments/);
+  // Підготовка проєкту: порівняльну таблицю складає сервер; незастосоване людина заповнює сама.
+  assert.match(SERVER_INSTRUCTIONS, /make_comparison_table/);
+  assert.match(SERVER_INSTRUCTIONS, /Не складено автоматично/);
+  assert.match(base, /make_comparison_table/);
   // Навичка перевірки проєкту: обидва інструменти і всі статуси check_amendments.
   const check = fs.readFileSync(new URL('npa-perevirka-proektu/SKILL.md', dir), 'utf8');
   assert.match(check, /^---\r?\nname: "npa-perevirka-proektu"\r?\n/);
   assert.match(check, /check_amendments/);
   assert.match(check, /check_references/);
+  assert.match(check, /make_comparison_table/);
+  assert.match(check, /Не складено автоматично/);
   const { STATUS_LABEL } = await import('../src/amendments.js');
   for (const label of Object.values(STATUS_LABEL)) assert.ok(check.includes(label), label);
   // 0.2г: навичка висновку спирається на обидві навички, розрізняє перевірене сервером і оцінки, дає позиції за Регламентом.

@@ -1860,10 +1860,32 @@ export function nodeLines(node) {
   return out;
 }
 
+/** Рядки шапки затвердженого документа до його першого елемента («ЗАТВЕРДЖЕНО …», назва) — для звірки порівняльної таблиці. */
+export function headLines(doc, att) {
+  const first = nodeLines(att)[0];
+  if (first == null || att.type !== 'attachment') return [];
+  return doc.lines.filter((l) => l.n > att.lineStart && l.n < first && l.kind !== 'meta' && l.text.trim()).map((l) => l.n);
+}
+
+/** Правка з вузлом (owner / cover) — неперелічуваною властивістю: результати серіалізуються (JSON), а вузли циклічні. */
+function withNode(edit, key, node) {
+  Object.defineProperty(edit, key, { value: node, enumerable: false });
+  return edit;
+}
+
+/** Чи вузол owner — це node або його нащадок (псевдовузли порівнюються за eId). */
+function within(owner, node) {
+  for (let x = owner; x; x = x.parent) if (x === node || (node?.eId && x.eId === node.eId)) return true;
+  return false;
+}
+
 /**
  * Текст акта після застосованих інструкцій. Кожен рядок джерела (за номером) може бути замінено кількома рядками
  * або виключено; так зміни кількох абзаців одного пункту складаються в один текст пункту.
- * Правки: {kind:'replace', lines, text} | {kind:'before'|'after', line, add: string[]} | {kind:'renum', lines: [{line, from, to}]}.
+ * Правки: {kind:'replace', lines, text, cover?} | {kind:'before'|'after', line, add: string[], owner?} | {kind:'renum', lines: [{line, from, to}]}.
+ * Вставлені рядки зберігаються окремо від рядка джерела (pre / post) разом з елементом, якому належать (owner):
+ * нова стаття, вставлена перед статтею 5, — не частина тексту статті 5 і не зникає, якщо статтю 5 виключено.
+ * cover — вузол (вузли), текст якого замінює правка: вставлене в нього замінюється разом із ним (без cover — усе).
  */
 export class Draft {
   constructor(doc) {
@@ -1881,30 +1903,52 @@ export class Draft {
     this.work = new Map();
   }
 
-  line(n, work = this.work) {
-    return work.has(n) ? work.get(n) : [this.src.get(n) ?? ''];
+  /** Стан рядка: {pre: [{text, owner}], core: string[] | null (= рядок джерела), post: [{text, owner}]}. */
+  parts(n, work = this.work) {
+    const w = work.get(n);
+    return { pre: w?.pre || [], core: w?.core ?? [this.src.get(n) ?? ''], post: w?.post || [] };
+  }
+
+  /** Рядки на місці рядка джерела n; з node — лише вставлене в node (чи в його нащадків). */
+  line(n, work = this.work, node = null) {
+    const w = work.get(n);
+    if (!w) return [this.src.get(n) ?? ''];
+    const keep = (e) => !node || !e.owner || within(e.owner, node);
+    return [...w.pre.filter(keep).map((e) => e.text), ...(w.core ?? [this.src.get(n) ?? '']), ...w.post.filter(keep).map((e) => e.text)];
   }
 
   textOf(node, work = this.work) {
-    return nodeLines(node).flatMap((n) => this.line(n, work)).join('\n');
+    return nodeLines(node).flatMap((n) => this.line(n, work, node)).join('\n');
   }
 
   apply(edit, work = this.work) {
     if (!edit) return;
+    const get = (n) => work.get(n) || { pre: [], core: null, post: [] };
     if (edit.kind === 'replace') {
       const L = edit.lines;
       const add = edit.text === '' ? [] : String(edit.text).split('\n');
-      const now = L.map((n) => this.line(n, work));
-      if (add.length === L.length && now.every((x) => x.length === 1)) L.forEach((n, k) => work.set(n, [add[k]]));
-      else L.forEach((n, k) => work.set(n, k === 0 ? add : []));
-    } else if (edit.kind === 'before') work.set(edit.line, [...edit.add, ...this.line(edit.line, work)]);
-    else if (edit.kind === 'after') work.set(edit.line, [...this.line(edit.line, work), ...edit.add]);
-    else if (edit.kind === 'renum') {
+      const cover = edit.cover === undefined ? undefined : [].concat(edit.cover ?? []);
+      const covered = (e) => cover === undefined || !e.owner || cover.some((c) => within(e.owner, c));
+      const inside = L.some((n) => [...get(n).pre, ...get(n).post].some(covered));
+      const now = L.map((n) => this.parts(n, work).core);
+      // Рядок за рядком — лише коли кількість збігається і до цих рядків нічого не вставлено (інакше вставлене вже в тексті).
+      const one = !inside && add.length === L.length && now.every((x) => x.length === 1);
+      L.forEach((n, k) => {
+        const w = get(n);
+        work.set(n, { pre: w.pre.filter((e) => !covered(e)), core: one ? [add[k]] : k === 0 ? add : [], post: w.post.filter((e) => !covered(e)) });
+      });
+    } else if (edit.kind === 'before' || edit.kind === 'after') {
+      const w = get(edit.line);
+      const add = edit.add.map((text) => ({ text, owner: edit.owner || null }));
+      // Кілька вставок біля того самого рядка — у порядку інструкцій.
+      work.set(edit.line, edit.kind === 'before' ? { ...w, pre: [...w.pre, ...add] } : { ...w, post: [...w.post, ...add] });
+    } else if (edit.kind === 'renum') {
       // Новий номер — лише в рядку, якого ще не змінювали (нова редакція має свій номер).
       for (const { line, from, to } of edit.lines) {
         const src = this.src.get(line);
         const re = new RegExp(`^(\\s*)${String(from).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[.)]\\s)`, 'u');
-        work.set(line, this.line(line, work).map((t) => (t === src ? t.replace(re, `$1${to}`) : t)));
+        const w = get(line);
+        work.set(line, { ...w, core: this.parts(line, work).core.map((t) => (t === src ? t.replace(re, `$1${to}`) : t)) });
       }
     }
   }
@@ -1972,6 +2016,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   if (!loc.found) return result(ins, loc.special ? 'unrecognized' : 'no_element', { ref, problems: [loc.error] });
   let oldText = draft.textOf(loc.node);
   let lines = nodeLines(loc.node);
+  let textNode = loc.node;
   // Крапковий елемент із вкладеними крапковими («підпункт 39.2.2» і його 39.2.2.1 … 39.2.2.12): «викласти в такій
   // редакції» і зміни слів стосуються його власного тексту — вкладені підпункти є окремими елементами. Так — якщо нова
   // редакція не містить вкладених номерів, а слова є у власному тексті.
@@ -1985,10 +2030,11 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     if (useOwn) {
       oldText = ownText;
       lines = nodeLines(own);
+      textNode = own;
     }
   }
   const base = { ref, eId: loc.eId || null, path: loc.path, oldText };
-  const ok = (newText, extra = {}) => result(ins, 'ok', { ...base, newText, edit: { kind: 'replace', lines, text: newText }, ...extra });
+  const ok = (newText, extra = {}) => result(ins, 'ok', { ...base, newText, edit: withNode({ kind: 'replace', lines, text: newText }, 'cover', textNode), ...extra });
   const isSpecial = SPECIAL.has(loc.node.type);
   // Речення: нове речення в елементі, нова редакція речення, виключення речення — лише в елементі з одного абзацу.
   if (ins.op === 'insert_sentence' || (loc.sentence && (ins.op === 'restate' || ins.op === 'delete_element'))) {
@@ -2196,7 +2242,7 @@ function singleLine(draft, node) {
   const heads = new Set(node.items.filter((it) => it.kind === 'heading').map((it) => it.n));
   const ns = nodeLines(node).filter((n) => !heads.has(n));
   if (ns.length !== 1) return null;
-  const now = draft.line(ns[0]);
+  const now = draft.line(ns[0], draft.work, node);
   return now.length === 1 ? { n: ns[0], text: now[0] } : null;
 }
 
@@ -2229,7 +2275,7 @@ function applySentence(ins, loc, draft, base) {
     if (b >= text.length) while (a > 0 && /\s/.test(text[a - 1])) a--;
     line = text.slice(0, a) + text.slice(b);
   }
-  const edit = { kind: 'replace', lines: [one.n], text: line };
+  const edit = withNode({ kind: 'replace', lines: [one.n], text: line }, 'cover', loc.node);
   return result(ins, 'ok', { ...base, newText: draft.preview(edit, loc.node), edit });
 }
 
@@ -2394,7 +2440,7 @@ function insertDotted({ ins, parent, type, nums, contents, draft, base }) {
   const next = kids.find((c) => keyLess(key, lastKey(lastOf(c))));
   const line = next ? nodeLines(next)[0] : nodeLines(host).at(-1);
   if (line == null) return result(ins, 'unrecognized', { ...hostBase, problems: ['не вдалося визначити місце вставки'] });
-  const edit = { kind: next ? 'before' : 'after', line, add: contents };
+  const edit = withNode({ kind: next ? 'before' : 'after', line, add: contents }, 'owner', host);
   return result(ins, 'ok', { ...hostBase, newText: draft.preview(edit, host), edit, problems: notes, info: { type, parent: host, nums, count: nums.length, dotted: true } });
 }
 
@@ -2406,7 +2452,11 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const { type, nums, count, after } = ins.insert;
   const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: draft.textOf(parent) };
   const all = nodeLines(parent);
-  const done = (edit, info) => result(ins, 'ok', { ...base, newText: draft.preview(edit, parent), edit, info });
+  // Вставлене належить елементу, який доповнюють (а не сусідньому, біля рядка якого воно стоїть).
+  const done = (edit, info) => {
+    withNode(edit, 'owner', parent);
+    return result(ins, 'ok', { ...base, newText: draft.preview(edit, parent), edit, info });
+  };
   // Кілька нових елементів одним текстом у лапках — ділимо за їхніми номерами («197.29. … 197.30. …»), інакше за рядками.
   let given = ins.content || [];
   if (given.length === 1 && count > 1 && nums.length === count) given = splitByNumbers(given[0], nums, null, ['point', 'para'].includes(type) ? '.' : ['subpoint', 'item'].includes(type) ? ')' : '.)') || given;
@@ -2517,12 +2567,27 @@ function applyInsert(doc, ins, draft, renumber = null) {
   }
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
   if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
-  // Відновлений на місці виключеного — перед першим чинним з більшим номером; інакше — у кінці.
-  const nextSib = notes.length ? sibs.find((c) => !c.added && plainInt(c.num) > plainInt(nums[0])) : null;
+  // Новий стає перед першим чинним з більшим номером («статтею 4¹» — між статтями 4 і 5; відновлений на місці
+  // виключеного — так само); інакше — у кінці.
+  const want = numKey(nums[0]);
+  const nextSib = want ? sibs.find((c) => !c.added && numKey(c.num) && cmpKey(numKey(c.num), want) > 0) : null;
   const nextLine = nextSib && nodeLines(nextSib)[0];
   const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: all[all.length - 1], add: contents }, { type, parent, nums, count });
   r.problems.push(...notes);
   return r;
+}
+
+/** Номер для порядку: «4» → [4], «4-1» (4¹) → [4, 1]; літерні й крапкові — null. */
+function numKey(num) {
+  const s = String(num ?? '');
+  return /^\d+(?:-\d+)*$/.test(s) ? s.split('-').map(Number) : null;
+}
+function cmpKey(a, b) {
+  for (let k = 0; k < Math.max(a.length, b.length); k++) {
+    const d = (a[k] ?? -1) - (b[k] ?? -1);
+    if (d) return d;
+  }
+  return 0;
 }
 
 /** «абзаци п'ятий і шостий замінити абзацом такого змісту» — лише абзаци, що йдуть підряд в одному елементі. */
@@ -2546,7 +2611,7 @@ function applyReplaceElements(doc, ins, draft) {
   const oldText = draft.textOf(parent);
   // Перший замінюваний абзац отримує новий текст, решта — виключаються.
   const lines = nodes.flatMap((x) => nodeLines(x));
-  const edit = { kind: 'replace', lines, text: contents.join('\n') };
+  const edit = withNode({ kind: 'replace', lines, text: contents.join('\n') }, 'cover', nodes);
   const total = ownLines(parent).length;
   const r = result(ins, 'ok', { ref: locs.map((x) => x.ref).join('; '), eId: parent.eId, path: nodePathOf(locs[0].loc.path), oldText, newText: draft.preview(edit, parent), edit });
   if (nums[nums.length - 1] < total && nums.length !== contents.length) {
@@ -2585,7 +2650,7 @@ function replaceNumbered(ins, locs, nodes, draft) {
     if (lead && digitsOf(lead) !== digitsOf(newNums[k])) problems.push(`новий ${nameOf(type, newNums[k])} починається з номера «${lead}»`);
   });
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
-  const edit = { kind: 'replace', lines: nodes.flatMap((x) => nodeLines(x)), text: contents.join('\n') };
+  const edit = withNode({ kind: 'replace', lines: nodes.flatMap((x) => nodeLines(x)), text: contents.join('\n') }, 'cover', nodes);
   return result(ins, 'ok', {
     ...base,
     newText: draft.preview(edit, parent),

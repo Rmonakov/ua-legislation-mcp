@@ -3,7 +3,7 @@
 // картка й текст редакції — через RadaClient (паузи, ліміти, кеш), з тим самим лімітом часу на виклик, що в check_references.
 // Неперевірене прямо позначається як неперевірене (правило 8 CLAUDE.md).
 
-import { OP_LABEL, STATUS_LABEL, applyAll, findAttachment, parseInstructions, toRef } from './amendments.js';
+import { OP_LABEL, STATUS_LABEL, applyAll, findAttachment, headLines, nodeLines, parseInstructions, toRef } from './amendments.js';
 import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-table.js';
 import { editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
@@ -94,6 +94,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
         if (!a.edition) a.noEdition = true;
         else {
           const doc = parseStructure((await client.getText(a.nreg, a.edition)).text);
+          a.structure = doc; // для порівняльної таблиці (make-table.js)
           a.results = applyAll(doc, a.list, { edition: a.edition });
           a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget() });
           for (const b of a.blocks || []) {
@@ -104,7 +105,10 @@ export async function checkAmendments({ text, table = null, date = null, client,
             }
             const draft = a.results.draft;
             const unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok');
-            b.result = compareBlock(b, draft.textOf(scope, new Map()), draft.textOf(scope), { unapplied });
+            // Разом із шапкою затвердженого документа: зміни назви («назву Порядку викласти …») — теж рядки таблиці.
+            const ns = [...headLines(doc, scope), ...nodeLines(scope)];
+            const textOf = (work) => ns.flatMap((n) => draft.line(n, work, scope)).join('\n');
+            b.result = compareBlock(b, textOf(new Map()), textOf(draft.work), { unapplied });
           }
         }
       } catch (err) {
