@@ -2,10 +2,11 @@
 // Розпізнавання — references.js (без мережі); nreg — з локального переліку документів (IndexStore);
 // статус, назва й текст — через RadaClient (паузи, ліміти, кеш). Неперевірене прямо позначається як неперевірене.
 
-import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
+import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
+import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { locate, parseStructure } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
@@ -221,7 +222,25 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   const found = findReferences(text, { codes: index.codes() });
   const rows = resolveAll(found.mentions, index, dicts);
 
-  // Акти для перевірки: картка (статус, назва, редакції) і — якщо згадано елементи — текст редакції.
+  // Цитати норм: до якої згадки належить кожна (етап 0.2д). Без згадки чи з невизначеним актом — «не перевірено».
+  const rowOf = new Map(rows.map((row) => [row.m, row]));
+  const quotes = findQuotes(found.text, found.mentions, found.lineAt);
+  const quotesOf = new Map();
+  for (const q of quotes) {
+    if (!q.mention) {
+      q.result = { status: 'not_checked', reason: q.reason };
+      continue;
+    }
+    q.row = rowOf.get(q.mention);
+    if (q.row?.r.state !== 'found') {
+      q.result = { status: 'not_checked', reason: 'не вдалося визначити акт' };
+      continue;
+    }
+    if (!quotesOf.has(q.row)) quotesOf.set(q.row, []);
+    quotesOf.get(q.row).push(q);
+  }
+
+  // Акти для перевірки: картка (статус, назва, редакції) і — якщо згадано елементи чи цитовано текст — текст редакції.
   const acts = new Map();
   for (const row of rows) {
     if (row.r.state !== 'found') continue;
@@ -229,7 +248,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     if (!acts.has(nreg)) acts.set(nreg, { nreg, doc: row.r.doc, rows: [], needsText: false });
     const a = acts.get(nreg);
     a.rows.push(row);
-    if (row.m.elements.length) a.needsText = true;
+    if (row.m.elements.length || quotesOf.has(row)) a.needsText = true;
   }
   const isCached = (a) => {
     const card = client.peekCard(a.nreg);
@@ -268,8 +287,23 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         for (const row of a.rows) {
           row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref);
-            return loc.found ? { ref, found: true, path: loc.path, eId: loc.eId } : { ref, found: false, error: loc.error };
+            return loc.found ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text } : { ref, found: false, error: loc.error };
           });
+        }
+        let toks = null;
+        for (const row of a.rows) {
+          for (const q of quotesOf.get(row) || []) {
+            q.act = a;
+            const actOnly = !row.m.elements.length;
+            const targets = (row.elements || []).filter((e) => e.found).map((e) => ({ label: e.path, toks: tokenize(e.text) }));
+            q.targetLabels = targets.map((t) => t.label);
+            if (!actOnly && !targets.length) {
+              q.result = { status: 'not_checked', reason: 'згаданого елемента в акті немає' };
+              continue;
+            }
+            toks ??= docTokens(doc);
+            q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
+          }
         }
       }
     } catch (err) {
@@ -278,12 +312,58 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     }
     done++;
   }
+  // Цитата не збіглася з поточною редакцією — чи не з попередньої вона (до двох попередніх редакцій, у межах ліміту часу).
+  const oldTexts = new Map();
+  for (const q of quotes) {
+    if (!q.result?.needOld) continue;
+    const a = q.act;
+    const prev = a.summary.editions.filter((e) => !isUndeterminedDate(e.date) && e.date < a.edition).slice(-2).reverse();
+    for (const e of prev) {
+      const key = `${a.nreg}@${e.date}`;
+      if (!oldTexts.has(key)) {
+        const cached = client.hasText?.(a.nreg, e.date);
+        if (!cached && (stopReason || now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs)) {
+          q.result.oldSkipped = true;
+          break;
+        }
+        try {
+          oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date)).text));
+        } catch (err) {
+          const msg = err instanceof RadaError ? err.message : String(err?.message || err);
+          // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе.
+          if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) {
+            stopReason = msg;
+            q.result.oldSkipped = true;
+          } else q.result.oldError = msg;
+          break;
+        }
+      }
+      const match = containsQuote(q.parts, oldTexts.get(key));
+      if (match) {
+        const next = a.summary.editions.find((x) => x.date > e.date);
+        q.result = { ...q.result, status: 'old', oldEdition: e.date, oldMatch: match, changedIn: next ? { date: next.date, basis: next.basis } : null };
+        break;
+      }
+    }
+  }
+  // Цитати актів, які не вдалося перевірити (ліміт часу, помилка порталу, немає редакції на дату).
+  for (const q of quotes) {
+    if (q.result) continue;
+    const a = q.act || acts.get(q.row.r.doc.nreg);
+    q.act = a;
+    q.result = {
+      status: 'not_checked',
+      reason: a.skipped === 'time' ? 'не перевірено в цьому виклику' : a.skipped ? String(a.skipped) : a.error ? `не вдалося перевірити: ${a.error}` : a.noEditionAtDate ? 'на дату перевірки акта ще не було' : 'не перевірено',
+    };
+  }
+
   onProgress(order.length, order.length, 'Готово');
 
   return {
     date,
     rows,
     acts,
+    quotes,
     selfRefs: found.selfRefs,
     drafts: found.drafts,
     euActs: found.euActs,
@@ -339,6 +419,101 @@ function rowView(row, acts) {
   };
 }
 
+export const QUOTE_LABEL = {
+  exact: 'дослівно',
+  forms: 'дослівно, крім форм слів',
+  diff: 'з відмінностями',
+  elsewhere: 'в іншому місці акта',
+  old: 'застаріла',
+  absent: 'немає в цьому елементі',
+  not_checked: 'не перевірено',
+};
+const QUOTE_COUNT = { ...QUOTE_LABEL, old: 'застарілі' };
+const RETRY_OLD = 'попередні редакції в цьому виклику не перевірено — викличте check_references ще раз з тим самим текстом';
+
+function quoteView(q) {
+  const r = q.result;
+  const a = q.act || null;
+  const actOnly = q.mention && !q.mention.elements.length;
+  const inEl = q.targetLabels?.length ? `в елементі «${q.targetLabels.join('», «')}»` : 'у названому елементі';
+  const notes = [];
+  switch (r.status) {
+    case 'exact':
+      if (actOnly && r.where) notes.push(`дослівно (${r.where})`);
+      break;
+    case 'forms':
+      notes.push(`дослівно, крім форм слів: ${r.forms.map(([x, y]) => `«${x}» → «${y}»`).join('; ')}`);
+      if (actOnly && r.where) notes.push(`(${r.where})`);
+      break;
+    case 'diff':
+      notes.push('з відмінностями');
+      break;
+    case 'elsewhere':
+      notes.push(`${inEl} такого тексту немає; ${r.exact ? 'дослівно' : 'з точністю до форм слів'} є: ${r.where} — перевірте номер елемента`);
+      break;
+    case 'old': {
+      const by = r.changedIn ? ` (змінено редакцією від ${fmtDate(r.changedIn.date)}${r.changedIn.basis ? `, підстава — ${basisLabel(r.changedIn.basis)}` : ''})` : '';
+      notes.push(`у чинній редакції інакше; у редакції від ${fmtDate(r.oldEdition)} такий текст був (${r.oldMatch === 'forms' ? 'з точністю до форм слів' : 'дослівно'}; шукали в усьому тексті тієї редакції)${by}`);
+      break;
+    }
+    case 'absent':
+      notes.push(actOnly ? 'в акті такого тексту немає' : `${inEl} такого ${r.short ? 'виразу' : 'тексту'} немає`);
+      break;
+    default:
+      notes.push(`не перевірено — ${r.reason}`);
+  }
+  if (r.status === 'diff' || r.status === 'absent') {
+    if (r.oldSkipped) notes.push(RETRY_OLD);
+    else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError}`);
+  }
+  return {
+    line: q.line,
+    quote: short(q.inner, 200),
+    mention: q.mention ? short(q.mention.raw, 120) : null,
+    nreg: a?.nreg || q.row?.r.doc?.nreg || null,
+    status: r.status,
+    label: QUOTE_LABEL[r.status],
+    note: notes.join('; '),
+    where: r.where || null,
+    diff: r.diff || null,
+    edition: a?.edition ? `${fmtDate(a.edition)} ${siteLink(a.nreg, a.edition)}` : null,
+    editionDate: a?.edition || null,
+    oldSkipped: Boolean(r.oldSkipped),
+    short: Boolean(r.short),
+  };
+}
+
+/** Розділ звіту про цитати (форму погодив власник 10.12.2026). */
+function quotesText(qs) {
+  const out = [''];
+  if (!qs.length) {
+    out.push('Цитати: у тексті не знайдено цитат норм (тексту в лапках поруч із назвою акта, статті чи пункту). Переказ без лапок сервер не перевіряє.');
+    return out;
+  }
+  const counts = Object.keys(QUOTE_LABEL)
+    .map((st) => [st, qs.filter((q) => q.status === st).length])
+    .filter(([, n]) => n)
+    .map(([st, n]) => `${QUOTE_COUNT[st]} ${n}`);
+  out.push(`Цитати: ${qs.length} — ${counts.join(', ')}. Переказ без лапок сервер не перевіряє.`);
+  // Термін (1–2 слова) в іншій формі — узгодження з реченням: лише в таблиці, не серед тих, що потребують уваги.
+  const att = qs.filter((q) => (q.status !== 'exact' && !(q.status === 'forms' && q.short)) || q.oldSkipped);
+  if (att.length) {
+    out.push('', 'Цитати, що потребують уваги:');
+    for (const q of att) {
+      const ed = q.editionDate ? `, ред. від ${fmtDate(q.editionDate)}` : '';
+      const who = q.mention ? `${q.mention}${q.nreg ? ` (${q.nreg}${ed})` : ''}` : `«${short(q.quote, 100)}»`;
+      out.push(`• рядок ${q.line} — ${who}: ${q.note}.`);
+      if (q.diff) out.push(`  У тексті: «${q.diff.quote}»`, `  Офіційний: «${q.diff.official}»`);
+    }
+  }
+  out.push('', '| № | Рядок | Цитата | Елемент і акт | Результат | Редакція |', '|---|---|---|---|---|---|');
+  qs.slice(0, 100).forEach((q, k) => {
+    out.push(`| ${k + 1} | ${q.line} | ${cell(short(q.quote, 60))} | ${cell(q.mention || '—')} | ${cell(q.status === 'exact' && q.where && !q.diff ? `${q.label} (${q.where})` : q.label)} | ${cell(q.edition || '—')} |`);
+  });
+  if (qs.length > 100) out.push(`… ще ${qs.length - 100} цитат (повний перелік — у structuredContent).`);
+  return out;
+}
+
 /** Звіт як структура (для structuredContent) і як текст. */
 export function reportView(rep) {
   const items = [];
@@ -377,6 +552,7 @@ export function reportView(rep) {
     drafts: rep.drafts.length,
     euActs: rep.euActs,
     future,
+    quotes: (rep.quotes || []).map(quoteView),
     skipped: skipped.map((a) => ({ nreg: a.nreg, title: a.doc.title, reason: a.skipped === 'time' ? 'time' : a.skipped })),
     indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
   };
@@ -409,6 +585,7 @@ export function reportText(v) {
       out.push(`• рядок ${u.line} — ${short(u.mention, 160)}: ${u.reason}.${c}`);
     }
   }
+  out.push(...quotesText(v.quotes));
   if (v.future.length) {
     out.push('', 'Майбутні редакції згаданих актів (чи зачіпають вони згадані норми — перевірте get_act_text з element: сервер порівняє елемент):');
     for (const f of v.future) out.push(`• ${f.nreg} — ${short(f.title, 100)}: ${f.editions.join('; ')}`);
@@ -430,7 +607,7 @@ export function reportText(v) {
       out.push(
         '',
         `Не перевірено в цьому виклику (щоб не перевищити час відповіді; портал віддає не більше одного документа на кілька секунд): ${time.map((s) => s.nreg).join(', ')}.`,
-        'Викличте check_references ще раз з тим самим текстом — уже перевірене береться з кешу, і перевірка продовжиться. Статус і назва цих актів у таблиці — з переліку документів, елементи не перевірено.',
+        'Викличте check_references ще раз з тим самим текстом — уже перевірене береться з кешу, і перевірка продовжиться. Статус і назва цих актів у таблиці — з переліку документів, елементи й цитати не перевірено.',
       );
     }
     if (other.length) out.push('', `Не перевірено: ${other.map((s) => s.nreg).join(', ')} — ${other[0].reason}`);

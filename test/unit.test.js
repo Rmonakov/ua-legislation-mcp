@@ -272,6 +272,10 @@ test('навички й інструкції сервера: застереже�
   // 0.2б: модель має знати, коли викликати check_references.
   assert.match(base, /check_references/);
   assert.match(SERVER_INSTRUCTIONS, /check_references/);
+  // 0.2д: навичка пояснює кожен результат звірки цитат.
+  const { QUOTE_LABEL } = await import('../src/check-references.js');
+  for (const label of Object.values(QUOTE_LABEL)) assert.ok(base.includes(`«${label}»`), label);
+  assert.match(SERVER_INSTRUCTIONS, /цитати норм/);
   // 0.2в: і коли викликати check_amendments.
   assert.match(SERVER_INSTRUCTIONS, /check_amendments/);
   // Підготовка проєкту: порівняльну таблицю складає сервер; незастосоване людина заповнює сама.
