@@ -139,7 +139,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
  * Майбутні редакції (пізніші за перевірену): чи змінюється в них кожен знайдений елемент — порівняння за eId, як у get_act_text.
  * Тексти майбутніх редакцій великі, тож лише в межах ліміту часу; що не встигли — так і кажемо.
  */
-async function futureCheck({ client, a, doc, overBudget }) {
+export async function futureCheck({ client, a, doc, overBudget }) {
   const later = a.summary.editions.filter((e) => e.date !== a.edition && (isUndeterminedDate(e.date) || e.date > a.edition));
   if (!later.length) return [];
   const withEid = a.results.filter((r) => r.eId);

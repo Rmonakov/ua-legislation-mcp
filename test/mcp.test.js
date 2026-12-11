@@ -47,7 +47,7 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.ok(png.length <= 10 * 1024, 'до 10 КБ — щоб той самий файл приймав ChatGPT');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'check_amendment_effects', 'check_amendments', 'check_references', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_amendment_effects', 'check_amendments', 'check_references', 'draft_amendments', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
 
     // Методика висновку — для асистентів без навичок Claude (ChatGPT): текст навички без заголовка YAML.
@@ -215,6 +215,19 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(text(mtd), /редакції, чинні на 01\.09\.2025/);
     assert.match(text(await client.callTool({ name: 'make_comparison_table', arguments: { text: amendText, date: 'вчора' } })), /Не вдалося прочитати дату «вчора»/);
     assert.match(text(await client.callTool({ name: 'make_comparison_table', arguments: { text: 'а'.repeat(200001) } })), /Текст змін задовгий: 200001 символів/);
+
+    // draft_amendments: текст змін з нової редакції частини; перевірено тим самим розбором; таблиця й майбутні редакції.
+    const da = await client.callTool({
+      name: 'draft_amendments',
+      arguments: { nreg: '1315-18', changes: [{ element: 'частина перша статті 23', text: '1. Національні стандарти застосовуються добровільно, якщо інше не встановлено законом.' }] },
+    });
+    const dat = text(da);
+    assert.notEqual(da.isError, true);
+    assert.match(dat, /ТЕКСТ ЗМІН\n\nВнести до Закону України «Про стандартизацію» таку зміну:\nчастину першу статті 23 доповнити словами «, якщо інше не встановлено законом»\./);
+    assert.match(dat, /частина перша — зміни слів: результат збігається з наданою редакцією/);
+    assert.match(dat, /<br>1\. Національні стандарти застосовуються добровільно, \*\*якщо інше не встановлено законом\*\*\.<br>… \|/);
+    assert.equal(da.structuredContent.items[0].verified, true);
+    assert.match(text(await client.callTool({ name: 'draft_amendments', arguments: { nreg: '1315-18', changes: [{ element: 'стаття 23', text: 'x' }], date: 'вчора' } })), /Не вдалося прочитати дату «вчора»/);
 
     // check_amendments з таблицею (текст із Word: клітинки через табуляцію).
     const tbl = [

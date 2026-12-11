@@ -9,6 +9,7 @@ import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
 import { makeComparisonTable, tableReportText, tableReportView } from './make-table.js';
+import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amendments.js';
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
@@ -31,6 +32,7 @@ export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офі
 12. Щоб скласти порівняльну таблицю до проєкту змін (колонки «Зміст положення акта законодавства» і «Зміст відповідного положення проєкту акта»), передай текст змін у make_comparison_table і покажи таблицю людині без змін: ліву колонку сервер бере з офіційного тексту, праву — застосовуючи зміни. Рядки «Не складено автоматично» і зміни «до таблиці не увійшли» людина заповнює сама — не дописуй їх із пам'яті чи з тексту змін.
 13. search_acts шукає лише в назвах актів (слова — і в інших відмінкових формах, за основою слова). Порожній результат чи «найближчі за частиною слів» не доводять, що акта немає: так і скажи людині й спробуй номер, дату чи інші слова з назви.
 14. Якщо проєкт виключає, перенумеровує («вважати відповідно …») чи викладає в новій редакції елементи акта (check_amendments про це підкаже), виклич check_amendment_effects з тим самим текстом: сервер покаже, де саме посилаються на ці елементи — у самому акті й в інших актах (з офіційного набору зв'язків links.csv). Такі посилання стануть битими чи вказуватимуть не на той пункт — це зауваження до проєкту. Якщо сервер пише, що переглянуто не все (ліміт часу, межа кількості, неповний перелік зв'язків), не кажи людині, що посилань немає; на прохання повторити виклик — повтори з тим самим текстом.
+15. Якщо людина готує власний проєкт і каже, як має звучати елемент акта (нова редакція пункту, частини, статті), передай акт, елемент і нову редакцію в draft_amendments: сервер сам складе текст змін («слова … замінити словами …», «викласти в такій редакції», «виключити»), перевірить його на офіційному тексті й дасть порівняльну таблицю. Подай текст змін і таблицю людині без змін; не складай інструкцій змін сам. Що сервер позначив «НЕ СКЛАДЕНО» — так і скажи.
 Агрегатори (protocol.ua, kodeksy.com.ua тощо) не є офіційним джерелом.`;
 
 // Значок сервера (MCP 2025-11-25, serverInfo.icons) — вбудований data: URI, а не адреса: браузер користувача
@@ -785,6 +787,56 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const rep = await makeComparisonTable({ text, title: title || null, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
         const view = tableReportView(rep);
         return { content: [{ type: 'text', text: tableReportText(view) }], structuredContent: view };
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'draft_amendments',
+    {
+      title: 'Текст змін з нової редакції',
+      description:
+        'Для власного проєкту: людина дає акт, елемент і його нову редакцію (як елемент має звучати) — сервер складає текст змін до акта ' +
+        '(«Внести до … такі зміни: у пункті 5 слово «…» замінити словом «…»; …»): кілька змін слів — окремими інструкціями, понад 3 зміни в елементі ' +
+        'чи змінено більше третини тексту — «викласти в такій редакції», порожня нова редакція — «виключити». Складений текст сервер розбирає тим самим ' +
+        'розбором, що check_amendments, застосовує до офіційного тексту чинної редакції (або редакції на date) і перевіряє, що результат збігається з наданою ' +
+        'редакцією; додає порівняльну таблицю й попередження про майбутні редакції цих елементів. Нові елементи («доповнити пунктом …») і перенумерацію поки не складає.',
+      inputSchema: {
+        nreg: z.string().min(1).describe('Код документа nreg змінюваного акта або посилання zakon.rada.gov.ua'),
+        changes: z
+          .array(
+            z.object({
+              element: z.string().min(1).describe('Елемент акта: «пункт 5», «пункт 5 Порядку», «частина друга статті 23», «підпункт 3 пункту 4», «абзац другий пункту 7»'),
+              text: z.string().describe('Нова редакція елемента — повний текст, як він має звучати (з номером або без); порожній рядок — виключити елемент'),
+            }),
+          )
+          .min(1)
+          .max(MAX_CHANGES)
+          .describe(`Зміни до елементів одного акта, до ${MAX_CHANGES} за виклик`),
+        date: z.string().optional().describe('Дата набрання чинності змінами (ДД.ММ.РРРР або РРРРММДД): зміни складаються до редакції, чинної на цю дату. Без неї — поточна редакція'),
+      },
+      annotations: { title: 'Текст змін', ...READ_ONLY },
+    },
+    async ({ nreg, changes, date }) => {
+      try {
+        let ymd = null;
+        try {
+          ymd = date ? normalizeEdition(date) : null;
+        } catch {
+          ymd = null;
+        }
+        if (date && !ymd) return ok(`Не вдалося прочитати дату «${date}». Вкажіть її як ДД.ММ.РРРР або РРРРММДД.`);
+        if (changes.reduce((n, c) => n + c.text.length, 0) > CHECK_MAX_CHARS) return ok(`Нові редакції задовгі (найбільше ${CHECK_MAX_CHARS} символів разом). Передайте їх частинами.`);
+        const ref = parseDocRef(nreg);
+        // Перелік документів — щоб розбір упізнав кодекси за назвою і щоб перевірити, чи впізнає він акт у першому рядку;
+        // якщо переліку немає, текст змін однаково складається (кодекси тоді не перевіряються — відповідь про це скаже).
+        const idx = (await index.ensure()) === 'ready' ? index : null;
+        const dicts = await client.getDicts().catch(() => null);
+        const rep = await draftAmendments({ nreg: ref.nreg, changes, date: ymd, client, index: idx, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000 });
+        const view = draftView(rep);
+        return { content: [{ type: 'text', text: draftText(view) }], structuredContent: view };
       } catch (err) {
         return fail(err);
       }
