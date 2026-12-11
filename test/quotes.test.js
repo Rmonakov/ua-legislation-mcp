@@ -222,3 +222,81 @@ test('цитати: акт, на який не вистачило часу, — 
   assert.equal(v.quotes[0].status, 'not_checked');
   assert.match(v.quotes[0].note, /не перевірено — не перевірено в цьому виклику/);
 });
+
+// ─── Довідка про перевірку (рішення власника 11.12.2026) ───────────────────
+
+test('довідка: першим блоком; ⚠ з рядками для цитат і елементів; неперевірене перелічено завжди', async () => {
+  const v = reportView(await checkReferences({ text: CONCLUSION, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
+  const t = reportText(v);
+  assert.match(t, /^Довідка про перевірку \(офіційна база «Законодавство України», data\.rada\.gov\.ua; \d\d\.\d\d\.\d{4}\)\n/);
+  assert.match(t, /\n✔ Акти: \d+ згадок — реквізити, назви й чинність збігаються з базою\./);
+  assert.match(t, /\n✔ Статті й пункти: \d+ — є в редакціях\./);
+  // Рядки 2, 3, 5 — застаріла, в іншому місці, з відмінностями; рядок 9 — форми слів; рядок 7 — не перевірено.
+  assert.match(t, /\n⚠ Цитати: 10 — дослівно 5; дослівно, крім форм слів, 1 — перевірте пари слів; не збігаються з офіційним текстом 3 \(рядки 2, 3, 5\)\./);
+  assert.match(t, /\nНе перевірено: цитат: 1; .*зміст, висновки й оцінки — це робота юриста\./);
+  assert.equal(v.summary.quotes.problems, 3);
+  // Довідка — до решти звіту.
+  assert.ok(t.indexOf('Довідка про перевірку') < t.indexOf('Перевірка посилань на акти України'));
+});
+
+test('довідка: усе збігається — лише ✔; переказ без лапок і акти ЄС — у «Не перевірено»', async () => {
+  const text = [
+    `1. Частиною першою статті 2 ${LAW} визначено, що «реєстр веде центральний орган виконавчої влади».`,
+    `2. Відповідно до статті 3 ${LAW} довідку видають безоплатно.`,
+    '3. Див. також Регламент (ЄС) 2016/679.',
+  ].join('\n');
+  const v = reportView(await checkReferences({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
+  const t = reportText(v);
+  assert.match(t, /\n✔ Акти: 2 згадок — реквізити, назви й чинність збігаються з базою\./);
+  assert.match(t, /\n✔ Статті й пункти: 2 — є в редакціях\./);
+  assert.match(t, /\n✔ Цитати: 1 — дослівно 1\./);
+  assert.match(t, /\nНе перевірено: посилань на статті й пункти без цитати: 1 — зміст переказу сервер не звіряє; актів ЄС: 1; зміст, висновки й оцінки — це робота юриста\./);
+  assert.doesNotMatch(t, /⚠/);
+});
+
+test('довідка: немає статті, інша назва, нерозпізнана згадка — ⚠ з рядками', async () => {
+  const text = [
+    `1. Статтею 99 ${LAW} нічого не встановлено.`,
+    '2. Закон України від 15.03.2023 № 9001-IX «Про вигаданий облік овець» діє.',
+    '3. Закон України від 01.01.2001 № 1-IX «Про неіснуюче» діє.',
+  ].join('\n');
+  const v = reportView(await checkReferences({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
+  const t = reportText(v);
+  assert.match(t, /\n⚠ Акти: \d+ згадок — потребують уваги 1 \(рядки 2\): реквізити, назва чи чинність не збігаються з базою або не перевірено\./);
+  assert.match(t, /\n⚠ Статті й пункти: 1 — немає в редакції: 1 \(рядки 1\)\./);
+  assert.match(t, /нерозпізнаних згадок: 1 \(рядки 3\)/);
+  assert.doesNotMatch(t, /✔ Цитати/);
+});
+
+test('довідка: акти не перевірено в цьому виклику — про це в «Не перевірено», ✔ для них не ставиться', async () => {
+  const clock = { t: 0 };
+  const text = `Статтею 2 ${LAW} і статтею 1 Закону України від 16.03.2023 № 9002-IX «Про вигадане утримання овець» визначено порядок.`;
+  const v = reportView(await checkReferences({ text, client: stubClient({ clock, perRequestMs: 30000, estimate: true }), index: makeIndex(), dicts: DICTS, budgetMs: 40000, now: () => clock.t }));
+  const t = reportText(v);
+  assert.match(t, /Не перевірено: актів у цьому виклику: 1 — викличте check_references ще раз з тим самим текстом; .*статей і пунктів у згадках: 1/);
+  assert.match(t, /\n• Акти: 2 згадок — розбіжностей не знайдено, але 1 з них звірено лише з переліком документів, без картки акта/);
+  assert.doesNotMatch(t, /✔ Акти|✔ Статті й пункти/);
+});
+
+test('довідка: портал відмовив (добовий ліміт) — акти без картки не отримують ✔, причина — у «Не перевірено»', async () => {
+  const client = stubClient();
+  const limit = new RadaError('daily_limit', 'Вичерпано добовий ліміт запитів до порталу');
+  const getCard = client.getCard;
+  client.getCard = async (n) => {
+    if (n === NREG2) throw limit;
+    return getCard(n);
+  };
+  const text = [`Закон України від 15.03.2023 № 9001-IX «Про вигаданий облік кіз» діє.`, 'Закон України від 16.03.2023 № 9002-IX «Про вигадане утримання овець» діє.', 'Згідно з цим Законом і проєктом постанови «Про вигадане» усе гаразд.'].join('\n');
+  const t = reportText(reportView(await checkReferences({ text, client, index: makeIndex(), dicts: DICTS, budgetMs: 40000 })));
+  assert.doesNotMatch(t, /✔ Акти/);
+  assert.match(t, /\n⚠ Акти: 2 згадок — потребують уваги 1 \(рядки 2\)/);
+  assert.match(t, /згадок, які не вдалося перевірити: 1/);
+  // Відмова на першому акті — решту не запитуємо; причина — у «Не перевірено».
+  const c2 = stubClient();
+  c2.getCard = async () => {
+    throw limit;
+  };
+  const t2 = reportText(reportView(await checkReferences({ text, client: c2, index: makeIndex(), dicts: DICTS, budgetMs: 40000 })));
+  assert.match(t2, /Не перевірено: актів: 1 — Вичерпано добовий ліміт запитів до порталу; згадок, які не вдалося перевірити: 1; статус і назву без картки акта \(лише за переліком документів\): згадок 2/);
+  assert.doesNotMatch(t2, /✔ Акти/);
+});
