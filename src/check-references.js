@@ -2,7 +2,7 @@
 // Розпізнавання — references.js (без мережі); nreg — з локального переліку документів (IndexStore);
 // статус, назва й текст — через RadaClient (паузи, ліміти, кеш). Неперевірене прямо позначається як неперевірене.
 
-import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
+import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
@@ -555,11 +555,107 @@ export function reportView(rep) {
     quotes: (rep.quotes || []).map(quoteView),
     skipped: skipped.map((a) => ({ nreg: a.nreg, title: a.doc.title, reason: a.skipped === 'time' ? 'time' : a.skipped })),
     indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
+    summary: summaryOf(rep, items, unresolved),
   };
+}
+
+/**
+ * Довідка про перевірку (рішення власника 11.12.2026): що звірено з офіційною базою і що ні — рахує сервер, а не асистент.
+ * «✔» — лише коли проблем немає; неперевірене перелічено завжди.
+ */
+function summaryOf(rep, items, unresolved) {
+  const lines = (arr) => [...new Set(arr)].sort((a, b) => a - b);
+  const isElementIssue = (x) => x.startsWith('елемент «');
+  const actProblems = items.filter((x) => x.issues.some((i) => !isElementIssue(i)));
+  const unchecked = items.filter((x) => x.issues.some((i) => i.startsWith('не вдалося перевірити')));
+  // Статті й пункти: з тексту редакції (є / немає) або не перевірено (час, помилка, акта на дату ще не було).
+  let elTotal = 0;
+  const elMissing = [];
+  const elUnchecked = [];
+  const quoted = new Set((rep.quotes || []).filter((q) => q.mention).map((q) => q.mention));
+  const paraphrase = [];
+  for (const row of rep.rows) {
+    if (row.r.state !== 'found' || !row.m.elements.length) continue;
+    elTotal += row.m.elements.length;
+    if (row.elements) {
+      for (const e of row.elements) if (!e.found) elMissing.push(row.m.line);
+    } else elUnchecked.push(row.m.line);
+    if (!quoted.has(row.m)) paraphrase.push(row.m.line);
+  }
+  const qs = (rep.quotes || []).map((q) => ({ line: q.line, status: q.result.status }));
+  const qBy = (st) => qs.filter((q) => q.status === st);
+  const skippedAll = [...rep.acts.values()].filter((a) => a.skipped);
+  const skippedTime = skippedAll.filter((a) => a.skipped === 'time').length;
+  const skippedOther = skippedAll.filter((a) => a.skipped !== 'time');
+  // Картку не отримано (пропущено, помилка) — статус і назву звірено лише з переліком документів.
+  const indexOnly = items.filter((x) => !rep.acts.get(x.nreg)?.summary);
+  return {
+    checkedOn: todayYmd(),
+    date: rep.date,
+    acts: { mentions: items.length, problems: actProblems.length, problemLines: lines(actProblems.map((x) => x.line)), unchecked: unchecked.length, indexOnly: indexOnly.length },
+    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length },
+    quotes: {
+      total: qs.length,
+      exact: qBy('exact').length,
+      forms: qBy('forms').length,
+      problems: qs.filter((q) => !['exact', 'forms', 'not_checked'].includes(q.status)).length,
+      problemLines: lines(qs.filter((q) => !['exact', 'forms', 'not_checked'].includes(q.status)).map((q) => q.line)),
+      unchecked: qBy('not_checked').length,
+    },
+    paraphrase: paraphrase.length,
+    unresolved: unresolved.length,
+    unresolvedLines: lines(unresolved.map((u) => u.line)),
+    eu: (rep.euActs || []).length,
+    skippedTime,
+    skippedOther: skippedOther.length,
+    skippedReason: skippedOther[0]?.skipped || null,
+    selfRefs: rep.selfRefs.length,
+    drafts: rep.drafts.length,
+  };
+}
+
+const linesText = (ls) => (ls.length ? ` (рядки ${ls.slice(0, 12).join(', ')}${ls.length > 12 ? ', …' : ''})` : '');
+
+/** Довідка про перевірку — першим блоком відповіді check_references; асистент подає її людині без змін. */
+export function summaryText(sm) {
+  const out = [`Довідка про перевірку (офіційна база «Законодавство України», data.rada.gov.ua; ${fmtDate(sm.checkedOn)}${sm.date ? `; редакції, чинні на ${fmtDate(sm.date)}` : ''})`];
+  const a = sm.acts;
+  if (!a.mentions) out.push(sm.unresolved ? '• Акти: розпізнаних згадок немає (нерозпізнані — див. «Не перевірено»).' : '• Акти: згадок актів України з реквізитами чи назвою не знайдено.');
+  else if (a.problems) out.push(`⚠ Акти: ${a.mentions} згадок — потребують уваги ${a.problems}${linesText(a.problemLines)}: реквізити, назва чи чинність не збігаються з базою або не перевірено.`);
+  else if (a.indexOnly) out.push(`• Акти: ${a.mentions} згадок — розбіжностей не знайдено, але ${a.indexOnly} з них звірено лише з переліком документів, без картки акта (див. «Не перевірено»).`);
+  else out.push(`✔ Акти: ${a.mentions} згадок — реквізити, назви й чинність збігаються з базою.`);
+  const e = sm.elements;
+  if (e.total) {
+    if (e.missing) out.push(`⚠ Статті й пункти: ${e.total} — немає в редакції: ${e.missing}${linesText(e.missingLines)}.`);
+    else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»).`);
+    else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
+  }
+  const q = sm.quotes;
+  if (q.total) {
+    const parts = [q.exact ? `дослівно ${q.exact}` : '', q.forms ? `дослівно, крім форм слів, ${q.forms} — перевірте пари слів` : '', q.problems ? `не збігаються з офіційним текстом ${q.problems}${linesText(q.problemLines)}` : ''].filter(Boolean);
+    const mark = q.problems ? '⚠' : q.forms || q.unchecked ? '•' : '✔';
+    out.push(`${mark} Цитати: ${q.total}${parts.length ? ` — ${parts.join('; ')}` : ''}.`);
+  }
+  const not = [];
+  if (sm.skippedTime) not.push(`актів у цьому виклику: ${sm.skippedTime} — викличте check_references ще раз з тим самим текстом`);
+  if (sm.skippedOther) not.push(`актів: ${sm.skippedOther} — ${sm.skippedReason}`);
+  if (a.unchecked) not.push(`згадок, які не вдалося перевірити: ${a.unchecked}`);
+  if (a.indexOnly) not.push(`статус і назву без картки акта (лише за переліком документів): згадок ${a.indexOnly}`);
+  if (e.unchecked) not.push(`статей і пунктів у згадках: ${e.unchecked}`);
+  if (q.unchecked) not.push(`цитат: ${q.unchecked}`);
+  if (sm.unresolved) not.push(`нерозпізнаних згадок: ${sm.unresolved}${linesText(sm.unresolvedLines)}`);
+  if (sm.paraphrase) not.push(`посилань на статті й пункти без цитати: ${sm.paraphrase} — зміст переказу сервер не звіряє`);
+  if (sm.eu) not.push(`актів ЄС: ${sm.eu}`);
+  if (sm.selfRefs) not.push(`посилань на сам документ («цього Закону» тощо): ${sm.selfRefs}`);
+  if (sm.drafts) not.push(`згадок проєктів актів: ${sm.drafts} — у базі їх ще немає`);
+  not.push('зміст, висновки й оцінки — це робота юриста');
+  out.push(`Не перевірено: ${not.join('; ')}.`);
+  return out.join('\n');
 }
 
 export function reportText(v) {
   const out = [];
+  if (v.summary) out.push(summaryText(v.summary), '');
   out.push('Перевірка посилань на акти України — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
   out.push(v.date ? `Редакції: чинні на ${fmtDate(v.date)}.` : 'Редакції: поточні.');
   out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
