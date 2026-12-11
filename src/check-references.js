@@ -10,7 +10,7 @@ import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize
 import { locate, parseStructure } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
-const KIND_TYPES = {
+export const KIND_TYPES = {
   law: [1], resolution: [2], kmu_order: [6], decree: [3], order: [9], decision: [22],
   code: [21, 124], constitution: [100, 216],
 };
