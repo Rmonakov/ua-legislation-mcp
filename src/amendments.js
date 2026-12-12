@@ -2021,7 +2021,8 @@ function trailingRetry(doc, ins, draft, renumber) {
   if (m < 1) return null;
   const alt = { ...ins, target: [...ins.target.slice(0, i - 1), { type: 'subpara', num: String(m) }] };
   const r = applyInstruction(doc, alt, { draft, renumber });
-  if (r.status !== 'ok') return null;
+  // check_element тут — попередження closerSibling: лишаємо його в переліку проблем разом із підказкою про лічбу.
+  if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте, чи це той абзац', warning: true, edit: null,
     problems: [...(r.problems || []), `у тексті акта ${nameOf(x.type, x.num)} має ${x.own.length === 1 ? 'один абзац' : `абзаців: ${x.own.length}`}, а рядок після нього належить «${nodePath(parent)}» (там це абзац ${m}); якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`],
@@ -2858,7 +2859,8 @@ function excludedRetry(doc, ins, draft, renumber) {
   const m = n - ex.filter((x) => x < n).length;
   const alt = { ...ins, target: ins.target.map((x, j) => (j === i ? { ...x, num: String(m) } : x)) };
   const r = applyInstruction(doc, alt, { draft, renumber });
-  if (r.status !== 'ok') return null;
+  // check_element тут — попередження closerSibling: лишаємо його в переліку проблем разом із підказкою про лічбу.
+  if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте лічбу абзаців', warning: true, edit: null,
     problems: [...(r.problems || []), `у «${host.path || r0.label}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки; якщо рахувати їх, як у примітках порталу, ${nameOf('subpara', n)} — це чинний абзац ${m}, і зміна виконується; перевірте, чи це той абзац`],
