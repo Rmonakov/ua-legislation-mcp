@@ -87,6 +87,8 @@ export function loadConfig(env = process.env) {
     keyDailyLimit: Math.max(0, Math.floor(num(env.RADA_KEY_DAILY_LIMIT, 0))),
     // Додаткові методики адміністратора сервера (get_guide): тека з підтеками <тема>/SKILL.md; порожньо — немає.
     guidesDir: clean(env.RADA_GUIDES_DIR) ? path.resolve(clean(env.RADA_GUIDES_DIR)) : '',
+    // Файл відгуків людей (інструмент send_feedback); порожньо — відгуки вимкнено, інструмента немає.
+    feedbackFile: clean(env.RADA_FEEDBACK_FILE) ? path.resolve(clean(env.RADA_FEEDBACK_FILE)) : '',
     timeoutMs: Math.max(10, num(env.RADA_TIMEOUT_SECONDS, 120)) * 1000,
     // check_references: скільки секунд один виклик може чекати на нові запити до порталу (решта — у наступному виклику).
     checkBudgetMs: Math.max(10, Math.min(num(env.RADA_CHECK_BUDGET_SECONDS, 40), 600)) * 1000,
