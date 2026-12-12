@@ -2,6 +2,8 @@
 // Вхід — текст, вставлений з Word: клітинки через табуляцію, рядки таблиці — новим рядком. Word вставляє абзаци однієї клітинки
 // окремими рядками без табуляції, тож колонку такого абзацу визначити не можна — він звіряється з обома текстами.
 // Колонки — як в офіційній формі: «Зміст положення акта законодавства» | «Зміст відповідного положення проєкту акта».
+// Текст з PDF (жодної табуляції чи «|»): клітинки йдуть одна за одною, кожен абзац розірвано на рядки завширшки з колонку —
+// рядки склеюємо в абзаци (до крапки, «;», «:» чи початку нового елемента), колонку визначає звірка.
 
 import { normalizeForMatch, parseActHeading } from './amendments.js';
 import { stems, stripStamps } from './references.js';
@@ -11,37 +13,71 @@ export const COLUMN_OLD = 'Зміст положення акта законод
 export const COLUMN_NEW = 'Зміст відповідного положення проєкту акта';
 
 const COLUMN_HEAD = /зміст\s+(?:відповідного\s+)?положення\s+(?:акта|проєкту|проекту)/iu;
-const PLACEHOLDER = /^(?:[.…\s]+|(?:(?:абзац|пункт|підпункт|частина|стаття|положення|норма|речення|слова)\s+)?(?:відсутн|виключен)\p{L}*)[.;]?$/iu;
+const PLACEHOLDER = /^(?:[.…\s]+|(?:(?:абзаци?|пункти?|підпункти?|частини?|статті|стаття|положення|норма|норми|речення|слова)\s+)?(?:відсутн|виключен)\p{L}*)[.;]?$/iu;
+const PLACEHOLDER_PREFIX = /^(?:(?:абзаци?|пункти?|підпункти?|частини?|положення|речення|норми?)\s+відсутн\p{L}*|нов(?:а|ий|і)\s+(?:норма|норми|абзаци?|пункт|редакція))\s+(?=\S)/iu;
+// PDF ставить пробіли навколо апострофа, лапок і дужок: «суб ’ єкт», «“ Про … ”», «( далі – … )».
+const pdfSpaces = (t) => t
+  .replace(/(\p{L})\s*([’'ʼ])\s*(?=\p{L})/gu, '$1$2')
+  .replace(/([«“„(])\s+/gu, '$1')
+  .replace(/\s+([»”)])/gu, '$1')
+  .replace(/\s+([,;:])/gu, '$1');
 // Позначки таблиці, яку склав сам сервер (make_comparison_table): це не текст положення.
 const SERVER_MARK = /^\[(?:Не складено автоматично|У чинній редакції не знайдено)[^\]]*\]$/u;
 const BR = /<br\s*\/?>/iu;
-const HEADING_START = /^(?:Порядок|Положення|Правила|Інструкція|Перелік|Статут|Регламент|Методика|Обов|Вимоги|Технічн|Закон|Кодекс|Конституція|Постанова|Указ|Наказ|Розпорядження)/u;
+// «Закону України …» (родовий відмінок) — продовження речення, не назва; «Положення цього пункту …» — абзац, а не «Положення про …». «Додаток» — лише «Додаток до постанови … від … №»:
+// у «Додаток 3 до Порядку (в редакції постанови … № 91)» постанова в дужках — та, що змінювала додаток, а не змінюваний акт.
+const HEADING_START = /^(?:Порядок|Положення(?=\s+про\s|\s*,|\s*$)|Правила|Інструкція|Перелік|Статут|Регламент|Методика|Обов|Вимоги|Технічн|Закон(?!\p{L})|Кодекс(?!\p{L})|Конституція|Постанова|Указ(?!\p{L})|Наказ(?!\p{L})|Розпорядження|Додаток(?:\s+\S+)?\s+до\s+(?:постанови|розпорядження|наказу|указу)\s+[^()]*№|(?:постанова|розпорядження|наказ|указ)\s|[УВ]\s+(?:постанові|розпорядженні|наказі|указі|Законі|Кодексі|Порядку|Положенні|Правилах|Інструкції|Переліку|Статуті|Регламенті|Методиці)\s)/u;
+// Склеювання рядків PDF: абзац закінчується крапкою, «;», «:», «!», «?» (і, можливо, лапками чи дужкою після них);
+// новий абзац починається номером елемента чи заголовком.
+const PARA_END = /[.;:!?]["»”’)]*$/u;
+// Заголовок («Стаття 16. Статус персоналу …») закінчується без крапки: наступний рядок з великої літери — уже абзац.
+const HEADING_LINE = /^(?:Стаття|Розділ|Глава|Підрозділ)\s+\S+/u;
+// Сміття з PDF (штрихкод, службові позначки): короткий рядок без пробілів із кількома знаками %@$<>`^~*{}|.
+// Реєстраційний штамп на кожній сторінці: «… 123/45/67-26 від 01.01.2026» — теж не текст таблиці.
+const isJunk = (t) => (!/\s/.test(t) && t.length <= 30 && (t.match(/[%@$<>`^~*{}|\\]/g) || []).length >= 2)
+  || (t.length <= 160 && /\d+\/\d+(?:\/\d+)*-\d+\s+від\s+\d{2}\.\d{2}\.\d{4}\s*$/u.test(t));
+const PARA_START = /^(?:\d+(?:[.-]\d+)*\s?[.)]\s|[а-яґєії]\)\s|(?:Стаття|Розділ|Глава|Підрозділ|Пункт|Абзац)\s|\p{Lu}{4,}(?:\s|$))/u;
 // «Господарський процесуальний кодекс України» — назва кодексу, що не починається словом «Кодекс».
 const CODE_TITLE = /^\p{Lu}[\p{Ll}'’-]+\s+(?:[\p{Ll}'’-]+\s+){0,2}кодекс\s+України$/u;
 
 /**
  * Розбір таблиці: блоки за рядками-назвами актів, у кожному — абзаци з колонкою (left / right / unknown).
- * @returns {{blocks: Array<{heading, line, act, attachment, paras: Array<{text, side, line}>}>, wide: number, orphans: number}}
+ * @returns {{blocks: Array<{heading, line, act, attachment, paras: Array<{text, side, line}>}>, wide: number, orphans: number,
+ *   orphanParas: Array<{text, side, line}>, pdfLike: boolean}}
  */
 export function parseTable(text, { codes = [] } = {}) {
   const blocks = [];
   let block = null;
   let wide = 0;
   let orphans = 0;
+  const orphanParas = []; // абзаци до першої назви акта — для таблиці без назви акта (check_amendments)
   // Штамп електронного підпису з PDF (на кожній сторінці) — не абзаци таблиці.
   const lines = stripStamps(String(text ?? '')).split(/\r?\n/);
+  // Сміття з PDF (штрихкод, підпис) буває з «|» — таблицею з «|» вважаємо лише кілька рядків з двома «|» і більше.
+  const pipeRows = lines.filter((l) => (l.match(/\|/g) || []).length >= 2).length;
+  const pdfLike = !lines.some((l) => l.includes('\t')) && pipeRows < 2;
   const add = (t, side, line) => {
     const s = t.replace(/\s+/g, ' ').trim();
     if (!s || PLACEHOLDER.test(s) || SERVER_MARK.test(s) || !/\p{L}.*\p{L}/u.test(s)) return;
     if (!block) {
       orphans++;
+      orphanParas.push({ text: s, side, line });
       return;
     }
     block.paras.push({ text: s, side, line });
   };
+  let buf = null; // абзац з рядків PDF, що збирається
+  const flush = () => {
+    // Надрядковий номер у PDF розпадається: «2 1 . Установити …» — у базі «2-1. …».
+    // «Абзац відсутній» з лівої клітинки в одному рядку з початком правої — заглушку відкидаємо.
+    // Пробіли PDF навколо апострофа, лапок і дужок прибираємо.
+    if (buf) add(pdfSpaces(buf.text.replace(/^((?:…\s*)?\d+) (\d{1,2}) ?\.\s/u, '$1-$2. ').replace(PLACEHOLDER_PREFIX, '')), 'unknown', buf.line);
+    buf = null;
+  };
   for (let k = 0; k < lines.length; k++) {
     let raw = lines[k];
     const line = k + 1;
+    if (pdfLike && isJunk(raw.trim())) continue;
     // Назва акта в таблиці сервера — «| **назва** | |»: жирна перша клітинка, друга порожня (будь-яка назва документа).
     let boldHead = false;
     // Таблиця з «|» між клітинками (Markdown, копія з деяких редакторів): «| старий текст | новий текст |».
@@ -55,31 +91,51 @@ export function parseTable(text, { codes = [] } = {}) {
     }
     const cells = raw.split('\t');
     const nonEmpty = cells.filter((c) => c.trim());
-    if (COLUMN_HEAD.test(raw)) continue;
+    if (COLUMN_HEAD.test(raw)) {
+      flush();
+      continue;
+    }
     if (cells.length > 2 && nonEmpty.length > 2) {
       wide++;
       continue;
     }
+    if (pdfLike && /^\s*(?:\d+|-\s*\d+\s*-)\s*$/.test(raw)) continue; // номер сторінки посеред абзацу
     if (nonEmpty.length <= 1) {
       const t = (nonEmpty[0] || '').trim();
       // Рядок з однієї клітинки, що називає акт: «Порядок …, затверджений постановою … від … № …».
       // Word розбиває назву на кілька рядків («Положення про …,» / «затверджене постановою …») — пробуємо з наступними.
-      if (HEADING_START.test(t) || CODE_TITLE.test(t) || boldHead) {
+      // PDF: назва акта — лише з нового абзацу; рядок посеред абзацу («Закону України “Про …” є суб’єктами») — продовження.
+      const midPara = pdfLike && buf && !PARA_END.test(buf.text);
+      if (!midPara && (HEADING_START.test(t) || CODE_TITLE.test(t) || boldHead)) {
         let joined = t;
         let used = 0;
         let h = parseActHeading(joined, { codes });
         // Абзац норми закінчується крапкою чи «;» — такий рядок не початок назви, навіть якщо починається словом «Технічний».
-        while (!h?.act && !/[.;]$/.test(t) && used < 3 && k + used + 1 < lines.length && !lines[k + used + 1].includes('\t')) {
+        // PDF розриває назву на більше рядків, ніж Word.
+        while (!h?.act && !/[.;]$/.test(t) && used < (pdfLike ? 5 : 3) && k + used + 1 < lines.length && !lines[k + used + 1].includes('\t')) {
           used++;
           joined = `${joined} ${lines[k + used].trim()}`;
           h = parseActHeading(joined, { codes });
         }
         if (h?.act) {
-          block = { heading: joined, line, act: h.act, attachment: h.attachment, paras: [] };
+          flush();
+          block = { heading: joined, line, act: h.act, attachment: h.attachment, paras: [], pdf: pdfLike };
           blocks.push(block);
           k += used;
           continue;
         }
+      }
+      if (pdfLike) {
+        if (!t) continue;
+        // «Абзац відсутній» — окрема клітинка: не склеюємо з абзацом іншої колонки.
+        if (PLACEHOLDER.test(t)) {
+          flush();
+          continue;
+        }
+        if (buf && (PARA_END.test(buf.text) || PARA_START.test(t) || (HEADING_LINE.test(buf.text) && /^\p{Lu}/u.test(t)))) flush();
+        // Перенос складного слова: «матеріально-» / «технічної» — без пробілу, дефіс лишається.
+        buf = buf ? { ...buf, text: `${buf.text}${/\p{L}-$/u.test(buf.text) && /^\p{L}/u.test(t) ? '' : ' '}${t}` } : { text: t, line };
+        continue;
       }
       for (const p of t.split(BR)) {
         if (cells.length === 2) add(p, cells[0].trim() ? 'left' : 'right', line);
@@ -90,7 +146,8 @@ export function parseTable(text, { codes = [] } = {}) {
     for (const p of cells[0].split(BR)) add(p, 'left', line);
     for (const p of cells.slice(1).join(' ').split(BR)) add(p, 'right', line);
   }
-  return { blocks, wide, orphans };
+  flush();
+  return { blocks, wide, orphans, orphanParas, pdfLike };
 }
 
 // Основи слів абзаців рахуємо раз: таблиця на тисячі абзаців × текст кодексу інакше звіряється хвилинами.
@@ -128,14 +185,17 @@ function present(para, set, joined) {
   return false;
 }
 
-function closest(para, lines) {
+function closest(para, lines, min = 0.5) {
   let best = null;
   for (const l of lines) {
     const s = similarity(para, l);
     if (!best || s > best.s) best = { s, line: l };
   }
-  return best && best.s >= 0.5 ? best.line : null;
+  return best && best.s >= min ? best.line : null;
 }
+// Абзац без колонки (текст з PDF): розбіжність — лише з майже тим самим абзацом (дрібні відмінності). Менш схожий
+// «найближчий» абзац здебільшого інший абзац, а не помилка таблиці — такий абзац лише «не вдалося зіставити».
+const UNKNOWN_MIN = 0.75;
 
 /**
  * Звіряє абзаци блоку таблиці з текстом акта до і після змін.
@@ -164,9 +224,10 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
     }
     // Найближчий абзац: для лівої колонки — у чинному тексті, для правої — у тексті після змін, для невизначеної — де ближче.
     let against = p.side === 'right' ? 'after' : 'before';
-    let near = closest(p.text, against === 'after' ? A.lines : B.lines);
+    const min = block.pdf && p.side === 'unknown' ? UNKNOWN_MIN : 0.5;
+    let near = closest(p.text, against === 'after' ? A.lines : B.lines, min);
     if (p.side === 'unknown') {
-      const nearA = closest(p.text, A.lines);
+      const nearA = closest(p.text, A.lines, min);
       if (!near || (nearA && similarity(p.text, nearA) > similarity(p.text, near))) {
         near = nearA;
         against = 'after';
@@ -176,6 +237,9 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
     // Нова редакція з таблиці відрізняється від абзацу, який проєкт не змінив, а частину змін сервер не застосував
     // (не розпізнано, помилка): розбіжність, найімовірніше, — саме ця незастосована зміна. Не звіряємо поштучно.
     if (near && against === 'after' && unapplied && B.set.has(normalizeForMatch(near).t)) it.status = 'not_applied';
+    // Без колонки й зі змінами, яких сервер не застосував: схожий на чинний абзац текст — найімовірніше нова редакція з правої
+    // колонки до незастосованої зміни. Не стверджуємо розбіжності.
+    if (near && block.pdf && p.side === 'unknown' && against === 'before' && unapplied) it.status = 'not_applied';
     if (near) {
       it.official = near;
       it.fragment = changedFragment(near, p.text, 6);
@@ -183,6 +247,6 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
     items.push(it);
   }
   // Майже всі абзаци без колонки (текст таблиці з PDF): звірка лише приблизна — людині варто знати чому.
-  const noColumns = block.paras.length >= 10 && block.paras.filter((p) => p.side === 'unknown').length > 0.8 * block.paras.length;
+  const noColumns = Boolean(block.pdf) || (block.paras.length >= 10 && block.paras.filter((p) => p.side === 'unknown').length > 0.8 * block.paras.length);
   return { checked: block.paras.length, matched, items, noColumns };
 }
