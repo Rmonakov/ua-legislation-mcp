@@ -333,8 +333,12 @@ export function reportText(v) {
   }
   const warn = v.items.filter((x) => x.status === 'check_element');
   if (warn.length) {
-    out.push('', 'Перевірте, чи це той елемент (нова редакція майже не схожа на чинну — можливо, проєкт готували до іншої редакції акта):');
-    for (const x of warn) out.push(`• № ${x.n} (рядок ${x.line}) — ${x.element} (${x.eId}):`, `  Чинний текст: ${x.currentText}`, `  Нова редакція: ${x.newText}`);
+    out.push('', 'Перевірте, чи це той елемент (зміна виконується, але сервер не певен, що проєкт мав на увазі саме його):');
+    for (const x of warn) {
+      out.push(`• № ${x.n} (рядок ${x.line}) — ${x.element} (${x.eId}):`);
+      if (x.problems?.length) out.push(`  Чому: ${x.problems.join('; ')}`);
+      out.push(`  Чинний текст: ${x.currentText}`, `  Нова редакція: ${x.newText}`);
+    }
   }
   const fut = v.items.filter((x) => x.future.length);
   if (fut.length) {

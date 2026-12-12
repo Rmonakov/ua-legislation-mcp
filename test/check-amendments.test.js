@@ -119,3 +119,16 @@ test('check_amendments: редакція на дату; акта на дату �
   assert.match(reportText(v), /Редакції: чинні на 01\.01\.2010\./);
   assert.equal(v.ok, 0);
 });
+
+test('check_amendments: у звіті «Перевірте, чи це той елемент» — причина, чинний текст і нова редакція', async () => {
+  const v = reportView(await checkAmendments({ text: PROJECT, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  const first = v.items[0];
+  first.status = 'check_element';
+  first.problems = ['нова редакція значно ближча до абзацу 2 («…»), ніж до абзацу 1 — перевірте, чи це той абзац'];
+  first.currentText = 'чинний текст';
+  first.newText = 'нова редакція';
+  const t = reportText(v);
+  assert.match(t, /Перевірте, чи це той елемент \(зміна виконується, але сервер не певен/);
+  assert.match(t, /• № 1 \(рядок \d+\) — .*\n {2}Чому: нова редакція значно ближча до абзацу 2.*\n {2}Чинний текст: чинний текст\n {2}Нова редакція: нова редакція/);
+  assert.doesNotMatch(t, /майже не схожа на чинну/);
+});

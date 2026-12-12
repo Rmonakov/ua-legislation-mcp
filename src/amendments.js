@@ -1803,6 +1803,26 @@ function leadingNum(content) {
 
 const result = (ins, status, extra = {}) => ({ n: ins.n, status, ok: status === 'ok', label: STATUS_LABEL[status], problems: [], ...extra });
 
+/**
+ * Інший абзац того самого елемента, до якого нова редакція значно ближча, ніж до вказаного: схожість ≥ 0,6 і щонайменше
+ * на 0,3 більша. Лише абзаци від 9 слів (як і основна перевірка схожості) і з щонайменше чотирма основами слів.
+ */
+function closerSibling(node, oldText, content) {
+  const lines = ownLines(node.parent);
+  if (lines.length < 2) return null;
+  const own = similarity(oldText, content);
+  let best = null;
+  lines.forEach((l, i) => {
+    if (String(i + 1) === String(node.num)) return;
+    if (l.text.split(/\s+/).filter(Boolean).length <= SHORT_ELEMENT_WORDS) return;
+    // Формула чи таблиця: слів (основ від 4 літер) замало, схожість не порівнюється (similarity дає 1).
+    if (new Set(stems(l.text).filter((x) => x.length >= 4)).size < 4) return;
+    const sim = similarity(l.text, content);
+    if (sim >= 0.6 && sim >= own + 0.3 && (!best || sim > best.sim)) best = { num: i + 1, text: l.text.trim(), sim };
+  });
+  return best;
+}
+
 /** Абзаци (власні рядки) вузла — як рахує locate: у статті без нумерованих частин — усі рядки її частин по порядку. */
 function ownLines(node) {
   if (!node.own.length && node.type === 'article') {
@@ -2001,7 +2021,8 @@ function trailingRetry(doc, ins, draft, renumber) {
   if (m < 1) return null;
   const alt = { ...ins, target: [...ins.target.slice(0, i - 1), { type: 'subpara', num: String(m) }] };
   const r = applyInstruction(doc, alt, { draft, renumber });
-  if (r.status !== 'ok') return null;
+  // check_element (наприклад, closerSibling) лишається попередженням: його причина йде в перелік разом із підказкою.
+  if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте, чи це той абзац', warning: true, edit: null,
     problems: [...(r.problems || []), `у тексті акта ${nameOf(x.type, x.num)} має ${x.own.length === 1 ? 'один абзац' : `абзаців: ${x.own.length}`}, а рядок після нього належить «${nodePath(parent)}» (там це абзац ${m}); якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`],
@@ -2094,6 +2115,15 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     // Це попередження: людина бачить обидва тексти і вирішує сама. Короткі елементи (до 8 слів) не перевіряємо —
     // там повна заміна тексту звичайна.
     const words = oldText.split(/\s+/).filter(Boolean).length;
+    // Абзац: нова редакція значно ближча до іншого абзацу того самого елемента — імовірно, розробник рахував абзаци інакше
+    // (ненумеровані частини статті, виключені абзаци). Мовчки не застосовуємо: людина бачить обидва абзаци.
+    const closer = node.type === 'subpara' && words > SHORT_ELEMENT_WORDS ? closerSibling(node, oldText, content) : null;
+    if (closer) {
+      return result(ins, 'check_element', {
+        ...base, newText, warning: true, label: 'перевірте, чи це той абзац',
+        problems: [`нова редакція значно ближча до абзацу ${closer.num} («${closer.text.slice(0, 90)}${closer.text.length > 90 ? '…' : ''}»), ніж до абзацу ${displayNum(node.num)} — перевірте, чи це той абзац (можливо, абзаци рахували інакше: ненумеровані частини, виключені абзаци)`],
+      });
+    }
     if (words > SHORT_ELEMENT_WORDS && similarity(oldText, content) < 0.25) {
       return result(ins, 'check_element', { ...base, newText, warning: true, problems: ['нова редакція майже не має спільних слів із чинним текстом — перевірте, чи це той елемент (можливо, проєкт готували до іншої редакції акта)'] });
     }
@@ -2829,7 +2859,8 @@ function excludedRetry(doc, ins, draft, renumber) {
   const m = n - ex.filter((x) => x < n).length;
   const alt = { ...ins, target: ins.target.map((x, j) => (j === i ? { ...x, num: String(m) } : x)) };
   const r = applyInstruction(doc, alt, { draft, renumber });
-  if (r.status !== 'ok') return null;
+  // check_element (наприклад, closerSibling) лишається попередженням: його причина йде в перелік разом із підказкою.
+  if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте лічбу абзаців', warning: true, edit: null,
     problems: [...(r.problems || []), `у «${host.path || r0.label}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки; якщо рахувати їх, як у примітках порталу, ${nameOf('subpara', n)} — це чинний абзац ${m}, і зміна виконується; перевірте, чи це той абзац`],

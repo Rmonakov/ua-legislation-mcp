@@ -18,6 +18,70 @@ const ARTICLE_RE = /^стаття\s+([^\s.]+(?:\s*[-‐-―]\s*\d+)?)/;
 // «§ 32. Загальні вимоги» (Регламент Кабінету Міністрів) — параграф.
 const SECTION_RE = /^(?:(?:розділ|глава|параграф|підрозділ|книга)(?:\s|$)|§\s*\d)/u;
 
+/**
+ * Цитований текст змін до іншого акта на кількох рядках: «статті 10 і 11 викласти в такій редакції:» →
+ * «"Стаття 10. …» … «6. … ".». Портал ставить лапки лише на першому й останньому рядку блоку, тож «Стаття 11.», «1.»,
+ * «Розділ …» усередині — не структура цього акта. Позначаємо рядки від першого до того, де лапки закриваються
+ * (`quoted`; заголовки статей і розділів — звичайний текст). Блок починається лише з рядка, що відкривається лапками
+ * і лишає їх відкритими. У тексті порталу трапляються пропущені закривальні лапки (внутрішні й зовнішні злито в одні:
+ * «… "Про освіту";»). Тому блок закінчується й перед рядком, якого в цитаті не буває (наступна інструкція змін, підпис),
+ * якщо попередній рядок закінчується лапками («";», «".», «»;»). Інакше, як і без закритих лапок до кінця тексту, —
+ * нічого не позначаємо.
+ */
+function quoteState(t, state) {
+  let { odd, depth } = state;
+  // Лапки на початку рядка завжди відкривають: «пункти 6, 12 і 15 викласти в такій редакції:» → «"6) …;» «"12) …;»
+  // «"15) …";» — кожен пункт відкривається лапками, закриваються вони один раз, після останнього.
+  if (t.startsWith('"')) {
+    odd = true;
+    t = t.slice(1);
+  }
+  for (const ch of t) {
+    if (ch === '"') odd = !odd;
+    else if (ch === '«') depth++;
+    else if (ch === '»' && depth > 0) depth--;
+  }
+  return { odd, depth };
+}
+const isOpen = (s) => s.odd || s.depth > 0;
+// Рядок, що не може бути всередині цитати: нова інструкція змін («35.5) статтю 13 доповнити частиною восьмою такого змісту:»,
+// «абзац шостий викласти в такій редакції:») або підпис.
+const INSTRUCTION_LINE = /(?:такого змісту|такій редакції|(?:замінити|виключити)[;.]?)\s*:?$|^\d+(?:\.\d+)*\)\s+(?:у|в)\s+(?:Законі|Кодексі|Регламенті|постанові|розпорядженні|Положенні|Порядку|Указі|Декреті)\s.*:$/u;
+const CLOSES_QUOTE = /["»]\s*[;.,]?\s*$/u;
+const SIGNATURE_LINE = /^(?:Президент України|Прем['’]єр-міністр України|Голова Верховної Ради України)$/u;
+const breaksQuote = (t) => !/^["«]/u.test(t) && (INSTRUCTION_LINE.test(t) || SIGNATURE_LINE.test(t));
+
+function markQuotedBlocks(out) {
+  for (let i = 0; i < out.length; i++) {
+    const t = out[i].text.trim();
+    if (out[i].kind === 'meta' || !/^["«]/u.test(t)) continue;
+    let st = quoteState(t, { odd: false, depth: 0 });
+    if (!isOpen(st)) continue;
+    let j = i + 1;
+    for (; j < out.length; j++) {
+      if (out[j].kind === 'meta') continue;
+      if (breaksQuote(out[j].text.trim())) {
+        let k = j - 1;
+        while (k > i && out[k].kind === 'meta') k--;
+        j = k > i && CLOSES_QUOTE.test(out[k].text.trim()) ? k : out.length;
+        break;
+      }
+      st = quoteState(out[j].text.trim(), st);
+      if (!isOpen(st)) break;
+    }
+    if (j >= out.length) continue;
+    for (let k = i; k <= j; k++) {
+      if (out[k].kind === 'meta') continue;
+      out[k].quoted = true;
+      if (out[k].kind === 'article' || out[k].kind === 'section') {
+        out[k].kind = 'text';
+        out[k].articleId = null;
+      }
+    }
+    i = j;
+  }
+}
+
 /** Розбиває текст на рядки з позначками: заголовки статей/розділів і примітки {…}. */
 export function classifyLines(text) {
   const lines = String(text).split(/\r?\n/);
@@ -46,6 +110,7 @@ export function classifyLines(text) {
     }
     out.push({ n: i + 1, text: raw, kind, articleId });
   }
+  markQuotedBlocks(out);
   markBareSections(out);
   // Назва розділу великими літерами одразу після «Розділ II» — частина заголовка розділу.
   for (let i = 0; i < out.length; i++) {
