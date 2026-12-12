@@ -13,6 +13,8 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
+import { statsOf } from './usage-stats.js';
+import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
 import { LinksStore, RELATION_FILTERS, RELATION_NAMES, groupRelations, parseCardLinks, relationsOf, withCardCounts } from './links.js';
 
 export const SERVER_INSTRUCTIONS = `Сервер дає доступ до офіційної бази «Законодавство України» Верховної Ради України через портал відкритих даних data.rada.gov.ua.
@@ -208,8 +210,8 @@ async function futureEditionsCheck({ client, nreg, editions }, r) {
 /**
  * Створює екземпляр MCP-сервера. Клієнт порталу та індекс спільні для всіх підключень,
  * тож паузи й ліміти діють глобально.
- * onToolResult({ tool, result }) — для журналу звернень HTTP-режиму: result 'ok' | 'error' | 'exception'
- * (без аргументів і тексту відповіді).
+ * onToolResult({ tool, result, stats }) — для журналу звернень HTTP-режиму: result 'ok' | 'error' | 'exception',
+ * stats — лише лічильники (src/usage-stats.js), без аргументів і тексту відповіді.
  */
 export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null }) {
   const linkStore = links || linksFor(client);
@@ -217,7 +219,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
   // тож новий чи змінений файл діє без перезапуску.
   const extraGuides = loadExtraGuides(client.cfg?.guidesDir, { log: client.log });
   const extraNote = extraGuidesInstruction(extraGuides);
-  const instructions = extraNote ? `${SERVER_INSTRUCTIONS}\n${extraNote}` : SERVER_INSTRUCTIONS;
+  // Відгуки — лише коли адміністратор задав файл (RADA_FEEDBACK_FILE); інакше інструмента send_feedback немає.
+  const feedbackFile = client.cfg?.feedbackFile || '';
+  const instructions = [SERVER_INSTRUCTIONS, extraNote, feedbackFile ? feedbackInstruction() : ''].filter(Boolean).join('\n');
   const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions });
   if (onToolResult) {
     const register = server.registerTool.bind(server);
@@ -225,7 +229,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       register(name, config, async (...a) => {
         try {
           const r = await handler(...a);
-          onToolResult({ tool: name, result: r?.isError ? 'error' : 'ok' });
+          onToolResult({ tool: name, result: r?.isError ? 'error' : 'ok', stats: statsOf(name, a[0], r) });
           return r;
         } catch (err) {
           onToolResult({ tool: name, result: 'exception' });
@@ -937,6 +941,56 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       return ok(text);
     },
   );
+
+  if (feedbackFile) {
+    const list = (o) => Object.entries(o).map(([k, v]) => `${k} — ${v}`).join('; ');
+    server.registerTool(
+      'send_feedback',
+      {
+        title: 'Відгук про роботу з сервером',
+        description:
+          'Записує короткий відгук людини для розробників цього сервера: що робили, чи допомогло, що довелося виправляти чи доуточнювати. ' +
+          'Виклич лише за згодою людини, показавши їй запис. Без тексту проєкту, назв документів, прізвищ і службових відомостей. ' +
+          'До порталу не звертається; записується на цьому сервері разом із номером ключа доступу.',
+        inputSchema: {
+          scenario: z.enum(Object.keys(FEEDBACK_SCENARIOS)).describe(`Що робили: ${list(FEEDBACK_SCENARIOS)}`),
+          useful: z.enum(Object.keys(FEEDBACK_USEFUL)).describe(`Чи допоміг результат: ${list(FEEDBACK_USEFUL)}`),
+          fixes: z
+            .array(z.enum(Object.keys(FEEDBACK_FIXES)))
+            .min(1)
+            .max(Object.keys(FEEDBACK_FIXES).length)
+            .describe(`Що людині довелося виправляти чи доуточнювати (одне або кілька): ${list(FEEDBACK_FIXES)}`),
+          time_saved: z.enum(Object.keys(FEEDBACK_TIME)).optional().describe(`Скільки часу зекономлено — лише якщо людина сама це сказала: ${list(FEEDBACK_TIME)}`),
+          comment: z
+            .string()
+            .max(COMMENT_MAX)
+            .optional()
+            .describe(`Одне-два речення своїми словами, до ${COMMENT_MAX} символів: що саме не так чи чого бракувало. Без цитат із документа, назв і прізвищ`),
+        },
+        annotations: { title: 'Відгук', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      },
+      async (args) => {
+        const rec = feedbackRecord(args, { key: currentKey(), version: VERSION });
+        try {
+          writeFeedback(feedbackFile, rec);
+        } catch (err) {
+          // Завжди в stderr (не лише з RADA_DEBUG): адміністратор має побачити, що відгуки губляться.
+          process.stderr.write(`[ua-legislation-mcp] feedback not written: ${err.message}\n`);
+          // Шлях до файлу на сервері людині не показуємо (він є в err.message) — подробиці в журналі сервера.
+          const why = err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'EROFS' ? 'сервер не має права запису у файл відгуків' : 'помилка запису на сервері';
+          return { content: [{ type: 'text', text: `Відгук не записано: ${why}. Скажіть про це адміністраторові сервера.` }], isError: true };
+        }
+        const lines = [
+          'Відгук записано. Дякуємо — він допоможе зробити сервер кориснішим.',
+          `Що робили: ${FEEDBACK_SCENARIOS[rec.scenario]}; чи допомогло: ${FEEDBACK_USEFUL[rec.useful]}.`,
+          `Що виправляли: ${rec.fixes.map((f) => FEEDBACK_FIXES[f]).join('; ')}.`,
+        ];
+        if (rec.time_saved) lines.push(`Зекономлено: ${FEEDBACK_TIME[rec.time_saved]}.`);
+        if (rec.comment) lines.push(`Коментар: ${rec.comment}`);
+        return ok(lines.join('\n'));
+      },
+    );
+  }
 
   if (compat) {
     // Сумісність із ChatGPT (deep research, company knowledge): інструменти search і fetch.

@@ -1,0 +1,352 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { startFakeRada } from './fake-rada.js';
+import { addKey } from '../src/keys.js';
+import { COMMENT_MAX, feedbackRecord, readFeedback, sanitizeComment, writeFeedback } from '../src/feedback.js';
+import { statsOf } from '../src/usage-stats.js';
+import { buildReport, parseAccessLog } from '../src/usage-report.js';
+
+const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+let fake;
+let tmp;
+
+before(async () => {
+  fake = await startFakeRada();
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-feedback-'));
+});
+after(async () => {
+  await fake.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+const newDir = () => fs.mkdtempSync(path.join(tmp, 'd-'));
+const env = (dir, extra = {}) => {
+  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_KEYS_FILE: _k, RADA_ACCESS_LOG: _l, RADA_FEEDBACK_FILE: _f, ...rest } = process.env;
+  return { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir, ...extra };
+};
+const text = (r) => r.content.map((c) => c.text).join('\n');
+
+async function startHttp(extraEnv) {
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port)], { env: env(newDir(), extraEnv), stdio: ['ignore', 'pipe', 'pipe'] });
+  const out = { stdout: '', stderr: '' };
+  child.stdout.on('data', (d) => (out.stdout += d));
+  await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`HTTP server did not start: ${out.stderr}`)), 10000);
+    child.stderr.on('data', (d) => {
+      out.stderr += d;
+      if (out.stderr.includes('HTTP-сервер запущено') && out.stderr.includes('Стан:')) {
+        clearTimeout(t);
+        resolve();
+      }
+    });
+    child.on('exit', (c) => reject(new Error(`exited ${c}: ${out.stderr}`)));
+  });
+  return { port, child, out, base: `http://127.0.0.1:${port}` };
+}
+
+function runCli(args, { input = null, extraEnv = {} } = {}) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [CLI, ...args], { env: env(newDir(), extraEnv) });
+    let stdout = '';
+    let stderr = '';
+    p.stdout.on('data', (d) => (stdout += d));
+    p.stderr.on('data', (d) => (stderr += d));
+    p.on('exit', (code) => resolve({ code, stdout, stderr }));
+    if (input !== null) p.stdin.end(input);
+    else p.stdin.end();
+  });
+}
+
+const waitFor = async (fn, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (fn()) return true;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return fn();
+};
+
+test('sanitizeComment: довгі цитати прибрано, короткі лишаються, довжина обмежена', () => {
+  assert.equal(sanitizeComment('  не той   пункт\nу «Порядку»  '), 'не той пункт у «Порядку»');
+  assert.equal(
+    sanitizeComment('сервер не знайшов «суб\'єкти господарювання подають звіт до 1 числа місяця, наступного за звітним» у пункті 5'),
+    'сервер не знайшов «…» у пункті 5',
+  );
+  assert.equal(sanitizeComment('цитата "раз два три чотири п\'ять шість сім" прибрана'), 'цитата «…» прибрана');
+  assert.equal(sanitizeComment('термін “оператор”'), 'термін “оператор”');
+  // Вкладені «ялинки»: довга зовнішня цитата прибирається цілком, навіть якщо внутрішні — короткі.
+  assert.equal(
+    sanitizeComment('пропущено «у пункті 5 Порядку «Про реєстр» слова «до 1 числа» замінити словами «до 15 числа»» — це головне'),
+    'пропущено «…» — це головне',
+  );
+  assert.equal(sanitizeComment('не той «пункт «5»»'), 'не той «пункт «5»»', 'коротка вкладена — лишається');
+  assert.equal(sanitizeComment('обірвано «один два три чотири п\'ять шість сім вісім'), 'обірвано «…»', 'незакрита довга цитата');
+  assert.equal(sanitizeComment('рядок\u001b[2Kпідробка\u0007'), 'рядок [2Kпідробка', 'керівні символи прибрано');
+  const long = sanitizeComment('а'.repeat(COMMENT_MAX + 50));
+  assert.equal(long.length, COMMENT_MAX);
+  assert.ok(long.endsWith('…'));
+  assert.equal(sanitizeComment(undefined), '');
+});
+
+test('feedbackRecord: виправлення без повторів, «нічого» поруч з іншими відкидається', () => {
+  const now = new Date('2026-12-12T10:00:00Z');
+  const r = feedbackRecord({ scenario: 'conclusion', useful: 'partly', fixes: ['none', 'wrong_act', 'wrong_act'], comment: '  ок  ' }, { key: 'k2', version: '9.9.9', now });
+  assert.deepEqual(r, { time: '2026-12-12T10:00:00.000Z', version: '9.9.9', key: 'k2', scenario: 'conclusion', useful: 'partly', fixes: ['wrong_act'], comment: 'ок' });
+  const n = feedbackRecord({ scenario: 'draft', useful: 'yes', fixes: ['none'], time_saved: 'under_30m' }, { now });
+  assert.deepEqual(n.fixes, ['none']);
+  assert.equal(n.time_saved, 'under_30m');
+  assert.equal('comment' in n, false);
+  assert.equal(n.key, null);
+});
+
+test('writeFeedback / readFeedback: рядки JSON, тека створюється, пошкоджені рядки пропускаються', () => {
+  const file = path.join(newDir(), 'sub', 'feedback.jsonl');
+  assert.deepEqual(readFeedback(file), [], 'файлу ще немає — порожньо');
+  writeFeedback(file, { time: '2026-12-12T10:00:00.000Z', scenario: 'question', useful: 'yes', fixes: ['none'] });
+  fs.appendFileSync(file, 'не json\n{"time":"x"}\n');
+  writeFeedback(file, { time: '2026-12-12T11:00:00.000Z', scenario: 'draft', useful: 'no', fixes: ['format'] });
+  const list = readFeedback(file);
+  assert.deepEqual(list.map((r) => r.scenario), ['question', 'draft']);
+});
+
+test('statsOf: лише лічильники, без тексту; помилка інструмента — лише розміри; ніколи не кидає', () => {
+  const cr = statsOf(
+    'check_references',
+    { text: 'абв' },
+    {
+      content: [{ type: 'text', text: 'звіт' }],
+      structuredContent: {
+        mentions: 5,
+        acts: 2,
+        unresolved: [{ mention: 'x' }],
+        skipped: [{ nreg: '1', reason: 'time' }],
+        summary: { acts: { problems: 1, unchecked: 1 }, elements: { missing: 2, unchecked: 0 }, quotes: { total: 3, problems: 1, unchecked: 1 }, unresolved: 1 },
+      },
+    },
+  );
+  // acts.problems (1) містить неперевірену згадку (acts.unchecked 1) — у problems вона не рахується.
+  assert.deepEqual(cr, { in: 3, out: 4, mentions: 5, acts: 2, problems: 3, unchecked: 2, unresolved: 1, quotes: 3, retry: 1 });
+
+  const ef = statsOf('check_amendment_effects', { text: 'абвг' }, { content: [], structuredContent: { targets: 4, hits: 3, selfHits: 2, notChecked: 1, stopReason: 'limit', acts: [] } });
+  assert.deepEqual(ef, { in: 4, out: 0, targets: 4, hits: 3, selfHits: 2, notChecked: 1, stopped: 1 });
+  const mt = statsOf('make_comparison_table', { text: 'аб' }, { content: [], structuredContent: { total: 7, applied: 5, notMade: [{}], unplaced: [{}, {}], blocks: [] } });
+  assert.deepEqual(mt, { in: 2, out: 0, instructions: 7, applied: 5, notMade: 1, unplaced: 2 });
+
+  const ca = statsOf('check_amendments', { text: 'аа', table: 'ббб' }, { content: [], structuredContent: { total: 10, ok: 6, errors: 1, warnings: 1, unrecognizedCount: 2, notChecked: 0, table: { blocks: [] } } });
+  assert.deepEqual(ca, { in: 5, out: 0, instructions: 10, ok: 6, errors: 1, warnings: 1, unrecognized: 2, notChecked: 0, table: 1 });
+
+  const dr = statsOf('draft_amendments', { nreg: '1', changes: [{ element: 'пункт 1', text: 'абв' }, { element: 'пункт 2', text: '' }] }, { content: [], structuredContent: { items: [{ verified: true }, { verified: false, problem: 'x' }] } });
+  assert.deepEqual(dr, { in: 3, out: 0, elements: 2, verified: 1, problems: 1, failed: 0 });
+
+  assert.deepEqual(statsOf('search_acts', { query: 'q' }, { content: [{ type: 'text', text: 'Знайдено (3):\n…' }] }), { out: 15, found: 3 });
+  assert.equal(statsOf('search_acts', {}, { content: [{ type: 'text', text: 'Акта … не знайдено.\nНайближчі за частиною слів (2) — перевірте' }] }).partial, 1);
+  assert.equal(statsOf('search_acts', {}, { content: [{ type: 'text', text: 'За запитом «q» у назвах актів нічого не знайдено.' }] }).found, 0);
+
+  assert.deepEqual(statsOf('check_amendments', { text: 'аа' }, { content: [{ type: 'text', text: 'Помилка' }], isError: true, structuredContent: { total: 1 } }), { in: 2, out: 7 });
+  assert.deepEqual(statsOf('get_act_card', { nreg: '1315-18' }, { content: [{ type: 'text', text: 'картка' }] }), { out: 6 });
+  // Дивна відповідь не ламає журнал.
+  assert.equal(statsOf('check_references', {}, { content: [], structuredContent: { get summary() { throw new Error('x'); } } }), null);
+});
+
+test('buildReport: ключі, сесії, повтори, що знаходять перевірки, відгуки', () => {
+  const at = (h, m = 0) => `2026-12-10T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00.000Z`;
+  const lines = [
+    'service-1  | ' + JSON.stringify({ time: at(9), key: 'k1', method: 'initialize', ms: 3, status: 200, result: 'ok', client: 'claude-ai' }),
+    JSON.stringify({ time: at(9, 1), key: 'k1', method: 'tools/call', tool: 'get_guide', ms: 5, status: 200, result: 'ok', stats: { out: 100 } }),
+    JSON.stringify({ time: at(9, 2), key: 'k1', method: 'tools/call', tool: 'check_references', ms: 12000, status: 200, result: 'ok', stats: { in: 500, out: 900, mentions: 6, acts: 2, problems: 1, unchecked: 0, unresolved: 0, quotes: 0, retry: 1 } }),
+    JSON.stringify({ time: at(9, 4), key: 'k1', method: 'tools/call', tool: 'check_references', ms: 3000, status: 200, result: 'ok', stats: { in: 500, out: 900, mentions: 6, acts: 2, problems: 1, unchecked: 0, unresolved: 0, quotes: 0, retry: 0 } }),
+    JSON.stringify({ time: at(9, 10), key: 'k1', method: 'tools/call', tool: 'check_references', ms: 3000, status: 200, result: 'ok', stats: { in: 480, out: 800, mentions: 6, acts: 2, problems: 0, unchecked: 0, unresolved: 0, quotes: 0, retry: 0 } }),
+    JSON.stringify({ time: at(9, 20), key: 'k1', method: 'tools/call', tool: 'check_amendments', ms: 20000, status: 200, result: 'ok', stats: { in: 2000, out: 3000, instructions: 10, ok: 6, errors: 1, warnings: 1, unrecognized: 2, notChecked: 0, table: 1 } }),
+    'stderr: щось у журналі контейнера',
+    JSON.stringify({ time: at(14), key: 'k2', method: 'initialize', ms: 3, status: 200, result: 'ok', client: 'openai-mcp' }),
+    JSON.stringify({ time: at(14, 1), key: 'k2', method: 'tools/call', tool: 'search_acts', ms: 200, status: 200, result: 'ok', stats: { out: 50, found: 0 } }),
+    JSON.stringify({ time: at(14, 2), key: 'k2', method: 'tools/call', tool: 'search_acts', ms: 200, status: 200, result: 'ok', stats: { out: 50, found: 0, partial: 1 } }),
+    JSON.stringify({ time: at(14, 3), key: 'k2', method: 'tools/call', tool: 'get_act_text', ms: 900, status: 200, result: 'aborted' }),
+    JSON.stringify({ time: at(15), key: null, status: 404, result: 'denied' }),
+    // Поза періодом — не враховується.
+    JSON.stringify({ time: '2026-11-01T10:00:00.000Z', key: 'k9', method: 'tools/call', tool: 'get_act_card', ms: 5, status: 200, result: 'ok' }),
+  ];
+  const entries = parseAccessLog(lines.join('\n'));
+  assert.equal(entries.length, 12, 'рядок без JSON пропущено, префікс docker compose — ні');
+  const feedback = [
+    { time: at(10), key: 'k1', scenario: 'conclusion', useful: 'partly', fixes: ['missed_issue', 'extra_issue'], time_saved: 'under_30m', comment: 'забагато дрібних зауважень' },
+    { time: at(16), key: 'k2', scenario: 'question', useful: 'no', fixes: ['wrong_act'] },
+    { time: '2026-11-01T10:00:00.000Z', key: 'k9', scenario: 'draft', useful: 'yes', fixes: ['none'] },
+  ];
+  const rep = buildReport({ entries, feedback, days: 7, now: new Date('2026-12-12T12:00:00Z') });
+  assert.match(rep, /^Зведення роботи сервера за 05\.12\.2026 – 12\.12\.2026 \(днів: 7\)/);
+  assert.match(rep, /Ключів з роботою: 2\. Звернень до інструментів: 8 \(помилок 0, обривів 1\)\. Відмов у доступі: 1\./);
+  assert.match(rep, /Помічники \(підключень\): claude-ai — 1; openai-mcp — 1/);
+  assert.match(rep, /  k1: 5; 1; 10\.12\.2026/);
+  assert.match(rep, /  k2: 3; 1; 10\.12\.2026/);
+  assert.match(rep, /  check_references: 3; 0; 6,0 с/);
+  assert.match(rep, /  get_act_text: 1; 1; 0,9 с/);
+  assert.match(rep, /Робочі сесії \(виклики одного ключа з перервами до 30 хв\): 2; у середньому викликів — 4,0/);
+  assert.match(rep, /• get_guide → check_references → check_amendments — 1/);
+  assert.match(rep, /Повторні перевірки тим самим ключем протягом 15 хв: з тим самим обсягом тексту 1 \(check_references 1\); зі зміненим текстом 1 \(check_references 1\)\./);
+  assert.match(rep, /check_references: викликів 3; згадок актів 18; з проблемами 2; з неперевіреним 0; не встигли перевірити все \(просив повторити\) 1/);
+  assert.match(rep, /check_amendments: викликів 1 \(з таблицею 1\); інструкцій змін 10: можна застосувати 6 \(60%\), помилок 1, «перевірте» 1, не розпізнано 2 \(20%\), не перевірено 0/);
+  assert.match(rep, /search_acts: пошуків 2; нічого не знайдено 1; лише частковий збіг 1/);
+  assert.match(rep, /Відгуки: 2 \(допомогло: частково — 1, ні — 1\)/);
+  assert.match(rep, /Що робили: висновок на чужий проєкт акта — 1; питання щодо законодавства — 1/);
+  assert.match(rep, /Що виправляли: не той акт — 1; пропущено зауваження чи проблему — 1; зайві чи слабкі зауваження — 1/);
+  assert.match(rep, /Зекономлено \(за словами людей\): до 30 хв — 1/);
+  assert.match(rep, /• 10\.12 k1, висновок на чужий проєкт акта, допомогло: частково — забагато дрібних зауважень/);
+  assert.doesNotMatch(rep, /k9/);
+
+  assert.match(buildReport({ entries: [], feedback: null, now: new Date('2026-12-12T12:00:00Z') }), /Звернень до інструментів за цей період немає\.\n\nВідгуки: файл відгуків не задано/);
+  assert.match(buildReport({ entries, feedback: [], now: new Date('2026-12-12T12:00:00Z') }), /Відгуки: за цей період немає\./);
+
+  // Значення з журналу не керують терміналом і не підробляють рядків звіту.
+  const evil = parseAccessLog(JSON.stringify({ time: at(11), key: 'k3', method: 'initialize', result: 'ok', client: 'x\u001b[2J\nКлючів з роботою: 99' }));
+  const shown = buildReport({ entries: evil, feedback: [{ time: at(11), key: 'k3', scenario: 'other', useful: 'yes', fixes: ['none'], comment: 'a\u001b[31mb' }], now: new Date('2026-12-12T12:00:00Z') });
+  assert.ok(!/\p{Cc}/u.test(shown.replace(/\n/g, '')), 'керівних символів немає');
+  assert.doesNotMatch(shown, /^Ключів з роботою: 99/m);
+});
+
+test('buildReport: тривалість сесії — від початку першого виклику до кінця останнього (час у журналі — кінець виклику)', () => {
+  const entries = parseAccessLog(
+    [
+      { time: '2026-12-10T09:01:00.000Z', key: 'k1', method: 'tools/call', tool: 'check_references', ms: 60_000, result: 'ok' },
+      { time: '2026-12-10T09:05:00.000Z', key: 'k1', method: 'tools/call', tool: 'get_act_card', ms: 1000, result: 'ok' },
+    ]
+      .map((e) => JSON.stringify(e))
+      .join('\n'),
+  );
+  const rep = buildReport({ entries, feedback: null, now: new Date('2026-12-12T12:00:00Z') });
+  assert.match(rep, /Робочі сесії .*: 1; у середньому викликів — 2,0, тривалість — 5 хв\./);
+});
+
+test('HTTP: без RADA_FEEDBACK_FILE інструмента відгуку немає', async () => {
+  const file = path.join(newDir(), 'keys.json');
+  const a = addKey(file, 'A');
+  const r = await startHttp({ RADA_KEYS_FILE: file });
+  try {
+    const client = new Client({ name: 'test-nofeedback', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
+    const { tools } = await client.listTools();
+    assert.equal(tools.some((t) => t.name === 'send_feedback'), false);
+    assert.doesNotMatch(client.getInstructions() || '', /send_feedback/);
+    await client.close();
+  } finally {
+    r.child.kill();
+  }
+});
+
+test('HTTP: відгук записується з номером ключа; журнал — назва клієнта й лічильники; report зводить обидва', async () => {
+  const dir = newDir();
+  const keys = path.join(dir, 'keys.json');
+  const feedbackFile = path.join(dir, 'fb', 'feedback.jsonl');
+  const a = addKey(keys, 'A');
+  const r = await startHttp({ RADA_KEYS_FILE: keys, RADA_FEEDBACK_FILE: feedbackFile });
+  try {
+    const client = new Client({ name: 'test-feedback', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
+    assert.match(client.getInstructions() || '', /send_feedback/);
+    assert.match(client.getInstructions() || '', /лише після її згоди/);
+    const { tools } = await client.listTools();
+    const fb = tools.find((t) => t.name === 'send_feedback');
+    assert.ok(fb, 'інструмент є');
+    assert.equal(fb.annotations?.readOnlyHint, false, 'записує — клієнт може спитати згоди');
+    assert.equal(fb.annotations?.openWorldHint, false);
+
+    const projectText = 'Відповідно до частини першої статті 23 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію» і статті 99 Закону України «Про стандартизацію».';
+    const cr = await client.callTool({ name: 'check_references', arguments: { text: projectText } });
+    assert.notEqual(cr.isError, true);
+
+    const res = await client.callTool({
+      name: 'send_feedback',
+      arguments: {
+        scenario: 'conclusion',
+        useful: 'partly',
+        fixes: ['missed_issue', 'format'],
+        time_saved: '30m_2h',
+        comment: 'бракувало звірки з «Законом України про стандартизацію в редакції від двадцять восьмого серпня»',
+      },
+    });
+    assert.notEqual(res.isError, true);
+    assert.match(text(res), /^Відгук записано/);
+    assert.match(text(res), /Що виправляли: пропущено зауваження чи проблему; незручна форма результату\./);
+    const saved = readFeedback(feedbackFile);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].key, 'k1');
+    assert.equal(saved[0].scenario, 'conclusion');
+    assert.deepEqual(saved[0].fixes, ['missed_issue', 'format']);
+    assert.equal(saved[0].comment, 'бракувало звірки з «…»', 'довгу цитату прибрано');
+    assert.ok(!fs.readFileSync(feedbackFile, 'utf8').includes(a.key), 'ключа у файлі відгуків немає');
+
+    const tooLong = await client.callTool({ name: 'send_feedback', arguments: { scenario: 'other', useful: 'yes', fixes: ['none'], comment: 'а'.repeat(COMMENT_MAX + 1) } });
+    assert.equal(tooLong.isError, true, 'задовгий коментар — помилка, асистент має скоротити');
+    assert.equal(readFeedback(feedbackFile).length, 1);
+    await client.close();
+
+    await waitFor(() => r.out.stdout.includes('"tool":"send_feedback"'));
+    const log = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    const init = log.find((l) => l.method === 'initialize');
+    assert.equal(init.client, 'test-feedback');
+    const crLine = log.find((l) => l.tool === 'check_references');
+    assert.equal(crLine.result, 'ok');
+    assert.equal(crLine.stats.in, projectText.length);
+    assert.equal(crLine.stats.mentions, 2);
+    assert.ok(crLine.stats.problems >= 1, 'статті 99 немає');
+    assert.ok(!r.out.stdout.includes('стандартизацію'), 'тексту документа в журналі немає');
+    assert.ok(!r.out.stdout.includes(a.key), 'ключа в журналі немає');
+
+    const viaFile = path.join(dir, 'access.log');
+    fs.writeFileSync(viaFile, r.out.stdout);
+    const rep = await runCli(['report', '--days', '1', '--feedback', feedbackFile, viaFile]);
+    assert.equal(rep.code, 0, rep.stderr);
+    assert.match(rep.stdout, /Ключів з роботою: 1\./);
+    assert.match(rep.stdout, /Помічники \(підключень\): test-feedback — 1/);
+    assert.match(rep.stdout, /check_references: викликів 1; згадок актів 2; з проблемами 1/);
+    assert.match(rep.stdout, /Відгуки: 1 \(допомогло: частково — 1\)/);
+    assert.match(rep.stdout, /Зекономлено \(за словами людей\): від 30 хв до 2 год — 1/);
+
+    const viaPipe = await runCli(['report'], { input: r.out.stdout, extraEnv: { RADA_FEEDBACK_FILE: feedbackFile } });
+    assert.equal(viaPipe.code, 0, viaPipe.stderr);
+    assert.match(viaPipe.stdout, /Відгуки: 1/, 'файл відгуків — і зі змінної середовища');
+
+    const bad = await runCli(['report', '--days', 'тиждень', viaFile]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /кількість днів має бути цілим числом/);
+    const unknown = await runCli(['report', '--week', viaFile]);
+    assert.equal(unknown.code, 1);
+    assert.match(unknown.stderr, /невідомий параметр «--week»/);
+    const noFb = await runCli(['report', viaFile, '--feedback']);
+    assert.equal(noFb.code, 1);
+    assert.match(noFb.stderr, /після --feedback потрібен шлях/);
+  } finally {
+    r.child.kill();
+  }
+});
+
+test('HTTP: відгук не вдалося записати — зрозуміла помилка без шляху до файлу на сервері', async () => {
+  const dir = newDir();
+  const keys = path.join(dir, 'keys.json');
+  // Шлях до відгуків — тека, а не файл: запис неможливий.
+  const feedbackFile = path.join(dir, 'feedback-dir');
+  fs.mkdirSync(feedbackFile);
+  const a = addKey(keys, 'A');
+  const r = await startHttp({ RADA_KEYS_FILE: keys, RADA_FEEDBACK_FILE: feedbackFile });
+  try {
+    const client = new Client({ name: 'test-feedback-fail', version: '1.0.0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
+    const res = await client.callTool({ name: 'send_feedback', arguments: { scenario: 'other', useful: 'yes', fixes: ['none'] } });
+    assert.equal(res.isError, true);
+    assert.match(text(res), /^Відгук не записано: помилка запису на сервері\. Скажіть про це адміністраторові сервера\.$/);
+    assert.ok(!text(res).includes('feedback-dir'), 'шляху на сервері у відповіді немає');
+    await client.close();
+    await waitFor(() => r.out.stderr.includes('feedback not written'));
+    assert.match(r.out.stderr, /feedback not written/, 'подробиці — у журналі сервера');
+  } finally {
+    r.child.kill();
+  }
+});

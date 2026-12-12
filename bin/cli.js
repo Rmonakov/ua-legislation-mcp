@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import http from 'node:http';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -12,6 +13,8 @@ import { createAccess } from '../src/access.js';
 import { addKey, listKeys, disableKey, parseLimit, setKeyLimit } from '../src/keys.js';
 import { runWithKey } from '../src/request-context.js';
 import { loadExtraGuides } from '../src/guides.js';
+import { readFeedback } from '../src/feedback.js';
+import { buildReport, parseAccessLog } from '../src/usage-report.js';
 
 const HELP = `ua-legislation-mcp ${VERSION}
 MCP-сервер для офіційної бази «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua).
@@ -25,6 +28,9 @@ MCP-сервер для офіційної бази «Законодавство
       keys list              перелік: номер, підпис, дата, стан, квота (без ключів)
       keys disable <номер>   вимкнути ключ (сервер перестає його приймати без перезапуску)
       keys limit <номер> <N> задати ключу добову квоту (0 — типова, RADA_KEY_DAILY_LIMIT)
+  ua-legislation-mcp report [--days N] [--feedback <файл>] [файл журналу]
+                                          зведення журналу звернень і відгуків за N днів (типово 7);
+                                          без файлу журнал читається з конвеєра (docker logs … | … report)
 
 Опції HTTP-режиму:
   --port <n>        порт (типово 8787, або змінна PORT)
@@ -38,7 +44,8 @@ RADA_COMPAT_TOOLS (auto|on|off — інструменти search/fetch для Ch
 RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету чи ключів не запускається; так в образі Docker),
 RADA_ACCESS_LOG (on|off — журнал звернень у stdout; типово on, якщо задано RADA_KEYS_FILE),
 RADA_KEY_DAILY_LIMIT (типова добова квота запитів до порталу на особистий ключ; 0 — без квоти),
-RADA_GUIDES_DIR (тека методик органу для get_guide: <тема>/SKILL.md), RADA_DEBUG=1.`;
+RADA_GUIDES_DIR (тека методик органу для get_guide: <тема>/SKILL.md),
+RADA_FEEDBACK_FILE (файл відгуків людей — вмикає інструмент send_feedback; типово вимкнено), RADA_DEBUG=1.`;
 
 function parseArgs(argv) {
   const a = { http: false, check: false, help: false, version: false, port: null, host: null, secret: null };
@@ -128,7 +135,45 @@ function runKeys(argv) {
   }
 }
 
+async function runReport(argv) {
+  let days = 7;
+  let feedbackFile = loadConfig().feedbackFile;
+  let logFile = null;
+  try {
+    for (let i = 0; i < argv.length; i++) {
+      const v = argv[i];
+      if (v === '--days' || v.startsWith('--days=')) {
+        const raw = v.startsWith('--days=') ? v.slice(7) : argv[++i];
+        days = Number(raw);
+        if (!Number.isInteger(days) || days < 1 || days > 366) throw new Error(`кількість днів має бути цілим числом від 1 до 366, а не «${raw ?? ''}»`);
+      } else if (v === '--feedback' || v.startsWith('--feedback=')) {
+        feedbackFile = v.startsWith('--feedback=') ? v.slice(11) : argv[++i];
+        if (!feedbackFile) throw new Error('після --feedback потрібен шлях до файлу відгуків');
+      } else if (!v.startsWith('--') && !logFile) logFile = v;
+      else throw new Error(`невідомий параметр «${v}»`);
+    }
+    if (!logFile && process.stdin.isTTY) {
+      throw new Error('передайте журнал звернень файлом або через конвеєр, наприклад: docker logs <контейнер> 2>/dev/null | ua-legislation-mcp report');
+    }
+    const text = logFile
+      ? fs.readFileSync(logFile, 'utf8')
+      : await new Promise((resolve, reject) => {
+          const chunks = [];
+          process.stdin.on('data', (c) => chunks.push(c));
+          process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+          process.stdin.on('error', reject);
+        });
+    const feedback = feedbackFile ? readFeedback(feedbackFile) : null;
+    console.log(buildReport({ entries: parseAccessLog(text), feedback, days }));
+    process.exit(0);
+  } catch (err) {
+    console.error(`Помилка: ${err.message}\nВикористання: ua-legislation-mcp report [--days N] [--feedback <файл відгуків>] [файл журналу]`);
+    process.exit(1);
+  }
+}
+
 if (process.argv[2] === 'keys') runKeys(process.argv.slice(3));
+if (process.argv[2] === 'report') await runReport(process.argv.slice(3));
 
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
@@ -235,7 +280,9 @@ async function runHttp() {
   const accessLogEnv = (process.env.RADA_ACCESS_LOG || '').trim().toLowerCase();
   const accessLog = accessLogEnv ? ['on', '1', 'stdout', 'true'].includes(accessLogEnv) : !!keysFile;
   // Журнал звернень: один рядок JSON на запит у stdout — номер ключа (не сам ключ), метод, інструмент,
-  // тривалість, код відповіді, результат. Шляху запиту (у ньому ключ), аргументів і текстів у журналі немає.
+  // тривалість, код відповіді, результат, назва клієнта (initialize) і лічильники відповіді (stats: розмір тексту,
+  // скільки знайдено помилок, не розпізнано тощо — src/usage-stats.js). Шляху запиту (у ньому ключ), аргументів
+  // і текстів у журналі немає. Зведення за тиждень — команда report.
   const writeAccess = (entry) => {
     if (accessLog) process.stdout.write(JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n');
   };
@@ -276,6 +323,7 @@ async function runHttp() {
     }
     const entry = { key: verdict.key, method: req.method, tool: undefined, ms: 0, status: 0, result: 'ok' };
     let toolResult = null;
+    let toolStats = null;
     res.once('close', () => {
       entry.ms = Date.now() - started;
       if (!res.writableFinished) {
@@ -287,6 +335,7 @@ async function runHttp() {
         entry.status = res.statusCode;
         entry.result = toolResult || (res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
       }
+      if (toolStats) entry.stats = toolStats;
       writeAccess(entry);
     });
     if (req.method !== 'POST') {
@@ -318,9 +367,22 @@ async function runHttp() {
     }
     const first = Array.isArray(body) ? body[0] : body;
     if (first && typeof first.method === 'string') entry.method = first.method;
-    if (first?.method === 'tools/call' && typeof first.params?.name === 'string') entry.tool = first.params.name.slice(0, 64);
+    // Назви з запиту — без керівних символів: інакше вони могли б підробити рядки зведення (`report`) у терміналі.
+    const plain = (s) => s.replace(/\p{Cc}/gu, '').slice(0, 64);
+    if (first?.method === 'tools/call' && typeof first.params?.name === 'string') entry.tool = plain(first.params.name);
+    // Який помічник підключається (Claude, ChatGPT …) — лише назва клієнта з initialize.
+    if (first?.method === 'initialize' && typeof first.params?.clientInfo?.name === 'string') entry.client = plain(first.params.clientInfo.name);
     try {
-      const server = createMcpServer({ client, index, links, compat, onToolResult: ({ result }) => (toolResult = result) });
+      const server = createMcpServer({
+        client,
+        index,
+        links,
+        compat,
+        onToolResult: ({ result, stats }) => {
+          toolResult = result;
+          toolStats = stats || null;
+        },
+      });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on('close', () => {
         transport.close().catch(() => {});
