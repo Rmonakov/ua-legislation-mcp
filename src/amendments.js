@@ -1803,7 +1803,6 @@ function leadingNum(content) {
 
 const result = (ins, status, extra = {}) => ({ n: ins.n, status, ok: status === 'ok', label: STATUS_LABEL[status], problems: [], ...extra });
 
-/** Абзаци (власні рядки) вузла — як рахує locate: у статті без нумерованих частин — усі рядки її частин по порядку. */
 /**
  * Інший абзац того самого елемента, до якого нова редакція значно ближча, ніж до вказаного: схожість ≥ 0,6 і щонайменше
  * на 0,3 більша. Лише абзаци від 9 слів (як і основна перевірка схожості) і з щонайменше чотирма основами слів.
@@ -1824,6 +1823,7 @@ function closerSibling(node, oldText, content) {
   return best;
 }
 
+/** Абзаци (власні рядки) вузла — як рахує locate: у статті без нумерованих частин — усі рядки її частин по порядку. */
 function ownLines(node) {
   if (!node.own.length && node.type === 'article') {
     // Усі рядки ненумерованих частин по порядку, як у locate («тягне за собою …» — теж абзац).
@@ -2021,7 +2021,7 @@ function trailingRetry(doc, ins, draft, renumber) {
   if (m < 1) return null;
   const alt = { ...ins, target: [...ins.target.slice(0, i - 1), { type: 'subpara', num: String(m) }] };
   const r = applyInstruction(doc, alt, { draft, renumber });
-  // check_element тут — попередження closerSibling: лишаємо його в переліку проблем разом із підказкою про лічбу.
+  // check_element (наприклад, closerSibling) лишається попередженням: його причина йде в перелік разом із підказкою.
   if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте, чи це той абзац', warning: true, edit: null,
@@ -2859,7 +2859,7 @@ function excludedRetry(doc, ins, draft, renumber) {
   const m = n - ex.filter((x) => x < n).length;
   const alt = { ...ins, target: ins.target.map((x, j) => (j === i ? { ...x, num: String(m) } : x)) };
   const r = applyInstruction(doc, alt, { draft, renumber });
-  // check_element тут — попередження closerSibling: лишаємо його в переліку проблем разом із підказкою про лічбу.
+  // check_element (наприклад, closerSibling) лишається попередженням: його причина йде в перелік разом із підказкою.
   if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте лічбу абзаців', warning: true, edit: null,
