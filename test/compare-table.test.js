@@ -147,7 +147,7 @@ test('таблиця з «|» між клітинками; рядок-розді
   ]);
 });
 
-test('таблиця з PDF: абзац клітинки, перенесений на кілька рядків, збігається шматками; без колонок — позначка noColumns', () => {
+test('таблиця з PDF: абзац клітинки, перенесений на кілька рядків, збігається; позначка noColumns', () => {
   const p3 = el('пункт 3 порядку');
   const words = p3.split(/\s+/);
   // Рядки по 6 слів, як їх дає PDF; колонку не визначено.
@@ -160,7 +160,7 @@ test('таблиця з PDF: абзац клітинки, перенесений
   const r = compareBlock(block, rs.draft.textOf(att, new Map()), rs.draft.textOf(att));
   const long = block.paras.filter((p) => p.text.length >= 20).length;
   assert.ok(r.matched >= long, `збіглося ${r.matched} з ${block.paras.length}`);
-  assert.equal(r.noColumns, block.paras.length >= 10);
+  assert.equal(r.noColumns, true); // текст з PDF — колонки не розпізнано
 });
 
 test('нова редакція з таблиці там, де зміну не застосовано, — не розбіжність, а «не застосовано»', () => {
@@ -175,4 +175,135 @@ test('нова редакція з таблиці там, де зміну не �
   // Усі зміни застосовано, а таблиця показує іншу — це справжня розбіжність.
   const on = compareBlock(block, before, before, { unapplied: false });
   assert.deepEqual(on.items.map((x) => x.status), ['differs']);
+});
+
+test('таблиця з PDF: рядки склеюються в абзаци; номер сторінки, сміття, заглушки; назва акта з малої літери', () => {
+  const t = parseTable([
+    'ПОРІВНЯЛЬНА ТАБЛИЦЯ',
+    'Зміст положення акта законодавства Зміст відповідного положення проєкту акта',
+    'Ж7>%@9`Q2|Ю',
+    'постанова Кабінету Міністрів України від 23 квітня 2001 р. № 376',
+    '2 1 . Установити, що на період дії вигаданого',
+    'режиму застосовується вигаданий порядок;',
+    'Стаття 5. Вигадані повноваження',
+    'Вигаданий орган здійснює матеріально-',
+    'технічне забезпечення вигаданих',
+    '2',
+    'заходів.',
+    'Абзац відсутній',
+    'Абзац відсутній новий вигаданий абзац',
+    'про звітність.',
+  ].join('\n'));
+  assert.equal(t.pdfLike, true, 'рядок-сміття з «|» не робить таблицю «табличною»');
+  assert.equal(t.blocks.length, 1);
+  assert.equal(t.blocks[0].pdf, true);
+  assert.deepEqual(t.blocks[0].paras.map((p) => [p.line, p.text]), [
+    [5, '2-1. Установити, що на період дії вигаданого режиму застосовується вигаданий порядок;'],
+    [7, 'Стаття 5. Вигадані повноваження'],
+    [8, 'Вигаданий орган здійснює матеріально-технічне забезпечення вигаданих заходів.'],
+    [13, 'новий вигаданий абзац про звітність.'],
+  ]);
+});
+
+test('таблиця з PDF звіряється абзацами: перенесений абзац збігається цілим', () => {
+  const p3 = el('пункт 3 порядку');
+  const words = p3.split(/\s+/);
+  const wrapped = [];
+  for (let i = 0; i < words.length; i += 6) wrapped.push(words.slice(i, i + 6).join(' '));
+  const [block] = parseTable([HEAD_TABLE, ...wrapped, ...wrapped].join('\n')).blocks;
+  assert.deepEqual(block.paras.map((p) => p.text), [p3.replace(/\s+/g, ' ').trim(), p3.replace(/\s+/g, ' ').trim()]);
+  const att = DOC.attachments[0];
+  const rs = applyAll(DOC, []);
+  const r = compareBlock(block, rs.draft.textOf(att, new Map()), rs.draft.textOf(att));
+  assert.equal(r.matched, 2);
+  assert.equal(r.noColumns, true, 'для таблиці з PDF — позначка «колонки не розпізнано»');
+});
+
+test('check_amendments: таблиця без назви акта — звіряється з єдиним актом, який змінює проєкт', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-tbl-'));
+  const index = new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251(DOC_TXT));
+  const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+  const card = EXTRA_ACTS['376-2001-п'].card;
+  const client = { peekCard: () => card, hasText: () => true, getCard: async () => card, getText: async () => ({ text: TEXT_376 }) };
+  const p3 = el('пункт 3 порядку');
+  const words = p3.split(/\s+/);
+  const wrapped = [];
+  for (let i = 0; i < words.length; i += 6) wrapped.push(words.slice(i, i + 6).join(' '));
+  // Як у PDF: акт названо лише в заголовку таблиці, у самій таблиці назви немає.
+  const table = ['ПОРІВНЯЛЬНА ТАБЛИЦЯ', 'до проєкту постанови «Про внесення змін до Порядку ведення реєстру»',
+    'Зміст положення акта законодавства Зміст відповідного положення проєкту акта', ...wrapped].join('\n');
+  const v = reportView(await checkAmendments({ text: INSTR, table, client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } }));
+  assert.equal(v.table.blocks.length, 1);
+  assert.equal(v.table.blocks[0].nreg, '376-2001-п');
+  assert.equal(v.table.blocks[0].implicit, true);
+  assert.equal(v.table.orphans, 0);
+  const t = reportText(v);
+  assert.match(t, /Назви акта в таблиці не знайдено — таблицю звірено з актом, який змінює проєкт/);
+  assert.match(t, /Колонки таблиці не розпізнано \(схоже, текст скопійовано з PDF\): рядки склеєно в абзаци/);
+  assert.doesNotMatch(t, /У таблиці не знайдено рядків із назвою акта/);
+});
+
+test('таблиця з PDF: рядок реєстраційного штампа посеред абзацу відкидається', () => {
+  const t = parseTable([
+    HEAD_TABLE,
+    'Вигаданий реєстр містить відомості про вигадані',
+    'Вигадане відомство 123/45/67-26 від 01.01.2026',
+    'об’єкти вигаданого обліку.',
+  ].join('\n'));
+  assert.deepEqual(t.blocks[0].paras.map((p) => p.text), ['Вигаданий реєстр містить відомості про вигадані об’єкти вигаданого обліку.']);
+});
+
+test('таблиця з PDF: розбіжність — лише майже той самий абзац; нова редакція до незастосованої зміни — «не застосовано»', () => {
+  const att = DOC.attachments[0];
+  const rs = applyAll(DOC, []);
+  const before = rs.draft.textOf(att, new Map());
+  const p3 = el('пункт 3 порядку').replace(/\s+/g, ' ').trim();
+  const typo = p3.replace(/\.$/, ';'); // дрібна відмінність — розбіжність
+  const other = 'Вигаданий абзац, що лише кількома словами нагадує пункт 3 Порядку ведення Реєстру.';
+  const block = { pdf: true, paras: [{ text: typo, side: 'unknown', line: 2 }, { text: other, side: 'unknown', line: 3 }] };
+  const r = compareBlock(block, before, before);
+  assert.deepEqual(r.items.map((x) => [x.line, x.status]), [[2, 'differs'], [3, 'not_found']]);
+  // Частину змін не застосовано: схожий на чинний абзац текст — імовірно нова редакція з правої колонки.
+  const u = compareBlock(block, before, before, { unapplied: true });
+  assert.deepEqual(u.items.map((x) => [x.line, x.status]), [[2, 'not_applied'], [3, 'not_found']]);
+});
+
+test('таблиця з PDF: пробіли навколо апострофа, лапок і дужок прибираються; заглушка «Нова норма» відкидається', () => {
+  const t = parseTable([
+    HEAD_TABLE,
+    'Нова норма суб ’ єкти вигаданої діяльності ( далі – суб ’ єкти ) діють відповідно до Закону України “ Про',
+    'вигадану діяльність ” , якщо інше не встановлено.',
+  ].join('\n'));
+  assert.deepEqual(t.blocks[0].paras.map((p) => p.text),
+    ['суб’єкти вигаданої діяльності (далі – суб’єкти) діють відповідно до Закону України “Про вигадану діяльність”, якщо інше не встановлено.']);
+});
+
+test('таблиця з PDF: назви акта «У постанові …», «Додаток до постанови … №»; не назви — «Закону …» посеред абзацу, «Положення цього …», «Додаток N до Порядку (в редакції …)»', () => {
+  const heads = (lines) => parseTable(lines.join('\n')).blocks.map((b) => b.heading.split(/\s+/).slice(0, 3).join(' '));
+  assert.deepEqual(heads(['У постанові Кабінету Міністрів України від 23 квітня 2001 р. № 376:', 'вигаданий абзац.']), ['У постанові Кабінету']);
+  assert.deepEqual(heads(['Додаток до постанови Кабінету Міністрів України від 23 квітня 2001 р. № 376', 'вигаданий абзац.']), ['Додаток до постанови']);
+  assert.deepEqual(heads([
+    HEAD_TABLE,
+    'Вигадані суб’єкти, визначені статтею 2',
+    'Закону України «Про вигадану діяльність», діють відповідно до цього Порядку.',
+    'Положення цього пункту поширюються на вигадані випадки.',
+    'Додаток 3 до Порядку (в редакції постанови Кабінету Міністрів України від 1 січня 2020 р. № 1)',
+    'вигаданий абзац.',
+  ]), ['Порядок ведення Єдиного']);
+});
+
+test('check_amendments: таблиця без назви акта не звіряється, якщо інший змінюваний акт не визначено', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-tbl-'));
+  const index = new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251(DOC_TXT));
+  const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+  const card = EXTRA_ACTS['376-2001-п'].card;
+  const client = { peekCard: () => card, hasText: () => true, getCard: async () => card, getText: async () => ({ text: TEXT_376 }) };
+  const text = [INSTR, '2. У Вигаданому порядку, затвердженому постановою Кабінету Міністрів України від 1 січня 2099 р. № 9999, пункт 1 виключити.'].join('\n');
+  const table = ['ПОРІВНЯЛЬНА ТАБЛИЦЯ', 'Зміст положення акта законодавства Зміст відповідного положення проєкту акта', el('пункт 3 порядку')].join('\n');
+  const v = reportView(await checkAmendments({ text, table, client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } }));
+  assert.ok(v.unresolvedActs.length >= 1, 'другий акт не визначено');
+  assert.equal(v.table.blocks.length, 0);
+  assert.doesNotMatch(reportText(v), /таблицю звірено з актом, який змінює проєкт/);
 });
