@@ -310,9 +310,13 @@ export function parseStructure(text) {
     if (!header) return;
     const short = header.length <= 8; // лише реквізити й назва, а не текст форми без нумерації
     // «ОПИС» / «Подяки …» / абзаци без номерів до кінця документа: рядки після назви — абзаци самого документа
-    // (інакше «абзац третій Опису» не знайти).
+    // (інакше «абзац третій Опису» не знайти). Так само — довгий документ без нумерованих пунктів (стратегія, концепція
+    // суцільним текстом): інакше його текст лишався в «шапці» і не потрапляв ні в пошук, ні в звірку цитат.
     const ti = header.findIndex(isUpperHeading);
-    const body = ti >= 0 && scope !== root && !scope.children.length && !scope.own.length && /^ОПИС$/u.test(header[ti]) ? headerLines.slice(ti + 2) : [];
+    const bare = ti >= 0 && scope !== root && !scope.children.length && !scope.own.length;
+    const opys = bare && /^ОПИС$/u.test(header[ti]);
+    const titleEnd = ti + (header[ti + 1] && !isUpperHeading(header[ti + 1]) ? 2 : 1);
+    const body = opys ? headerLines.slice(ti + 2) : bare && !short ? headerLines.slice(titleEnd) : [];
     closeHeader();
     for (const l of body) addLine(scope, l);
     if (body.length) return;
@@ -446,6 +450,12 @@ export function parseStructure(text) {
     }
     lastNote = null;
     if (skip.has(i)) continue;
+    // Рядок усередині цитованого тексту змін до іншого акта (`classifyLines`, `quoted`) — зміст відкритого елемента,
+    // а не стаття чи пункт цього акта.
+    if (l.quoted) {
+      addLine(top(), l);
+      continue;
+    }
 
     // «ЗАТВЕРДЖЕНО» — початок затвердженого документа (порядок, положення).
     if (APPROVED_RE.test(t)) {
@@ -1020,7 +1030,9 @@ export function locate(doc, ref) {
         const inHeading = doc.attachments.filter((a) => (a.heading || '').toLowerCase().split(/[^\p{L}'’]+/u).some((w) => w.startsWith(key)));
         if (inHeading.length === 1) att = inHeading[0];
       }
-      if (!att && doc.attachments.length === 1) att = doc.attachments[0];
+      // Єдиний затверджений документ — лише якщо його назви не визначено: «пункт 1 Положення» не має вести в «Перелік …»
+      // (положення втратило чинність або подане окремим файлом, а в тексті лишився інший документ).
+      if (!att && doc.attachments.length === 1 && !doc.attachments[0].nameKey) att = doc.attachments[0];
     } else {
       att = doc.attachments.find((a) => a.num === String(first.num)) || null;
     }
