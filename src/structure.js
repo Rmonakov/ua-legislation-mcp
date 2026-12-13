@@ -686,6 +686,12 @@ const KIND_STEMS = [
 ];
 const ATTACHMENT_STEMS = ['порядк', 'положенн', 'перелік', 'переліку', 'правил', 'інструкці', 'статут', 'регламент', 'методик', 'вимог', 'тимчасов'];
 const BODY_STEMS = ['постанов', 'наказ', 'розпорядженн', 'указ', 'рішенн'];
+// Скорочення з крапкою, як пишуть у документах: «п. 5 § 33», «ч. 2 ст. 23», «абз. 2 пп. 3 п. 5».
+const KIND_ABBR = { ст: 'article', ч: 'para', п: 'point', пп: 'subpoint', підп: 'subpoint', абз: 'subpara', розд: 'section', гл: 'chapter' };
+const ABBR_GLUED = new RegExp(`(?<=^|\\s)(${Object.keys(KIND_ABBR).join('|')})\\.(?=[\\d«"„“])`, 'giu'); // «п.5» → «п. 5»
+const LIST_WORDS = /^(?:і|й|та|або|чи|,|[–—-])$/iu;
+// Вкладеність елементів: більший — менше число (розділ містить главу, стаття — частину, пункт — підпункт).
+const STEP_RANK = { book: 1, section: 2, subsection: 3, chapter: 4, paragraph: 5, article: 6, para: 7, note: 7, point: 8, subpoint: 9, subpara: 11 };
 
 function kindOf(word) {
   const w = word.toLowerCase();
@@ -694,6 +700,18 @@ function kindOf(word) {
 }
 
 const stripPunct = (w) => w.replace(/^[(\[]+|[,.;:)\]]+$/g, '');
+
+/** Слово, схоже на номер елемента: «33», «37¹», «5)», «VI», ««а»», «другого». */
+const looksLikeNumber = (word) => {
+  const w = stripPunct(word);
+  return /^\d/.test(w) || /^[IVXLC]+$/.test(w) || /^[«"„“][\p{L}\d](?:-\d+)?[»"”“]/u.test(word) || ordinalValue(w) != null;
+};
+// Початок назви документа: далі в посиланні йдуть назва, дата, номер акта — їх не розбираємо як елементи.
+const startsDocName = (word, k) => {
+  const low = stripPunct(word).toLowerCase();
+  if (k > 0 && (ATTACHMENT_STEMS.some((st) => low.startsWith(st)) || BODY_STEMS.some((st) => low.startsWith(st)))) return true;
+  return /^\p{Lu}/u.test(word) || /^[«"„“№]/u.test(word) || low === 'від';
+};
 
 /** Число після назви елемента: цифри, римські, «а», порядкове слово. → {num, used} або null. */
 function readNumber(words, k, type) {
@@ -733,11 +751,20 @@ export function parseReference(ref) {
     }
     return { ok: true, steps };
   }
-  const words = s.replace(/[’ʼ`´]/g, "'").split(/\s+/);
+  const words = s
+    .replace(/[’ʼ`´]/g, "'")
+    .replace(/§+\s*/gu, ' параграф ') // «пункт 5 § 33», «§33» (Регламент Кабінету Міністрів)
+    .replace(ABBR_GLUED, '$1. ')
+    .trim()
+    .split(/\s+/);
   const steps = [];
+  // Слова після останнього розпізнаного елемента. Номер серед них («пункт 5 пар. 33», «пункти 3 і 5») означає, що частину
+  // посилання не зрозуміли: без неї знайшовся б інший елемент («пункт 5» не того документа), тому — відмова.
+  let loose = [];
+  let docName = false;
   for (let k = 0; k < words.length; k++) {
     const raw = stripPunct(words[k]);
-    const type = kindOf(raw);
+    const type = kindOf(raw) || (/\.$/.test(words[k]) && KIND_ABBR[raw.toLowerCase()]) || null;
     if (type) {
       const r = readNumber(words, k + 1, type);
       if (r) {
@@ -748,8 +775,21 @@ export function parseReference(ref) {
       } else {
         return { ok: false, error: `Не вдалося прочитати номер після «${raw}».` };
       }
+      loose = [];
       continue;
     }
+    if (!docName && steps.length && looksLikeNumber(words[k])) {
+      const part = [...loose, words[k]].join(' ').replace(/[,;:]+$/, '');
+      const list = loose.length ? LIST_WORDS.test(loose[0]) : /,$/.test(words[k - 1] || ''); // «пункти 3 і 5», «пункти 3, 5»
+      return {
+        ok: false,
+        error: list
+          ? 'Посилання називає кілька елементів — запитуйте кожен окремо.'
+          : `Не вдалося розпізнати частину посилання «${part}». Без неї можна отримати не той елемент, тому пошуку не було.`,
+      };
+    }
+    if (startsDocName(words[k], k)) docName = true;
+    loose.push(words[k]);
     const low = raw.toLowerCase();
     if (k > 0 && ATTACHMENT_STEMS.some((st) => low.startsWith(st))) steps.push({ type: 'attachment', name: low });
     else if (k > 0 && BODY_STEMS.some((st) => low.startsWith(st))) steps.push({ type: 'body' });
@@ -757,11 +797,15 @@ export function parseReference(ref) {
   if (!steps.some((x) => x.type !== 'attachment' && x.type !== 'body')) {
     return { ok: false, error: 'У посиланні не знайдено елемента (стаття, частина, пункт, підпункт, абзац, розділ, глава).' };
   }
-  steps.reverse();
+  const rev = [...steps].reverse();
   // Документ (порядок / постанова) має стояти першим кроком.
   // «пункт 3 Порядку, затвердженого постановою» — йдеться про Порядок, а не про постанову.
-  const scopeStep = steps.find((x) => x.type === 'attachment') || steps.find((x) => x.type === 'body');
-  const rest = steps.filter((x) => x.type !== 'attachment' && x.type !== 'body');
+  const scopeStep = rev.find((x) => x.type === 'attachment') || rev.find((x) => x.type === 'body');
+  // Звичайний порядок — від меншого до більшого («пункт 3 частини першої статті 23»); буває й навпаки, від більшого до
+  // меншого: «§ 33 п. 5», «стаття 23 частина 1» — тоді елементи вже стоять як кроки пошуку.
+  const elems = steps.filter((x) => x.type !== 'attachment' && x.type !== 'body');
+  const outward = elems.length > 1 && elems.every((x, i) => !i || STEP_RANK[x.type] > STEP_RANK[elems[i - 1].type]);
+  const rest = outward ? elems : elems.reverse();
   return { ok: true, steps: scopeStep ? [scopeStep, ...rest] : rest };
 }
 
@@ -1047,8 +1091,25 @@ export function locate(doc, ref) {
   const r = locateIn(doc.root, steps);
   if (r.found || first.type === 'body' || !doc.attachments.length || r.at !== doc.root) return finish(r);
   // В основному тексті немає — шукаємо в затверджених документах.
-  const hits = doc.attachments.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
-  if (hits.length === 1) return finish(hits[0].r, `Знайдено в затвердженому документі «${hits[0].a.heading || hits[0].a.eId}».`);
+  const tries = doc.attachments.map((a) => ({ a, r: locateIn(a, steps) }));
+  const hits = tries.filter((x) => x.r.found);
+  if (hits.length === 1) {
+    // «пункт 5» є лише в Переліку, а в Регламенті — у кількох параграфах: показуємо знайдене, але попереджаємо.
+    const amb = tries.filter((x) => x.r.reason === 'ambiguous').map((x) => `«${x.a.heading || x.a.eId}»`);
+    const warn = amb.length ? ` Увага: у ${amb.join(', ')} таких елементів кілька — якщо йдеться про ${amb.length > 1 ? 'один із цих документів' : 'цей документ'}, уточніть посилання (параграф, розділ чи главу).` : '';
+    return finish(hits[0].r, `Знайдено в затвердженому документі «${hits[0].a.heading || hits[0].a.eId}».${warn}`);
+  }
+  if (!hits.length) {
+    // Ніде немає — пояснюємо за тим документом, якого посилання стосується: де елемент неоднозначний («пункт 3» є в кількох
+    // параграфах), де знайшлася перша частина посилання («§ 33» є, а пункту 9 у ньому немає) чи є елементи потрібного виду
+    // («Наявні параграфи: …»), — а не «в основному тексті немає».
+    const kind = steps[0].type;
+    const hasKind = (node) => kind !== 'subpara' && descendantsOfType(node, kind).length > 0;
+    const amb = tries.filter((x) => x.r.reason === 'ambiguous');
+    const near = tries.filter((x) => x.r.at !== x.a || (hasKind(x.a) && !hasKind(doc.root)));
+    const why = amb.length ? amb : near;
+    if (why.length === 1) return finish(why[0].r);
+  }
   return finish(r);
 }
 
@@ -1138,9 +1199,12 @@ export function topLevelSummary(doc) {
   if (arts.length) out.push(`статті: ${displayNum(arts[0].num)}–${displayNum(arts[arts.length - 1].num)}`);
   const pts = doc.root.children.filter((c) => c.type === 'point');
   if (pts.length) out.push(`пункти (${nodeLabel(doc.root).toLowerCase()}): ${pts.map((p) => displayNum(p.num)).join(', ')}`);
+  const range = (xs) => `${displayNum(xs[0].num)}–${displayNum(xs[xs.length - 1].num)}`;
   for (const a of doc.attachments) {
     const ap = a.children.filter((c) => c.type === 'point');
-    out.push(`${a.heading || a.eId} (${a.eId}): пункти ${ap.length ? `${displayNum(ap[0].num)}–${displayNum(ap[ap.length - 1].num)}` : 'немає'}`);
+    // Регламент Кабінету Міністрів: пункти нумеруються в кожному параграфі заново — показуємо параграфи.
+    const pars = ap.length ? [] : descendantsOfType(a, 'paragraph');
+    out.push(`${a.heading || a.eId} (${a.eId}): ${pars.length ? `параграфи ${range(pars)}` : `пункти ${ap.length ? range(ap) : 'немає'}`}`);
   }
   return out.join('; ');
 }
