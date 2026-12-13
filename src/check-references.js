@@ -185,7 +185,7 @@ export function resolveAll(mentions, index, dicts) {
       const t = byMention.get(m.aliasOf);
       r = t?.state === 'found'
         ? { state: 'found', doc: t.doc, via: 'alias', issues: [] }
-        : { state: 'not_found', reason: `не вдалося визначити акт, скорочено названий «${m.aliasName}»`, issues: [] };
+        : { state: 'not_found', reason: `не вдалося визначити акт, скорочено названий «${m.aliasName}»${t?.reason ? ` (${t.reason})` : ''}`, issues: [] };
     } else if (m.anaphor) {
       const prev = lastByKind[m.kind];
       r = prev

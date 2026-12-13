@@ -3,6 +3,7 @@
 // Форми посилань — docs/DEVELOPMENT.md, розділ 5.1; структурні елементи — розділ 5.2.
 
 import { ordinalValue } from './structure.js';
+import { sameWord } from './stem.js';
 
 // ─── Дати ──────────────────────────────────────────────────────────────────
 
@@ -594,8 +595,21 @@ function lineCounter(src) {
 // ─── Головна функція ───────────────────────────────────────────────────────
 
 const DRAFT_WORDS = /^(проєкт|проект)(у|ом|і|и|ів|ах)?$/i;
-const ALIAS_DEF = /^\s*\(\s*далі\s*[–—-]+\s*([^()]{2,100}?)\s*\)/u;
+const ALIAS_DEF = /^\s*\(\s*(?:на)?далі\s*[–—-]+\s*([^()]{2,100}?)\s*\)/u;
+const ALIAS_DEF_ANY = /\(\s*(?:на)?далі\s*[–—-]+\s*([^()]{2,100}?)\s*\)/gu;
+const aliasName = (s) => s.replace(/\s+/g, ' ').replace(/^[«“„"]|[»”"]$/gu, '').trim();
 const ALIAS_KIND = /^(Закон|Кодекс|Постанов|Указ|Наказ|Розпорядженн|Рішенн)/u;
+const ALIAS_KIND_LOW = /^(закон|кодекс|постанов|указ|наказ|розпорядженн|рішенн)/u;
+// Скорочення з видом акта — лише для згадки того самого виду: «Закону … (далі – Закон)», а «Закону … (далі – розпорядження № 76)» —
+// розпорядження, назване раніше в реченні, а не закон.
+const ALIAS_KIND_OF = [[/^Закон/iu, ['law']], [/^Кодекс/iu, ['code']], [/^Постанов/iu, ['resolution']], [/^Указ/iu, ['decree']],
+  [/^Наказ/iu, ['order']], [/^Розпорядженн/iu, ['kmu_order', 'order']], [/^Рішенн/iu, ['decision']]];
+const kindFits = (name, kind) => ALIAS_KIND_OF.some(([re, kinds]) => re.test(name) && kinds.includes(kind));
+// Затверджений документ: «(далі – Порядок)», «(далі – Положення про …)», «(далі – Ліцензійні умови)».
+const ALIAS_DOC = /^(?:Порядок|Положення|Правила|Інструкція|Перелік|Статут|Регламент|Методика|Вимоги|Тимчасов\p{L}*|Технічн\p{L}*\s+регламент|Ліцензійн\p{L}*\s+умов)/u;
+// Скорочення кодексу: «(далі – ПКУ)», «(далі – КЗпП)» — щонайменше дві великі літери, без пробілів.
+const DOC_WORD = /^(?:порядк|положенн|перелік|правил|інструкці|статут|регламент|методик|вимог|тимчасов)/iu;
+const ALIAS_ABBR = /^(?=(?:[^\p{Lu}]*\p{Lu}){2})\p{Lu}\p{L}{1,6}$/u;
 
 /**
  * Знаходить згадки актів України.
@@ -796,24 +810,65 @@ export function findReferences(input, { codes = [] } = {}) {
   for (const m of [...mentions].sort((a, b) => a.start - b.start)) {
     const d = text.slice(m.end, m.end + 140).match(ALIAS_DEF);
     if (!d) continue;
-    const name = d[1].replace(/\s+/g, ' ').trim();
-    if (!ALIAS_KIND.test(name)) continue;
+    const name = aliasName(d[1]);
     const st = stems(name);
-    if (st.length < 2) continue;
+    if (!st.length) continue;
+    const single = st.length === 1;
+    let type = null;
+    if (ALIAS_ABBR.test(name)) {
+      // Абревіатура — лише кодексу чи Конституції («Податкового кодексу України (далі – ПКУ)»): «(далі – МБРР)» після
+      // іншої згадки — не акт.
+      if (m.kind === 'code' || m.kind === 'constitution') type = 'abbr';
+    } else if (ALIAS_DOC.test(name)) type = 'doc';
+    else if (ALIAS_KIND.test(name)) {
+      // «(далі – Закон)», «(далі – Закон № 771)» — лише якщо вид збігається з видом згадки.
+      if (kindFits(name, m.kind)) type = 'kind';
+    } else if (ALIAS_KIND_LOW.test(name) && /\d/u.test(name) && kindFits(name, m.kind)) type = 'kind'; // «(далі – постанова № 376)»
+    if (!type) continue;
     const defStart = m.end;
     const defEnd = m.end + d[0].length;
-    aliases.push({ name, stems: st, target: m, defStart, defEnd });
+    // «пункт 5 Порядку» — пункт затвердженого документа, а не самої постанови (для закону чи кодексу — сам акт).
+    const attach = type === 'doc' && !['law', 'code', 'constitution'].includes(m.kind);
+    aliases.push({ name, stems: st, words: name.match(WORD_RE) || [], type, single, attach, target: m, defStart, defEnd });
   }
-  if (aliases.length) {
+  // Визначення, яких сервер не прийняв («(далі – Закон)» після постанови чи після нерозпізнаного акта), теж закривають
+  // попереднє однойменне скорочення: «пункт 1 Закону» після них — сумнів, а не попередній закон.
+  for (const d of text.matchAll(ALIAS_DEF_ANY)) {
+    if (aliases.some((a) => d.index >= a.defStart && d.index < a.defEnd)) continue;
+    const name = aliasName(d[1]);
+    aliases.push({ name, stems: stems(name), rejected: true, defStart: d.index, defEnd: d.index + d[0].length });
+  }
+  aliases.sort((a, b) => a.defStart - b.defStart);
+  if (aliases.some((a) => !a.rejected)) {
     const aliasSpans = [];
+    // Довше скорочення першим: «статтею 3 Закону про інше» — не «Закон».
+    const byLength = aliases.filter((x) => !x.rejected).sort((x, y) => y.stems.length - x.stems.length);
     for (let k = 0; k < words.length; k++) {
-      for (const a of aliases) {
+      for (const a of byLength) {
         if (words[k].s < a.defEnd) continue;
         if (k + a.stems.length > words.length) continue;
         let ok = true;
-        for (let j = 0; j < a.stems.length && ok; j++) ok = words[k + j].st === a.stems[j];
+        for (let j = 0; j < a.stems.length && ok; j++) ok = words[k + j].st === a.stems[j] && sameWord(words[k + j].w, a.words[j]);
         for (let j = k; j < k + a.stems.length - 1 && ok; j++) ok = /^[\s№]+$/.test(text.slice(words[j].e, words[j + 1].s));
         if (!ok) continue;
+        // Скорочення з великої літери — лише з великої («статті 17 Закону»; «технічних регламентів» — не «Технічний регламент»),
+        // абревіатура — дослівно.
+        if ((a.single || a.type === 'doc') && /^\p{Lu}/u.test(a.name) && !/^\p{Lu}/u.test(words[k].w)) continue;
+        if (a.type === 'abbr' && words[k].w !== a.name) continue;
+        // Слово всередині визначення іншого скорочення («… (далі – Закон)») — не вживання.
+        if (aliases.some((x) => words[k].s >= x.defStart && words[k].s < x.defEnd)) continue;
+        // «проєкту Закону», «цього Закону», «зазначеного Закону» — не скорочення.
+        const near = nearBefore(words[k].s)?.w.toLowerCase() || '';
+        if (a.single && (DRAFT_WORDS.test(near) || SELF_WORDS.has(near) || ANAPHOR_WORDS.has(near))) continue;
+        // Слово всередині іншої згадки — частина тієї згадки, а не скорочення: «пункту 4 Положення про …, затвердженого постановою
+        // … № 2», назва «Про внесення змін до пункту 3 Порядку …», «Закону України «Про …»». Виняток — сама згадка «Закону № 771»,
+        // що і є вживанням скорочення «Закон № 771» (її замінить скорочення).
+        const e1 = words[k + a.stems.length - 1].e;
+        if (mentions.some((x) => !x.aliasOf && words[k].s >= x.start && words[k].s < x.end
+          && !kindMentions.some((y) => y.m === x && y.kindStart === words[k].s && x.end <= e1))) continue;
+        // За однослівним скороченням іде власна назва чи реквізити («Закону про …», «Закону України …», «Закону Республіки …»,
+        // «Положення про …», «Закону від …», «Закону № …», «Закону «…»») — це інший акт.
+        if (a.single && /^\s*(?:про\s|України|Республіки|від\s|№|N\s|[«“„"])/u.test(text.slice(e1, e1 + 12))) continue;
         // Наступна згадка того самого скорочення після нового визначення — до нового акта (визначення ближче).
         const own = aliases.filter((x) => x.name === a.name && x.defEnd <= words[k].s).pop();
         if (own !== a) continue;
@@ -822,10 +877,19 @@ export function findReferences(input, { codes = [] } = {}) {
         if (inEu(s) || inTaken(s)) continue;
         aliasSpans.push([s, e]);
         const el = elementsBefore(text, s);
+        // Нове скорочення без елемента («відповідно до Закону», «Технічним регламентом») нічого не додає до перевірки — не згадка.
+        // «Закону № 771», «постанови № 376» — згадка й без елемента: інакше лишилася б нерозпізнаною згадкою з номером.
+        if ((a.single || a.type !== 'kind') && !el.refs.length) {
+          k += a.stems.length - 1;
+          break;
+        }
         const start = el.refs.length && el.start != null ? el.start : s;
+        // Для пошуку в затвердженому документі — слово, за яким його знаходить locate («Технічного регламенту» → «регламенту»).
+        const docWord = words.slice(k, k + a.stems.length).find((x) => DOC_WORD.test(x.w))?.w || words[k].w;
+        const refs = a.attach ? el.refs.map((r) => `${r} ${docWord}`) : el.refs;
         mentions.push({
           kind: a.target.kind, start, end: e, line: lineOf(text, start), raw: text.slice(start, e).replace(/\s+/g, ' ').trim(),
-          issuer: null, date: null, num: null, title: null, minjust: null, elements: el.refs, elementsRaw: el.raw, anaphor: false,
+          issuer: null, date: null, num: null, title: null, minjust: null, elements: refs, elementsRaw: el.raw, anaphor: false,
           aliasOf: a.target, aliasName: a.name,
         });
         k += a.stems.length - 1;
@@ -835,7 +899,7 @@ export function findReferences(input, { codes = [] } = {}) {
     // Згадки «Закону № 771», що є скороченням, — не окремі акти; визначення «(далі – Закон № 771)» — теж.
     const drop = new Set();
     for (const { m, kindStart } of kindMentions) {
-      if (aliasSpans.some(([a, b]) => kindStart >= a && kindStart < b) || aliases.some((x) => kindStart >= x.defStart && kindStart < x.defEnd)) drop.add(m);
+      if (aliasSpans.some(([a, b]) => kindStart >= a && kindStart < b) || aliases.some((x) => !x.rejected && kindStart >= x.defStart && kindStart < x.defEnd)) drop.add(m);
     }
     for (let k = mentions.length - 1; k >= 0; k--) if (drop.has(mentions[k])) mentions.splice(k, 1);
   }
