@@ -118,7 +118,7 @@ const EU_SCAN = /(?<![\p{L}])(?:(?:Імплементаційн|Делегова
 // ─── Структурні елементи перед назвою акта ─────────────────────────────────
 
 const ELEM_RE = /^(підпункт|пункт|підрозділ|розділ|статт|стате|частин|абзац|глав|параграф|примітк|книг)\p{L}*$/iu;
-const ELEM_ABBR = { 'ст.': 'статті', 'ч.': 'частини', 'п.': 'пункту', 'пп.': 'підпункту', 'підп.': 'підпункту', 'абз.': 'абзацу', 'розд.': 'розділу' };
+const ELEM_ABBR = { 'ст.': 'статті', 'ч.': 'частини', 'п.': 'пункту', 'пп.': 'підпункту', 'підп.': 'підпункту', 'абз.': 'абзацу', 'розд.': 'розділу', '§': 'параграфа' };
 const ATTACH_RE = /^(Порядк|Положенн|Правил|Інструкці|Перелік|Статут|Регламент|Методик|Вимог|Технічн)\p{L}*$/u;
 const APPROVED_RE = /^затверджен\p{L}*$/iu;
 const APPROVED_PART_RE = /^затверджен(?:ий|ого|ому|им|ім|а|ої|ій|у|ою|е|і|их|ими)$/iu;
@@ -174,7 +174,7 @@ export function elementsBefore(text, pos) {
       // Лише дієприкметник («затверджених», «затвердженого»), не іменник у назві («Порядку затвердження …»).
       // Повтор слова поруч («затвердженому затвердженого») — описка, а не інший документ.
       if (k < i - 1 && APPROVED_PART_RE.test(stripEdge(tokens[k].t))) return none;
-      if (/^\p{Lu}/u.test(tokens[k].t) && numToken(tokens[k - 1].t) && !ELEM_RE.test(stripEdge(tokens[k].t))) {
+      if (/^\p{Lu}/u.test(tokens[k].t) && (numToken(tokens[k - 1].t) || /^§\d/u.test(tokens[k - 1].t)) && !ELEM_RE.test(stripEdge(tokens[k].t))) {
         nameStart = k;
         break;
       }
@@ -200,7 +200,9 @@ export function elementsBefore(text, pos) {
     const bare = stripEdge(tok);
     const abbr = ELEM_ABBR[low] || ELEM_ABBR[bare.toLowerCase()];
     const num = numToken(tok);
-    if (abbr || ELEM_RE.test(bare)) chain.unshift({ elem: abbr || bare.toLowerCase().replace(/^стате\p{L}*/u, 'статті'), idx: i });
+    const glued = bare.match(/^§(\d.*)$/u); // «§33» (Регламент Кабінету Міністрів)
+    if (glued && numToken(glued[1])) chain.unshift({ elem: ELEM_ABBR['§'], idx: i }, { ...numToken(glued[1]), idx: i });
+    else if (abbr || ELEM_RE.test(bare)) chain.unshift({ elem: abbr || bare.toLowerCase().replace(/^стате\p{L}*/u, 'статті'), idx: i });
     else if (num) chain.unshift({ ...num, idx: i });
     else if (CONNECT.has(low.replace(/,$/, '')) || tok === ',') chain.unshift({ conn: true, idx: i });
     else if (RANGE_DASH.test(tok)) chain.unshift({ dash: true, idx: i });
