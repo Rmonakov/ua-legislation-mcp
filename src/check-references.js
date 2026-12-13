@@ -589,6 +589,9 @@ function summaryOf(rep, items, unresolved) {
   const skippedOther = skippedAll.filter((a) => a.skipped !== 'time');
   // Картку не отримано (пропущено, помилка) — статус і назву звірено лише з переліком документів.
   const indexOnly = items.filter((x) => !rep.acts.get(x.nreg)?.summary);
+  // Акт визначено через «(далі – …)», а не за реквізитами в самій згадці: якщо автор тексту вживає «Закон» для різних законів,
+  // стаття знайдеться й не в тому законі — людина має звірити з контекстом.
+  const viaAlias = items.filter((x) => x.via === 'alias');
   return {
     checkedOn: todayYmd(),
     date: rep.date,
@@ -611,6 +614,8 @@ function summaryOf(rep, items, unresolved) {
     skippedReason: skippedOther[0]?.skipped || null,
     selfRefs: rep.selfRefs.length,
     drafts: rep.drafts.length,
+    alias: viaAlias.length,
+    aliasLines: lines(viaAlias.map((x) => x.line)),
   };
 }
 
@@ -630,6 +635,7 @@ export function summaryText(sm) {
     else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
   }
+  if (sm.alias) out.push(`• Через скорочену назву («(далі – …)»): ${sm.alias} згадок${linesText(sm.aliasLines)} — акт визначено за скороченням, а не за реквізитами в згадці; звірте, чи це той акт.`);
   const q = sm.quotes;
   if (q.total) {
     const parts = [q.exact ? `дослівно ${q.exact}` : '', q.forms ? `дослівно, крім форм слів, ${q.forms} — перевірте пари слів` : '', q.problems ? `не збігаються з офіційним текстом ${q.problems}${linesText(q.problemLines)}` : ''].filter(Boolean);
