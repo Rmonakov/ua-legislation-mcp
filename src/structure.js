@@ -960,7 +960,7 @@ const stepLabel = (step) => nodeLabel({ type: step.type, num: step.num ?? '' });
 function locateIn(scopeNode, steps) {
   let cur = scopeNode;
   let note = null;
-  for (const step of steps) {
+  for (const [si, step] of steps.entries()) {
     if (step.type === 'subpara') {
       let own = cur.own;
       let ownerOf = () => cur;
@@ -1020,6 +1020,28 @@ function locateIn(scopeNode, steps) {
       }
     }
     if (!found.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText(step.type, all) };
+    // «§ 50 глави 5»: у Регламенті глави нумеруються в кожному розділі заново, а параграфи — наскрізно. Якщо решту посилання
+    // можна знайти лише в одному з однойменних елементів, а в решті її немає зовсім, — це він. Лише для глав, розділів,
+    // підрозділів і книг і лише коли в решті посилання є не тільки абзац: «абзац другий пункту 3» (пункт 3 є в кількох
+    // параграфах) чи «абзац перший глави 2» так не вгадуємо — наявність абзацу не доводить, про який елемент ідеться.
+    // Якщо в іншому кандидаті решта посилання неоднозначна («пункт 1 глави 2»: у главі 2 розділу 4 пункт 1 є в кількох
+    // параграфах) — це теж можливий збіг, тож відповідь «неоднозначно».
+    // Главу вибираємо за рештою посилання без кінцевих абзаців («абзац п'ятий пункту 3 глави 2» — за пунктом 3: кількість
+    // абзаців нічого не доводить), абзаци шукаємо вже у вибраній.
+    const rest = steps.slice(si + 1);
+    let core = rest.length;
+    while (core > 0 && rest[core - 1].type === 'subpara') core--;
+    if (core > 0 && ['chapter', 'section', 'subsection', 'book'].includes(step.type)) {
+      const tries = found.map((c) => locateIn(c, rest.slice(0, core)));
+      const hit = tries.filter((r) => r.found);
+      if (hit.length === 1 && !tries.some((r) => !r.found && r.reason === 'ambiguous')) {
+        const chosen = found[tries.indexOf(hit[0])];
+        const pick = locateIn(chosen, rest);
+        if (!pick.found) return pick;
+        const why = `${stepLabel(step)} є в кількох місцях; знайдено за рештою посилання: ${nodePath(pick.node)}.`;
+        return { found: true, node: pick.node, note: [note, why, pick.note].filter(Boolean).join(' ') };
+      }
+    }
     return {
       found: false, at: cur, want: step, reason: 'ambiguous',
       available: `Таких елементів кілька: ${found.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання`,

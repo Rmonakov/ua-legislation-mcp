@@ -289,8 +289,9 @@ export function internalHits(doc, targets) {
       }
     }
   };
+  // Тут нічого не показуємо поелементно, лише шукаємо збіг із ціллю — тож переліки й діапазони беремо цілком, без ліміту 20.
   for (const m of text.matchAll(SELF_SCAN)) {
-    const el = elementsBefore(text, m.index);
+    const el = elementsBefore(text, m.index, { limit: Infinity });
     if (!el.refs.length || el.start == null) continue;
     if (inAmendment(text, el.start, m.index + m[0].length)) continue;
     // «пункту 5 Порядку, затвердженого цією постановою» — у ref уже є документ; «пункту 5 цього Порядку» — у межах свого документа.
@@ -300,7 +301,7 @@ export function internalHits(doc, targets) {
     const end = m.index + m[0].length;
     const rest = text.slice(end, end + 60);
     if (NEXT_ELEM.test(rest) || NEXT_OTHER.test(rest)) continue;
-    const el = elementsBefore(text, end);
+    const el = elementsBefore(text, end, { limit: Infinity });
     if (!el.refs.length || el.start == null) continue;
     if (inAmendment(text, el.start, end)) continue;
     consider(end, el.refs, el.start, true);
@@ -323,7 +324,7 @@ function labelOf(x) {
 
 /** Посилання на змінювані елементи в тексті іншого акта (згадки змінюваного акта з елементом). */
 export function externalHits({ text, doc, nreg, targets, index, dicts, codes }) {
-  const found = findReferences(text, { codes });
+  const found = findReferences(text, { codes, elementLimit: Infinity });
   const rows = resolveAll(found.mentions, index, dicts).filter((x) => x.r.state === 'found' && x.r.doc.nreg === nreg && x.m.elements.length);
   if (!rows.length) return [];
   const other = parseStructure(text);
