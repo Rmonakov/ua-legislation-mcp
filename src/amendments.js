@@ -200,6 +200,10 @@ export function parseTargets(phrase, { allowDup = false } = {}) {
       pieces[pieces.length - 1].lostSup = true;
       continue;
     }
+    // «пункт 3 1 статті 5», «доповнити пунктом 2 53» — два числа поспіль без коми чи сполучника: PDF розірвав
+    // надрядковий номер (3¹, 2⁵³). Не вгадуємо: усю фразу — «не розпізнано» (позначка елемента переліку тут не годиться —
+    // номер нового елемента нею не позначається).
+    if (/^\d+$/.test(w) && /^\d+(?:-\d+)*$/.test(words[k - 1] || '') && g?.nums.length) return { ok: false, error: LOST_SUP };
     // «назву статті 5», «у назві та частині першій статті 540» — назва (заголовок) статті, глави, розділу; без номера.
     if (/^назв\p{L}*$/iu.test(w.replace(/[,;:.]+$/, ''))) {
       const prev = words[k - 1];
@@ -640,14 +644,17 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
   } else if (act) {
     // «У статті 5 Закону України …» — елемент перед видом акта. Кілька елементів («Пункти 5, 6 частини третьої
     // статті 12 Закону …») — не область заголовка, а перелік для інструкції з номером блоку (scopeRaw).
-    scopeText = act.elements?.length === 1 ? act.elements[0] : '';
+    // «Пункт 3 1 статті 5 Закону …» (розірваний надрядковий 3¹?) — номер неоднозначний: не область, а текст для інструкції,
+    // як і раніше, коли такий номер читався переліком.
+    const uncertain = Boolean(act.elementsUncertain);
+    scopeText = act.elements?.length === 1 && !uncertain ? act.elements[0] : '';
     // «Внести до пункту 256.9 статті 256 Податкового кодексу …»: крапкових номерів сервер посилань у ланцюжку не читає —
     // крапкові елементи перед ним беремо з тексту.
-    const dottedPre = act.start > 0 && act.elements?.length === 1
+    const dottedPre = act.start > 0 && act.elements?.length === 1 && !uncertain
       ? text.slice(0, act.start).match(/((?:(?:під)?пункт\p{L}*\s+\d+[-¹²³⁴⁵⁶⁷⁸⁹⁰⁻\d]*(?:\s?\.\s?\d+[-¹²³⁴⁵⁶⁷⁸⁹⁰⁻\d]*)+\s+)+)$/u)
       : null;
     if (dottedPre) scopeText = `${dottedPre[1].trim()} ${act.elements[0]}`;
-    if (act.elements?.length > 1) {
+    if (act.elements?.length > 1 || uncertain) {
       const kw = text.search(/\s(?:Закону|Кодексу|Конституції|постанови|розпорядження|указу|наказу|Основ)(?=\s)/u);
       if (kw > 0) scopeRaw = text.slice(0, kw).replace(/^(?:\d+\.|[IVXІХ]+\.)\s*/u, '').trim();
     }

@@ -153,6 +153,26 @@ test('цитати: попередні редакції — у межах лім
   assert.ok(!client.requests.includes(`text ${NREG}@20230315`));
 });
 
+test('цитата до елемента з розірваним номером («статті 2 1» = 2¹?) — не перевірено з правильною причиною; акт не «потребує уваги»', async () => {
+  const text = `Статтею 2 1 ${LAW} встановлено: «Реєстр оновлюється протягом десяти днів з дня надходження заяви».`;
+  const v = reportView(await checkReferences({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
+  assert.equal(v.quotes[0].status, 'not_checked');
+  assert.match(v.quotes[0].note, /номер згаданого елемента неоднозначний/);
+  assert.equal(v.items[0].elements, 'статтею 2 1: не перевірено');
+  assert.equal(v.summary.acts.problems, 0);
+  assert.equal(v.summary.elements.unchecked, 1);
+});
+
+test('понад 20 елементів в одній згадці («статтями 1-25») — решта «не перевірено», а не відкинута мовчки', async () => {
+  const v = reportView(await checkReferences({ text: `Статтями 1-25 ${LAW} урегульовано ведення реєстру.`, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
+  const it = v.items[0];
+  assert.match(it.elements, /; ще 5: не перевірено$/);
+  assert.ok(it.issues.includes('елемент «Статтями 1-25» — перевірено перші 20 елементів переліку, ще 5 не перевірено — звірте вручну'), it.issues.join('; '));
+  // У вигаданому законі три статті: 17 з перших 20 — «немає»; решта 5 — у «не перевірено» довідки.
+  assert.deepEqual([v.summary.elements.total, v.summary.elements.missing, v.summary.elements.unchecked], [25, 17, 1]);
+  assert.match(reportText(v), /статей і пунктів у згадках: 1/);
+});
+
 test('цитати без згадок і в тексті без цитат', async () => {
   const v = reportView(await checkReferences({ text: `Статтею 2 ${LAW} урегульовано ведення реєстру.`, client: stubClient(), index: makeIndex(), dicts: DICTS }));
   assert.deepEqual(v.quotes, []);

@@ -285,6 +285,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         const { text: actText } = await client.getText(a.nreg, a.edition);
         const doc = parseStructure(actText);
         for (const row of a.rows) {
+          // «пункту 3 1 § 33» — номер неоднозначний (розірваний надрядковий?): не перевіряємо, щоб не показати «є» для не того пункту.
+          if (row.m.elementsUncertain) continue;
           row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref);
             return loc.found ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text } : { ref, found: false, error: loc.error };
@@ -298,7 +300,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             const targets = (row.elements || []).filter((e) => e.found).map((e) => ({ label: e.path, toks: tokenize(e.text) }));
             q.targetLabels = targets.map((t) => t.label);
             if (!actOnly && !targets.length) {
-              q.result = { status: 'not_checked', reason: 'згаданого елемента в акті немає' };
+              q.result = { status: 'not_checked', reason: row.m.elementsUncertain ? 'номер згаданого елемента неоднозначний (див. посилання)' : 'згаданого елемента в акті немає' };
               continue;
             }
             toks ??= docTokens(doc);
@@ -394,9 +396,17 @@ function rowView(row, acts) {
     if (row.elements) {
       elements = row.elements.map((e) => (e.found ? `${e.ref}: є` : `${e.ref}: НЕМАЄ`)).join('; ');
       for (const e of row.elements) if (!e.found) issues.push(`елемент «${e.ref}» — ${e.error.charAt(0).toLowerCase()}${e.error.slice(1)}`);
+    } else if (m.elementsUncertain) {
+      elements = `${m.elements.join('; ')}: не перевірено`;
+      issues.push(`елемент «${m.elements.join('; ')}» не перевірено: ${m.elementsUncertain}`);
     } else if (a.error) elements = `${m.elements.join('; ')}: не вдалося перевірити`;
     else if (a.noEditionAtDate) elements = `${m.elements.join('; ')}: на дату акта ще не було`;
     else elements = `${m.elements.join('; ')}: не перевірено`;
+    // Понад 20 елементів в одній згадці («пунктами 1-30») — решту не перевіряли: так і кажемо.
+    if (m.elementsMore) {
+      elements += `; ще ${m.elementsMore}: не перевірено`;
+      issues.push(`елемент «${m.elementsRaw}» — перевірено перші ${m.elements.length} елементів переліку, ще ${m.elementsMore} не перевірено — звірте вручну`);
+    }
   }
   let edition = '—';
   if (a.edition) edition = `${fmtDate(a.edition)} ${siteLink(r.doc.nreg, a.edition)}`;
@@ -576,10 +586,11 @@ function summaryOf(rep, items, unresolved) {
   const paraphrase = [];
   for (const row of rep.rows) {
     if (row.r.state !== 'found' || !row.m.elements.length) continue;
-    elTotal += row.m.elements.length;
+    elTotal += row.m.elements.length + (row.m.elementsMore || 0);
     if (row.elements) {
       for (const e of row.elements) if (!e.found) elMissing.push(row.m.line);
     } else elUnchecked.push(row.m.line);
+    if (row.m.elementsMore && row.elements) elUnchecked.push(row.m.line);
     if (!quoted.has(row.m)) paraphrase.push(row.m.line);
   }
   const qs = (rep.quotes || []).map((q) => ({ line: q.line, status: q.result.status }));

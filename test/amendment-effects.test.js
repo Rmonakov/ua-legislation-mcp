@@ -295,3 +295,20 @@ test('наслідки змін: немає виключень, перенуме
   const rep2 = await checkAmendments({ text: words, client: stubClient(), index, dicts: DICTS });
   assert.doesNotMatch(reportText(reportView(rep2)), /check_amendment_effects/);
 });
+
+test('наслідки змін: діапазон у множині («пунктах 2-4 цього Порядку») охоплює змінюваний пункт; «пунктами 1-1 – 1-5» — ні', async () => {
+  const key = '9001-2023-п@20250605';
+  const keep = TEXTS[key];
+  TEXTS[key] = keep
+    .replace('7. Відомості реєстру відкриті.', '7. Відомості, зазначені в пунктах 2-4 цього Порядку, відкриті.')
+    .replace('11. Відомості оновлюються щодня.', '11. Відомості за пунктами 1-1 – 1-5 цього Порядку оновлюються щодня.');
+  try {
+    const a = effectsView(await run()).acts[0];
+    const p3 = a.targets.find((t) => t.kind === 'restate');
+    const hits = p3.hits.map((h) => `${h.self ? 'self' : h.nreg}|${h.where}`);
+    assert.ok(hits.includes('self|Порядок ведення реєстру зразків → пункт 7'), hits.join('; '));
+    assert.ok(!hits.some((h) => h.endsWith('пункт 11')), hits.join('; '));
+  } finally {
+    TEXTS[key] = keep;
+  }
+});

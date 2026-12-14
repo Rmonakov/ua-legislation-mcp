@@ -147,7 +147,7 @@ function numToken(tok) {
  * Ланцюжок елементів, що стоїть безпосередньо перед назвою акта: «пункту 3 частини першої статті 23», «статей 5 і 7»,
  * «пункту 14 Порядку …, затвердженого». Повертає посилання для locate (по одному на кожен елемент переліку).
  */
-export function elementsBefore(text, pos) {
+export function elementsBefore(text, pos, { limit = MAX_REFS } = {}) {
   const none = { refs: [], raw: '', start: null };
   const from = Math.max(0, pos - 500);
   let pre = text.slice(from, pos);
@@ -202,8 +202,12 @@ export function elementsBefore(text, pos) {
     const num = numToken(tok);
     const glued = bare.match(/^§(\d.*)$/u); // «§33» (Регламент Кабінету Міністрів)
     if (glued && numToken(glued[1])) chain.unshift({ elem: ELEM_ABBR['§'], idx: i }, { ...numToken(glued[1]), idx: i });
-    else if (abbr || ELEM_RE.test(bare)) chain.unshift({ elem: abbr || bare.toLowerCase().replace(/^стате\p{L}*/u, 'статті'), idx: i });
-    else if (num) chain.unshift({ ...num, idx: i });
+    else if (abbr || ELEM_RE.test(bare)) chain.unshift({ elem: abbr || bare.toLowerCase().replace(/^стате\p{L}*/u, 'статті'), plural: !abbr && PLURAL_ELEM.test(bare), idx: i });
+    else if (num) {
+      // «§ 33, § 37», «пунктів 2, 3»: кома при номері — роздільник переліку, як окреме «,».
+      if (/[,;]$/u.test(tok)) chain.unshift({ conn: true, idx: i });
+      chain.unshift({ ...num, idx: i });
+    }
     else if (CONNECT.has(low.replace(/,$/, '')) || tok === ',') chain.unshift({ conn: true, idx: i });
     else if (RANGE_DASH.test(tok)) chain.unshift({ dash: true, idx: i });
     else if (/^[«„“"].{2,}[»“”"],?$/u.test(tok) && i > 0 && numToken(tokens[i - 1].t)) continue;
@@ -211,15 +215,25 @@ export function elementsBefore(text, pos) {
   }
   while (chain.length && !chain[0].elem) chain.shift();
   if (!chain.length) return none;
-  // Групи: назва елемента + номери (перелік, діапазон).
+  // Групи: назва елемента + номери (перелік, діапазон). Сполучник перед назвою елемента («§ 33, § 37», «пункту 3 та пункту 5»,
+  // «підпункт 9 пункту 53, підпункт 3 пункту 64») починає новий ланцюжок (seg), а не глибший рівень того самого.
   const groups = [];
+  let seg = 0;
   for (let k = 0; k < chain.length; k++) {
     const t = chain[k];
     if (t.elem) {
-      groups.push({ elem: t.elem, nums: [], idx: t.idx });
+      if (chain[k - 1]?.conn && groups[groups.length - 1]?.nums.length) seg++;
+      groups.push({ elem: t.elem, plural: t.plural, nums: [], idx: t.idx, seg });
       continue;
     }
     const g = groups[groups.length - 1];
+    // Два номери поспіль без сполучника («пункту 3 1 § 33») — у PDF так розпадається надрядковий номер (3¹): котрий елемент
+    // мав на увазі автор, однозначно не визначити — такий елемент не перевіряємо, а пояснюємо чому.
+    // Так само «частині першій 1 статті 52». Лише слова («частин першої другої», пропущена кома) — звичайний перелік.
+    if (t.num && chain[k - 1]?.num && (/^\d/.test(t.num) || /^\d/.test(chain[k - 1].num)) && !g.split) {
+      g.split = `${chain[k - 1].num} ${t.num}`;
+      continue;
+    }
     if (t.tens) {
       const next = chain[k + 1];
       const v = next?.num && ordinalValue(stripEdge(next.num));
@@ -231,19 +245,32 @@ export function elementsBefore(text, pos) {
     }
     if (t.range) {
       const [a, b] = t.range;
-      for (let n = a; n <= b && n - a < 20; n++) g.nums.push(String(n));
+      for (let n = a; n <= b && n - a < MAX_EXPAND; n++) g.nums.push(String(n));
       continue;
     }
     if (t.dash) {
+      g.dash = true;
       const prev = g.nums[g.nums.length - 1];
       const next = chain[k + 1];
       if (prev && next?.num && /^\d+$/.test(prev) && /^\d+$/.test(next.num)) {
-        for (let n = Number(prev) + 1; n <= Number(next.num) && n - Number(prev) < 20; n++) g.nums.push(String(n));
+        for (let n = Number(prev) + 1; n <= Number(next.num) && n - Number(prev) < MAX_EXPAND; n++) g.nums.push(String(n));
         k++;
       }
       continue;
     }
     if (t.num) g.nums.push(t.num);
+  }
+  // «пунктами 1-5», «статей 5-7», «пунктах 3, 6, 8-10», «пунктами 7-11, 47-55» — у множині дефіс між зростаючими числами
+  // означає діапазон, якщо весь перелік іде за зростанням без перекриттів і поруч немає тире. «Статтею 10-1», «пунктами 1-1 і
+  // 1-2», «статей 41-1 і 41-2», «пунктами 1-1 – 1-5» — надрядкові номери (як і в розборі змін).
+  for (const g of groups) {
+    if (!g.plural || g.dash || !g.nums.some((n) => /^\d+-\d+$/.test(n))) continue;
+    const spans = g.nums.map((n) => (/^\d+$/.test(n) ? [Number(n), Number(n)] : /^\d+-\d+$/.test(n) ? n.split('-').map(Number) : null));
+    const ok = spans.every((p, k) => p && (p[0] === p[1] ? /^\d+$/.test(g.nums[k]) : p[1] > p[0]) && (k === 0 || p[0] > spans[k - 1][1]));
+    if (!ok) continue;
+    const out = [];
+    for (const [a, b] of spans) for (let n = a; n <= b && n - a < MAX_EXPAND; n++) out.push(String(n));
+    g.nums = out;
   }
   // Назва елемента без номера («статті Закону») — посилання неповне; лишаємо лише повний хвіст ланцюжка.
   let lastEmpty = -1;
@@ -252,18 +279,68 @@ export function elementsBefore(text, pos) {
   });
   const used = groups.slice(lastEmpty + 1);
   if (!used.length) return none;
-  // Розгортання переліків: «пунктів 2 і 3 частини першої» → два посилання (не більше 20).
-  let refs = [''];
-  for (const g of used) {
-    const next = [];
-    for (const r of refs) for (const n of g.nums) next.push(`${r}${r ? ' ' : ''}${g.elem} ${n}`);
-    refs = next.slice(0, 20);
-  }
-  if (attachment) refs = refs.map((r) => `${r} ${attachment}`);
   // «(абзац четвертий статті 1 Закону …)» — дужка не входить у згадку.
   const start = preStart + tokens[used[0].idx].at + (tokens[used[0].idx].t.match(/^[(\[]+/)?.[0].length || 0);
-  return { refs, raw: text.slice(start, pos).replace(/\s+/g, ' ').trim(), start };
+  const raw = text.slice(start, pos).replace(/\s+/g, ' ').trim();
+  const split = used.find((g) => g.split);
+  if (split) {
+    // Одне посилання так, як його написано («пункту 3 1 параграфа 33»), і пояснення — locate його не шукає.
+    const ref = used.map((g) => `${g.elem} ${g.split && g === split ? g.split : g.nums.join(', ')}`).join(' ');
+    const [a, b] = split.split.split(' ');
+    const why = /^\d/.test(a) && /^\d/.test(b)
+      ? `у номері «${split.split}» між числами лише пробіл — можливо, це ${a}${supDigits(b)} (надрядковий номер, розірваний у PDF) або ${a} і ${b} — звірте вручну`
+      : `«${split.split}» — два номери поспіль без коми чи «і», можливо, розірваний у PDF надрядковий номер — звірте вручну`;
+    return { refs: [attachment ? `${ref} ${attachment}` : ref], raw, start, uncertain: why };
+  }
+  // Ланцюжки переліку: кожен без вищих рівнів бере з наступного (уже доповненого) лише те, що стоїть над обома: «пунктом 2,
+  // підпунктом 3 пункту 4 статті 5» → «пункт 2 статті 5»; «пункту 3 та частини другої статті 23» → «пункт 3 статті 23»;
+  // «підпункті 1, абзаці другому підпункту 2 пункту 4 та абзаці шостому пункту 9» → «підпункт 1 пункту 4»; «пункту 2 та
+  // розділу II» — нічого (розділ не над пунктом 2, а поруч).
+  const segs = [];
+  for (const g of used) {
+    if (!segs.length || segs[segs.length - 1][0].seg !== g.seg) segs.push([]);
+    segs[segs.length - 1].push(g);
+  }
+  const chains = [];
+  for (let s = segs.length - 1; s >= 0; s--) {
+    const cur = segs[s];
+    const next = chains[0];
+    const top = elemRank(cur[cur.length - 1].elem);
+    const low = next && elemRank(next[0].elem);
+    const from = next && top && low ? next.findIndex((g) => elemRank(g.elem) > Math.max(top, low)) : -1;
+    chains.unshift(from >= 0 ? [...cur, ...next.slice(from)] : cur);
+  }
+  // Розгортання переліків: «пунктів 2 і 3 частини першої» → два посилання. Перевіряємо не більше MAX_REFS; скільки лишилося —
+  // кажемо (elementsMore), а не відкидаємо мовчки.
+  let refs = [];
+  for (const ch of chains) {
+    let part = [''];
+    for (const g of ch) {
+      const next = [];
+      for (const r of part) for (const n of g.nums) next.push(`${r}${r ? ' ' : ''}${g.elem} ${n}`);
+      part = next.slice(0, MAX_EXPAND);
+    }
+    refs.push(...part);
+  }
+  const more = Math.max(0, refs.length - limit);
+  refs = refs.slice(0, limit);
+  if (attachment) refs = refs.map((r) => `${r} ${attachment}`);
+  return more ? { refs, raw, start, more } : { refs, raw, start };
 }
+
+const MAX_REFS = 20; // елементів однієї згадки, які перевіряємо (check_references показує кожен)
+const MAX_EXPAND = 200; // запобіжник для діапазонів і переліків
+
+// Рівень елемента (більше — вищий): «пункт» усередині «частини», «параграфа», «статті»; невідоме — 0.
+const ELEM_RANK = [['абзац', 1], ['примітк', 1], ['підпункт', 2], ['пункт', 3], ['частин', 4], ['статт', 5], ['параграф', 6], ['глав', 7], ['підрозділ', 8], ['розділ', 9], ['книг', 10]];
+function elemRank(elem) {
+  const w = elem.toLowerCase();
+  return ELEM_RANK.find(([s]) => w.startsWith(s))?.[1] || 0;
+}
+// Назва елемента в множині: «пунктами», «пунктів», «статей», «частин», «абзацах».
+const PLURAL_ELEM = /^(?:\p{L}+(?:ами|ями|ів|їв|ах|ях)|статей|частин)$/iu;
+const SUP = { 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹', '-': '⁻' };
+const supDigits = (s) => String(s).replace(/[\d-]/gu, (d) => SUP[d]);
 
 // ─── Реквізити після виду акта ─────────────────────────────────────────────
 
@@ -621,7 +698,7 @@ const ALIAS_ABBR = /^(?=(?:[^\p{Lu}]*\p{Lu}){2})\p{Lu}\p{L}{1,6}$/u;
  *   text — текст після prepareText (у його координатах start/end згадок), lineAt — номер рядка вихідного тексту за позицією в text
  *   mention: {kind, start, end, line, raw, issuer, date, num, title, minjust, elements, elementsRaw, anaphor, aliasOf?, codeCandidates?}
  */
-export function findReferences(input, { codes = [] } = {}) {
+export function findReferences(input, { codes = [], elementLimit } = {}) {
   const src = String(input ?? '');
   const { text, map } = prepareText(src);
   const lineAt = lineCounter(src);
@@ -681,7 +758,7 @@ export function findReferences(input, { codes = [] } = {}) {
       return null;
     }
     const anaphor = ANAPHOR_WORDS.has(near) && !m.num && !m.date && !m.title;
-    const el = elementsBefore(text, anaphor ? pw.s : kindStart);
+    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit });
     const start = el.refs.length && el.start != null && el.start < kindStart ? el.start : anaphor ? pw.s : kindStart;
     const mention = {
       ...m,
@@ -690,6 +767,8 @@ export function findReferences(input, { codes = [] } = {}) {
       raw: text.slice(start, m.end).replace(/\s+/g, ' ').trim(),
       elements: el.refs,
       elementsRaw: el.raw,
+      elementsUncertain: el.uncertain,
+      elementsMore: el.more,
       anaphor,
     };
     mentions.push(mention);
@@ -878,7 +957,7 @@ export function findReferences(input, { codes = [] } = {}) {
         const e = words[k + a.stems.length - 1].e;
         if (inEu(s) || inTaken(s)) continue;
         aliasSpans.push([s, e]);
-        const el = elementsBefore(text, s);
+        const el = elementsBefore(text, s, { limit: elementLimit });
         // Нове скорочення без елемента («відповідно до Закону», «Технічним регламентом») нічого не додає до перевірки — не згадка.
         // «Закону № 771», «постанови № 376» — згадка й без елемента: інакше лишилася б нерозпізнаною згадкою з номером.
         if ((a.single || a.type !== 'kind') && !el.refs.length) {
@@ -891,7 +970,7 @@ export function findReferences(input, { codes = [] } = {}) {
         const refs = a.attach ? el.refs.map((r) => `${r} ${docWord}`) : el.refs;
         mentions.push({
           kind: a.target.kind, start, end: e, line: lineOf(text, start), raw: text.slice(start, e).replace(/\s+/g, ' ').trim(),
-          issuer: null, date: null, num: null, title: null, minjust: null, elements: refs, elementsRaw: el.raw, anaphor: false,
+          issuer: null, date: null, num: null, title: null, minjust: null, elements: refs, elementsRaw: el.raw, elementsUncertain: el.uncertain, elementsMore: el.more, anaphor: false,
           aliasOf: a.target, aliasName: a.name,
         });
         k += a.stems.length - 1;
