@@ -506,7 +506,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(`${head}${a.section ? `\nРозташування: ${a.section}` : ''}\n---\n${p.chunk}${tail}`);
         }
         if (find) {
-          const r = findInText(text, find, { context: context_lines ?? 1 });
+          const scopes = parseStructure(text).attachments.map((a) => ({ line: a.lineStart, label: a.heading || `Додаток ${a.num}` }));
+          const r = findInText(text, find, { context: context_lines ?? 1, scopes });
           if (!r.total) return ok(`${head}\n---\nФрагмент «${find}» у тексті не знайдено.`);
           const body = r.matches
             .map((m) => `• ${m.article ? `[${m.article}] ` : ''}(рядок ${m.line})\n${m.snippet}`)

@@ -4,7 +4,7 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { findReferences, prepareText, readQuoted, stems } from './references.js';
-import { descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, locate, nodePath, normalizeNum, ordinalValue } from './structure.js';
+import { descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lineText, locate, nodePath, normalizeNum, ordinalValue } from './structure.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
 
@@ -1720,6 +1720,7 @@ function find(doc, ins, steps) {
     const loc = find(doc, ins, steps.slice(0, -1));
     if (!loc.found) return loc;
     const items = loc.node.items.filter((it) => it.kind === 'heading');
+    if (loc.node.untitled) return { found: false, error: `у «${loc.path}» немає назви: після номера статті одразу текст частини першої`, ref: toRef(steps), special: true };
     if (!HAS_HEADING.has(loc.node.type) || !items.length) return { found: false, error: `не вдалося визначити назву в «${loc.path}»`, ref: toRef(steps), special: true };
     return { found: true, node: pseudo('heading', `${loc.node.eId}__heading`, items), owner: loc.node, path: `${loc.path} → назва`, ref: toRef(steps) };
   }
@@ -1742,7 +1743,7 @@ function find(doc, ins, steps) {
     const all = nodeLines(loc.at).filter((n) => !heads.has(n));
     const n = Number(lastStep.num);
     if (n > loc.at.own.length && n <= all.length) {
-      const text = doc.lines?.find((l) => l.n === all[n - 1])?.text?.trim() || '';
+      const text = lineText(doc, all[n - 1]);
       return { found: false, error: `${loc.error} Якщо рахувати абзаци разом із рядками пунктів (1), 2) …), ${nameOf('subpara', lastStep.num)} — це «${text.slice(0, 80)}${text.length > 80 ? '…' : ''}»; сервер так не рахує — перевірте вручну.`, ref: r.label, special: true };
     }
   }
@@ -1766,7 +1767,7 @@ function nestedSubparaText(doc, node, n) {
   const own = dottedLines(node).length;
   const all = nodeLines(node);
   if (!(n > own && n <= all.length)) return null;
-  return doc.lines?.find((l) => l.n === all[n - 1])?.text?.trim() || '';
+  return lineText(doc, all[n - 1]);
 }
 const nestedSubparaHint = (num, text) => `Якщо рахувати абзаци разом із вкладеними підпунктами, ${nameOf('subpara', num)} — це «${text.slice(0, 80)}${text.length > 80 ? '…' : ''}»; сервер так не рахує — перевірте вручну.`;
 
