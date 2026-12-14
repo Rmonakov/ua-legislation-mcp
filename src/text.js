@@ -51,10 +51,21 @@ const CLOSES_QUOTE = /["»]\s*[;.,]?\s*$/u;
 const SIGNATURE_LINE = /^(?:Президент України|Прем['’]єр-міністр України|Голова Верховної Ради України)$/u;
 const breaksQuote = (t) => !/^["«]/u.test(t) && (INSTRUCTION_LINE.test(t) || SIGNATURE_LINE.test(t));
 
+// Цитований текст змін іде після рядка з інструкцією («… викласти в такій редакції:», «… такого змісту:») або одразу
+// після попередньої цитати («"9-1) …";» / «"9-2) …"»). Рядок, що починається лапками після звичайного речення, — лапки,
+// які портал переніс з тексту змін у текст акта без пари («"Каталог типових посад …» у статті 51 Закону № 889-VIII,
+// редакція від 01.01.2027): без цієї умови решта закону ставала «цитатою» і зникали статті й розділи.
+const OPENS_QUOTE_AFTER = /(?::|["»]\s*[;.,]?)\s*$/u;
+function followsInstruction(out, i) {
+  let k = i - 1;
+  while (k >= 0 && (out[k].kind === 'meta' || !out[k].text.trim())) k--;
+  return k >= 0 && OPENS_QUOTE_AFTER.test(out[k].text.trim());
+}
+
 function markQuotedBlocks(out) {
   for (let i = 0; i < out.length; i++) {
     const t = out[i].text.trim();
-    if (out[i].kind === 'meta' || !/^["«]/u.test(t)) continue;
+    if (out[i].kind === 'meta' || !/^["«]/u.test(t) || !followsInstruction(out, i)) continue;
     let st = quoteState(t, { odd: false, depth: 0 });
     if (!isOpen(st)) continue;
     let j = i + 1;

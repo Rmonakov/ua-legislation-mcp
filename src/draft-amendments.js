@@ -496,6 +496,8 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     it.node = loc.node;
     it.path = nodePath(loc.node);
     it.eId = loc.eId;
+    // Підказки розбору (зокрема: перед абзацом є виключені — лічба в примітках і актах про зміни може бути іншою).
+    it.note = loc.scopeNote || null;
     if (!NOUN[loc.node.type]) {
       it.error = `для такого елемента («${it.path}») сервер текст змін поки не складає — укажіть статтю, частину, пункт, підпункт чи абзац`;
       continue;
@@ -599,7 +601,7 @@ function verify(rep, doc, ready, index, dicts) {
     it.verified = false;
     it.verifyError = null;
   }
-  const results = applyAll(doc, instructions, { edition: rep.edition });
+  const results = applyAll(doc, instructions, { edition: rep.edition, excludedCheck: false });
   const draft = results.draft;
   // Інструкції → елемент (за документом і eId результату).
   const byItem = new Map(ready.map((it) => [it, []]));
@@ -651,6 +653,7 @@ export function draftView(rep) {
       reason: it.plan?.reason || null,
       verified: Boolean(it.verified),
       problem: it.error || (it.plan && it.plan.mode !== 'same' && !it.verified ? it.verifyError : null),
+      note: it.note || null,
     })),
     rows: rep.rows,
     future: rep.future,
@@ -677,6 +680,7 @@ export function draftText(v) {
     if (x.verified) out.push(`${head} — ${MODE[x.mode]}: результат збігається з наданою редакцією${x.mode === 'restate' && x.reason ? ` (викладено в новій редакції: ${x.reason})` : ''}.`);
     else if (x.mode === 'same') out.push(`${head} — нова редакція збігається з чинною, змін не потрібно.`);
     else out.push(`${head} — НЕ СКЛАДЕНО: ${x.problem}.`);
+    if (x.note) out.push(`  Увага: ${x.note}`);
   }
   if (v.text && !v.items.every((x) => x.verified || x.mode === 'same')) {
     out.push('', 'Елементи з позначкою «НЕ СКЛАДЕНО» до тексту змін не увійшли або не пройшли перевірку — складіть зміни до них вручну.');
