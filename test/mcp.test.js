@@ -49,6 +49,17 @@ test('stdio: інструменти, інструкції й робочі вик
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, ['check_act_editions', 'check_amendment_effects', 'check_amendments', 'check_references', 'draft_amendments', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
+    // Інструкції сервера деякі асистенти бачать лише частково — нагадування про методику й фінальну перевірку є і в описах інструментів, з яких починають.
+    for (const name of ['get_act_card', 'get_act_text']) {
+      const d = tools.find((t) => t.name === name).description;
+      assert.match(d, /get_guide \(vysnovok \/ perevirka\)/, name);
+      assert.match(d, /наприкінці передай у check_references/, name);
+    }
+    // Подробиці, що з інструкцій сервера перейшли в описи інструментів.
+    const desc = (name) => tools.find((t) => t.name === name).description;
+    assert.match(desc('check_amendment_effects'), /це зауваження до проєкту/);
+    assert.match(desc('make_comparison_table'), /«до таблиці не увійшли», людина заповнює сама/);
+    assert.match(desc('draft_amendments'), /«НЕ СКЛАДЕНО» — так і скажи/);
 
     // Методика висновку — для асистентів без навичок Claude (ChatGPT): текст навички без заголовка YAML.
     const guide = text(await client.callTool({ name: 'get_guide', arguments: { topic: 'vysnovok' } }));
@@ -142,6 +153,8 @@ test('stdio: інструменти, інструкції й робочі вик
     const noEl = await client.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', element: "частина п'ята статті 23" } });
     assert.notEqual(noEl.isError, true);
     assert.match(text(noEl), /Елемент «частина п'ята статті 23» не знайдено\. У «Розділ II → Стаття 23» немає: частина п'ята\. Наявні частини: 1, 2\./);
+    // Перш ніж казати «елемента немає», модель має переглянути статтю цілком: розбір структури може помилитися.
+    assert.match(text(noEl), /Перш ніж стверджувати, що такого елемента немає, перегляньте цілком статтю \(article\)/);
 
     // Параграф «§» (вигаданий текст за будовою 950-2007-п): пункт 5 саме § 33 Регламенту, а не пункт 5 Переліку.
     const reg = (element) => client.callTool({ name: 'get_act_text', arguments: { nreg: '950-2007-п', element, future_editions: false } }).then(text);

@@ -309,6 +309,23 @@ test('навички й інструкції сервера: застереже�
   for (const s of ['npa-perevirka-proektu', 'npa-ofitsiini-dzherela', '§ 33 п. 5', 'форми, яку встановив цей орган', 'check_references', 'check_amendments', 'перевірено сервером', 'не перевірено', 'погоджено без зауважень', 'погоджено із зауваженнями', 'не підтримано']) assert.ok(vysnovok.includes(s), s);
 });
 
+test('інструкції сервера: головне — у перших 512 символах, усе — менше 4096', async () => {
+  // Claude Code обрізає instructions на 4096 символах, ChatGPT (за його словами) — на 512.
+  const { SERVER_INSTRUCTIONS } = await import('../src/server.js');
+  const head = SERVER_INSTRUCTIONS.slice(0, 512);
+  for (const s of ['лише з інструментів сервера', 'get_guide', 'vysnovok', 'perevirka', 'dzherela', 'check_references', 'Довідку про перевірку']) assert.ok(head.includes(s), s);
+  assert.ok(SERVER_INSTRUCTIONS.length <= 4000, `${SERVER_INSTRUCTIONS.length} символів`);
+  // Разом із правилом про відгук (спільний сервер) — теж у межах 4096.
+  const { feedbackInstruction } = await import('../src/feedback.js');
+  assert.ok(SERVER_INSTRUCTIONS.length + 1 + feedbackInstruction().length < 4096);
+  // Правила, що раніше обрізалися на 4096 (наслідки змін, текст змін до власного проєкту, агрегатори), і решта підказок про інструменти.
+  for (const s of ['Агрегатори', 'check_amendment_effects', 'draft_amendments', 'get_act_links', 'search_acts']) assert.ok(SERVER_INSTRUCTIONS.includes(s), s);
+  // Навичка: «елемента немає» — лише після перегляду статті цілком.
+  const base = fs.readFileSync(new URL('../skills/npa-ofitsiini-dzherela/SKILL.md', import.meta.url), 'utf8');
+  assert.match(base, /спершу переглядаємо цілком статтю \(get_act_text з article\)/);
+  assert.doesNotMatch(base, /не шукаємо його іншими способами/);
+});
+
 test('методики в сервері: кожна навичка доступна через get_guide, без заголовка YAML', async () => {
   const { GUIDES, GUIDE_TOPICS, guideText, readGuide } = await import('../src/guides.js');
   const skills = fs.readdirSync(new URL('../skills/', import.meta.url)).sort();
