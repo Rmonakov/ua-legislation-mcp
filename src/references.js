@@ -147,7 +147,7 @@ function numToken(tok) {
  * Ланцюжок елементів, що стоїть безпосередньо перед назвою акта: «пункту 3 частини першої статті 23», «статей 5 і 7»,
  * «пункту 14 Порядку …, затвердженого». Повертає посилання для locate (по одному на кожен елемент переліку).
  */
-export function elementsBefore(text, pos, { limit = MAX_REFS } = {}) {
+export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false } = {}) {
   const none = { refs: [], raw: '', start: null };
   const from = Math.max(0, pos - 500);
   let pre = text.slice(from, pos);
@@ -192,6 +192,22 @@ export function elementsBefore(text, pos, { limit = MAX_REFS } = {}) {
     if (!attachment) attachment = stripEdge(tokens[nameStart].t);
     i = nameStart - 1;
   }
+  // «… статті 3 і додатка до Закону», «пункту 2 додатка 1 до постанови»: «до» обривало ланцюжок, і елементи мовчки випадали.
+  // Додаток за номером у посиланні locate не шукає: сам додаток (annex) і елементи всередині нього — «не перевірено», а
+  // елементи перед «і додатка» — самого акта, їх перевіряємо.
+  let annex = null;
+  let inAnnex = false;
+  if (annexes && !attachment && i >= 1 && stripEdge(tokens[i].t).toLowerCase() === 'до') {
+    let k = i - 1;
+    const num = /^\d+(?:-\d+)?$/u.test(stripEdge(tokens[k].t)) ? stripEdge(tokens[k--].t) : null;
+    if (k >= 0 && tokens[k].t === '№') k--;
+    if (k >= 0 && /^додатк\p{L}*$/iu.test(stripEdge(tokens[k].t))) {
+      annex = { raw: `${stripEdge(tokens[k].t).toLowerCase()}${num ? ` ${num}` : ''}`, at: preStart + tokens[k].at };
+      i = k - 1;
+      if (i >= 0 && CONNECT.has(tokens[i].t.toLowerCase())) i--;
+      else if (i >= 0 && !/,$/u.test(tokens[i].t)) inAnnex = true;
+    }
+  }
   // Ланцюжок справа наліво: номери, сполучники, назви елементів; назви розділів у лапках пропускаємо.
   const chain = [];
   for (; i >= 0; i--) {
@@ -214,7 +230,8 @@ export function elementsBefore(text, pos, { limit = MAX_REFS } = {}) {
     else break;
   }
   while (chain.length && !chain[0].elem) chain.shift();
-  if (!chain.length) return none;
+  const annexOnly = annex ? { refs: [], raw: annex.raw, start: annex.at, annex: annex.raw } : none;
+  if (!chain.length) return annexOnly;
   // Групи: назва елемента + номери (перелік, діапазон). Сполучник перед назвою елемента («§ 33, § 37», «пункту 3 та пункту 5»,
   // «підпункт 9 пункту 53, підпункт 3 пункту 64») починає новий ланцюжок (seg), а не глибший рівень того самого.
   const groups = [];
@@ -278,10 +295,15 @@ export function elementsBefore(text, pos, { limit = MAX_REFS } = {}) {
     if (!g.nums.length) lastEmpty = k;
   });
   const used = groups.slice(lastEmpty + 1);
-  if (!used.length) return none;
+  if (!used.length) return annexOnly;
   // «(абзац четвертий статті 1 Закону …)» — дужка не входить у згадку.
   const start = preStart + tokens[used[0].idx].at + (tokens[used[0].idx].t.match(/^[(\[]+/)?.[0].length || 0);
   const raw = text.slice(start, pos).replace(/\s+/g, ' ').trim();
+  if (inAnnex) {
+    // «пункту 2 додатка 1 до постанови» — елемент додатка: як написано, без пошуку.
+    const ref = raw.replace(/\s+до$/u, '');
+    return { refs: [ref], raw, start, uncertain: 'це елемент додатка до акта — додатки за номером сервер у посиланнях не шукає; звірте вручну' };
+  }
   const split = used.find((g) => g.split);
   if (split) {
     // Одне посилання так, як його написано («пункту 3 1 параграфа 33»), і пояснення — locate його не шукає.
@@ -325,7 +347,9 @@ export function elementsBefore(text, pos, { limit = MAX_REFS } = {}) {
   const more = Math.max(0, refs.length - limit);
   refs = refs.slice(0, limit);
   if (attachment) refs = refs.map((r) => `${r} ${attachment}`);
-  return more ? { refs, raw, start, more } : { refs, raw, start };
+  const res = more ? { refs, raw, start, more } : { refs, raw, start };
+  if (annex) res.annex = annex.raw;
+  return res;
 }
 
 const MAX_REFS = 20; // елементів однієї згадки, які перевіряємо (check_references показує кожен)
@@ -693,12 +717,17 @@ const ALIAS_ABBR = /^(?=(?:[^\p{Lu}]*\p{Lu}){2})\p{Lu}\p{L}{1,6}$/u;
 /**
  * Знаходить згадки актів України.
  * @param {string} input
- * @param {{codes?: Array<{nreg, title, status}>}} opts — кодекси й Конституція з переліку документів (для назв у відмінках)
+ * @param {{codes?: Array<{nreg, title, status}>, annexes?: boolean, regulation?: boolean}} opts — кодекси й Конституція з переліку
+ *   документів (для назв у відмінках); annexes — «… і додатка до Закону» в ланцюжку елементів (elementsAnnex), regulation —
+ *   Регламент КМУ за назвою; обидва — для check_references.
  * @returns {{mentions: Array, selfRefs: Array, drafts: Array, euActs: Array, text: string, lineAt: (pos:number)=>number}}
  *   text — текст після prepareText (у його координатах start/end згадок), lineAt — номер рядка вихідного тексту за позицією в text
  *   mention: {kind, start, end, line, raw, issuer, date, num, title, minjust, elements, elementsRaw, anaphor, aliasOf?, codeCandidates?}
  */
-export function findReferences(input, { codes = [], elementLimit } = {}) {
+const KMU_REGULATION = /(?<![\p{L}])Регламент(?:у|ом|і)?\s+(?:Кабінету\s+Міністрів\s+України|КМУ|Кабміну)(?![\p{L}])/gu;
+const KMU_REGULATION_NREG = '950-2007-п';
+
+export function findReferences(input, { codes = [], elementLimit, annexes = false, regulation = false } = {}) {
   const src = String(input ?? '');
   const { text, map } = prepareText(src);
   const lineAt = lineCounter(src);
@@ -758,7 +787,9 @@ export function findReferences(input, { codes = [], elementLimit } = {}) {
       return null;
     }
     const anaphor = ANAPHOR_WORDS.has(near) && !m.num && !m.date && !m.title;
-    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit });
+    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit, annexes });
+    // Лише додаток без елементів («додатку 2 до постанови …») — згадка, як і раніше, від назви акта: «додаток … до» перед нею
+    // читає розбір змін (parseHeader).
     const start = el.refs.length && el.start != null && el.start < kindStart ? el.start : anaphor ? pw.s : kindStart;
     const mention = {
       ...m,
@@ -769,6 +800,7 @@ export function findReferences(input, { codes = [], elementLimit } = {}) {
       elementsRaw: el.raw,
       elementsUncertain: el.uncertain,
       elementsMore: el.more,
+      ...(el.annex ? { elementsAnnex: el.annex } : {}),
       anaphor,
     };
     mentions.push(mention);
@@ -886,6 +918,19 @@ export function findReferences(input, { codes = [], elementLimit } = {}) {
     }
   }
 
+  // 2б. Регламент Кабінету Міністрів України без реквізитів («п. 5 § 33 Регламенту КМУ»): його затверджено постановою
+  // від 18 липня 2007 р. № 950 (nreg 950-2007-п) — згадка цього акта за назвою, як кодексу (реквізитів у тексті немає —
+  // їх і не звіряємо); елементи — у затвердженому Регламенті. З реквізитами («…, затвердженого постановою … № 950») його
+  // вже знайдено вище.
+  for (const m of regulation ? text.matchAll(KMU_REGULATION) : []) {
+    const s = m.index;
+    const e = s + m[0].length;
+    if (inEu(s) || inTaken(s) || mentions.some((x) => s >= x.start && s < x.end)) continue;
+    if (/^[\s,]*(?:що\s+)?затверджен/iu.test(text.slice(e, e + 40))) continue;
+    const mention = addMention({ kind: 'resolution', end: e, issuer: null, date: null, num: null, title: null, titleFromCode: true, minjust: null, codeCandidates: [KMU_REGULATION_NREG] }, s);
+    if (mention) mention.elements = mention.elements.map((r) => (/\sРегламент\p{L}*$/u.test(r) ? r : `${r} Регламенту`));
+  }
+
   // 3. Скорочені назви: «Закон України «Про …» (далі – Закон № 771)» → далі «статті 25 Закону № 771» — той самий акт.
   const aliases = [];
   for (const m of [...mentions].sort((a, b) => a.start - b.start)) {
@@ -957,7 +1002,7 @@ export function findReferences(input, { codes = [], elementLimit } = {}) {
         const e = words[k + a.stems.length - 1].e;
         if (inEu(s) || inTaken(s)) continue;
         aliasSpans.push([s, e]);
-        const el = elementsBefore(text, s, { limit: elementLimit });
+        const el = elementsBefore(text, s, { limit: elementLimit, annexes });
         // Нове скорочення без елемента («відповідно до Закону», «Технічним регламентом») нічого не додає до перевірки — не згадка.
         // «Закону № 771», «постанови № 376» — згадка й без елемента: інакше лишилася б нерозпізнаною згадкою з номером.
         if ((a.single || a.type !== 'kind') && !el.refs.length) {
@@ -971,7 +1016,7 @@ export function findReferences(input, { codes = [], elementLimit } = {}) {
         mentions.push({
           kind: a.target.kind, start, end: e, line: lineOf(text, start), raw: text.slice(start, e).replace(/\s+/g, ' ').trim(),
           issuer: null, date: null, num: null, title: null, minjust: null, elements: refs, elementsRaw: el.raw, elementsUncertain: el.uncertain, elementsMore: el.more, anaphor: false,
-          aliasOf: a.target, aliasName: a.name,
+          elementsAnnex: el.annex, aliasOf: a.target, aliasName: a.name,
         });
         k += a.stems.length - 1;
         break;

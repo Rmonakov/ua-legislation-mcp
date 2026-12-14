@@ -33,7 +33,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
   const results = new Map(); // n → {ins, r, nreg?}
   const resolved = new Map();
   for (const ins of instructions) {
-    if (!ins.act) {
+    // Нова редакція чи зміни окремим документом (annexed): не перевіряються — і текст акта для них не завантажуємо.
+    if (!ins.act || ins.annexed) {
       results.set(ins.n, { ins, r: { n: ins.n, status: ins.status === 'unsupported' ? 'unsupported' : 'unrecognized', problems: [ins.reason] } });
       continue;
     }

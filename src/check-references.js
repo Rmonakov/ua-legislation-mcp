@@ -86,7 +86,7 @@ export function resolveMention(m, index, dicts) {
     const list = preferActive(m.codeCandidates.map((n) => index.byNreg(n)).filter(Boolean));
     if (list.length === 1) return found(list[0], 'name');
     if (list.length) return many(list, 'кілька кодексів з такою назвою');
-    return { state: 'not_found', reason: 'кодекс не знайдено в переліку документів', issues: [] };
+    return { state: 'not_found', reason: m.kind === 'resolution' ? 'акт за назвою не знайдено в переліку документів' : 'кодекс не знайдено в переліку документів', issues: [] };
   }
   if (m.minjust) {
     const list = index.byMinjust(m.minjust.num).filter(typeOk);
@@ -219,7 +219,8 @@ const titleNote = (written, official) => {
  */
 export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
-  const found = findReferences(text, { codes: index.codes() });
+  // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
+  const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true });
   const rows = resolveAll(found.mentions, index, dicts);
 
   // Цитати норм: до якої згадки належить кожна (етап 0.2д). Без згадки чи з невизначеним актом — «не перевірено».
@@ -248,7 +249,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     if (!acts.has(nreg)) acts.set(nreg, { nreg, doc: row.r.doc, rows: [], needsText: false });
     const a = acts.get(nreg);
     a.rows.push(row);
-    if (row.m.elements.length || quotesOf.has(row)) a.needsText = true;
+    // Елементи, які однаково не шукаємо (неоднозначний номер, елемент додатка), тексту редакції не потребують — зайвий запит.
+    if ((row.m.elements.length && !row.m.elementsUncertain) || quotesOf.has(row)) a.needsText = true;
   }
   const isCached = (a) => {
     const card = client.peekCard(a.nreg);
@@ -370,7 +372,22 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     drafts: found.drafts,
     euActs: found.euActs,
     indexDate: index.loadedFrom || null,
+    coverage: coverageOf(text),
   };
+}
+
+/**
+ * Охоплення: який текст перевірено — рядків, знаків, початок і кінець. Людина бачить, чи асистент передав увесь її текст,
+ * а не частину (інакше «✔» стосувалося б лише переданого).
+ */
+export function coverageOf(text) {
+  const lines = String(text ?? '').split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const edge = (s, head) => {
+    const w = s.split(' ');
+    if (w.length <= 6) return s;
+    return head ? `${w.slice(0, 6).join(' ')} …` : `… ${w.slice(-6).join(' ')}`;
+  };
+  return { lines: lines.length, chars: String(text ?? '').replace(/\s+/g, ' ').trim().length, first: lines.length ? edge(lines[0], true) : '', last: lines.length ? edge(lines[lines.length - 1], false) : '' };
 }
 
 // ─── Подання результату ────────────────────────────────────────────────────
@@ -408,6 +425,8 @@ function rowView(row, acts) {
       issues.push(`елемент «${m.elementsRaw}» — перевірено перші ${m.elements.length} елементів переліку, ще ${m.elementsMore} не перевірено — звірте вручну`);
     }
   }
+  // «… статті 3 і додатка до Закону»: чи є в акті додаток, сервер у посиланні не перевіряє — так і пишемо, а не мовчимо.
+  if (m.elementsAnnex) elements = `${elements === '—' ? '' : `${elements}; `}${m.elementsAnnex}: не перевірено (додатки в посиланнях сервер не шукає)`;
   let edition = '—';
   if (a.edition) edition = `${fmtDate(a.edition)} ${siteLink(r.doc.nreg, a.edition)}`;
   else if (a.noEditionAtDate) {
@@ -585,7 +604,12 @@ function summaryOf(rep, items, unresolved) {
   const quoted = new Set((rep.quotes || []).filter((q) => q.mention).map((q) => q.mention));
   const paraphrase = [];
   for (const row of rep.rows) {
-    if (row.r.state !== 'found' || !row.m.elements.length) continue;
+    if (row.r.state !== 'found') continue;
+    if (row.m.elementsAnnex) {
+      elTotal++;
+      elUnchecked.push(row.m.line);
+    }
+    if (!row.m.elements.length) continue;
     elTotal += row.m.elements.length + (row.m.elementsMore || 0);
     if (row.elements) {
       for (const e of row.elements) if (!e.found) elMissing.push(row.m.line);
@@ -606,6 +630,7 @@ function summaryOf(rep, items, unresolved) {
   return {
     checkedOn: todayYmd(),
     date: rep.date,
+    coverage: rep.coverage || null,
     acts: { mentions: items.length, problems: actProblems.length, problemLines: lines(actProblems.map((x) => x.line)), unchecked: unchecked.length, indexOnly: indexOnly.length },
     elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length },
     quotes: {
@@ -630,11 +655,18 @@ function summaryOf(rep, items, unresolved) {
   };
 }
 
+const plural = (n, one, few, many) => {
+  const d = n % 10;
+  const h = n % 100;
+  return d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many;
+};
 const linesText = (ls) => (ls.length ? ` (рядки ${ls.slice(0, 12).join(', ')}${ls.length > 12 ? ', …' : ''})` : '');
 
 /** Довідка про перевірку — першим блоком відповіді check_references; асистент подає її людині без змін. */
 export function summaryText(sm) {
   const out = [`Довідка про перевірку (офіційна база «Законодавство України», data.rada.gov.ua; ${fmtDate(sm.checkedOn)}${sm.date ? `; редакції, чинні на ${fmtDate(sm.date)}` : ''})`];
+  const c = sm.coverage;
+  if (c?.lines) out.push(`• Передано на перевірку текст: ${c.lines} ${plural(c.lines, 'рядок', 'рядки', 'рядків')}, ${c.chars} ${plural(c.chars, 'знак', 'знаки', 'знаків')} — від «${c.first}» до «${c.last}». Якщо це не весь текст, решту не перевірено.`);
   const a = sm.acts;
   if (!a.mentions) out.push(sm.unresolved ? '• Акти: розпізнаних згадок немає (нерозпізнані — див. «Не перевірено»).' : '• Акти: згадок актів України з реквізитами чи назвою не знайдено.');
   else if (a.problems) out.push(`⚠ Акти: ${a.mentions} згадок — потребують уваги ${a.problems}${linesText(a.problemLines)}: реквізити, назва чи чинність не збігаються з базою або не перевірено.`);
