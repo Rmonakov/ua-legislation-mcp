@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { applyAll, compose, findWords, parseInstructions, parseTargets, sentenceSpans, toRef } from '../src/amendments.js';
+import { Draft, applyAll, compose, findWords, parseInstructions, parseTargets, sentenceSpans, toRef } from '../src/amendments.js';
 import { locate, parseStructure } from '../src/structure.js';
 import { stripStamps } from '../src/references.js';
 
@@ -856,4 +856,22 @@ test('доповнити пунктом з номером виключеного
   assert.equal(p13.status, 'ok', p13.problems.join('; '));
   assert.match(p13.problems.join(' '), /пункт 13 .*раніше виключено/);
   assert.match(p13.newText, /13\. Новий пункт на місці виключеного\.\n14\. /);
+});
+
+test('зміни до статті без назви (Закон № 3392-VI, уривок з порталу): частини рахуються від речення після номера', () => {
+  const doc = parseStructure(fixture('3392-17.ed20261022.excerpt.txt'));
+  const head = 'Внести до Закону України «Про Перелік документів дозвільного характеру у сфері господарської діяльності» такі зміни:\n';
+  const [words] = applyAll(doc, parsed(`${head}1) у частині третій статті 1 слова «суб'єктів господарювання» замінити словами «суб'єктів господарювання та громадян»;`));
+  assert.equal(words.status, 'ok');
+  assert.equal(words.eId, 'art_1__para_3');
+  assert.match(words.newText, /^Забороняється вимагати від суб'єктів господарювання та громадян/);
+  // Нова редакція частини першої не забирає номера статті.
+  const draft = new Draft(doc);
+  const [first] = applyAll(doc, parsed(`${head}1) частину першу статті 1 викласти в такій редакції:\n«Затвердити Перелік документів дозвільного характеру у сфері господарської діяльності згідно з додатком.»;`), { draft });
+  assert.equal(first.status, 'ok');
+  assert.match(draft.textOf(locate(doc, 'стаття 1').node), /^Стаття 1\.\nЗатвердити Перелік документів дозвільного характеру у сфері господарської діяльності згідно з додатком\.\nТермін/);
+  // Назви в такої статті немає — сервер не видає номер статті за назву.
+  const [title] = applyAll(doc, parsed(`${head}1) назву статті 1 викласти в такій редакції:\n«Стаття 1. Перелік»;`));
+  assert.notEqual(title.status, 'ok');
+  assert.match(title.problems.join(' '), /немає назви/);
 });

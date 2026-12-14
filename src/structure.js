@@ -253,6 +253,29 @@ function nextContent(lines, i) {
   return null;
 }
 
+// Стаття без назви: «Стаття 19. Правовий порядок в Україні ґрунтується …» — після номера одразу перше речення норми
+// (частина перша), а не назва. Так побудовано Конституцію і частину старих законів («Стаття 1. Затвердити Перелік …»).
+const UNTITLED_RE = /^(Стаття\s+[^\s.]+\.)\s+(\p{Lu}.*[.:;])$/u;
+
+/**
+ * Рядки статей без назви → Map(номер рядка → {label: «Стаття 19.», text: перше речення}). Ознаки: після номера —
+ * речення з великої літери, що закінчується крапкою, двокрапкою чи крапкою з комою, і або так побудовано більшість
+ * статей акта (не менше трьох, медіанна довжина такого «заголовка» — від 60 знаків: назви бувають і з крапкою, але
+ * короткі — «Вимоги до висновку експерта.»), або речення довге (від 100 знаків), чого в назвах не буває.
+ */
+function untitledArticles(lines) {
+  const arts = lines.filter((l) => l.kind === 'article');
+  const cand = [];
+  for (const l of arts) {
+    const m = l.text.trim().match(UNTITLED_RE);
+    if (m) cand.push({ n: l.n, label: m[1], text: m[2] });
+  }
+  const lengths = cand.map((c) => c.text.length).sort((a, b) => a - b);
+  const median = lengths.length ? lengths[lengths.length >> 1] : 0;
+  const whole = cand.length >= 3 && cand.length * 2 >= arts.length && median >= 60;
+  return new Map(cand.filter((c) => whole || c.text.length >= 100).map((c) => [c.n, c]));
+}
+
 /** Чи має стаття (від рядка i) нумеровані частини «1.», «2.». */
 function articleHasNumberedParts(lines, i) {
   for (let j = i + 1; j < lines.length; j++) {
@@ -276,9 +299,12 @@ function articleHasNumberedParts(lines, i) {
 export function parseStructure(text) {
   const lines = classifyLines(text);
   const skip = signatureLines(lines);
+  const untitled = untitledArticles(lines);
   const root = makeNode('body', '', null, 1, null, null);
   root.eId = '';
-  const doc = { root, attachments: [], lines };
+  // extraLines — логічні рядки, яких немає в lines: перше речення статті без назви має номер «рядок + 0.5», щоб
+  // номер статті («Стаття 19.») і частина перша були окремими рядками (чернетка змін і звірка працюють за рядками).
+  const doc = { root, attachments: [], lines, extraLines: new Map() };
 
   let scope = root;
   let chain = [root]; // відкриті елементи від scope донизу
@@ -529,10 +555,20 @@ export function parseStructure(text) {
     if (l.kind === 'article') {
       const parent = popTo((x) => x === scope || isContainer(x.type));
       const node = open('article', l.articleId, l.n, parent);
-      node.heading = t.replace(/^стаття\s+\S+?\.?\s+/i, '').trim() || null;
-      node.items.push({ kind: 'heading', n: l.n, text: t });
+      const u = untitled.get(l.n);
       numberedParts = articleHasNumberedParts(lines, i);
       inNote = false;
+      if (u) {
+        // Без назви: заголовок — лише «Стаття 19.», а речення після номера — частина перша.
+        node.untitled = true;
+        node.items.push({ kind: 'heading', n: l.n, text: u.label });
+        const first = { n: l.n + 0.5, text: u.text };
+        doc.extraLines.set(first.n, first.text);
+        addLine(open('para', null, first.n, node), first);
+        continue;
+      }
+      node.heading = t.replace(/^стаття\s+\S+?\.?\s+/i, '').trim() || null;
+      node.items.push({ kind: 'heading', n: l.n, text: t });
       continue;
     }
 
@@ -831,6 +867,12 @@ export function displayNum(num) {
   if (!m) return s;
   const parts = m[2].slice(1).split('-');
   return `${m[1]}${parts.map(toSup).join('⁻')}`;
+}
+
+/** Текст рядка n (з урахуванням логічних рядків extraLines — частини першої статті без назви). */
+export function lineText(doc, n) {
+  if (doc.extraLines?.has(n)) return doc.extraLines.get(n);
+  return doc.lines?.find((l) => l.n === n)?.text?.trim() || '';
 }
 
 /** «частина перша», «пункт 3», «підпункт «а»», «Стаття 23». */

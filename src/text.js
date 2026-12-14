@@ -114,7 +114,9 @@ export function classifyLines(text) {
   markBareSections(out);
   // Назва розділу великими літерами одразу після «Розділ II» — частина заголовка розділу.
   for (let i = 0; i < out.length; i++) {
-    if (out[i].kind !== 'section') continue;
+    // «І. Загальні положення» — назва вже в рядку розділу; рядок великими літерами після нього («"ЗАКОН УКРАЇНИ» у
+    // цитованому тексті нової редакції) — не назва.
+    if (out[i].kind !== 'section' || out[i].bareSection) continue;
     let j = i + 1;
     while (j < out.length && !out[j].text.trim()) j++;
     const t = out[j]?.text.trim() || '';
@@ -127,6 +129,8 @@ export function classifyLines(text) {
 // бувають і кириличними («І», «Х»), і змішаними («ІV», «VІ»).
 const BARE_SECTION_RE = /^([IVXLІХ]{1,7})\.\s+(\p{Lu}.*)$/u;
 const ROMAN = { I: 1, V: 5, X: 10, L: 50 };
+// Розділ закону про зміни: «І. Внести зміни до …:», «ІІ. Унести до … такі зміни:».
+const AMEND_SECTION_RE = /^[ВУ]нести\s/u;
 
 /** «ІV» → 4; не римське число → null. */
 export function romanValue(s) {
@@ -150,7 +154,10 @@ function markBareSections(out) {
   for (const [i, l] of out.entries()) {
     if (l.kind !== 'text') continue;
     const m = l.text.trim().match(BARE_SECTION_RE);
-    if (!m || /[;,:]$/.test(m[2]) || m[2].length > 300) continue;
+    if (!m || /[;,]$/.test(m[2]) || m[2].length > 300) continue;
+    // «I. Внести зміни до таких законодавчих актів України:» / «II. Прикінцеві положення» — розділи закону про зміни.
+    // Інший рядок «І. …:» — радше рядок переліку («І. Для фізичних осіб:»).
+    if (/:$/.test(m[2]) && !AMEND_SECTION_RE.test(m[2])) continue;
     const v = romanValue(m[1]);
     if (v) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X') });
   }
@@ -226,7 +233,7 @@ export function extractArticle(text, articleId) {
 }
 
 /** Пошук фрагмента в тексті з контекстом і назвою статті, де він трапився. */
-export function findInText(text, query, { context = 1, maxMatches = 40 } = {}) {
+export function findInText(text, query, { context = 1, maxMatches = 40, scopes = [] } = {}) {
   const q = String(query ?? '').trim().toLowerCase();
   if (!q) return { total: 0, matches: [] };
   const lines = classifyLines(text);
@@ -234,8 +241,19 @@ export function findInText(text, query, { context = 1, maxMatches = 40 } = {}) {
   let total = 0;
   let heading = null;
   let section = null;
+  // scopes — початки затверджених документів і додатків ({line, label}, за зростанням): з такого рядка назва останньої
+  // статті закону вже не підпис збігу («50 МВт» у додатку — не «Стаття 29»).
+  const starts = [...scopes].sort((a, b) => a.line - b.line);
+  let next = 0;
+  let scopeLabel = null;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
+    while (next < starts.length && l.n >= starts[next].line) {
+      scopeLabel = starts[next].label || null;
+      heading = null;
+      section = null;
+      next++;
+    }
     if (l.kind === 'section') {
       section = sectionHeading(lines, i);
       heading = null;
@@ -251,7 +269,7 @@ export function findInText(text, query, { context = 1, maxMatches = 40 } = {}) {
       .map((x) => x.text.trim())
       .filter(Boolean)
       .join('\n');
-    matches.push({ line: l.n, article: heading || (l.kind === 'section' || l.kind === 'section_title' ? section : null), section, snippet });
+    matches.push({ line: l.n, article: heading || (l.kind === 'section' || l.kind === 'section_title' ? section : null) || scopeLabel, section, snippet });
   }
   return { total, matches };
 }

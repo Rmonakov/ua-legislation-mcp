@@ -181,7 +181,12 @@ function lineOwners(doc) {
     seen.add(node);
     for (const it of node.items || []) {
       if (it.kind === 'child') walk(it.node);
-      else if (it.n != null) map.set(it.n, node);
+      else if (it.n != null) {
+        map.set(it.n, node);
+        // Частина перша статті без назви — логічний рядок «n + 0.5» на тому самому рядку тексту: посилання в цьому
+        // рядку належить частині, а не статті.
+        if (!Number.isInteger(it.n)) map.set(Math.floor(it.n), node);
+      }
     }
   };
   walk(doc.root);

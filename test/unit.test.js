@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { decodeCp1251, decodeCp1251Fallback, charsetOf, decodeText } from '../src/cp1251.js';
-import { normalizeArticleId, extractArticle, findInText, outline, page } from '../src/text.js';
+import { classifyLines, normalizeArticleId, extractArticle, findInText, outline, page } from '../src/text.js';
+import { parseStructure } from '../src/structure.js';
 import { parseDocRef, normalizeEdition, summarizeCard, cardToText, encodeNregPath, siteLink, fmtDate, basisLabel, fmtEditionDate, fmtFutureEdition, parsePublications, publicationLabel } from '../src/format.js';
 import { loadConfig, defaultCacheDir, VERSION } from '../src/config.js';
 import { parseDocLine, normalizeForSearch } from '../src/index-store.js';
@@ -327,4 +328,28 @@ test('методики в сервері: кожна навичка доступ
 test('реліз додає архів кожної навички', () => {
   const yml = fs.readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
   for (const name of fs.readdirSync(new URL('../skills/', import.meta.url))) assert.ok(yml.includes(`zip -r ../dist/${name}.zip ${name}`), name);
+});
+
+test('пошук у додатку до закону підписує збіг додатком, а не останньою статтею закону', () => {
+  const text = fs.readFileSync(new URL('./fixtures/3855-20.ed20240716.excerpt.txt', import.meta.url), 'utf8');
+  const scopes = parseStructure(text).attachments.map((a) => ({ line: a.lineStart, label: a.heading }));
+  const inAnnex = findInText(text, '50 МВт', { scopes });
+  assert.equal(inAnnex.total, 1);
+  assert.match(inAnnex.matches[0].article, /^Додаток до Закону України/);
+  const inLaw = findInText(text, 'набирає чинності', { scopes });
+  assert.equal(inLaw.matches[0].article, 'Стаття 29. Прикінцеві та перехідні положення');
+  // Без scopes — як раніше (виклики, яким додатки не потрібні).
+  assert.equal(findInText(text, '50 МВт').matches[0].article, 'Стаття 29. Прикінцеві та перехідні положення');
+});
+
+test('розділ «I. Внести зміни …:» — назва в самому рядку; рядок великими літерами після нього не стає назвою розділу', () => {
+  const lines = classifyLines([
+    'I. Внести зміни до Закону України "Про вигадане", виклавши його в такій редакції:',
+    '"ЗАКОН УКРАЇНИ',
+    'Про вигадане',
+    'Цей Закон визначає вигадані правила."',
+    'II. Прикінцеві положення',
+    '1. Цей Закон набирає чинності з дня його опублікування.',
+  ].join('\n'));
+  assert.deepEqual(lines.map((l) => l.kind), ['section', 'text', 'text', 'text', 'section', 'text']);
 });
