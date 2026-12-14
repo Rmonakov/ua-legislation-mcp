@@ -8,7 +8,7 @@ import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-tabl
 import { editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
 import { RadaError } from './rada-client.js';
-import { diffLines, locate, parseStructure } from './structure.js';
+import { diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
 const SHOW_TEXT = 700;
@@ -160,7 +160,7 @@ export async function futureCheck({ client, a, doc, overBudget }) {
   const withEid = a.results.filter((r) => r.eId);
   const out = [];
   for (const e of later.slice(0, FUTURE_MAX)) {
-    const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], error: null };
+    const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], unparsed: [], error: null };
     out.push(f);
     if (!withEid.length) continue;
     if (!client.hasText(a.nreg, String(e.date)) && overBudget()) {
@@ -175,9 +175,12 @@ export async function futureCheck({ client, a, doc, overBudget }) {
         seen.add(r.eId);
         const now = locate(doc, r.eId);
         const fut = locate(fdoc, r.eId);
-        if (!fut.found) f.missing.push(r.eId);
+        // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є: «не вдалося перевірити», а не «немає» (правило 8).
+        if (!fut.found && unparsedHeading(doc, fdoc, r.eId)) f.unparsed.push(r.eId);
+        else if (!fut.found) f.missing.push(r.eId);
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
+      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, хоча рядки з ними в тексті є; перевірте вручну (get_act_text з edition і find)`;
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
     }
@@ -202,7 +205,7 @@ export function reportView(rep) {
   for (const { ins, r, nreg } of rep.results) {
     const a = nreg ? rep.acts.get(nreg) : null;
     const element = r.ref || r.path || ins.targetRef || (ins.target ? toRef(ins.target) : '');
-    const future = (a?.future || []).filter((f) => !f.more && (f.changed.includes(r.eId) || f.missing.includes(r.eId))).map((f) => `${f.label}: ${f.missing.includes(r.eId) ? 'елемента немає' : 'ЗМІНЮЄТЬСЯ'}`);
+    const future = (a?.future || []).filter((f) => !f.more && (f.changed.includes(r.eId) || f.missing.includes(r.eId) || f.unparsed?.includes(r.eId))).map((f) => `${f.label}: ${f.unparsed?.includes(r.eId) ? 'не вдалося перевірити' : f.missing.includes(r.eId) ? 'елемента немає' : 'ЗМІНЮЄТЬСЯ'}`);
     const it = {
       n: ins.n,
       line: ins.line,

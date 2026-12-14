@@ -999,6 +999,9 @@ function availableText(type, nodes) {
 
 const stepLabel = (step) => nodeLabel({ type: step.type, num: step.num ?? '' });
 
+// «{Абзац четвертий пункту 6 виключено …}», «{Абзаци четвертий і п'ятий … виключено}» (так само в src/amendments.js).
+const EXCLUDED_SUBPARA_NOTE = /^\{\s*Абзац(?:и)?\s[^}]*?виключено/iu;
+
 function locateIn(scopeNode, steps) {
   let cur = scopeNode;
   let note = null;
@@ -1035,6 +1038,11 @@ function locateIn(scopeNode, steps) {
       // Примітки про зміни, що стоять одразу після абзацу, стосуються саме його.
       const host = ownerOf(line);
       const at = host.items.findIndex((it) => it.kind === 'line' && it.n === line.n);
+      // Перед абзацом є виключені абзаци, від яких лишилися примітки: примітки порталу й акти про зміни часто рахують і їх
+      // — тоді «абзац N» інший. Не видаємо одну лічбу за безсумнівну (правило 8).
+      if (host === cur && host.items.slice(0, Math.max(at, 0)).some((it) => it.kind === 'note' && EXCLUDED_SUBPARA_NOTE.test(String(it.note?.text || '')))) {
+        note = [note, `Перед цим абзацом у «${nodePath(cur)}» є виключені абзаци (лишилися примітки). Сервер рахує лише чинні абзаци; примітки порталу й акти про зміни часто рахують і виключені — тоді абзац з цим номером інший. Перевірте, чи це той абзац.`].filter(Boolean).join(' ');
+      }
       for (let j = at + 1; at >= 0 && j < host.items.length && host.items[j].kind === 'note'; j++) items.push(host.items[j]);
       const sub = {
         type: 'subpara', num: String(n), rawNum: null, eId: `${cur.eId}__subpara_${n}`, heading: null,
@@ -1175,6 +1183,30 @@ export function locate(doc, ref) {
     if (why.length === 1) return finish(why[0].r);
   }
   return finish(r);
+}
+
+const HEADING_LINE = /^(?:стаття\s|(?:розділ|глава|параграф|підрозділ|книга)(?:\s|$)|§\s*\d)/iu;
+
+/**
+ * Елемента eId (є в doc) немає в розборі іншої редакції other. Перш ніж казати «немає», перевіряємо, чи не збився
+ * розбір тієї редакції (лапки без пари, незвичне оформлення). Ідемо від елемента вгору: якщо перший рядок елемента чи
+ * його старшого елемента (заголовок статті, розділу чи рядок завдовжки від 30 знаків) у тексті other є дослівно, —
+ * повертаємо цей рядок: елемент, імовірно, є, але розбір його не виділив (обережно: і для абзацу, що перемістився, —
+ * «не вдалося перевірити», а не «немає»). Якщо ж старший елемент у розборі other є, а власного рядка елемента в тексті
+ * немає, — null: його справді виключено чи перенумеровано.
+ */
+export function unparsedHeading(doc, other, eId) {
+  const r = locate(doc, eId);
+  if (!r.found) return null;
+  let otherLines = null;
+  for (let n = r.node; n && n.eId; n = n.parent) {
+    if (n !== r.node && locate(other, n.eId).found) return null;
+    const head = String(doc.lines[n.lineStart - 1]?.text ?? '').trim();
+    if (!head || !(HEADING_LINE.test(head) || head.length >= 30)) continue;
+    otherLines ??= new Set(other.lines.filter((l) => l.kind !== 'meta').map((l) => l.text.trim()));
+    if (otherLines.has(head)) return head;
+  }
+  return null;
 }
 
 /**

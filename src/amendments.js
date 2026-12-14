@@ -2875,7 +2875,52 @@ function excludedRetry(doc, ins, draft, renumber) {
   });
 }
 
-export function applyAll(doc, instructions, { edition = null, draft = new Draft(doc) } = {}) {
+/**
+ * Зміну застосовано до абзацу за лічбою сервера (лише чинні абзаци), а перед ним в елементі є виключені абзаци, від яких
+ * лишилися примітки. Примітки порталу й акти про зміни часто рахують і виключені — тоді «абзац N» означає інший чинний
+ * абзац, і «можна застосувати» не перевірено (правило 8 CLAUDE.md): попередження з обома абзацами, до чернетки не йде.
+ */
+function excludedAmbiguity(doc, ins, r, draft, renumber) {
+  // «Пункт 2 після абзацу четвертого доповнити …» — номер абзацу в insert.after; інакше — у цілі зміни.
+  const after = ins.op === 'insert_element' && ins.insert?.after?.at(-1)?.type === 'subpara' ? ins.insert.after : null;
+  const steps = after || ins.target || [];
+  const i = after ? steps.length - 1 : steps.map((s) => s.type).lastIndexOf('subpara');
+  if (i < 1 || !/^\d+$/.test(String(steps[i].num))) return null;
+  const withNum = (m) => {
+    const st = steps.map((x, j) => (j === i ? { ...x, num: String(m) } : x));
+    return after ? { ...ins, insert: { ...ins.insert, after: st } } : { ...ins, target: st };
+  };
+  const r0 = refFor(doc, ins, steps.slice(0, i));
+  if (r0.error) return null;
+  const host = locate(doc, r0.ref);
+  if (!host.found) return null;
+  const ex = excludedSubparas(host.node);
+  const n = Number(steps[i].num);
+  if (!ex.length || Math.min(...ex) > n) return null;
+  const lines = host.node.own || [];
+  const snip = (k) => {
+    const t = String(lines[k - 1]?.text ?? '').replace(/\s+/g, ' ').trim();
+    return t.length > 90 ? `${t.slice(0, 89)}…` : t;
+  };
+  const where = host.path || r0.label;
+  let other;
+  if (ex.includes(n)) other = `${nameOf('subpara', n)} — виключений`;
+  else {
+    const m = n - ex.filter((x) => x < n).length;
+    const alt = applyInstruction(doc, withNum(m), { draft, renumber });
+    other = `${nameOf('subpara', n)} — чинний абзац ${m}${snip(m) ? ` («${snip(m)}»)` : ''}, і зміна там ${alt.status === 'ok' ? 'теж виконується' : `не виконується (${alt.label})`}`;
+  }
+  return result(ins, 'check_element', {
+    ...r, status: 'check_element', ok: false, label: 'перевірте лічбу абзаців', warning: true, edit: null, excludedCount: true,
+    problems: [...(r.problems || []), `у «${where}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки. Сервер рахує лише чинні абзаци: ${nameOf('subpara', n)}${snip(n) ? ` — «${snip(n)}»` : ''}, і за цією лічбою зміна виконується. Якщо рахувати й виключені, як у примітках порталу й актах про зміни, ${other}. Перевірте, чи це той абзац`],
+  });
+}
+
+/**
+ * Застосовує інструкції по черзі. excludedCheck — попереджати про лічбу абзаців з виключеними (excludedAmbiguity);
+ * draft_amendments вимикає: там абзац називає сама людина, а текст змін складає сервер за своєю лічбою.
+ */
+export function applyAll(doc, instructions, { edition = null, draft = new Draft(doc), excludedCheck = true } = {}) {
   const out = [];
   const byN = new Map();
   // «частини другу і третю вважати відповідно частинами четвертою і п'ятою; у частині четвертій слова …» — далі в тексті
@@ -2942,8 +2987,10 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const dep = unappliedInserts.find((p) => p.target.length <= ins.target.length && pathKey(ins.target.slice(0, p.target.length)) === pathKey(p.target));
       if (dep) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню вставку (зміна № ${dep.n}) не застосовано, а з нею номери в цьому елементі змінюються`] });
     }
-    // Лише вставки, яких сервер не зміг перевірити: вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
-    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported') && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
+    if (excludedCheck && r.status === 'ok' && ins.op !== 'renumber') r = excludedAmbiguity(doc, ins, r, draft, renumber) || r;
+    // Лише вставки, яких сервер не зміг перевірити (зокрема за іншою лічбою абзаців — до чернетки вони не йдуть):
+    // вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
+    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount) && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила).
     if (r.ok && r.edit) draft.apply(r.edit);
