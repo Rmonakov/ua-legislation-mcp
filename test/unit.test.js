@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { decodeCp1251, decodeCp1251Fallback, charsetOf, decodeText } from '../src/cp1251.js';
-import { classifyLines, normalizeArticleId, extractArticle, findInText, outline, page } from '../src/text.js';
+import { classifyLines, normalizeArticleId, extractArticle, findInText, headingOf, outline, page } from '../src/text.js';
 import { parseStructure } from '../src/structure.js';
 import { parseDocRef, normalizeEdition, summarizeCard, cardToText, encodeNregPath, siteLink, fmtDate, basisLabel, fmtEditionDate, fmtFutureEdition, parsePublications, publicationLabel } from '../src/format.js';
 import { loadConfig, defaultCacheDir, VERSION } from '../src/config.js';
@@ -371,4 +371,33 @@ test('розділ «I. Внести зміни …:» — назва в сам�
     '1. Цей Закон набирає чинності з дня його опублікування.',
   ].join('\n'));
   assert.deepEqual(lines.map((l) => l.kind), ['section', 'text', 'text', 'text', 'section', 'text']);
+});
+
+test('заголовок статті чи розділу, а не рядок переліку або речення', () => {
+  for (const t of ['Стаття 23. Бюджетні призначення', 'Стаття 23', 'СТАТТЯ 5', 'Стаття 5 Визначення термінів', 'Стаття 12 Дія Закону', 'Стаття 6 (1)', 'Стаття 6 bis', 'Стаття 7 виключена']) {
+    assert.equal(headingOf(t)?.kind, 'article', t);
+  }
+  for (const t of ['Розділ III', 'РОЗДІЛ ІV ПРАВА', 'Розділ II. Права', 'Глава 13-А', 'Глава III-А', 'ГЛАВА 1 виключена.', 'КНИГА ПЕРША. ЗАГАЛЬНА ЧАСТИНА', 'Книга перша. Загальна частина', 'Розділ', 'КНИГА обліку посвідчень', '§ 32. Загальні вимоги', 'Розділ V "Прикінцеві положення"',
+    'Розділ I – Загальні положення', 'Розділ II - Права та обов’язки сторін', 'Глава одинадцята', 'Розділ двадцять перший. Інше']) {
+    assert.equal(headingOf(t)?.kind, 'section', t);
+  }
+  for (const t of [
+    'стаття 55;', 'стаття 23 щодо погодження з Комітетом', 'розділ III виключити;', 'Розділ перший доповнити статтею 5', 'розділ II доповнити статтею 9 такого змісту:', 'глава держави, уряду, міністри;',
+    'Стаття 29 цього Закону втрачає чинність з 1 травня', 'Стаття 9 Конституції України передбачає', 'Стаття 127 Кримінального кодексу України передбачає',
+    'Розділ V "Акти громадянського стану" зберігає свою чинність', 'Підрозділ внутрішнього аудиту здійснює такі функції:', 'Книга обліку об’єктів є допоміжним документом',
+  ]) {
+    assert.equal(headingOf(t), null, t);
+  }
+});
+
+test('стаття цілком: речення «Підрозділ внутрішнього аудиту …» її не обриває', () => {
+  const a = extractArticle([
+    'Стаття 45. Внутрішній аудит',
+    'Банк створює підрозділ внутрішнього аудиту.',
+    'Підрозділ внутрішнього аудиту здійснює такі функції:',
+    '1) перевіряє звітність.',
+    'Стаття 46. Інше',
+    'Інший текст.',
+  ].join('\n'), '45');
+  assert.match(a.text, /1\) перевіряє звітність\.$/);
 });
