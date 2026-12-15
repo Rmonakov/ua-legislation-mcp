@@ -431,6 +431,7 @@ export function effectsView(res) {
     acts,
     instructions: res.rep.results.length,
     notChecked: res.rep.results.filter((x) => x.r.status === 'not_checked').length,
+    annexed: res.rep.results.filter((x) => x.ins?.annexed).length,
     stopReason: res.stopReason || null,
     limits: res.limits,
   };
@@ -445,8 +446,11 @@ export function effectsText(v) {
     out.push('', 'У тексті не знайдено інструкцій змін («виключити», «вважати відповідно …», «викласти в такій редакції» тощо). Перевірте текст через check_amendments.');
     return out.join('\n');
   }
+  // Нова редакція чи зміни окремим документом («що додається») сервер не застосовує — і їхніх наслідків не бачить.
+  const annexedNote = v.annexed ? ['', `Змін, викладених окремим документом («в редакції, що додається», «зміни, що додаються»): ${v.annexed}. Їх сервер не застосовував, тож посилання на елементи, які вони викладають наново, виключають чи перенумеровують, не перевірено — звірте вручну.`] : [];
   if (!v.targets) {
     out.push('', 'Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів — посилань для перевірки немає.');
+    out.push(...annexedNote);
     const pending = v.acts.filter((a) => a.notChecked);
     if (pending.length || v.notChecked) out.push(...notCheckedActs(v));
     out.push('', 'Зміни, які сервер не застосував (помилки, «не розпізнано»), тут не враховано — дивіться check_amendments.');
@@ -459,6 +463,7 @@ export function effectsText(v) {
   out.push('', `Підсумок: виключаються чи перенумеровуються елементів — ${sev}; викладаються в новій редакції — ${counts.restate || 0}.`);
   out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).`);
   for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a)}`);
+  out.push(...annexedNote);
 
   for (const a of v.acts) {
     if (!a.targets.length) continue;

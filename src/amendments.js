@@ -687,6 +687,57 @@ const GERUND_CHANGE = /^(.*?)[Вв]нести\s+(?:зміну|зміни)\s+до
 const GERUND_INF = { доповнивши: 'доповнити', виклавши: 'викласти', замінивши: 'замінити', виключивши: 'виключити' };
 const TARGET_ACC = { пункту: 'пункт', підпункту: 'підпункт', абзацу: 'абзац', статті: 'статтю', частини: 'частину' };
 
+// «… виклавши її в редакції, що додається», «додаток 1 викласти в новій редакції (додається)», «… в редакції згідно з додатком»:
+// нова редакція — окремим документом.
+const ANNEXED_EDITION = /(?:в|у)\s+(?:(?:такій|новій)\s+)?редакції,?\s*(?:\(?\s*що\s+додається|\(\s*додається|згідно\s+з\s+додатком|наведеній\s+(?:в|у)\s+додатку)/iu;
+// «Внести до Порядку … зміни, що додаються», «Затвердити зміни, що вносяться до …, що додаються» — зміни окремим документом.
+const ANNEXED_CHANGES = /(?:зміни|зміну),?\s+(?:що\s+вно(?:ся|си)ться\s+(?:до|у|в)\s.+?,?\s+)?що\s+дода(?:ю|є)ться/iu;
+const ANNEXED_EDITION_REASON = 'нову редакцію викладено окремим документом, що додається: сервер не порівнює її з чинним текстом автоматично — звірте вручну (get_act_text з element і текст документа, що додається)';
+const ANNEXED_CHANGES_REASON = 'зміни викладено окремим документом, що додається («Зміни, що вносяться до …»), а його тексту тут немає — передайте в check_amendments і текст цього документа';
+const ANNEXED_CHANGES_UNREAD = 'зміни викладено окремим документом, що додається («Зміни, що вносяться до …»); документ у тексті є, але жодної інструкції змін у ньому сервер не розпізнав — перевірте вручну';
+const ANNEXED_CHANGES_NO_HEAD = 'зміни викладено окремим документом, що додається («Зміни, що вносяться до …»); заголовка такого документа в тексті не знайдено — якщо його передано, його інструкції перевірено окремо, якщо ні — передайте в check_amendments і його текст';
+// Заголовок документа змін: «ЗМІНИ, що вносяться до …», «ЗМІНА, що вноситься …», «ЗМІНИ» окремим рядком, «Зміни, що вносяться …».
+const CHANGES_DOC_HEAD = /^\s*(?:ЗМІН[ИА](?![\p{L}])|Змін[иа],?\s+що\s+внос)/u;
+
+/**
+ * Нова редакція чи зміни окремим документом, що додається, — не мовчимо: інакше людина прочитала б «інструкцій не
+ * знайдено» як «змін немає». Нерозпізнана інструкція в такому рядку стає «не перевіряється автоматично» з поясненням;
+ * рядок без інструкції — новою інструкцією. «Зміни, що додаються» — лише якщо нижче в тексті немає розібраних змін
+ * (документ зі змінами не передали).
+ */
+function annexedNotes(out, srcLines, { codes, docAct }) {
+  const added = [];
+  for (let k = 0; k < srcLines.length; k++) {
+    const l = String(srcLines[k]).replace(/\s+/g, ' ').trim();
+    const edition = ANNEXED_EDITION.test(l);
+    const changes = !edition && ANNEXED_CHANGES.test(l);
+    if (!edition && !changes) continue;
+    const line = k + 1;
+    let reason = ANNEXED_EDITION_REASON;
+    if (changes) {
+      // Документ змін у тексті і в ньому розібрано інструкції — їх перевірено звичайним порядком, окрема примітка не потрібна.
+      // Інструкції нижче без заголовка документа можуть бути й іншими змінами («2. Пункт 3 … виключити»), тож мовчки не пропускаємо.
+      const head = srcLines.findIndex((x, j) => j > k && CHANGES_DOC_HEAD.test(String(x)));
+      if (head >= 0 && out.some((x) => x.line > head + 1)) continue;
+      reason = head >= 0 ? ANNEXED_CHANGES_UNREAD : out.some((x) => x.line > line) ? ANNEXED_CHANGES_NO_HEAD : ANNEXED_CHANGES_REASON;
+    }
+    const refs = findReferences(l, { codes }).mentions.filter((m) => m.num || m.date || m.title);
+    const act = refs.length === 1 ? refs[0] : changes ? docAct : null;
+    const here = out.filter((x) => x.line === line);
+    if (here.length) {
+      for (const x of here.filter((y) => y.status === 'unrecognized')) Object.assign(x, { status: 'unsupported', reason, op: null, annexed: true }, x.act ? {} : { act: actView(act) });
+      continue;
+    }
+    added.push({ n: 0, line, raw: l.length > 300 ? `${l.slice(0, 299)}…` : l, act: actView(act), attachment: null, status: 'unsupported', reason, op: null, annexed: true });
+  }
+  if (!added.length) return;
+  out.push(...added);
+  out.sort((a, b) => a.line - b.line || (a.n || Infinity) - (b.n || Infinity));
+  const renum = new Map(out.map((x, i) => [x.n, i + 1]));
+  out.forEach((x, i) => (x.n = i + 1));
+  for (const x of out) if (x.renumber?.after != null) x.renumber.after = renum.get(x.renumber.after) ?? null;
+}
+
 export function parseInstructions(input, { codes = [] } = {}) {
   const src = String(input ?? '');
   const { text, map } = prepareText(src);
@@ -806,7 +857,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
     let at = at0;
     // Постанова «Внести до Порядку …, затвердженого постановою … від … № …, зміни, що додаються» — зміни окремим документом
     // («Зміни, що вносяться до Порядку …» часто без реквізитів): акт і затверджений документ — звідси.
-    const dd = t.match(/Внести\s+(?:до|у|в)\s+(.+?),?\s+(?:такі\s+)?зміни,?\s+що\s+додаються/iu);
+    const dd = t.match(/Внести\s+(?:до|у|в)\s+(.+?),?\s+(?:(?:такі\s+)?зміни,?\s+що\s+додаються|зміну,?\s+що\s+додається)/iu);
     if (dd) {
       const h = parseHeader(dd[1], [], codes);
       if (h?.act) {
@@ -824,7 +875,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
       docAttachment = h?.act ? h.attachment : null;
       docScope = [];
     }
-    const zm = t.match(/(?:ЗМІНИ|Зміни),?\s+що\s+вносяться\s+до\s/u);
+    const zm = t.match(/(?:ЗМІН[ИА]|Змін[иа]),?\s+що\s+вно(?:ся|си)ться\s+до\s/u);
     if (zm) {
       const tail = t.slice(zm.index);
       const stop = tail.search(/\s(?=Внести\s|\d+\.\s)/u);
@@ -832,11 +883,11 @@ export function parseInstructions(input, { codes = [] } = {}) {
       const refs = findReferences(title, { codes }).mentions.filter((m) => m.num || m.date || m.title);
       // «ЗМІНИ, що вносяться до Порядку …, вилученими відповідно до Закону України «…»» без «затвердженого …»: закон —
       // частина назви документа, а не акт, до якого вносяться зміни (акт — з постанови, якщо його там названо).
-      const nameWord = (title.replace(/^[\s\S]*?вносяться\s+до\s+/u, '').split(/\s+/)[0] || '').replace(/[^\p{L}]/gu, '');
+      const nameWord = (title.replace(/^[\s\S]*?вно(?:ся|си)ться\s+до\s+/u, '').split(/\s+/)[0] || '').replace(/[^\p{L}]/gu, '');
       const inName = ATTACH_WORD.test(nameWord) && !/затверджен/iu.test(title);
       if (!inName && refs.length === 1) {
         docAct = refs[0];
-        const th = parseHeader(title.replace(/^[\s\S]*?вносяться\s+до\s+/u, ''), [], codes);
+        const th = parseHeader(title.replace(/^[\s\S]*?вно(?:ся|си)ться\s+до\s+/u, ''), [], codes);
         docAttachment = th?.attachment || null;
         docScope = th?.scope || [];
       } else if (!inName && refs.length > 1) {
@@ -1374,6 +1425,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
     const prev = ins.line > 1 ? String(srcLines[ins.line - 2] ?? '').trim() : '';
     if (/^[1-9]\d?$/.test(prev)) ins.supHint = prev;
   }
+  annexedNotes(out, srcLines, { codes, docAct });
   return { instructions: out, docAct: actView(docAct) };
 }
 
