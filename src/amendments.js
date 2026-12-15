@@ -4,7 +4,7 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { findReferences, prepareText, readQuoted, stems } from './references.js';
-import { descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lineText, locate, nodePath, normalizeNum, ordinalValue } from './structure.js';
+import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, ordinalValue } from './structure.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
 
@@ -1848,6 +1848,8 @@ function similarity(a, b) {
 
 const digitsOf = (num) => normalizeForMatch(String(num ?? '')).t.replace(/\D/g, '');
 const plainInt = (num) => (/^\d+$/.test(String(num)) ? Number(num) : null);
+// «пункт 8 статті 17» у прикінцевих положеннях: у розборі це частина, а проєкт (і наступне «пункти 9–20 вважати …») каже «пункт».
+const typeAsNamed = (node, steps) => (steps?.[steps.length - 1]?.type === lawType(node) ? lawType(node) : node.type);
 const nameOf = (type, num) => `${NOM[type] || type} ${displayNum(num)}`;
 const span = (a, b) => (String(a) === String(b) ? `${a}` : `${a}–${b}`);
 
@@ -2134,7 +2136,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     if (isSpecial) return result(ins, 'unrecognized', { ...base, problems: ['виключення назви чи частини акта сервер не перевіряє'] });
     // Абзаци не є вузлами дерева: їх кількість — для перевірки «абзаци п'ятий – шостий вважати …» після виключення.
     const subparas = loc.node.type === 'subpara' ? ownLines(loc.node.parent).length : null;
-    return ok('', { info: { type: loc.node.type, num: loc.node.num, parent: loc.node.parent, subparas } });
+    return ok('', { info: { type: typeAsNamed(loc.node, ins.target), num: loc.node.num, parent: loc.node.parent, subparas } });
   }
 
   if (ins.op === 'restate' && loc.owner) {
@@ -2614,7 +2616,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (!nums.length) return result(ins, 'unrecognized', { ...base, problems: ['не названо номер нового елемента'] });
   // Елементи, додані попередніми змінами цього ж проєкту («доповнити підпунктом 6», далі «доповнити підпунктом 7»).
   const added = (draft.added?.get(`${parent.eId}|${type}`) || []).map((num) => ({ num, rawNum: null, added: true }));
-  const sibs = [...descendantsOfType(parent, type), ...added];
+  const sibs = [...childrenNamed(parent, type), ...added];
   if (nums.every(isDotted)) return insertDotted({ ins, parent, type, nums, contents, draft, base });
   if (nums.some(isDotted)) return result(ins, 'unrecognized', { ...base, problems: [`номери нових елементів (${nums.map(displayNum).join(', ')}) записано по-різному`] });
   const same = (c, num) => normalizeNum(c.num) === normalizeNum(num) || (/^\d+$/.test(num) && c.rawNum != null && digitsOf(c.rawNum) === num);
@@ -2721,11 +2723,11 @@ function applyReplaceElements(doc, ins, draft) {
  * зсуваються (про це — «… вважати …», checkRenumber).
  */
 function replaceNumbered(ins, locs, nodes, draft) {
-  const type = nodes[0].type;
+  const type = typeAsNamed(nodes[0], ins.targets[0]);
   const parent = nodes[0].parent;
   const nums = nodes.map((x) => plainInt(x.num));
   const ref = locs.map((x) => x.ref).join('; ');
-  if (nodes.some((x) => x.type !== type || x.parent !== parent) || nums.some((x, k) => x == null || (k && x !== nums[k - 1] + 1))) {
+  if (nodes.some((x) => x.type !== nodes[0].type || x.parent !== parent) || nums.some((x, k) => x == null || (k && x !== nums[k - 1] + 1))) {
     return result(ins, 'unrecognized', { ref, problems: ['замінюються елементи, що не йдуть підряд в одному елементі, — сервер такого не перевіряє'] });
   }
   if (ins.newType !== type) return result(ins, 'unrecognized', { ref, problems: [`замінюються ${NOM[type]}и, а нові елементи — ${NOM[ins.newType]}и: сервер такого не перевіряє`] });
@@ -3065,12 +3067,12 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if (ins.op === 'replace_elements' && r.info.replaced) {
       const { from, to } = r.info.replaced;
       const d = r.info.count - (to - from + 1);
-      const last = Math.max(...descendantsOfType(r.info.parent, r.info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
+      const last = Math.max(...childrenNamed(r.info.parent, r.info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
       const pl = { point: 'пунктів', subpoint: 'підпунктів', item: 'підпунктів', para: 'частин', article: 'статей', section: 'розділів', chapter: 'глав' }[r.info.type] || 'елементів';
       if (d && to < last) r.problems.push(`після заміни номери наступних ${pl} (${span(to + 1, last)}) мали б змінитися, але в тексті змін про це не сказано`);
     }
     if (ins.op === 'delete_element' && plainInt(r.info.num)) {
-      const last = Math.max(...descendantsOfType(r.info.parent, r.info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
+      const last = Math.max(...childrenNamed(r.info.parent, r.info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
       if (Number(r.info.num) < last) r.problems.push(`після виключення ${GEN[r.info.type]} ${r.info.num} нумерацію наступних (${span(Number(r.info.num) + 1, last)}) не змінено`);
     }
   }
@@ -3097,7 +3099,7 @@ function checkRenumber(ins, byN) {
   } else if (prev.ins.op === 'insert_element' && info.nums?.length) {
     // Нумерований елемент: якщо новий став перед чинним (info.mid), чинні від його номера до останнього зсуваються.
     if (info.mid) {
-      const last = Math.max(...descendantsOfType(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
+      const last = Math.max(...childrenNamed(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
       for (let k = plainInt(info.nums[0]); k <= last; k++) {
         expFrom.push(k);
         expTo.push(k + info.count);
@@ -3105,7 +3107,7 @@ function checkRenumber(ins, byN) {
     }
   } else if (prev.ins.op === 'replace_elements' && info.replaced) {
     // «пункти 1–3 замінити пунктами 1 та 2» → пункт 4 стає пунктом 3.
-    const last = Math.max(...descendantsOfType(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
+    const last = Math.max(...childrenNamed(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
     const d = info.count - (info.replaced.to - info.replaced.from + 1);
     if (d) {
       for (let k = info.replaced.to + 1; k <= last; k++) {
@@ -3116,7 +3118,7 @@ function checkRenumber(ins, byN) {
   } else if (prev.ins.op === 'delete_element' && plainInt(info.num)) {
     const last = info.type === 'subpara' && info.subparas >= Number(info.num)
       ? info.subparas
-      : Math.max(...descendantsOfType(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
+      : Math.max(...childrenNamed(info.parent, info.type).map((c) => plainInt(c.num)).filter((x) => x != null));
     for (let k = Number(info.num) + 1; k <= last; k++) {
       expFrom.push(k);
       expTo.push(k - 1);
@@ -3128,7 +3130,7 @@ function checkRenumber(ins, byN) {
   const typeOk = from.every((x) => x.type === info.type) && to.every((x) => x.type === info.type);
   if (typeOk && same(from.map((x) => x.num), expFrom) && same(to.map((x) => x.num), expTo)) {
     // У чернетці (текст після змін) зсунуті пункти й підпункти отримують нові номери: «4) …» → «5) …».
-    const renum = info.type === 'subpara' ? [] : descendantsOfType(info.parent, info.type).flatMap((c) => {
+    const renum = info.type === 'subpara' ? [] : childrenNamed(info.parent, info.type).flatMap((c) => {
       const k = expFrom.indexOf(plainInt(c.num));
       const line = k >= 0 ? nodeLines(c)[0] : null;
       return line == null ? [] : [{ line, from: c.rawNum ?? c.num, to: String(expTo[k]) }];
