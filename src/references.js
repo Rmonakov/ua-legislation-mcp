@@ -147,6 +147,21 @@ function numToken(tok) {
  * Ланцюжок елементів, що стоїть безпосередньо перед назвою акта: «пункту 3 частини першої статті 23», «статей 5 і 7»,
  * «пункту 14 Порядку …, затвердженого». Повертає посилання для locate (по одному на кожен елемент переліку).
  */
+/**
+ * Назва затвердженого документа перед «…, затвердженим постановою» у визначенні скорочення: «Положенням про Міністерство …,
+ * затвердженим постановою … № 1029 (далі – Положення)» → «Положенням про Міністерство …». Від слова, яким починається
+ * скорочення (з великої літери), до «затвердж…». Не знайшли — null.
+ */
+function approvedName(text, actStart, alias) {
+  const before = text.slice(Math.max(0, actStart - 400), actStart);
+  const ap = before.match(/,?\s*затверджен\p{L}*\s*$/u);
+  if (!ap) return null;
+  const head = before.slice(0, ap.index);
+  const key = String(alias).slice(0, 5).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const last = [...head.matchAll(new RegExp(`(?<![\\p{L}])${key}\\p{L}*`, 'gu'))].pop();
+  return last ? head.slice(last.index).replace(/\s+/g, ' ').trim() : null;
+}
+
 export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false } = {}) {
   const none = { refs: [], raw: '', start: null };
   const from = Math.max(0, pos - 500);
@@ -164,6 +179,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false } 
   // Анафора між елементом і видом акта («статті 23 зазначеного Закону»).
   if (i >= 0 && ANAPHOR_WORDS.has(tokens[i].t.toLowerCase())) i--;
   let attachment = null;
+  let docName = null;
   if (i >= 0 && APPROVED_RE.test(stripEdge(tokens[i].t))) {
     // «… пункту 14 Порядку ведення Реєстру, затвердженого постановою …», «пункту 26⁵ Обов’язкових вимог до …, затверджених …»:
     // назва затвердженого документа починається зі слова з великої літери одразу після номера елемента.
@@ -190,6 +206,9 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false } 
     // Без відомого слова («Порядку», «Положення», «вимог»…) — перше слово назви; locate тоді шукає спершу в постанові,
     // далі в затверджених документах.
     if (!attachment) attachment = stripEdge(tokens[nameStart].t);
+    // Повна назва — щоб серед кількох затверджених документів («Положення про Міністерство …» і ще одне «Положення …»)
+    // знайти саме цей (locate, title).
+    docName = tokens.slice(nameStart, i).map((x) => x.t).join(' ').replace(/[,\s]+$/u, '');
     i = nameStart - 1;
   }
   // «… статті 3 і додатка до Закону», «пункту 2 додатка 1 до постанови»: «до» обривало ланцюжок, і елементи мовчки випадали.
@@ -349,6 +368,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false } 
   if (attachment) refs = refs.map((r) => `${r} ${attachment}`);
   const res = more ? { refs, raw, start, more } : { refs, raw, start };
   if (annex) res.annex = annex.raw;
+  if (docName) res.docName = docName;
   return res;
 }
 
@@ -375,6 +395,7 @@ const MINJUST_AT = /^зареєстрован\p{L}*\s+(?:в|у)\s+Міністе
 const ISSUER_STOP = /^(від|№|N|за|про|щодо|і|та|й|або|у|в|на|до|з|із|зі|яким|якою|який|яка|які|що|це)$/i;
 const ISSUER_SMALL = /^(і|та|й|з|із|у|в|при|для)$/i;
 const SEP_AT = /^[\s,]+/;
+const TITLE_LIKE = /^\s*(?:Про|Деякі|Питання|Щодо|Окремі|Основи)\s/u;
 
 /**
  * Видавець після виду акта: «Кабінету Міністрів України», «Міністерства освіти і науки України», «Мінцифри».
@@ -434,7 +455,10 @@ function readRequisites(text, at, { issuer: withIssuer = true } = {}) {
     } else if (!r.num && (m = s.match(NUM_AT))) {
       r.num = m[1].replace(/[-‐–]$/, '');
       pos += skip + m[0].length;
-    } else if (!r.title && isQuote(s[0]) && (m = readQuoted(s, 0))) {
+    } else if (!r.title && isQuote(s[0]) && (m = readQuoted(s, 0)) && (!sep?.[0].includes(',') || TITLE_LIKE.test(m.title)) && !/^\s*\p{Ll}/u.test(m.title)) {
+      // Після коми в лапках буває й цитата норми («… № 950, «Якщо реалізація акта потребує …»»), а не назва акта: назвою
+      // вважаємо лише «Про …», «Деякі питання …», «Питання …» — решту лишаємо для перевірки цитат. З малої літери назва
+      // не починається: «№ 662-р «пункт 1 цього розпорядження не застосовується …»» — цитата.
       r.title = m.title;
       pos += skip + m.end;
     } else if (!r.minjust && (m = s.match(MINJUST_AT))) {
@@ -801,6 +825,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       elementsUncertain: el.uncertain,
       elementsMore: el.more,
       ...(el.annex ? { elementsAnnex: el.annex } : {}),
+      ...(el.docName ? { elementsDoc: el.docName } : {}),
       anaphor,
     };
     mentions.push(mention);
@@ -908,7 +933,8 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       const sep = t.match(/^(?:\s*,\s*|\s+(?:і|та|й)\s+)/);
       if (!sep || !isQuote(t[sep[0].length])) break;
       const q = readQuoted(t, sep[0].length);
-      if (!q) break;
+      // Лише назва («Про Y», «Деякі питання …»), а не цитата норми після реквізитів («… № 950, «Якщо …»»).
+      if (!q || !TITLE_LIKE.test(q.title)) break;
       const s = pos + sep[0].length;
       mentions.push({
         kind, start: s, end: pos + q.end, line: lineOf(text, s), raw: t.slice(sep[0].length, q.end),
@@ -955,7 +981,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
     const defEnd = m.end + d[0].length;
     // «пункт 5 Порядку» — пункт затвердженого документа, а не самої постанови (для закону чи кодексу — сам акт).
     const attach = type === 'doc' && !['law', 'code', 'constitution'].includes(m.kind);
-    aliases.push({ name, stems: st, words: name.match(WORD_RE) || [], type, single, attach, target: m, defStart, defEnd });
+    aliases.push({ name, stems: st, words: name.match(WORD_RE) || [], type, single, attach, target: m, defStart, defEnd, docName: attach ? approvedName(text, m.start, name) : null });
   }
   // Визначення, яких сервер не прийняв («(далі – Закон)» після постанови чи після нерозпізнаного акта), теж закривають
   // попереднє однойменне скорочення: «пункт 1 Закону» після них — сумнів, а не попередній закон.
@@ -1016,7 +1042,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         mentions.push({
           kind: a.target.kind, start, end: e, line: lineOf(text, start), raw: text.slice(start, e).replace(/\s+/g, ' ').trim(),
           issuer: null, date: null, num: null, title: null, minjust: null, elements: refs, elementsRaw: el.raw, elementsUncertain: el.uncertain, elementsMore: el.more, anaphor: false,
-          elementsAnnex: el.annex, aliasOf: a.target, aliasName: a.name,
+          elementsAnnex: el.annex, ...(a.docName || el.docName ? { elementsDoc: a.docName || el.docName } : {}), aliasOf: a.target, aliasName: a.name,
         });
         k += a.stems.length - 1;
         break;

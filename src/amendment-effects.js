@@ -342,7 +342,7 @@ export function externalHits({ text, doc, nreg, targets, index, dicts, codes }) 
     if (inAmendment(found.text, m.start, m.end)) continue;
     const owner = owners.get(m.line);
     for (const ref of m.elements) {
-      for (const t of matchTargets(locate(doc, ref), targets, null)) {
+      for (const t of matchTargets(locate(doc, ref, { title: m.elementsDoc }), targets, null)) {
         const key = `${t.eId}|${m.start}`;
         if (seen.has(key)) continue;
         seen.add(key);

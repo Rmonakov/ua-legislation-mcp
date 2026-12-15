@@ -14,6 +14,7 @@ import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
 import { statsOf } from './usage-stats.js';
+import { normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
 import { LinksStore, RELATION_FILTERS, RELATION_NAMES, groupRelations, parseCardLinks, relationsOf, withCardCounts } from './links.js';
 
@@ -93,6 +94,9 @@ function fail(err) {
 function json(obj) {
   return { content: [{ type: 'text', text: JSON.stringify(obj) }], structuredContent: obj };
 }
+
+// Запит, що починається видом затвердженого документа: «Положення про Міністерство …», «Порядок ведення …».
+const APPROVED_DOC_QUERY = /^(положення|порядок|правила|статут|інструкція|регламент|методика|методичні\s+рекомендації)\s+(?:про\s+)?(.+)$/iu;
 
 /** Порожній результат search_acts: що саме перевірено і чому це ще не означає, що акта немає. */
 function notFoundText(query, r, inForceOnly) {
@@ -234,6 +238,28 @@ export function createMcpServer({ client, index, links = null, compat = false, o
   const feedbackFile = client.cfg?.feedbackFile || '';
   const instructions = [SERVER_INSTRUCTIONS, extraNote, feedbackFile ? feedbackInstruction() : ''].filter(Boolean).join('\n');
   const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions });
+  // Невідомий параметр («date» замість «edition») SDK мовчки відкидає — і відповідь була б не про те, про що просили
+  // (поточна редакція замість редакції на дату). Приймаємо зайві ключі в схему й відмовляємо з поясненням.
+  {
+    const register = server.registerTool.bind(server);
+    server.registerTool = (name, config, handler) => {
+      const shape = config.inputSchema;
+      if (!shape || shape instanceof z.ZodType) return register(name, config, handler);
+      const known = Object.keys(shape);
+      return register(name, { ...config, inputSchema: z.looseObject(shape) }, async (args, ...rest) => {
+        const extra = Object.keys(args || {}).filter((k) => !known.includes(k));
+        if (!extra.length) return handler(args, ...rest);
+        const list = extra.map((k) => `«${k}»`).join(', ');
+        const hint = known.includes('edition') && extra.some((k) => /date|дат|as_?of|on_?date|redak|ed$/iu.test(k))
+          ? ' Редакцію задає edition — дата самої редакції (РРРРММДД); якщо такої редакції немає, сервер назве наявні.'
+          : '';
+        return {
+          content: [{ type: 'text', text: `${name} не має параметра ${list} — виклик не виконано, щоб не повернути інше, ніж просили. Параметри: ${known.join(', ') || 'немає'}.${hint} Повторіть виклик з цими параметрами.` }],
+          isError: true,
+        };
+      });
+    };
+  }
   if (onToolResult) {
     const register = server.registerTool.bind(server);
     server.registerTool = (name, config, handler) =>
@@ -260,6 +286,40 @@ export function createMcpServer({ client, index, links = null, compat = false, o
     return { mode: 'find', state, found: r };
   }
 
+  /**
+   * «Положення про Міністерство …», «Порядок …», «Статут …» затверджують постановою чи наказом, у назві яких цих слів часто
+   * немає («Деякі питання діяльності Міністерства …»): пошук за назвою їх не бачить, а знаходить старі акти зі словом
+   * «Положення». Тоді — окремим блоком чинні акти, у назві яких є решта слів запиту, новіші першими. Не стверджуємо, що
+   * документ там є: людина (асистент) перевіряє через get_act_text.
+   */
+  async function approvingActs(query, shown, dicts) {
+    const m = String(query).trim().match(APPROVED_DOC_QUERY);
+    if (!m) return [];
+    const rest = m[2].trim();
+    if (rest.split(/\s+/).length < 2) return [];
+    // Чинний акт, у назві якого є весь запит («Порядок ведення Єдиного державного реєстру …»), уже знайдено — блок зайвий.
+    const whole = normalizeForSearch(query);
+    if (shown.some((d) => d.status === 5 && d.norm.includes(whole))) return [];
+    const r = await searchActs(rest, { limit: 200, inForceOnly: true });
+    if (r.mode !== 'index') return [];
+    const seen = new Set(shown.map((d) => d.nreg));
+    const word = m[1].toLowerCase().slice(0, 5);
+    // Першими — «(Деякі) питання …» (так зазвичай називають постанову, що затверджує положення про орган), новіші першими;
+    // далі — решта в порядку пошуку.
+    const date = (d) => String(d.organs[0]?.date || '');
+    const left = r.docs.filter((d) => !seen.has(d.nreg) && !d.norm.includes(word));
+    const issues = left.filter((d) => /^(?:деякі\s+)?питання\s/u.test(d.norm)).sort((a, b) => date(b).localeCompare(date(a)));
+    const docs = [...issues, ...left.filter((d) => !issues.includes(d))].slice(0, 5);
+    if (!docs.length) return [];
+    const kind = `${m[1].charAt(0).toUpperCase()}${m[1].slice(1).toLowerCase()}`;
+    return [
+      '',
+      `Документ на кшталт «${kind} …» затверджують постановою чи наказом, у назві якого цього слова може не бути («Деякі питання діяльності …»). Чинні акти, у назві яких є решта слів запиту («${rest}»):`,
+      ...docs.map((d) => docLine(d, dicts)),
+      `Чи є в такому акті потрібний документ і чи він чинний — перевірте: get_act_text з nreg і outline або element («пункт 1 ${kind} …»).`,
+    ];
+  }
+
   server.registerTool(
     'search_acts',
     {
@@ -280,8 +340,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       try {
         const r = await searchActs(query, { limit: limit ?? 10, inForceOnly: !!in_force_only, partial: true });
         if (r.mode === 'index') {
-          if (!r.docs.length) return ok(notFoundText(query, r, !!in_force_only));
           const dicts = await client.getDicts();
+          const extra = await approvingActs(query, r.docs, dicts);
+          if (!r.docs.length) return ok([notFoundText(query, r, !!in_force_only), ...extra].join('\n'));
           if (r.partial) {
             return ok([
               `Акта, у назві якого є всі слова запиту «${query}» (як є чи в іншій формі${r.formWords.length < r.words.length ? `; в інших формах — лише перші ${r.formWords.length} слів` : ''}), не знайдено.`,
@@ -289,9 +350,10 @@ export function createMcpServer({ client, index, links = null, compat = false, o
               ...r.docs.map((d) => `${docLine(d, dicts)}\n  немає в назві: ${r.missing.get(d.nreg).map((w) => `«${w}»`).join(', ')}`),
               '',
               'Порожній чи неповний результат пошуку не означає, що акта немає: пошук іде лише за назвою. Спробуйте номер або дату акта, інші слова з назви.',
+              ...extra,
             ].join('\n'));
           }
-          return ok([`Знайдено (${r.docs.length}):`, ...r.docs.map((d) => docLine(d, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.'].join('\n'));
+          return ok([`Знайдено (${r.docs.length}):`, ...r.docs.map((d) => docLine(d, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.', ...extra].join('\n'));
         }
         const note = r.state === 'building' ? 'Локальний перелік документів ще завантажується; результат з офіційного пошуку порталу.' : 'Локальний перелік документів недоступний; результат з офіційного пошуку порталу.';
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
