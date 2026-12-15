@@ -98,6 +98,16 @@ export function readCases(listFile, kind, shard = null) {
   return cases.map((c) => ({ ...c, files: c.files?.map(abs), file: c.file && abs(c.file), changes: c.changes?.map(abs), tables: c.tables?.map(abs) }));
 }
 
+/** Чому акт не перевірено: offline — немає в кеші; failed — збій самого коду (помилка без звернення до порталу). */
+export const actFailure = (a) => (a?.skipped || /немає в кеші/.test(a?.error || '') ? 'offline' : a?.error ? 'failed' : null);
+
+/** Повна перевірка на списку справ має сенс лише з довідниками: без них вид акта й видавець не визначаються. */
+export async function openForCases(src) {
+  const code = await openOffline(src ? path.resolve(src) : undefined);
+  if (!code.dicts) throw Object.assign(new Error('У кеші немає довідників (typ.txt, organs.txt). Спершу запустіть сервер і виконайте пошук (search_acts).'), { kind: 'no_index' });
+  return code;
+}
+
 /** Короткий відбиток тексту: видно, що елемент той самий чи інший, а самого тексту в результатах немає. */
 export const textHash = (s) => (s == null ? null : crypto.createHash('sha256').update(String(s).replace(/\s+/g, ' ').trim()).digest('hex').slice(0, 12));
 

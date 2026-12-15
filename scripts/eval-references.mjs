@@ -22,11 +22,11 @@ import { IndexStore, titleKey } from '../src/index-store.js';
 import { findReferences, normalizeInput } from '../src/references.js';
 import { resolveAll } from '../src/check-references.js';
 import { fmtDate, statusLabel } from '../src/format.js';
-import { openOffline, option, readCases, readInput, shorten, textHash } from './lib/offline.mjs';
+import { actFailure, openForCases, option, readCases, readInput, shorten, textHash } from './lib/offline.mjs';
 
 /**
  * Кожна згадана стаття чи пункт окремо: state — found (є) | missing (НЕМАЄ) | unchecked (не перевірено) |
- * offline (тексту чи картки акта немає в кеші).
+ * offline (тексту чи картки акта немає в кеші) | failed (збій коду).
  */
 export function elementItems(rep) {
   const out = [];
@@ -40,7 +40,7 @@ export function elementItems(rep) {
         out.push({ ...base, ref: e.ref, state: e.found ? 'found' : e.unverifiable ? 'unchecked' : 'missing', eId: e.eId || null, hash: textHash(e.text), problem: shorten(e.error, 200) });
       }
     } else {
-      const state = (a?.error || a?.skipped) && !m.elementsUncertain ? 'offline' : 'unchecked';
+      const state = (!m.elementsUncertain && actFailure(a)) || 'unchecked';
       for (const ref of m.elements) out.push({ ...base, ref, state, eId: null, hash: null, problem: shorten(m.elementsUncertain || a?.error, 200) });
     }
     if (m.elementsAnnex) out.push({ ...base, ref: m.elementsAnnex, state: 'unchecked', eId: null, hash: null, problem: 'додатки не шукаються' });
@@ -48,9 +48,22 @@ export function elementItems(rep) {
   return out;
 }
 
+/** Який акт визначено за кожною згадкою і що до нього зауважено (реквізити, чинність, назва). */
+export function actItems(view) {
+  return view.items.flatMap((x) => x.lines.map((line) => ({ line, mention: shorten(x.mention, 220), nreg: x.nreg, status: x.status, notes: x.issues.filter((i) => !i.startsWith('елемент «')) })));
+}
+
+const quoteItem = (q) => ({
+  line: q.line,
+  nreg: q.row?.r.doc?.nreg || null,
+  status: q.result.status,
+  quote: shorten(q.inner, 220),
+  hash: textHash((q.row?.elements || []).filter((e) => e.found).map((e) => e.text).join('\n') || q.act?.edition),
+});
+
 /** Справи зі списку → {tool, indexDate, cases: [{id, items, quotes, acts, unresolved} | {id, error}]}. */
 export async function evaluateCases(cases, { mod, client, index, dicts }) {
-  const { checkReferences } = await mod('check-references.js');
+  const { checkReferences, reportView } = await mod('check-references.js');
   const out = [];
   for (const c of cases) {
     try {
@@ -58,8 +71,8 @@ export async function evaluateCases(cases, { mod, client, index, dicts }) {
       out.push({
         id: c.id,
         items: elementItems(rep),
-        quotes: (rep.quotes || []).map((q) => ({ line: q.line, nreg: q.row?.r.doc?.nreg || null, status: q.result.status, quote: shorten(q.inner, 220) })),
-        acts: rep.rows.filter((x) => x.r.state === 'found').length,
+        quotes: (rep.quotes || []).map(quoteItem),
+        acts: actItems(reportView(rep)),
         unresolved: rep.rows.filter((x) => x.r.state !== 'found').length,
       });
     } catch (err) {
@@ -86,7 +99,7 @@ async function mainJson(argv) {
   const list = option(argv, '--cases');
   if (!list) throw new Error('--json потребує --cases <список.json> (формат — у scripts/lib/offline.mjs)');
   const src = option(argv, '--src');
-  const result = await evaluateCases(readCases(list, 'references', option(argv, '--shard')), await openOffline(src ? path.resolve(src) : undefined));
+  const result = await evaluateCases(readCases(list, 'references', option(argv, '--shard')), await openForCases(src));
   await new Promise((done) => process.stdout.write(JSON.stringify(result), done));
 }
 

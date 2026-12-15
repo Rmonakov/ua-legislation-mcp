@@ -38,7 +38,7 @@ import { pathToFileURL } from 'node:url';
 import { RadaClient, RadaError } from '../src/rada-client.js';
 import { STATUS_LABEL, normalizeForMatch } from '../src/amendments.js';
 import { COLUMN_OLD } from '../src/compare-table.js';
-import { cacheOnly, openOffline, option, readCases, readInput, shorten as short, textHash } from './lib/offline.mjs';
+import { actFailure, cacheOnly, openForCases, openOffline, option, readCases, readInput, shorten as short, textHash } from './lib/offline.mjs';
 
 const ERRORS = ['no_element', 'no_words', 'many_words', 'numbering'];
 const GROUP_WORD = { так: 'ok', перевірити: 'check_element', помилка: 'error', вручну: 'manual' };
@@ -47,7 +47,7 @@ const ALL_CODES = Object.keys(STATUS_LABEL);
 
 /** Група статусу: ok | check_element | error | manual | offline (не перевірено — немає в кеші чи інша помилка доступу). */
 export function statusGroup(status) {
-  if (status === 'offline' || status === 'not_checked') return 'offline';
+  if (status === 'offline' || status === 'failed' || status === 'not_checked') return 'offline';
   if (ERRORS.includes(status)) return 'error';
   if (status === 'unrecognized' || status === 'unsupported') return 'manual';
   return status;
@@ -122,13 +122,13 @@ export function leftColumnDiffs(tableView) {
 export const CacheOnlyClient = cacheOnly(RadaClient, RadaError);
 
 /**
- * Статус кожної інструкції; «немає в кеші» (offline) відокремлено від «не розпізнано».
- * hash — відбиток тексту елемента, до якого застосовано зміну.
+ * Статус кожної інструкції; «немає в кеші» (offline) і збій коду (failed) відокремлено від «не розпізнано».
+ * Відбитки: hash — текст елемента до зміни, change — слова й новий зміст з інструкції, result — текст після зміни.
  */
 export function instructionItems(rep) {
   return rep.results.map(({ ins, r, nreg }) => {
     const a = nreg ? rep.acts.get(nreg) : null;
-    const offline = a && (a.error || a.skipped) && !a.results;
+    const failure = a && !a.results ? actFailure(a) : null;
     return {
       n: ins.n,
       line: ins.line,
@@ -136,11 +136,13 @@ export function instructionItems(rep) {
       op: ins.op || null,
       nreg: nreg || null,
       edition: a?.edition || null,
-      status: offline ? 'offline' : r.status,
+      status: failure || r.status,
       problems: r.problems || [],
       element: r.ref || r.path || ins.targetRef || '',
       eId: r.eId || null,
       hash: textHash(r.oldText),
+      change: textHash(JSON.stringify([ins.words, ins.contentRaw, ins.newType, ins.newNums, ins.renumber].map((v) => v ?? null))),
+      result: textHash(r.newText),
     };
   });
 }
@@ -198,7 +200,7 @@ async function mainJson(argv) {
   const list = option(argv, '--cases');
   if (!list) throw new Error('--json потребує --cases <список.json> (формат — у scripts/lib/offline.mjs)');
   const src = option(argv, '--src');
-  const result = await evaluateCases(readCases(list, 'amendments', option(argv, '--shard')), await openOffline(src ? path.resolve(src) : undefined));
+  const result = await evaluateCases(readCases(list, 'amendments', option(argv, '--shard')), await openForCases(src));
   await new Promise((done) => process.stdout.write(JSON.stringify(result), done));
 }
 

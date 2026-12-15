@@ -18,13 +18,24 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // ─── Правила порівняння ───────────────────────────────────────────────────
 
-const ins = (line, status, x = {}) => ({ line, status, nreg: '1-20', eId: `art_${line}`, element: `стаття ${line}`, op: 'restate', raw: `зміна ${line}`, hash: 'h', ...x });
+const ins = (line, status, x = {}) => ({ line, status, nreg: '1-20', eId: `art_${line}`, element: `стаття ${line}`, op: 'restate', raw: `зміна ${line}`, hash: 'h', change: 'c', result: status === 'ok' ? 'r' : null, ...x });
 const ref = (line, state, x = {}) => ({ line, state, nreg: '1-20', ref: `стаття ${line}`, eId: state === 'found' ? `art_${line}` : null, mention: `згадка ${line}`, hash: 'h', ...x });
 const run = (items, refs, x = {}) => ({
   amendments: { indexDate: 1, cases: [{ id: 'A', items, table: { checked: 0, matched: 0 }, ...x.a }] },
-  references: { indexDate: 1, cases: [{ id: 'R', items: refs, quotes: [], acts: 1, unresolved: 0, ...x.r }] },
+  references: { indexDate: 1, cases: [{ id: 'R', items: refs, quotes: [], acts: [], unresolved: 0, ...x.r }] },
 });
 const LIST = { amendments: [{ id: 'A', labels: [] }], references: [{ id: 'R' }] };
+const range = (n, f) => Array.from({ length: n }, (_, i) => f(i + 1));
+const act = (line, x = {}) => ({ line, mention: `згадка ${line}`, nreg: '1-20', status: 'чинний', notes: [], ...x });
+const quote = (line, status, x = {}) => ({ line, nreg: '1-20', status, quote: `слова ${line}`, hash: 'h', ...x });
+/** Перевіряє обидва боки межі: рівно стільки — пройдено, на одне більше — код 1 з поясненням. */
+function atLimit(limit, make, why) {
+  for (const [n, code] of [[limit, 0], [limit + 1, 1]]) {
+    const r = compare(...make(n), LIST);
+    assert.equal(r.code, code, `${why}, ${n}: ${[...r.worse, ...r.unverifiable].join('; ')}`);
+    if (code) assert.match(r.worse.join('\n'), why);
+  }
+}
 const BASE = run([ins(1, 'ok'), ins(2, 'no_words'), ins(3, 'unrecognized')], [ref(1, 'found'), ref(2, 'missing'), ref(3, 'unchecked')]);
 
 test('ворота: без змін — 0', () => {
@@ -52,18 +63,18 @@ test('ворота: нове «можна застосувати», «є» чи 
   assert.notEqual(confirmKey('element', 'R', ref(2, 'found')), confirmKey('element', 'R', ref(2, 'found', { hash: 'інший' })));
 });
 
-test('ворота: «так» про інший елемент того самого рядка — теж нове; інші межі того самого елемента — лише показано', () => {
+test('ворота: «так» про інший елемент чи про інший текст того самого елемента — теж нове', () => {
   const other = run([ins(1, 'ok', { eId: 'art_9' }), ins(2, 'no_words'), ins(3, 'unrecognized')], [ref(1, 'found', { eId: 'att_2__art_1' }), ref(2, 'missing'), ref(3, 'unchecked')]);
   const r = compare(BASE, other, LIST);
   assert.equal(r.code, 1);
   assert.equal(r.lists.newPositives.length, 2);
-  assert.equal(r.lists.lost.length, 2);
 
   const longer = structuredClone(BASE);
   longer.references.cases[0].items[0].hash = 'довший';
   const m = compare(BASE, longer, LIST);
-  assert.equal(m.code, 0);
-  assert.equal(m.lists.moved.length, 1);
+  assert.equal(m.code, 1);
+  assert.match(m.worse.join(), /«є» — 1; з них 1 — «так» було й раніше, але елемент, його текст чи результат зміни тепер інший/);
+  assert.equal(m.lists.lost.length, 0);
 });
 
 test('ворота: друга однакова зміна в тому самому рядку — нове «можна застосувати»', () => {
@@ -71,6 +82,66 @@ test('ворота: друга однакова зміна в тому само�
   const r = compare(BASE, twice, LIST);
   assert.equal(r.code, 1);
   assert.equal(r.lists.newPositives[0].after.raw, 'ще одна');
+});
+
+test('ворота: дві зміни в одному рядку помінялися відповідями або результат зміни інший — нове «можна застосувати»', () => {
+  const pair = (a, b) => run([ins(1, a, { change: 'А→Б' }), ins(1, b, { change: 'В→Г' })], []);
+  const swap = compare(pair('ok', 'no_words'), pair('no_words', 'ok'), LIST);
+  assert.equal(swap.code, 1);
+  assert.match(swap.worse.join(), /«можна застосувати» — 1/);
+  assert.equal(swap.lists.newErrors.length, 1);
+
+  const cut = structuredClone(BASE);
+  cut.amendments.cases[0].items[0].result = 'обрізаний текст';
+  assert.match(compare(BASE, cut, LIST).worse.join(), /«можна застосувати» — 1; з них 1 — «так» було й раніше/);
+});
+
+test('ворота: цитата «дослівно, крім форм слів» стала «дослівно» — нове; зникли «дослівно» — за межею', () => {
+  const quotes = (xs) => run([ins(1, 'ok')], [ref(1, 'found')], { r: { quotes: xs } });
+  assert.match(compare(quotes([quote(1, 'forms')]), quotes([quote(1, 'exact')]), LIST).worse.join(), /«дослівно» — 1/);
+  atLimit(LIMITS.lost.quote, (n) => [quotes(range(5, (i) => quote(i, 'exact'))), quotes(range(5, (i) => quote(i, i <= n ? 'unchecked' : 'exact')))], /зникло «дослівно»/);
+});
+
+test('ворота: одне підтвердження — на одну відповідь, а не на всі однакові', () => {
+  const [base, one, two] = [['no_words'], ['ok'], ['ok', 'ok']].map((xs) => run(xs.map((s) => ins(2, s)), [ref(1, 'found')]));
+  const [{ key }] = compare(base, one, LIST).lists.newPositives;
+  const said = (n, verdict = 'правильно') => range(n, () => ({ key, verdict }));
+  assert.equal(compare(base, one, LIST, said(1)).code, 0);
+  assert.equal(compare(base, two, LIST, said(1)).lists.newPositives.length, 1);
+  assert.equal(compare(base, two, LIST, said(2)).code, 0);
+  assert.equal(compare(base, two, LIST, said(1, 'хибно')).lists.rejected.length, 2);
+});
+
+test('ворота: сервер перестав казати про помилку, «НЕМАЄ» чи саму зміну — 1', () => {
+  const N = 40;
+  const ok = [ins(1, 'ok')];
+  const found = [ref(1, 'found')];
+  const items = (n, a, b) => [run(range(N, (i) => ins(i, a)), found), run(range(N, (i) => ins(i, i <= n ? b : a)), found)];
+  const refs = (n, a, b) => [run(ok, range(N, (i) => ref(i, a))), run(ok, range(N, (i) => ref(i, i <= n ? b : a)))];
+  atLimit(LIMITS.softened, (n) => refs(n, 'missing', 'unchecked'), /«НЕМАЄ» більше не показано/);
+  atLimit(LIMITS.softened, (n) => items(n, 'no_words', 'check_element'), /більше не показано як помилки/);
+  atLimit(LIMITS.lost.amendment, (n) => items(n, 'ok', 'check_element'), /зникло «можна застосувати»/);
+  atLimit(LIMITS.moreUnrecognized, (n) => items(n, 'check_element', 'unrecognized'), /«не розпізнано» більше/);
+  atLimit(LIMITS.fewerChecks, (n) => [run(range(N, (i) => ins(i, 'unrecognized')), found), run(range(N - n, (i) => ins(i, 'unrecognized')), found)], /менше інструкцій змін/);
+  atLimit(LIMITS.fewerChecks, (n) => [run(ok, range(N, (i) => ref(i, 'unchecked'))), run(ok, range(N - n, (i) => ref(i, 'unchecked')))], /менше статей і пунктів/);
+});
+
+test('ворота: нові помилки не ховаються за зниклими — разом стільки ж, але інші', () => {
+  const N = 40;
+  const half = (n, a, b) => range(N, (i) => [i, i <= n ? a : i > N - n ? b : 'x']);
+  const items = (n, flip) => run(half(n, ...(flip ? ['check_element', 'no_words'] : ['no_words', 'check_element'])).map(([i, s]) => ins(i, s === 'x' ? 'unrecognized' : s)), [ref(1, 'found')]);
+  const refs = (n, flip) => run([ins(1, 'ok')], half(n, ...(flip ? ['unchecked', 'missing'] : ['missing', 'unchecked'])).map(([i, s]) => ref(i, s === 'x' ? 'found' : s)));
+  atLimit(LIMITS.newWrong, (n) => [items(n, false), items(n, true)], /нових помилок у перевірці змін/);
+  atLimit(LIMITS.newWrong, (n) => [refs(n, false), refs(n, true)], /нових «НЕМАЄ»/);
+});
+
+test('ворота: інший акт, зникле зауваження «втратив чинність», гірша порівняльна таблиця — 1', () => {
+  const acts = (xs) => run([ins(1, 'ok')], [ref(1, 'found')], { r: { acts: xs } });
+  const all = (n, x) => acts(range(40, (i) => act(i, i <= n ? x : { notes: ['акт втратив чинність'] })));
+  atLimit(LIMITS.actChanges, (n) => [all(0), all(n, { notes: [] })], /визначений акт або зауваження/);
+  atLimit(LIMITS.actChanges, (n) => [all(0), all(n, { nreg: '2-20', notes: ['акт втратив чинність'] })], /визначений акт або зауваження/);
+  assert.equal(compare(all(0), all(40, { notes: ['акт втратив чинність', 'ще одне зауваження'] }), LIST).code, 0); // нове зауваження — не погіршення
+  atLimit(LIMITS.lostTable, (n) => [0, n].map((k) => run([ins(1, 'ok')], [ref(1, 'found')], { a: { table: { checked: 90, matched: 90 - k } } })), /у порівняльних таблицях збігається менше абзаців/);
 });
 
 test('ворота: більше помилок чи «НЕМАЄ», зникла справжня помилка, збій — 1', () => {
@@ -87,12 +158,13 @@ test('ворота: більше помилок чи «НЕМАЄ», зникл�
   crash.amendments.cases[0] = { id: 'A', error: 'x is not a function' };
   const c = compare(BASE, crash, LIST);
   assert.equal(c.code, 1);
-  assert.match(c.worse.join(), /збої, яких немає в main: 1/);
+  assert.match(c.worse.join(), /збої, яких немає в main: справ 1/);
+  assert.match(compare(BASE, run([ins(1, 'ok'), ins(2, 'no_words'), ins(3, 'failed')], same), LIST).worse.join(), /збої, яких немає в main: справ 1/);
 });
 
 test('ворота: зникло більше «так», ніж дозволяє межа, — 1', () => {
   const many = (n, state) => run([ins(1, 'ok')], Array.from({ length: n }, (_, i) => ref(i + 1, state)));
-  const n = LIMITS.lostFound;
+  const n = LIMITS.lost.element;
   const part = (k) => run([ins(1, 'ok')], Array.from({ length: 40 }, (_, i) => ref(i + 1, i < k ? 'unchecked' : 'found')));
   assert.equal(compare(many(40, 'found'), part(n), LIST).code, 0);
   assert.match(compare(many(40, 'found'), part(n + 1), LIST).worse.join(), new RegExp(`зникло «є»: ${n + 1}`));
@@ -109,6 +181,13 @@ test('ворота: нема з чим порівняти — 2, і це не «
   assert.equal(compare(BASE, BASE, { amendments: [], references: [] }).code, 2); // порожній список
   const noCache = run(BASE.amendments.cases[0].items, [ref(1, 'offline'), ref(2, 'offline'), ref(3, 'found')]);
   assert.equal(compare(noCache, noCache, LIST).code, 2); // кешу немає й у main
+  const crash = structuredClone(BASE);
+  crash.amendments.cases[0] = { id: 'A', error: 'збій' };
+  assert.equal(compare(crash, crash, LIST).code, 2); // збій в обох версіях — порівняти нема з чим
+  const twins = { amendments: LIST.amendments, references: [{ id: 'R' }, { id: 'R' }] };
+  assert.match(compare(BASE, BASE, twins).unverifiable.join(), /справи з однаковим позначенням/);
+  const strange = run([ins(1, 'ok'), ins(2, 'no_words'), ins(3, 'новий_статус')], BASE.references.cases[0].items);
+  assert.match(compare(BASE, strange, LIST).unverifiable.join(), /1 відповідей зі статусом, якого ворота не знають/);
   // І гірше, і не все перевірено — 1: погіршення вже доведено.
   const both = run([ins(1, 'offline'), ins(2, 'no_words'), ins(3, 'no_element')], BASE.references.cases[0].items);
   assert.equal(compare(BASE, both, LIST).code, 1);
@@ -127,6 +206,8 @@ const gate = (args = [], extra = {}) => {
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
 };
 const reports = () => fs.readdirSync(path.join(tmp, 'reports')).filter((f) => f.endsWith('.md')).sort();
+const LOCATE = 'const loc = locate(doc, ref, { title: row.m.elementsDoc });';
+const NOT_FOUND = `${LOCATE.replace('const', 'let')} if (loc.found) loc = { found: false, error: 'Елемента немає.' };`;
 /** Змінює код «гілки» і повертає його назад після перевірки. */
 async function degraded(file, from, to, check) {
   const f = path.join(repo, 'src', file);
@@ -173,6 +254,8 @@ before(async () => {
   fs.cpSync(path.join(REPO, 'src'), path.join(repo, 'src'), { recursive: true });
   fs.writeFileSync(path.join(repo, 'package.json'), JSON.stringify({ name: 'gate-test', version: '0.0.0', type: 'module', scripts: { test: 'node check.mjs' } }));
   fs.writeFileSync(path.join(repo, 'check.mjs'), '');
+  fs.mkdirSync(path.join(repo, 'test'));
+  fs.writeFileSync(path.join(repo, 'test', 'a.test.js'), 'один\nдва\n');
   git('init', '-q', '-b', 'main');
   git('add', '-A');
   git('commit', '-q', '-m', 'main');
@@ -187,7 +270,6 @@ test('gate: той самий код — 0; корпус не запускаєт
   const quick = gate();
   assert.equal(quick.code, 0, quick.out);
   assert.match(quick.out, /Корпус: не запускався: код сервера .* той самий/);
-  const requests = fake.requests.length;
   const full = gate(['--full']);
   assert.equal(full.code, 0, full.out);
   assert.match(full.out, /можна застосувати: 1 → 1/);
@@ -195,7 +277,48 @@ test('gate: той самий код — 0; корпус не запускаєт
   assert.match(full.out, /є: 1 → 1/);
   assert.match(full.out, /НЕМАЄ: 1 → 1/);
   assert.match(full.out, /Підсумок: ПРОЙДЕНО, код 0/);
-  assert.equal(fake.requests.length, requests, 'ворота не роблять запитів до порталу');
+});
+
+test('gate: закомічене погіршення порівнюється з main, а не з самою гілкою; зміни в тестах видно', () => {
+  const f = path.join(repo, 'src', 'check-references.js');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(LOCATE, NOT_FOUND));
+  fs.writeFileSync(path.join(repo, 'test', 'a.test.js'), 'один\n');
+  git('commit', '-q', '-a', '-m', 'гірше');
+  try {
+    const r = gate();
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /«НЕМАЄ» більше, ніж у main: 1 → 2/);
+    assert.match(r.out, /Увага: у тестах вилучено чи змінено рядків: 1/);
+    assert.doesNotMatch(r.out, /змінює самі ворота|незакомічені/);
+  } finally {
+    git('reset', '-q', '--hard', 'main');
+  }
+});
+
+test('gate: код гілки не дістає адреси порталу; зміна коду чи кешу посеред прогону — 2', async () => {
+  const end = 'export function reportView(rep) {';
+  // Якби процес отримав справжню адресу, справжній код гілки міг би звернутися до порталу в обхід кешу.
+  await degraded('check-references.js', end, `if (process.env.RADA_BASE_URL === '${fake.url}') throw new Error('є адреса порталу');\n${end}`, () => {
+    const r = gate();
+    assert.equal(r.code, 0, r.out);
+  });
+  const write = (file) => `(await import('node:fs')).writeFileSync(${JSON.stringify(file)}, String(Math.random()));\n${end}`;
+  await degraded('check-references.js', end, write(path.join(tmp, 'cache', 'texts', 'чужий.tmp')), () => {
+    const r = gate();
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /кеш порталу змінився під час прогону/);
+  });
+  const extra = path.join(repo, 'src', 'novyi.js');
+  fs.writeFileSync(extra, '');
+  try {
+    await degraded('check-references.js', end, write(extra), () => {
+      const r = gate();
+      assert.equal(r.code, 2, r.out);
+      assert.match(r.out, /код змінився під час прогону/);
+    });
+  } finally {
+    fs.rmSync(extra);
+  }
 });
 
 test('gate: хибне «є» на погіршеній гілці — 1; у stdout немає ні назв справ, ні цитат, приклади — у звіті', async () => {
@@ -223,7 +346,7 @@ test('gate: хибне «можна застосувати» і зайве «Н�
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /«можна застосувати» — 1/);
   });
-  await degraded('check-references.js', 'return loc.found ? {', 'return loc.found && !ref ? {', () => {
+  await degraded('check-references.js', LOCATE, NOT_FOUND, () => {
     const r = gate();
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /«НЕМАЄ» більше, ніж у main: 1 → 2/);
@@ -246,9 +369,51 @@ test('gate: код 2 — немає конфігурації, файлів ко�
   fs.writeFileSync(path.join(tmp, 'broken.json'), JSON.stringify({ amendments: [{ id: 'x', changes: ['немає.txt'] }], references: [{ id: 'y', file: 'немає.txt' }] }));
   assert.match(withConf({ cases: path.join(tmp, 'broken.json') }).out, /немає 2 файлів зі списку справ[\s\S]*код 2/);
 
+  assert.match(withConf({ minReferences: undefined }).out, /«minReferences» має бути числом[\s\S]*код 2/);
+
   const empty = gate(['--full'], { RADA_CACHE_DIR: path.join(tmp, 'порожній-кеш') });
-  assert.equal(empty.code, 2, empty.out);
-  assert.equal(gate(['--base', 'v9.9.9']).code, 2);
+  assert.match(empty.out, /перевірка на корпусі зупинилася \(код 2\)[\s\S]*код 2/);
+  const dicts = path.join(tmp, 'cache', 'dicts');
+  fs.renameSync(dicts, `${dicts}-`);
+  try {
+    assert.match(gate(['--full']).out, /перевірка на корпусі зупинилася \(код 2\)[\s\S]*код 2/);
+  } finally {
+    fs.renameSync(`${dicts}-`, dicts);
+  }
+  assert.match(gate(['--base', 'v9.9.9']).out, /немає версії «v9\.9\.9»[\s\S]*код 2/);
+  // Описка в параметрі не має тихо перетворитися на порівняння з main.
+  for (const args of [['--base=main'], ['--base'], ['--base', '--full'], ['--ful']]) assert.match(gate(args).out, /незрозумілий параметр[\s\S]*код 2/);
+});
+
+test('gate: і на шляху «код 2» у stdout немає ні назв справ, ні шляхів; звіти не пишуться туди, звідки можуть потрапити в git', () => {
+  const conf = JSON.parse(fs.readFileSync(path.join(tmp, 'gate.json'), 'utf8'));
+  const alt = path.join(tmp, 'alt.json');
+  const confirmed = path.join(tmp, 'reports', 'confirmed.json');
+  const broken = `[{"key": “${SECRET}”}]`;
+  const clean = (r) => {
+    assert.equal(r.code, 2, r.out);
+    assert.doesNotMatch(r.out, /77-КТ|ua-leg-gate/);
+  };
+  fs.writeFileSync(confirmed, broken);
+  try {
+    const r = gate(['--full']);
+    clean(r);
+    assert.match(r.out, /confirmed\.json: файл пошкоджено/);
+    assert.match(fs.readFileSync(path.join(tmp, 'reports', 'last-error.log'), 'utf8'), /JSON/);
+  } finally {
+    fs.rmSync(confirmed);
+  }
+  fs.writeFileSync(path.join(tmp, 'broken.json'), broken);
+  fs.writeFileSync(alt, JSON.stringify({ ...conf, cases: path.join(tmp, 'broken.json') }));
+  clean(gate(['--full'], { RADA_GATE_CONFIG: alt }));
+  fs.writeFileSync(alt, broken);
+  clean(gate(['--full'], { RADA_GATE_CONFIG: alt }));
+
+  fs.writeFileSync(alt, JSON.stringify({ ...conf, reportsDir: path.join(repo, 'zvity') }));
+  const inside = gate(['--full'], { RADA_GATE_CONFIG: alt });
+  clean(inside);
+  assert.match(inside.out, /не в \.gitignore/);
+  fs.rmSync(path.join(repo, 'zvity'), { recursive: true, force: true });
 });
 
 test('gate: тести не пройдено — 1, корпус не запускається', () => {

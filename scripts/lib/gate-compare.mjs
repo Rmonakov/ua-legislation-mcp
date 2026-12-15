@@ -3,28 +3,38 @@
 // Машина не знає, чи нове «є» або «можна застосувати» правильне. Тому кожне нове — «непідтверджене», доки його не звірено
 // з офіційним текстом і не записано у файл підтверджень (рішення власника 16.12.2026; дух правила 8 у CLAUDE.md).
 
-/** Межі. Обов'язкові — нулі; решта — запас на дрібні зміни розбору. Змінювати — лише через PR. */
+/** Межі. Перші три — обов'язкові; решта — запас на дрібні зміни розбору. Змінювати — лише через PR. */
 export const LIMITS = {
   newPositive: 0, // нових непідтверджених «можна застосувати» / «є» / «дослівно»
   moreErrors: 0, // на скільки більше помилок check_amendments, ніж у main
   moreMissing: 0, // на скільки більше «НЕМАЄ» в check_references, ніж у main
-  lostApplicable: 10, // скільки «можна застосувати» може зникнути
-  lostFound: 10, // скільки «є» може зникнути
+  newWrong: 10, // скільки нових помилок чи нових «НЕМАЄ» допустимо, навіть якщо разом їх не побільшало
+  lost: { amendment: 10, element: 10, quote: 2 }, // скільки «так» може зникнути
+  softened: 10, // скільки помилок (і окремо «НЕМАЄ») може стати «перевірте» / «не розпізнано» / «не перевірено» чи зникнути
   moreUnrecognized: 10, // на скільки більше «не розпізнано»
+  fewerChecks: 10, // на скільки менше інструкцій, згадок актів чи згаданих статей може бути у відповіді
+  actChanges: 10, // у скількох згадках може змінитися акт або зникнути зауваження («втратив чинність», «реквізити не збігаються»)
+  lostTable: 50, // на скільки менше абзаців порівняльних таблиць може збігатися
   // Яка частка може лишитися неперевіреною, бо в кеші немає тексту акта. Корпус 16.12.2026: зміни — 0,6 %, посилання — 25 %.
   // Межа ловить зникнення кешу; саме охоплення ворота показують щоразу.
   offlineShare: { amendments: 0.05, references: 0.3 },
 };
 
 const ERRORS = new Set(['no_element', 'no_words', 'many_words', 'numbering']);
+const STATUSES = new Set(['ok', 'check_element', 'unrecognized', 'unsupported', 'not_checked', 'offline', 'failed', ...ERRORS]);
+const STATES = new Set(['found', 'missing', 'unchecked', 'offline', 'failed']);
 const isError = (x) => ERRORS.has(x.status);
 const isManual = (x) => x.status === 'unrecognized' || x.status === 'unsupported';
+const isMissing = (x) => x.state === 'missing';
 
-/** Твердження «так» і чого саме воно стосується: той самий рядок, акт, елемент і дія — те саме твердження. */
+/**
+ * Твердження «так» і чого саме воно стосується. Те саме твердження — той самий рядок, акт, елемент і його текст (hash),
+ * а для змін ще й та сама дія, слова (change) і однаковий результат (result). Будь-що інше — нове твердження.
+ */
 const POSITIVE = {
-  amendment: { test: (x) => x.status === 'ok', key: (x) => [x.line, x.nreg, x.eId || x.element, x.op].join('|') },
-  element: { test: (x) => x.state === 'found', key: (x) => [x.line, x.nreg, x.ref, x.eId || ''].join('|') },
-  quote: { test: (x) => x.status === 'exact' || x.status === 'forms', key: (x) => [x.line, x.nreg, x.quote].join('|') },
+  amendment: { label: '«можна застосувати»', test: (x) => x.status === 'ok', key: (x) => [x.line, x.nreg, x.eId || x.element, x.op, x.change, x.hash, x.result].join('|') },
+  element: { label: '«є»', test: (x) => x.state === 'found', key: (x) => [x.line, x.nreg, x.ref, x.eId, x.hash].join('|') },
+  quote: { label: '«дослівно»', test: (x) => x.status === 'exact' || x.status === 'forms', key: (x) => [x.line, x.nreg, x.status, x.quote, x.hash].join('|') },
 };
 
 const group = (items, key) => {
@@ -37,54 +47,64 @@ const group = (items, key) => {
   return map;
 };
 
-/** Твердження, яких у b більше, ніж в a (кілька однакових рахуються поштучно). */
-function extra(kind, a, b) {
-  const { test, key } = POSITIVE[kind];
-  const had = group(a.filter(test), key);
-  const out = [];
-  for (const [k, xs] of group(b.filter(test), key)) {
-    const before = had.get(k) || [];
-    if (xs.length <= before.length) continue;
-    // Котре з однакових нове: спершу те, чийого тексту раніше не було.
-    const raws = before.map((x) => x.raw);
-    const fresh = [...xs].sort((x, y) => Number(raws.includes(x.raw)) - Number(raws.includes(y.raw)));
-    out.push(...fresh.slice(0, xs.length - before.length));
-  }
-  return out;
+/** Чого в b більше, ніж в a (однакові рахуються поштучно). */
+function extra(a, b, key) {
+  const had = group(a, key);
+  return [...group(b, key)].flatMap(([k, xs]) => xs.slice(had.get(k)?.length || 0));
 }
 
-/** Що інша версія каже про те саме місце (для прикладів у звіті): той самий текст у рядку, інакше — будь-що з цього рядка. */
-const near = (xs, x) => xs.find((y) => y.line === x.line && (y.raw ?? y.ref ?? y.quote) === (x.raw ?? x.ref ?? x.quote)) || xs.find((y) => y.line === x.line) || null;
+const textOf = (x) => x.raw ?? x.ref ?? x.quote ?? x.mention;
+/** Що інша версія каже про те саме місце: той самий текст у рядку, інакше — будь-що з цього рядка (для прикладів у звіті). */
+const near = (xs, x) => xs.find((y) => y.line === x.line && textOf(y) === textOf(x) && y.change === x.change) || xs.find((y) => y.line === x.line) || null;
 
-/** Ключ підтвердження: справа, твердження і відбиток тексту елемента — зміниться текст, підтвердження вже не діє. */
-export const confirmKey = (kind, id, x) => [kind, id, POSITIVE[kind].key(x), x.hash || ''].join('|');
+/** Ключ підтвердження: справа і саме твердження разом із відбитком тексту елемента. */
+export const confirmKey = (kind, id, x) => [kind, id, POSITIVE[kind].key(x)].join('|');
+
+/** Підтвердження поштучно: один запис — одне твердження. «хибно» діє на всі однакові. */
+function verdictsOf(confirmed) {
+  const left = new Map();
+  const wrong = new Set();
+  for (const c of confirmed) {
+    if (c.verdict === 'хибно') wrong.add(c.key);
+    else if (c.verdict === 'правильно') left.set(c.key, (left.get(c.key) || 0) + 1);
+  }
+  return (key) => {
+    if (wrong.has(key)) return 'хибно';
+    if (!left.get(key)) return null;
+    left.set(key, left.get(key) - 1);
+    return 'правильно';
+  };
+}
 
 const count = (items, f) => items.filter(f).length;
+const duplicates = (cases) => cases.length - new Set(cases.map((c) => c.id)).size;
+
+const SECTIONS = [
+  { name: 'amendments', title: 'перевірка змін', kinds: [['amendment', 'items']] },
+  { name: 'references', title: 'перевірка посилань', kinds: [['element', 'items'], ['quote', 'quotes']] },
+];
 
 /**
  * Порівнює результати main (base) і гілки (head).
  * @param {{amendments: {cases}, references: {cases}}} base, head — вивід eval-*.mjs --json
  * @param {{amendments: Array, references: Array}} list — список справ (щоб помітити втрачені справи і взяти розмітку)
  * @param {Array<{key, verdict}>} confirmed — підтвердження: verdict «правильно» | «хибно»
- * @returns {{code: 0|1|2, worse: string[], unverifiable: string[], numbers, lists, newPositives}}
+ * @returns {{code: 0|1|2, worse: string[], unverifiable: string[], numbers, lists}}
  */
 export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   const worse = [];
   const unverifiable = [];
-  const lists = { newPositives: [], rejected: [], newErrors: [], newMissing: [], lost: [], labels: [], crashes: [], offline: [], moved: [] };
-  const verdicts = new Map(confirmed.map((c) => [c.key, c.verdict]));
+  const lists = { rejected: [], newPositives: [], newErrors: [], newMissing: [], softErrors: [], softMissing: [], lost: [], labels: [], actChanges: [], crashes: [], offline: [] };
+  const verdict = verdictsOf(confirmed);
   const numbers = {};
 
-  const sections = [
-    { name: 'amendments', title: 'перевірка змін', kinds: [['amendment', 'items']] },
-    { name: 'references', title: 'перевірка посилань', kinds: [['element', 'items'], ['quote', 'quotes']] },
-  ];
-  for (const { name, title, kinds } of sections) {
+  for (const { name, title, kinds } of SECTIONS) {
     const want = list[name] || [];
+    if (!want.length) unverifiable.push(`${title}: у списку немає жодної справи`);
+    if ([want, base[name].cases, head[name].cases].some(duplicates)) unverifiable.push(`${title}: є справи з однаковим позначенням — їх не розрізнити`);
     const before = new Map(base[name].cases.map((c) => [c.id, c]));
     const after = new Map(head[name].cases.map((c) => [c.id, c]));
-    if (!want.length) unverifiable.push(`${title}: у списку немає жодної справи`);
-    const gone = want.filter((c) => !before.has(c.id) || !after.has(c.id)).length;
+    const gone = count(want, (c) => !before.has(c.id) || !after.has(c.id));
     if (gone) unverifiable.push(`${title}: немає результату для ${gone} справ зі списку`);
     if (base[name].indexDate !== head[name].indexDate) unverifiable.push(`${title}: main і гілка перевірялися за різними переліками документів`);
 
@@ -92,51 +112,67 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
       const a = before.get(c.id);
       const b = after.get(c.id);
       if (!a || !b) continue;
-      if (b.error && !a.error) lists.crashes.push({ id: c.id, after: b.error });
-      if (a.error && b.error) lists.offline.push({ id: c.id, after: `збій і в main: ${b.error}` });
-      const from = a.error ? { items: [], quotes: [] } : a;
-      const to = b.error ? { items: [], quotes: [] } : b;
-      for (const [kind, field] of kinds) {
-        const prev = from[field] || [];
-        const next = to[field] || [];
-        for (const x of extra(kind, prev, next)) {
-          const key = confirmKey(kind, c.id, x);
-          const row = { key, kind, id: c.id, before: near(prev, x), after: x };
-          if (verdicts.get(key) === 'правильно') continue;
-          (verdicts.get(key) === 'хибно' ? lists.rejected : lists.newPositives).push(row);
-        }
-        if (!b.error) for (const x of extra(kind, next, prev)) lists.lost.push({ kind, id: c.id, before: x, after: near(next, x) });
-        // Те саме твердження, але про інший текст елемента (змінилися його межі) — не погіршення саме собою, лише показуємо.
-        const { test, key } = POSITIVE[kind];
-        const was = group(prev.filter(test), key);
-        for (const x of next.filter(test)) {
-          const same = was.get(key(x));
-          if (same && x.hash && !same.some((y) => y.hash === x.hash)) lists.moved.push({ kind, id: c.id, before: same[0], after: x });
-        }
+      if (a.error) {
+        lists.offline.push({ id: c.id, after: `збій у main: ${a.error}${b.error ? `; у гілці: ${b.error}` : ''}` });
+        continue; // порівняти нема з чим — це «не вдалося перевірити»
       }
-      // Кешу вистачило main, а гілці — ні: порівняти нічого.
-      const off = (x) => (x.status || x.state) === 'offline';
-      const more = count(to.items, off) - count(from.items, off);
-      if (!a.error && !b.error && more > 0) lists.offline.push({ id: c.id, n: more, after: to.items.find(off) });
+      if (b.error) {
+        lists.crashes.push({ id: c.id, after: b.error });
+        continue;
+      }
+      for (const [kind, field] of kinds) {
+        const { test, key } = POSITIVE[kind];
+        const prev = a[field];
+        const next = b[field];
+        for (const x of extra(prev.filter(test), next.filter(test), key)) {
+          const k = confirmKey(kind, c.id, x);
+          const v = verdict(k);
+          if (v !== 'правильно') (v === 'хибно' ? lists.rejected : lists.newPositives).push({ key: k, kind, id: c.id, before: near(prev, x), after: x });
+        }
+        // Зникло — коли «так» про це місце більше немає зовсім (інший текст чи елемент — уже серед нових).
+        const place = (x) => [x.line, x.nreg, textOf(x), x.change].join('|');
+        for (const x of extra(next.filter(test), prev.filter(test), place)) lists.lost.push({ kind, id: c.id, before: x, after: near(next, x) });
+      }
+      const is = (word) => (x) => (x.status || x.state) === word;
+      if (count(b.items, is('failed')) > count(a.items, is('failed'))) {
+        const x = b.items.find(is('failed'));
+        lists.crashes.push({ id: c.id, before: near(a.items, x), after: x });
+      }
+      const offline = count(b.items, is('offline')) - count(a.items, is('offline'));
+      if (offline > 0) lists.offline.push({ id: c.id, n: offline, after: b.items.find(is('offline')) });
+
+      const [wrong, key, newWrong, soft] =
+        name === 'amendments'
+          ? [isError, (x) => [x.line, x.raw, x.change].join('|'), lists.newErrors, lists.softErrors]
+          : [isMissing, (x) => [x.line, x.nreg, x.ref].join('|'), lists.newMissing, lists.softMissing];
+      const wrongA = a.items.filter(wrong);
+      const wrongB = b.items.filter(wrong);
+      for (const x of extra(wrongA, wrongB, key)) newWrong.push({ id: c.id, before: near(a.items, x), after: x });
+      for (const x of extra(wrongB, wrongA, key)) {
+        const now = b.items.find((y) => key(y) === key(x)) || null;
+        // Стало «так» — уже серед нових тверджень; тут — коли про помилку просто перестали казати.
+        if (!now || !POSITIVE[name === 'amendments' ? 'amendment' : 'element'].test(now)) soft.push({ id: c.id, before: x, after: now });
+      }
       if (name === 'amendments') {
-        const errKey = (x) => `${x.line}|${x.raw}`;
-        const had = new Set(from.items.filter(isError).map(errKey));
-        for (const x of to.items.filter(isError)) if (!had.has(errKey(x))) lists.newErrors.push({ kind: 'amendment', id: c.id, before: near(from.items, x), after: x });
         for (const l of c.labels || []) {
-          if (l.verdict !== 'справжня' || b.error) continue;
           const at = (items) => items.filter((x) => x.line === l.line);
-          if (at(from.items).some(isError) && !at(to.items).some(isError)) lists.labels.push({ kind: 'amendment', id: c.id, before: at(from.items).find(isError), after: at(to.items)[0] || null });
+          if (l.verdict === 'справжня' && at(a.items).some(isError) && !at(b.items).some(isError)) lists.labels.push({ id: c.id, before: at(a.items).find(isError), after: at(b.items)[0] || null });
         }
       } else {
-        const missKey = (x) => `${x.line}|${x.nreg}|${x.ref}`;
-        const had = new Set(from.items.filter((x) => x.state === 'missing').map(missKey));
-        for (const x of to.items.filter((y) => y.state === 'missing')) if (!had.has(missKey(x))) lists.newMissing.push({ kind: 'element', id: c.id, before: near(from.items, x), after: x });
+        // Інший акт, акт більше не визначено або зникло зауваження до нього — відповідь людині вже не та.
+        const acts = group(b.acts, (x) => [x.line, x.mention].join('|'));
+        for (const x of a.acts) {
+          const now = acts.get([x.line, x.mention].join('|'))?.shift();
+          if (!now || now.nreg !== x.nreg || x.notes.some((n) => !now.notes.includes(n))) lists.actChanges.push({ id: c.id, before: x, after: now || null });
+        }
       }
     }
 
-    const all = (side, field) => side[name].cases.flatMap((c) => c[field] || []);
-    const row = (f, field = 'items') => [count(all(base, field), f), count(all(head, field), f)];
+    const row = (f, field = 'items') => [base, head].map((side) => side[name].cases.reduce((s, c) => s + count(c[field] || [], f), 0));
     const sum = (f) => [base, head].map((side) => side[name].cases.reduce((s, c) => s + (f(c) || 0), 0));
+    const known = name === 'amendments' ? (x) => STATUSES.has(x.status) : (x) => STATES.has(x.state);
+    const strange = row((x) => !known(x)).reduce((s, n) => s + n, 0);
+    if (strange) unverifiable.push(`${title}: ${strange} відповідей зі статусом, якого ворота не знають, — доповніть scripts/lib/gate-compare.mjs`);
     numbers[name] =
       name === 'amendments'
         ? {
@@ -148,45 +184,67 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
             'не розпізнано': row(isManual),
             'не перевірено': row((x) => x.status === 'not_checked'),
             'бракує кешу': row((x) => x.status === 'offline'),
+            'інша помилка': row((x) => x.status === 'failed'),
             'абзаців таблиць збігаються': sum((c) => c.table?.matched),
           }
         : {
             текстів: [base[name].cases.length, head[name].cases.length],
-            'актів визначено': sum((c) => c.acts),
+            'актів визначено': row(() => true, 'acts'),
+            'актів із зауваженнями': row((x) => x.notes.length > 0, 'acts'),
             'згадок не розпізнано': sum((c) => c.unresolved),
+            'статей і пунктів': row(() => true),
             є: row((x) => x.state === 'found'),
-            НЕМАЄ: row((x) => x.state === 'missing'),
+            НЕМАЄ: row(isMissing),
             'не перевірено': row((x) => x.state === 'unchecked'),
             'бракує кешу': row((x) => x.state === 'offline'),
+            'інша помилка': row((x) => x.state === 'failed'),
             'цитат дослівно': row(POSITIVE.quote.test, 'quotes'),
           };
     const [off] = numbers[name]['бракує кешу'];
-    const total = all(base, 'items').length;
-    const share = limits.offlineShare[name];
-    if (want.length && (!total || off / total > share)) {
-      unverifiable.push(`${title}: у main не перевірено ${off} з ${total} — бракує кешу (межа ${Math.round(share * 100)} %)`);
+    const [total] = row(() => true);
+    if (want.length && (!total || off / total > limits.offlineShare[name])) {
+      unverifiable.push(`${title}: у main не перевірено ${off} з ${total} — бракує кешу (межа ${Math.round(limits.offlineShare[name] * 100)} %)`);
     }
   }
 
-  const up = ([a, b]) => b - a;
   const A = numbers.amendments;
   const R = numbers.references;
-  const of = (kind, rows) => rows.filter((x) => x.kind === kind).length;
-  const kinds = (rows) => [['amendment', '«можна застосувати»'], ['element', '«є»'], ['quote', '«дослівно»']].map(([k, label]) => [of(k, rows), label]).filter(([n]) => n).map(([n, label]) => `${label} — ${n}`).join(', ');
+  const up = ([a, b]) => b - a;
   const was = ([a, b]) => `${a} → ${b}`;
-  if (lists.rejected.length) worse.push(`нові відповіді, які людина визнала хибними: ${kinds(lists.rejected)}`);
-  if (lists.newPositives.length > limits.newPositive) worse.push(`нові непідтверджені відповіді: ${kinds(lists.newPositives)} (звірте з офіційним текстом)`);
-  if (up(A.помилки) > limits.moreErrors) worse.push(`помилок у перевірці змін більше, ніж у main: ${was(A.помилки)}`);
-  if (up(R.НЕМАЄ) > limits.moreMissing) worse.push(`«НЕМАЄ» більше, ніж у main: ${was(R.НЕМАЄ)}`);
-  if (of('amendment', lists.lost) > limits.lostApplicable) worse.push(`зникло «можна застосувати»: ${of('amendment', lists.lost)} (межа ${limits.lostApplicable})`);
-  if (of('element', lists.lost) > limits.lostFound) worse.push(`зникло «є»: ${of('element', lists.lost)} (межа ${limits.lostFound})`);
-  if (up(A['не розпізнано']) > limits.moreUnrecognized) worse.push(`«не розпізнано» більше, ніж у main: ${was(A['не розпізнано'])} (межа +${limits.moreUnrecognized})`);
-  if (lists.labels.length) worse.push(`зникли помилки, які людина визнала справжніми: ${lists.labels.length}`);
-  if (lists.crashes.length) worse.push(`збої, яких немає в main: ${lists.crashes.length}`);
+  const of = (kind, rows) => count(rows, (x) => x.kind === kind);
+  const byKind = (rows) => Object.entries(POSITIVE).map(([k, { label }]) => [of(k, rows), label]).filter(([n]) => n).map(([n, label]) => `${label} — ${n}`).join(', ');
+  const over = (value, limit, message) => {
+    if (value > limit) worse.push(message);
+  };
+
+  over(lists.rejected.length, 0, `нові відповіді, які людина визнала хибними: ${byKind(lists.rejected)}`);
+  // Місце те саме й раніше теж було «так», але елемент, його межі чи результат зміни — інші.
+  const changed = count(lists.newPositives, ({ before: x, after: y }) => x && (x.status || x.state) === (y.status || y.state) && textOf(x) === textOf(y));
+  over(
+    lists.newPositives.length,
+    limits.newPositive,
+    `нові непідтверджені відповіді: ${byKind(lists.newPositives)}${changed ? `; з них ${changed} — «так» було й раніше, але елемент, його текст чи результат зміни тепер інший` : ''} (звірте з офіційним текстом)`,
+  );
+  over(up(A.помилки), limits.moreErrors, `помилок у перевірці змін більше, ніж у main: ${was(A.помилки)}`);
+  over(up(R.НЕМАЄ), limits.moreMissing, `«НЕМАЄ» більше, ніж у main: ${was(R.НЕМАЄ)}`);
+  over(lists.newErrors.length, limits.newWrong, `нових помилок у перевірці змін: ${lists.newErrors.length} (межа ${limits.newWrong})`);
+  over(lists.newMissing.length, limits.newWrong, `нових «НЕМАЄ»: ${lists.newMissing.length} (межа ${limits.newWrong})`);
+  over(lists.softErrors.length, limits.softened, `помилки в перевірці змін більше не показано як помилки: ${lists.softErrors.length} (межа ${limits.softened})`);
+  over(lists.softMissing.length, limits.softened, `«НЕМАЄ» більше не показано: ${lists.softMissing.length} (межа ${limits.softened})`);
+  for (const [kind, { label }] of Object.entries(POSITIVE)) over(of(kind, lists.lost), limits.lost[kind], `зникло ${label}: ${of(kind, lists.lost)} (межа ${limits.lost[kind]})`);
+  over(up(A['не розпізнано']), limits.moreUnrecognized, `«не розпізнано» більше, ніж у main: ${was(A['не розпізнано'])} (межа +${limits.moreUnrecognized})`);
+  const mentions = R['актів визначено'].map((n, i) => n + R['згадок не розпізнано'][i]);
+  for (const [what, pair] of [['інструкцій змін', A.інструкцій], ['згадок актів', mentions], ['статей і пунктів', R['статей і пунктів']]]) {
+    over(-up(pair), limits.fewerChecks, `у відповіді менше ${what}, ніж у main: ${was(pair)} (межа −${limits.fewerChecks})`);
+  }
+  over(lists.actChanges.length, limits.actChanges, `змінився чи зник визначений акт або зауваження до нього: згадок ${lists.actChanges.length} (межа ${limits.actChanges})`);
+  const tables = A['абзаців таблиць збігаються'];
+  over(-up(tables), limits.lostTable, `у порівняльних таблицях збігається менше абзаців: ${was(tables)} (межа −${limits.lostTable})`);
+  over(lists.labels.length, 0, `зникли помилки, які людина визнала справжніми: ${lists.labels.length}`);
+  over(lists.crashes.length, 0, `збої, яких немає в main: справ ${lists.crashes.length}`);
   const offline = lists.offline.filter((x) => x.n);
   if (offline.length) unverifiable.push(`гілці бракує кешу там, де main його вистачило: справ ${offline.length}, перевірок ${offline.reduce((s, x) => s + x.n, 0)}`);
-  const both = lists.offline.length - offline.length;
-  if (both) unverifiable.push(`збій і в main, і в гілці: справ ${both}`);
+  if (lists.offline.length > offline.length) unverifiable.push(`збій у main, порівняти нема з чим: справ ${lists.offline.length - offline.length}`);
 
   return { code: worse.length ? 1 : unverifiable.length ? 2 : 0, worse, unverifiable, numbers, lists };
 }

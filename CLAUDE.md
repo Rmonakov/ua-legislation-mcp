@@ -41,6 +41,7 @@
 ```bash
 npm ci                      # залежності
 npm test                    # усі тести (node --test), без мережі
+npm run gate                # ворота: тести і корпус «main проти гілки», без мережі (~7 хв; код 0 — пройдено, 1 — гірше, 2 — не вдалося перевірити)
 node bin/cli.js --check     # чи доступний портал з цього комп'ютера (1 запит)
 node bin/cli.js             # сервер у режимі stdio
 node bin/cli.js --http --port 8787 --secret <рядок>   # HTTP-режим (ChatGPT тощо)
