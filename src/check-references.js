@@ -67,6 +67,15 @@ export function sameNum(base, written) {
   return b === w || b.replace(/-/g, '') === w.replace(/-/g, '') || (!w.includes('/') && b.startsWith(`${w}/`));
 }
 
+// Примітка бази «{Дію пункту 2 зупинено …}» у самого елемента — текст є, але норма не діє: показуємо людині (до 140 знаків).
+const SUSPENDED_NOTE = /^\{?\s*(?:Дію|Дія)\s[^}]{0,200}?зупинен/iu;
+function suspensionNote(node) {
+  const n = (node?.notes || []).find((x) => SUSPENDED_NOTE.test(String(x.text || '')));
+  if (!n) return null;
+  const t = String(n.text).replace(/^\{\s*|\s*\}$/gu, '').replace(/\s+/gu, ' ');
+  return t.length > 140 ? `${t.slice(0, 139)}…` : t;
+}
+
 const reqLabel = (date, num) => [date ? `від ${fmtDate(date)}` : '', num ? `№ ${num}` : ''].filter(Boolean).join(' ');
 
 /**
@@ -290,8 +299,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           // «пункту 3 1 § 33» — номер неоднозначний (розірваний надрядковий?): не перевіряємо, щоб не показати «є» для не того пункту.
           if (row.m.elementsUncertain) continue;
           row.elements = row.m.elements.map((ref) => {
-            const loc = locate(doc, ref);
-            return loc.found ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text } : { ref, found: false, error: loc.error };
+            const loc = locate(doc, ref, { title: row.m.elementsDoc });
+            return loc.found ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionNote(loc.node) } : { ref, found: false, error: loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
           });
         }
         let toks = null;
@@ -411,8 +420,9 @@ function rowView(row, acts) {
   let elements = '—';
   if (m.elements.length) {
     if (row.elements) {
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є` : `${e.ref}: НЕМАЄ`)).join('; ');
-      for (const e of row.elements) if (!e.found) issues.push(`елемент «${e.ref}» — ${e.error.charAt(0).toLowerCase()}${e.error.slice(1)}`);
+      // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      for (const e of row.elements) if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${e.error.charAt(0).toLowerCase()}${e.error.slice(1)}`);
     } else if (m.elementsUncertain) {
       elements = `${m.elements.join('; ')}: не перевірено`;
       issues.push(`елемент «${m.elements.join('; ')}» не перевірено: ${m.elementsUncertain}`);
@@ -601,6 +611,7 @@ function summaryOf(rep, items, unresolved) {
   let elTotal = 0;
   const elMissing = [];
   const elUnchecked = [];
+  const elSuspended = [];
   const quoted = new Set((rep.quotes || []).filter((q) => q.mention).map((q) => q.mention));
   const paraphrase = [];
   for (const row of rep.rows) {
@@ -612,7 +623,9 @@ function summaryOf(rep, items, unresolved) {
     if (!row.m.elements.length) continue;
     elTotal += row.m.elements.length + (row.m.elementsMore || 0);
     if (row.elements) {
-      for (const e of row.elements) if (!e.found) elMissing.push(row.m.line);
+      for (const e of row.elements) if (!e.found && !e.unverifiable) elMissing.push(row.m.line);
+      for (const e of row.elements) if (e.unverifiable) elUnchecked.push(row.m.line);
+      for (const e of row.elements) if (e.suspended) elSuspended.push(row.m.line);
     } else elUnchecked.push(row.m.line);
     if (row.m.elementsMore && row.elements) elUnchecked.push(row.m.line);
     if (!quoted.has(row.m)) paraphrase.push(row.m.line);
@@ -632,7 +645,7 @@ function summaryOf(rep, items, unresolved) {
     date: rep.date,
     coverage: rep.coverage || null,
     acts: { mentions: items.length, problems: actProblems.length, problemLines: lines(actProblems.map((x) => x.line)), unchecked: unchecked.length, indexOnly: indexOnly.length },
-    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length },
+    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended) },
     quotes: {
       total: qs.length,
       exact: qBy('exact').length,
@@ -677,6 +690,8 @@ export function summaryText(sm) {
     if (e.missing) out.push(`⚠ Статті й пункти: ${e.total} — немає в редакції: ${e.missing}${linesText(e.missingLines)}.`);
     else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
+    // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
+    if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);
   }
   if (sm.alias) out.push(`• Через скорочену назву («(далі – …)»): ${sm.alias} згадок${linesText(sm.aliasLines)} — акт визначено за скороченням, а не за реквізитами в згадці; звірте, чи це той акт.`);
   const q = sm.quotes;

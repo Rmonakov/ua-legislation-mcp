@@ -93,6 +93,36 @@ function markQuotedBlocks(out) {
   }
 }
 
+/**
+ * Рядок «{Дію пункту 2 зупинено …} 2. Міністерствам …»: примітка бази стоїть перед текстом елемента в тому самому рядку.
+ * Повертає примітки (одну чи кілька поспіль) і текст після них з його видом; null — рядок без такого тексту (лише
+ * примітки або примітка не закривається в рядку).
+ */
+export function splitLeadNotes(raw) {
+  let rest = String(raw).trim();
+  if (!rest.startsWith('{')) return null;
+  const notes = [];
+  while (rest.startsWith('{')) {
+    let depth = 0;
+    let end = -1;
+    for (let k = 0; k < rest.length; k++) {
+      if (rest[k] === '{') depth++;
+      else if (rest[k] === '}' && --depth === 0) {
+        end = k;
+        break;
+      }
+    }
+    if (end < 0) return null;
+    notes.push(rest.slice(0, end + 1));
+    rest = rest.slice(end + 1).trim();
+  }
+  if (!rest) return null;
+  const low = rest.toLowerCase();
+  const m = low.match(ARTICLE_RE);
+  const kind = m ? 'article' : SECTION_RE.test(low) ? 'section' : 'text';
+  return { notes, text: rest, kind, articleId: m ? normalizeArticleId(m[1]) : null };
+}
+
 /** Розбиває текст на рядки з позначками: заголовки статей/розділів і примітки {…}. */
 export function classifyLines(text) {
   const lines = String(text).split(/\r?\n/);

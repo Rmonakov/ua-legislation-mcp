@@ -10,7 +10,7 @@
 // - у кінці тексту — підпис (посада, прізвище, місце, дата, номер), він не є нормою;
 // - «ЗАТВЕРДЖЕНО» починає затверджений документ (порядок, положення) зі своєю нумерацією пунктів.
 
-import { classifyLines, normalizeArticleId } from './text.js';
+import { classifyLines, normalizeArticleId, splitLeadNotes } from './text.js';
 
 const CONTAINER_RANK = { book: 1, section: 2, subsection: 3, chapter: 4, paragraph: 5 };
 const CONTAINER_WORD = { книга: 'book', розділ: 'section', підрозділ: 'subsection', глава: 'chapter', параграф: 'paragraph', '§': 'paragraph' };
@@ -50,6 +50,9 @@ const SANCTION_RE = /^тягн(?:е|уть)\s/u;
 // Формула великими літерами («РЦ = ЗЦОД/КDDD,», «НЦ1 + НЦ2 + НЦ3») — не заголовок: інакше вона закривала б пункт
 // і наступні підпункти губилися.
 const isUpperHeading = (t) => (t.match(/\p{Lu}/gu)?.length ?? 0) >= 3 && !/\p{Ll}/u.test(t) && !/[=+/]/.test(t) && !/\p{L}\d/u.test(t) && !/[,;]$/.test(t);
+// Назва затвердженого документа в шапці: «ПОРЯДОК», а також з комою — «КРИТЕРІЇ,» / «ЗМІНИ,» + «що вносяться …» (без цього
+// документ лишався без назви, і «пункт 2 Критеріїв» не знаходився).
+const isTitleLine = (t) => isUpperHeading(String(t).replace(/,\s*$/u, ''));
 
 // ─── Числа й порядкові слова ───────────────────────────────────────────────
 
@@ -319,12 +322,18 @@ export function parseStructure(text) {
   // Назва затвердженого документа з рядків шапки («ПОРЯДОК» + продовження). Шапка без тексту норми («ТИПОВИЙ ДОГОВІР» /
   // «{Текст Типового договору з додатками}») — документ подано на порталі окремим файлом: позначаємо noText.
   const closeHeader = () => {
-    const ti = header.findIndex(isUpperHeading);
+    const ti = header.findIndex(isTitleLine);
     if (ti >= 0) {
-      const word = header[ti];
-      const rest = header[ti + 1] && !isUpperHeading(header[ti + 1]) ? ` ${header[ti + 1]}` : '';
-      scope.heading = `${word.charAt(0)}${word.slice(1).toLowerCase()}${rest}`;
+      const comma = /,\s*$/u.test(header[ti]) ? ',' : '';
+      const word = header[ti].replace(/,\s*$/u, '');
+      const rest = header[ti + 1] && !isTitleLine(header[ti + 1]) ? ` ${header[ti + 1]}` : '';
+      scope.heading = `${word.charAt(0)}${word.slice(1).toLowerCase()}${comma}${rest}`;
       scope.nameKey = word.toLowerCase();
+      // Назва, набрана великими в кількох рядках («ПОЛІТИКА» / «ДЕРЖАВНОЇ ВЛАСНОСТІ»), — для вибору документа за назвою
+      // (pickByTitle); показуємо, як і раніше, heading.
+      let k = ti + 1;
+      while (k < header.length && k <= ti + 3 && isTitleLine(header[k])) k++;
+      if (k > ti + 1) scope.titleText = `${header.slice(ti, k).join(' ')}${header[k] && !isTitleLine(header[k]) ? ` ${header[k]}` : ''}`;
     }
     if (scope.annex != null) {
       const title = `Додаток${scope.annex ? ` ${scope.annex}` : ''} до ${scope.annexTo}`;
@@ -338,10 +347,10 @@ export function parseStructure(text) {
     // «ОПИС» / «Подяки …» / абзаци без номерів до кінця документа: рядки після назви — абзаци самого документа
     // (інакше «абзац третій Опису» не знайти). Так само — довгий документ без нумерованих пунктів (стратегія, концепція
     // суцільним текстом): інакше його текст лишався в «шапці» і не потрапляв ні в пошук, ні в звірку цитат.
-    const ti = header.findIndex(isUpperHeading);
+    const ti = header.findIndex(isTitleLine);
     const bare = ti >= 0 && scope !== root && !scope.children.length && !scope.own.length;
     const opys = bare && /^ОПИС$/u.test(header[ti]);
-    const titleEnd = ti + (header[ti + 1] && !isUpperHeading(header[ti + 1]) ? 2 : 1);
+    const titleEnd = ti + (header[ti + 1] && !isTitleLine(header[ti + 1]) ? 2 : 1);
     const body = opys ? headerLines.slice(ti + 2) : bare && !short ? headerLines.slice(titleEnd) : [];
     closeHeader();
     for (const l of body) addLine(scope, l);
@@ -457,8 +466,30 @@ export function parseStructure(text) {
     else addLine(popTo((x) => x === dot), l);
   };
 
+  // Примітка, що стояла в рядку перед текстом елемента («{Дію пункту 2 зупинено …} 2. …»), — до елемента цього рядка:
+  // додаємо її, коли рядок уже розібрано (так само, як примітку з наступного рядка).
+  let leadNotes = null;
+  const flushLead = () => {
+    if (!leadNotes) return;
+    for (const text of leadNotes.notes) {
+      const note = { n: leadNotes.n, text };
+      top().notes.push(note);
+      top().items.push({ kind: 'note', note });
+    }
+    leadNotes = null;
+  };
   for (let i = 0; i < lines.length; i++) {
-    const l = lines[i];
+    flushLead();
+    let l = lines[i];
+    // Рядок «{…} 2. Текст» у базі — примітка (kind 'meta'), але в ньому починається пункт: розбираємо текст після
+    // примітки як звичайний рядок. Рядки документа (doc.lines) не змінюємо — за ними рахують номери рядків.
+    const lead = l.kind === 'meta' ? splitLeadNotes(l.text) : null;
+    if (lead) {
+      leadNotes = { n: l.n, notes: lead.notes };
+      l = { ...l, text: lead.text, kind: lead.kind, articleId: lead.articleId };
+      doc.extraLines.set(l.n, lead.text);
+      lastNote = null;
+    }
     const t = l.text.trim();
     if (!t) continue;
 
@@ -514,8 +545,8 @@ export function parseStructure(text) {
     }
     if (header) {
       // Рядок одразу після «ПОРЯДОК» — продовження назви («передачі, збереження …»), навіть якщо далі одразу «1. …».
-      const afterWord = header.length && isUpperHeading(header[header.length - 1]);
-      const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isUpperHeading) && !afterWord);
+      const afterWord = header.length && isTitleLine(header[header.length - 1]);
+      const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isTitleLine) && !afterWord);
       if (!isStart) {
         header.push(t);
         headerLines.push(l);
@@ -698,6 +729,7 @@ export function parseStructure(text) {
     }
     addLine(cur, l);
   }
+  flushLead();
   closeEmpty();
   root.hasAttachments = doc.attachments.length > 0;
   finalizeNumbers(root);
@@ -722,6 +754,9 @@ const KIND_STEMS = [
 ];
 const ATTACHMENT_STEMS = ['порядк', 'положенн', 'перелік', 'переліку', 'правил', 'інструкці', 'статут', 'регламент', 'методик', 'вимог', 'тимчасов'];
 const BODY_STEMS = ['постанов', 'наказ', 'розпорядженн', 'указ', 'рішенн'];
+// Назви затверджених документів, що не мають сталого слова-виду, — лише з великої літери (див. parseReference).
+// Лише відмінкові форми самих іменників: «Стратегічної цілі», «Планування», «Змінено» — не назви документів.
+const DOC_WORD_CAP = /^(?:Змін(?:и|ам|ами|ах)?|Критері(?:ї|їв|ям|ями|ях)|Політи(?:ка|ки|ці|ку|кою)|План(?:у|ом|і)?|Програм(?:а|и|і|у|ою)|Стратегі(?:я|ї|ю|єю)|Концепці(?:я|ї|ю|єю))$/u;
 // Скорочення з крапкою, як пишуть у документах: «п. 5 § 33», «ч. 2 ст. 23», «абз. 2 пп. 3 п. 5».
 const KIND_ABBR = { ст: 'article', ч: 'para', п: 'point', пп: 'subpoint', підп: 'subpoint', абз: 'subpara', розд: 'section', гл: 'chapter' };
 const ABBR_GLUED = new RegExp(`(?<=^|\\s)(${Object.keys(KIND_ABBR).join('|')})\\.(?=[\\d«"„“])`, 'giu'); // «п.5» → «п. 5»
@@ -798,6 +833,9 @@ export function parseReference(ref) {
   // посилання не зрозуміли: без неї знайшовся б інший елемент («пункт 5» не того документа), тому — відмова.
   let loose = [];
   let docName = false;
+  // Назва документа після елементів («пункт 4 Положення про Міністерство …») — щоб вибрати серед кількох затверджених
+  // документів з однаковим першим словом (два «Положення» в одній постанові).
+  let nameWords = [];
   for (let k = 0; k < words.length; k++) {
     const raw = stripPunct(words[k]);
     const type = kindOf(raw) || (/\.$/.test(words[k]) && KIND_ABBR[raw.toLowerCase()]) || null;
@@ -812,6 +850,7 @@ export function parseReference(ref) {
         return { ok: false, error: `Не вдалося прочитати номер після «${raw}».` };
       }
       loose = [];
+      nameWords = [];
       continue;
     }
     if (!docName && steps.length && looksLikeNumber(words[k])) {
@@ -825,9 +864,12 @@ export function parseReference(ref) {
       };
     }
     if (startsDocName(words[k], k)) docName = true;
+    if (docName && steps.length) nameWords.push(words[k]);
     loose.push(words[k]);
     const low = raw.toLowerCase();
-    if (k > 0 && ATTACHMENT_STEMS.some((st) => low.startsWith(st))) steps.push({ type: 'attachment', name: low });
+    // «пункт 1 Змін, що вносяться …», «пункт 2 Критеріїв …», «пункт 3 Політики …» — затверджений документ, а не пункт самої
+    // постанови (лише з великої літери: «Порядку внесення змін» — частина назви іншого документа).
+    if (k > 0 && (ATTACHMENT_STEMS.some((st) => low.startsWith(st)) || DOC_WORD_CAP.test(raw))) steps.push({ type: 'attachment', name: low });
     else if (k > 0 && BODY_STEMS.some((st) => low.startsWith(st))) steps.push({ type: 'body' });
   }
   if (!steps.some((x) => x.type !== 'attachment' && x.type !== 'body')) {
@@ -842,7 +884,70 @@ export function parseReference(ref) {
   const elems = steps.filter((x) => x.type !== 'attachment' && x.type !== 'body');
   const outward = elems.length > 1 && elems.every((x, i) => !i || STEP_RANK[x.type] > STEP_RANK[elems[i - 1].type]);
   const rest = outward ? elems : elems.reverse();
-  return { ok: true, steps: scopeStep ? [scopeStep, ...rest] : rest };
+  const stop = nameWords.findIndex((w, j) => j > 0 && /^(?:затверджен|від$|№)/iu.test(stripPunct(w).toLowerCase() || w));
+  const title = (stop >= 0 ? nameWords.slice(0, stop) : nameWords).join(' ').replace(/[,;:.]+$/u, '').trim() || null;
+  return { ok: true, steps: scopeStep ? [scopeStep, ...rest] : rest, title };
+}
+
+// Основи слів назви документа (перші 4 літери, без службових слів) — для вибору серед кількох затверджених документів.
+const TITLE_STOP = new Set(['про', 'та', 'до', 'із', 'зі', 'на', 'для', 'що', 'щодо', 'від', 'за', 'або', 'чи', 'які', 'яких', 'якими']);
+const titleStems = (s) => (String(s || '').toLowerCase().replace(/[’ʼ`´']/g, '').match(/\p{L}+/gu) || [])
+  .filter((w) => w.length > 2 && !TITLE_STOP.has(w)).map((w) => w.slice(0, 4));
+
+/**
+ * Затверджений документ за повною назвою з посилання: «Положення про Міністерство …» серед двох «Положень».
+ * Обираємо лише однозначно: найбільше спільних слів (не менше трьох або всі), єдиний такий документ; за рівного збігу —
+ * той, чия назва починається тим самим словом («Технічний регламент …», а не «План заходів із застосування Технічного
+ * регламенту …»). Інакше — null (і пояснення з переліком документів, як раніше).
+ */
+/** Назва документа починається тим самим словом, що й названа («Положення …» — «Положенням …»). */
+function sameLead(a, title) {
+  return titleStems(a.titleText || a.heading)[0] === titleStems(title)[0];
+}
+
+export function pickByTitle(list, title) {
+  const want = [...new Set(titleStems(title))];
+  if (!want.length || !list.length) return null;
+  const scored = list.map((a) => {
+    const have = titleStems(a.titleText || a.heading);
+    const set = new Set(have);
+    return { a, score: want.filter((w) => set.has(w)).length, lead: have[0] === want[0] };
+  });
+  // Назва з одного слова («пункт 12 Ліцензійних») — лише документ, що ним починається («Ліцензійні умови …», а не
+  // «Додаток 1 до Ліцензійних умов …»), і лише якщо такий один.
+  if (want.length === 1) {
+    const lead = scored.filter((x) => x.lead);
+    return lead.length === 1 ? lead[0].a : null;
+  }
+  const best = Math.max(...scored.map((x) => x.score));
+  if (best < Math.min(3, want.length)) return null;
+  let top = scored.filter((x) => x.score === best);
+  if (top.length > 1) top = top.filter((x) => x.lead);
+  if (top.length !== 1) return null;
+  // Лише документ, що починається тим самим словом: «Зміни, що вносяться до Положення про …», «План заходів з реалізації
+  // Стратегії …», «Додаток 1 до Порядку …» згадують названий документ, але ним не є (інакше — хибне «є»).
+  return top[0].lead ? top[0].a : null;
+}
+
+// Перше слово назви акта, а не затвердженого документа: «статті 5 Закону України», «пункту 3 постанови …».
+// Перевіряємо перші три слова назви («Митного кодексу», «Закону України», «Указу Президента»).
+const ACT_KIND_WORD = /^(?:закон(?:у|ом|і|а|ів)?|кодекс\p{L}*|конституці\p{L}*|указ(?:у|ом|і|ів)?|декрет\p{L}*|постанов\p{L}*|наказ(?:у|ом|і|ів)?|розпорядженн\p{L}*|рішенн\p{L}*|угод\p{L}*|конвенці\p{L}*|договор\p{L}*|протокол\p{L}*|директив\p{L}*|регламент\p{L}*|статут\p{L}*|основ(?:и|ах|ами)?)$/u;
+const ABSENT_TEXT_NOTE = /^\{\s*Текст\s+(\S+)[^}]{3,300}?\s(?:додано\s+до|не\s+наводиться|не\s+публікується|подано\s+окремо)/iu;
+const ELEMENT_WORD = /^(?:стат|розділ|підрозділ|глав|параграф|пункт|підпункт|абзац|частин|додат|особливост|порядку|положення)/iu;
+/** Примітка бази про те, що текст затвердженого документа не наведено («{Текст Національної програми … додано до Листа …}»). */
+function absentTextNote(doc) {
+  for (const l of doc.lines || []) {
+    if (l.kind !== 'meta') continue;
+    const m = l.text.trim().match(ABSENT_TEXT_NOTE);
+    if (m && !ELEMENT_WORD.test(m[1])) return l.text.trim().replace(/^\{\s*|\s*\}$/gu, '');
+  }
+  return null;
+}
+
+/** Скільки основ слів названої назви є в назві документа. */
+function titleScore(a, title) {
+  const have = new Set(titleStems(a.titleText || a.heading));
+  return [...new Set(titleStems(title))].filter((w) => have.has(w)).length;
 }
 
 // ─── Пошук елемента ────────────────────────────────────────────────────────
@@ -1119,9 +1224,11 @@ export function renderNode(node) {
  * Знаходить елемент за посиланням.
  * @returns {{found:true, node, eId, path, text, notes, scopeNote?} | {found:false, error}}
  */
-export function locate(doc, ref) {
+export function locate(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
   if (!parsed.ok) return { found: false, error: parsed.error };
+  // Повна назва затвердженого документа: з посилання або від того, хто викликає (check_references знає її зі згадки).
+  const docTitle = title || parsed.title;
   let steps = parsed.steps;
   const first = steps[0];
   const finish = (r, scopeNote) => {
@@ -1139,32 +1246,79 @@ export function locate(doc, ref) {
     let att = null;
     if (first.name) {
       const key = first.name.slice(0, 5);
-      const hits = doc.attachments.filter((a) => (a.nameKey || '').startsWith(key));
+      // «Плану» → «план»: коротка назва (nameKey) може бути коротшою за ключ.
+      const hits = doc.attachments.filter((a) => (a.nameKey || '').startsWith(key) || (a.nameKey && !/\s/u.test(a.nameKey) && key.startsWith(a.nameKey)));
       att = hits.length === 1 ? hits[0] : null;
+      // Кілька документів з тим самим першим словом (два «Положення про Міністерство …», кілька «Політик …») — за повною назвою.
+      if (!att && docTitle) att = pickByTitle(hits.length ? hits : doc.attachments, docTitle);
       // «пункт 26⁵ … вимог» — у назві «Обов'язкові вимоги до …» потрібне слово не перше.
       if (!att && !hits.length) {
-        const inHeading = doc.attachments.filter((a) => (a.heading || '').toLowerCase().split(/[^\p{L}'’]+/u).some((w) => w.startsWith(key)));
+        // Лише серед перших трьох слів: у «Зміни, що вносяться до Положення …» положення — інший документ.
+        const inHeading = doc.attachments.filter((a) => (a.heading || '').toLowerCase().split(/[^\p{L}'’]+/u).filter(Boolean).slice(0, 3).some((w) => w.startsWith(key)));
         if (inHeading.length === 1) att = inHeading[0];
       }
       // Єдиний затверджений документ — лише якщо його назви не визначено: «пункт 1 Положення» не має вести в «Перелік …»
       // (положення втратило чинність або подане окремим файлом, а в тексті лишився інший документ).
       if (!att && doc.attachments.length === 1 && !doc.attachments[0].nameKey) att = doc.attachments[0];
+      // Кілька документів з цим словом («Політика …», «Політика винагороди …»), а назву не названо чи вона не розрізняє:
+      // елемент є лише в одному з них («пункт 153» — лише в найдовшому) — він. Але не всупереч названій назві: документ має
+      // збігатися з нею не гірше за інші.
+      if (!att && hits.length > 1) {
+        const inHits = hits.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
+        const score = (a) => (docTitle ? titleScore(a, docTitle) : 0);
+        if (inHits.length === 1 && score(inHits[0].a) >= Math.max(...hits.map(score))) {
+          return finish(inHits[0].r, `Документів «${first.name}» кілька; елемент є лише в «${inHits[0].a.heading || inHits[0].a.eId}».`);
+        }
+      }
     } else {
       att = doc.attachments.find((a) => a.num === String(first.num)) || null;
     }
     if (!att) {
       const list = doc.attachments.map((a) => `${a.eId} — ${a.heading || 'без назви'}`).join('; ');
-      return { found: false, error: doc.attachments.length ? `Не вдалося визначити затверджений документ. Наявні: ${list}.` : 'У тексті немає затверджених документів (порядків, положень).' };
+      // «{Текст Національної програми … додано до Листа …}» — документ затверджено, але його тексту в базі немає.
+      const absent = absentTextNote(doc);
+      const tail = absent ? ` Примітка бази: «${absent}» — тексту цього документа в базі немає, звірте вручну.` : '';
+      // Документа не визначено (чи його немає в тексті) — елемент не перевірено, а не «немає».
+      return { found: false, unverifiable: true, error: `${doc.attachments.length ? `Не вдалося визначити затверджений документ. Наявні: ${list}.` : 'У тексті немає затверджених документів (порядків, положень).'}${tail}` };
     }
     return finish(locateIn(att, steps));
   }
   if (first.type === 'body') steps = steps.slice(1);
 
+  // Посилання називає затверджений документ («пункт 1 Національної програми …», «пункт 26⁵ Обов’язкових вимог …») — елемент
+  // у цьому документі, а не в самій постанові: пункт постанови з тим самим номером не підставляємо (раніше — хибне «є»).
+  // Назва акта («статті 5 Закону України») документом не є. Без затверджених документів у тексті — як і раніше, в основному
+  // тексті (акт, зареєстрований окремо, — сам документ).
+  const named = docTitle && first.type !== 'body' && doc.attachments.length && !docTitle.split(/\s+/u).slice(0, 3).some((w) => ACT_KIND_WORD.test(stripPunct(w).toLowerCase()));
+  if (named) {
+    // Документ визначено за назвою — шукаємо в ньому («немає» — справді немає в ньому).
+    const byTitle = pickByTitle(doc.attachments, docTitle);
+    if (byTitle) return finish(locateIn(byTitle, steps), `Затверджений документ «${byTitle.heading || byTitle.eId}».`);
+    // Назва не розрізняє, але елемент є лише в одному документі, схожому за назвою.
+    const tries = doc.attachments.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
+    const want = new Set(titleStems(docTitle)).size;
+    if (tries.length === 1 && titleScore(tries[0].a, docTitle) >= Math.min(2, want) && sameLead(tries[0].a, docTitle)) {
+      return finish(tries[0].r, `Знайдено в затвердженому документі «${tries[0].a.heading || tries[0].a.eId}».`);
+    }
+    // Документа не визначено — це не «елемента немає», а «не перевірено» (правило 8).
+    const absent = absentTextNote(doc);
+    const list = doc.attachments.map((a) => `${a.eId} — ${a.heading || 'без назви'}`).join('; ');
+    return {
+      found: false,
+      unverifiable: true,
+      error: `Не вдалося визначити, який із затверджених документів названо («${docTitle}»). Наявні: ${list}.${absent ? ` Примітка бази: «${absent}» — тексту цього документа в базі немає, звірте вручну.` : ''}`,
+    };
+  }
   const r = locateIn(doc.root, steps);
   if (r.found || first.type === 'body' || !doc.attachments.length || r.at !== doc.root) return finish(r);
   // В основному тексті немає — шукаємо в затверджених документах.
   const tries = doc.attachments.map((a) => ({ a, r: locateIn(a, steps) }));
-  const hits = tries.filter((x) => x.r.found);
+  let hits = tries.filter((x) => x.r.found);
+  // Елемент є в кількох документах («пункт 2 Політики …») — той, назву якого названо в посиланні.
+  if (hits.length > 1 && docTitle) {
+    const pick = pickByTitle(hits.map((x) => x.a), docTitle);
+    if (pick) return finish(hits.find((x) => x.a === pick).r, `Знайдено в затвердженому документі «${pick.heading || pick.eId}».`);
+  }
   if (hits.length === 1) {
     // «пункт 5» є лише в Переліку, а в Регламенті — у кількох параграфах: показуємо знайдене, але попереджаємо.
     const amb = tries.filter((x) => x.r.reason === 'ambiguous').map((x) => `«${x.a.heading || x.a.eId}»`);
