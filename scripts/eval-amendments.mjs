@@ -138,6 +138,7 @@ export function instructionItems(rep) {
       edition: a?.edition || null,
       status: failure || r.status,
       problems: r.problems || [],
+      warn: Boolean(r.problems?.length),
       element: r.ref || r.path || ins.targetRef || '',
       eId: r.eId || null,
       hash: textHash(r.oldText),

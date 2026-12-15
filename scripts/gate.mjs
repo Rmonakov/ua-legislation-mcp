@@ -31,8 +31,8 @@ import { REPO } from './lib/offline.mjs';
 const EXAMPLES = 5;
 /** Від чого залежать відповіді перевірок: якщо це не змінилося, результати на корпусі ті самі. */
 const CODE_PATHS = ['src', 'package.json', 'package-lock.json'];
-/** Самі ворота: якщо гілка їх змінює, вона судить себе за новими правилами — про це треба сказати. */
-const GATE_PATHS = ['scripts/gate.mjs', 'scripts/lib', 'scripts/eval-amendments.mjs', 'scripts/eval-references.mjs'];
+/** Самі ворота і читання файлів справ: якщо гілка їх змінює, вона судить себе за новими правилами — про це треба сказати. */
+const GATE_PATHS = ['scripts/gate.mjs', 'scripts/lib', 'scripts/eval-amendments.mjs', 'scripts/eval-references.mjs', 'src/docx.js', 'src/rtf.js'];
 
 /** Не вдалося перевірити — код 2. details — подробиці лише для файлу поза git: у них можуть бути назви справ. */
 class Unverifiable extends Error {
@@ -111,8 +111,8 @@ function codeState(repo) {
   return [git(repo, ['rev-parse', 'HEAD']), ...[...new Set(files)].sort().map(stat)].join('\n');
 }
 
-/** Звіти містять уривки справ: якщо тека в репозиторії, вона має бути в .gitignore. */
-function checkReportsDir(dir) {
+/** Звіти й проміжні результати містять уривки справ: якщо тека в репозиторії, вона має бути в .gitignore. */
+function checkPrivateDir(name, dir) {
   fs.mkdirSync(dir, { recursive: true });
   try {
     git(dir, ['rev-parse', '--show-toplevel']);
@@ -122,7 +122,15 @@ function checkReportsDir(dir) {
   try {
     git(dir, ['check-ignore', '-q', path.join(dir, 'report.md')]);
   } catch {
-    throw new Unverifiable('тека звітів (reportsDir) лежить у репозиторії, але не в .gitignore: звіти з уривками справ могли б потрапити в git');
+    throw new Unverifiable(`тека «${name}» з конфігурації лежить у репозиторії, але не в .gitignore: уривки справ могли б потрапити в git`);
+  }
+}
+
+/** Проміжні результати перерваних прогонів (старші за добу — щоб не зачепити прогін, який іде зараз). */
+function removeStaleRuns(dir) {
+  for (const n of fs.readdirSync(dir)) {
+    const p = path.join(dir, n);
+    if (n.startsWith('run-') && Date.now() - fs.statSync(p).mtimeMs > 86_400_000) fs.rmSync(p, { recursive: true, force: true });
   }
 }
 
@@ -245,7 +253,9 @@ const LISTS = {
   softMissing: '«НЕМАЄ», про які гілка більше не каже',
   lost: 'Зниклі «так»',
   labels: 'Зникли справжні помилки',
-  actChanges: 'Змінився чи зник визначений акт або зауваження до нього',
+  warnings: 'Зникли застереження при «так»',
+  acts: 'Інша відповідь про акт',
+  quotes: 'Інша відповідь про цитату',
   crashes: 'Збої, яких немає в main',
   offline: 'Бракує кешу або збій у main',
 };
@@ -321,7 +331,8 @@ async function gate(argv, log) {
   const { base: baseRef, full } = parseArgs(argv);
   const repo = git(process.cwd(), ['rev-parse', '--show-toplevel']);
   const cfg = loadGateConfig();
-  checkReportsDir(cfg.reportsDir);
+  for (const k of ['reportsDir', 'mainDir']) checkPrivateDir(k, cfg[k]);
+  removeStaleRuns(cfg.mainDir);
   const list = checkList(cfg);
   const confirmed = readConfirmed(cfg.reportsDir);
   const base = baseCommit(repo, baseRef);
@@ -338,6 +349,7 @@ async function gate(argv, log) {
   };
   const state = codeState(repo);
   if (changedSince(repo, base, GATE_PATHS)) info.warnings.push('гілка змінює самі ворота — правила перевірки не ті, що в main; потрібен погляд людини');
+  if (JSON.parse(git(repo, ['show', `${base}:package.json`])).scripts?.test !== pkg.scripts?.test) info.warnings.push('гілка змінює команду npm test');
   const removed = git(repo, ['diff', '--numstat', base, '--', 'test']).split('\n').reduce((s, l) => s + (Number(l.split('\t')[1]) || 0), 0);
   if (removed) info.warnings.push(`у тестах вилучено чи змінено рядків: ${removed}`);
   log(`Ворота: ${info.branch} (${info.head.slice(0, 7)}${info.dirty ? ' + незакомічені зміни' : ''}) проти ${baseRef || 'main'} (${base.slice(0, 7)})`);
@@ -357,7 +369,6 @@ async function gate(argv, log) {
     const { loadConfig } = await import(pathToFileURL(path.join(repo, 'src', 'config.js')).href);
     const { cacheDir } = loadConfig();
     const before = cacheState(cacheDir);
-    fs.mkdirSync(cfg.mainDir, { recursive: true });
     const work = fs.mkdtempSync(path.join(cfg.mainDir, 'run-'));
     const started = Date.now();
     try {
@@ -377,7 +388,7 @@ async function gate(argv, log) {
     const covered = (rows, all) => `${Math.round(100 - (100 * rows['бракує кешу'][1]) / (rows[all][1] || 1))} %`;
     log(`  охоплення (решті бракує текстів у кеші): зміни ${covered(result.numbers.amendments, 'інструкцій')}, посилання ${covered(result.numbers.references, 'статей і пунктів')}`);
     const n = (k) => result.lists[k].length;
-    log(`  нових помилок ${n('newErrors')}, зникло ${n('softErrors')}; нових «НЕМАЄ» ${n('newMissing')}, зникло ${n('softMissing')}; зникло «так» ${n('lost')}; інший акт чи зауваження ${n('actChanges')}`);
+    log(`  нових помилок ${n('newErrors')}, зникло ${n('softErrors')}; нових «НЕМАЄ» ${n('newMissing')}, зникло ${n('softMissing')}; зникло «так» ${n('lost')}; інша відповідь про акт ${n('acts')}, про цитату ${n('quotes')}`);
   }
   log(`Корпус: ${corpusNote}`);
   const code = reasons.worse.length ? 1 : reasons.unverifiable.length ? 2 : 0;

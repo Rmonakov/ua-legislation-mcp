@@ -37,7 +37,7 @@ export function elementItems(rep) {
     const base = { line: m.line, mention: shorten(m.raw, 220), nreg: row.r.doc.nreg, edition: a?.edition || null };
     if (row.elements) {
       for (const e of row.elements) {
-        out.push({ ...base, ref: e.ref, state: e.found ? 'found' : e.unverifiable ? 'unchecked' : 'missing', eId: e.eId || null, hash: textHash(e.text), problem: shorten(e.error, 200) });
+        out.push({ ...base, ref: e.ref, state: e.found ? 'found' : e.unverifiable ? 'unchecked' : 'missing', eId: e.eId || null, hash: textHash(e.text), warn: Boolean(e.suspended), problem: shorten(e.error, 200) });
       }
     } else {
       const state = (!m.elementsUncertain && actFailure(a)) || 'unchecked';
@@ -48,9 +48,12 @@ export function elementItems(rep) {
   return out;
 }
 
-/** Який акт визначено за кожною згадкою і що до нього зауважено (реквізити, чинність, назва). */
-export function actItems(view) {
-  return view.items.flatMap((x) => x.lines.map((line) => ({ line, mention: shorten(x.mention, 220), nreg: x.nreg, status: x.status, notes: x.issues.filter((i) => !i.startsWith('елемент «')) })));
+/** Який акт визначено за кожною згадкою і що до нього зауважено (реквізити, чинність, назва). failed — збій коду на цьому акті. */
+export function actItems(rep, view) {
+  return view.items.flatMap((x) => {
+    const failed = actFailure(rep.acts.get(x.nreg)) === 'failed';
+    return x.lines.map((line) => ({ line, mention: shorten(x.mention, 220), nreg: x.nreg, status: x.status, failed, notes: x.issues.filter((i) => !i.startsWith('елемент «')) }));
+  });
 }
 
 const quoteItem = (q) => ({
@@ -72,7 +75,7 @@ export async function evaluateCases(cases, { mod, client, index, dicts }) {
         id: c.id,
         items: elementItems(rep),
         quotes: (rep.quotes || []).map(quoteItem),
-        acts: actItems(reportView(rep)),
+        acts: actItems(rep, reportView(rep)),
         unresolved: rep.rows.filter((x) => x.r.state !== 'found').length,
       });
     } catch (err) {
