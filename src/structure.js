@@ -1102,6 +1102,28 @@ function availableText(type, nodes) {
   return `Наявні ${label}: ${shown}${nums.length > 40 ? ` … (усього ${nums.length})` : ''}`;
 }
 
+// «Прикінцеві положення», «Прикінцеві та перехідні положення», «Заключні положення» — уся назва статті. «Прикінцеві положення
+// нормативно-правового акта» (3354-20) — звичайна стаття про такі положення: її «1.» — частини, «1)» — пункти.
+const FINAL_PROVISIONS_RE = /^(?:(?:прикінцев|перехідн|заключн)\p{L}*(?:\s*,\s*|\s+(?:та|і|й)\s+|\s+))+положення\s*\.?$/iu;
+const isFinalArticle = (n) => n?.type === 'article' && FINAL_PROVISIONS_RE.test(String(n.heading || '').trim());
+
+/**
+ * Як закон називає елемент: у «Прикінцевих положеннях» статтею «8.» — пункт (у розборі — частина), а «1)» усередині нього —
+ * підпункт (у розборі — пункт). В інших місцях — вид з розбору.
+ */
+export function lawType(node) {
+  if (node.type === 'para' && node.rawNum != null && isFinalArticle(node.parent)) return 'point';
+  if (node.type === 'point' && node.parent?.type === 'para' && node.parent.rawNum != null && isFinalArticle(node.parent.parent)) return 'subpoint';
+  return node.type;
+}
+
+/** Елементи parent, які закон називає type (див. lawType): нумерація нового «пункту 20» такої статті — за її «19.». */
+export function childrenNamed(parent, type) {
+  const want = { point: isFinalArticle(parent) && 'para', subpoint: parent.type === 'para' && isFinalArticle(parent.parent) && 'point' }[type];
+  const own = want ? descendantsOfType(parent, want).filter((c) => lawType(c) === type) : [];
+  return own.length ? own : descendantsOfType(parent, type);
+}
+
 const stepLabel = (step) => nodeLabel({ type: step.type, num: step.num ?? '' });
 
 // «{Абзац четвертий пункту 6 виключено …}», «{Абзаци четвертий і п'ятий … виключено}» (так само в src/amendments.js).
@@ -1157,22 +1179,55 @@ function locateIn(scopeNode, steps) {
       continue;
     }
     const { all, found } = findChild(cur, step);
-    if (found.length === 1) {
-      cur = found[0];
-      continue;
-    }
     // «Прикінцеві положення» статтею закону: елементи «1.», «3¹.» закон називає пунктами, а в розборі вони — частини
-    // (стаття з нумерацією «N.»). Якщо пунктів у статті немає зовсім, «пункт 3¹ статті 15» — це її елемент «3¹.».
-    if (!all.length && step.type === 'point' && cur.type === 'article') {
+    // (стаття з нумерацією «N.»). «Пункт 8 статті 17» — це її «8.», а не «8)» усередині «6.» (той — «підпункт 8 пункту 6»).
+    // В іншій статті — лише якщо пунктів у ній немає зовсім.
+    const final = isFinalArticle(cur);
+    if (step.type === 'point' && cur.type === 'article' && (final || !all.length)) {
       const asParas = findChild(cur, { ...step, type: 'para' });
       const numbered = asParas.all.filter((c) => c.rawNum != null);
       const paras = asParas.found.filter((c) => c.rawNum != null);
-      if (!paras.length && numbered.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText('point', numbered) };
+      if (!paras.length && numbered.length) {
+        if (!found.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText('point', numbered) };
+        // «9.» у статті немає, а «9)» є всередині іншого пункту: не видаємо його за названий, але й не кажемо «немає».
+        return {
+          found: false, at: cur, want: step, reason: 'ambiguous',
+          available: `Пункту «${displayNum(step.num)}.» у статті немає, а «${displayNum(step.num)})» є лише всередині іншого пункту: ${found.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання (підпункт якого пункту)`,
+        };
+      }
+      if (paras.length > 1) {
+        return { found: false, at: cur, want: step, reason: 'ambiguous', available: `Таких елементів кілька: ${paras.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання` };
+      }
+      // «2¹.» портал пише злито — «21.»; якщо в іншому пункті є справжній «21)», з «пункт 21» не видно, котрий із них названо.
+      if (paras.length === 1 && found.length && /^\d+$/.test(normalizeNum(step.num)) && normalizeNum(paras[0].num) !== normalizeNum(step.num)) {
+        return {
+          found: false, at: cur, want: step, reason: 'ambiguous',
+          available: `У базі злито номер «${displayNum(paras[0].num)}.» (записано «${paras[0].rawNum}.»), а «${displayNum(step.num)})» є всередині іншого пункту: ${[paras[0], ...found.slice(0, 10)].map(nodePath).join('; ')}. Уточніть посилання`,
+        };
+      }
       if (paras.length === 1) {
         cur = paras[0];
         note = `Пункти статті ${displayNum(paras[0].parent.num)} пронумеровано «1.», «2.», як частини, — тому в шляху цей пункт названо частиною ${displayNum(paras[0].num)}.`;
         continue;
       }
+    }
+    // Її «1)», «2)» … — підпункти цього пункту: «підпункт 21 пункту 6 статті 17».
+    if (step.type === 'subpoint' && cur.type === 'para' && isFinalArticle(cur.parent)) {
+      const asPoints = findChild(cur, { ...step, type: 'point' });
+      if (asPoints.found.length === 1) {
+        cur = asPoints.found[0];
+        continue;
+      }
+      if (asPoints.found.length > 1) {
+        return { found: false, at: cur, want: step, reason: 'ambiguous', available: `Таких елементів кілька: ${asPoints.found.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання` };
+      }
+      if (!found.length && asPoints.all.length) {
+        return { found: false, at: cur, want: step, reason: 'not_found', available: availableText('subpoint', asPoints.all) };
+      }
+    }
+    if (found.length === 1) {
+      cur = found[0];
+      continue;
     }
     if (!found.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText(step.type, all) };
     // «§ 50 глави 5»: у Регламенті глави нумеруються в кожному розділі заново, а параграфи — наскрізно. Якщо решту посилання

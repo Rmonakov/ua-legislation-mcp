@@ -8,7 +8,7 @@ import { futureCheck } from './check-amendments.js';
 import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, siteLink, summarizeCard } from './format.js';
 import { buildRows } from './make-table.js';
-import { comparableText, displayNum, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
+import { comparableText, displayNum, lawType, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
 
 export const MAX_CHANGES = 20;
 // Більше окремих змін в одному елементі — «викласти в такій редакції».
@@ -251,12 +251,13 @@ function ordinal(word, fem, c) {
 
 /** Одна ланка посилання: «частині першій», «пункту 3», «статтю 5¹». */
 function linkWord(node, c) {
-  const forms = NOUN[node.type];
+  const type = lawType(node); // «8.» прикінцевих положень статтею — «пункт 8», а не «частина восьма»
+  const forms = NOUN[type];
   if (!forms) return null;
-  const label = nodeLabel(node); // «частина перша», «абзац другий», «пункт «а»», «Стаття 23»
+  const label = nodeLabel({ ...node, type }); // «частина перша», «абзац другий», «пункт «а»», «Стаття 23»
   const rest = label.replace(/^\S+\s*/u, '');
   const noun = forms[CASE[c]];
-  if ((node.type === 'para' || node.type === 'subpara') && /^\p{L}/u.test(rest)) return `${noun} ${ordinal(rest, node.type === 'para', c)}`;
+  if ((type === 'para' || type === 'subpara') && /^\p{L}/u.test(rest)) return `${noun} ${ordinal(rest, type === 'para', c)}`;
   return `${noun} ${rest || displayNum(node.num)}`;
 }
 
