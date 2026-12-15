@@ -255,18 +255,35 @@ const gate = (args = [], extra = {}) => {
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
 };
 const reports = () => fs.readdirSync(path.join(tmp, 'reports')).filter((f) => f.endsWith('.md')).sort();
-const LOCATE = 'const loc = locate(doc, ref, { title: row.m.elementsDoc });';
-const NOT_FOUND = `${LOCATE.replace('const', 'let')} if (loc.found) loc = { found: false, error: 'Елемента немає.' };`;
-/** Змінює код «гілки» і повертає його назад після перевірки. */
-async function degraded(file, from, to, check) {
-  const f = path.join(repo, 'src', file);
-  const was = fs.readFileSync(f, 'utf8');
-  assert.equal(was.split(from).length, 2, `у ${file} має бути рівно одне місце «${from}»`);
-  fs.writeFileSync(f, was.replace(from, () => to));
+/**
+ * Псує «гілку» і повертає функцію, що все відновлює. Навколо справжнього модуля — обгортка, яка змінює його відповідь (rep),
+ * тож тест не залежить від того, як саме написано код сервера.
+ */
+function worsen(module, name, body) {
+  const file = path.join(repo, 'src', `${module}.js`);
+  const real = path.join(repo, 'src', `${module}-real.js`);
+  fs.renameSync(file, real);
+  fs.writeFileSync(file, `export * from './${module}-real.js';
+import { ${name} as real } from './${module}-real.js';
+export async function ${name}(args) {
+  const rep = await real(args);
+  ${body}
+  return rep;
+}
+`);
+  return () => fs.renameSync(real, file);
+}
+const references = (body) => () => worsen('check-references', 'checkReferences', body);
+const eachElement = (body) => references(`for (const row of rep.rows) for (const e of row.elements || []) { ${body} }`);
+const FALSE_FOUND = eachElement('if (!e.found) Object.assign(e, { found: true, path: e.ref, eId: null });');
+const FALSE_MISSING = eachElement("if (e.found) Object.assign(e, { found: false, unverifiable: false, error: 'Елемента немає.' });");
+const FALSE_OK = () => worsen('check-amendments', 'checkAmendments', "for (const x of rep.results) if (x.r.status === 'no_words') x.r = { ...x.r, status: 'ok' };");
+function degraded(how, check) {
+  const restore = how();
   try {
-    await check();
+    check();
   } finally {
-    fs.writeFileSync(f, was);
+    restore();
   }
 }
 
@@ -329,10 +346,10 @@ test('gate: той самий код — 0; корпус не запускаєт
 });
 
 test('gate: закомічене погіршення порівнюється з main, а не з самою гілкою; зміни в тестах видно', () => {
-  const f = path.join(repo, 'src', 'check-references.js');
-  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(LOCATE, NOT_FOUND));
+  FALSE_MISSING();
   fs.writeFileSync(path.join(repo, 'test', 'a.test.js'), 'один\n');
-  git('commit', '-q', '-a', '-m', 'гірше');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'гірше');
   try {
     const r = gate();
     assert.equal(r.code, 1, r.out);
@@ -366,15 +383,14 @@ test('gate: попереджає, коли гілка змінює самі во
   }
 });
 
-test('gate: код гілки не дістає адреси порталу; зміна коду чи кешу посеред прогону — 2', async () => {
-  const end = 'export function reportView(rep) {';
+test('gate: код гілки не дістає адреси порталу; зміна коду чи кешу посеред прогону — 2', () => {
   // Якби процес отримав справжню адресу, справжній код гілки міг би звернутися до порталу в обхід кешу.
-  await degraded('check-references.js', end, `if (process.env.RADA_BASE_URL === '${fake.url}') throw new Error('є адреса порталу');\n${end}`, () => {
+  degraded(references(`if (process.env.RADA_BASE_URL === '${fake.url}') throw new Error('є адреса порталу');`), () => {
     const r = gate();
     assert.equal(r.code, 0, r.out);
   });
-  const write = (file) => `(await import('node:fs')).writeFileSync(${JSON.stringify(file)}, String(Math.random()));\n${end}`;
-  await degraded('check-references.js', end, write(path.join(tmp, 'cache', 'texts', 'чужий.tmp')), () => {
+  const write = (file) => references(`(await import('node:fs')).writeFileSync(${JSON.stringify(file)}, String(Math.random()));`);
+  degraded(write(path.join(tmp, 'cache', 'texts', 'чужий.tmp')), () => {
     const r = gate();
     assert.equal(r.code, 2, r.out);
     assert.match(r.out, /кеш порталу змінився під час прогону/);
@@ -382,7 +398,7 @@ test('gate: код гілки не дістає адреси порталу; з�
   const extra = path.join(repo, 'src', 'novyi.js');
   fs.writeFileSync(extra, '');
   try {
-    await degraded('check-references.js', end, write(extra), () => {
+    degraded(write(extra), () => {
       const r = gate();
       assert.equal(r.code, 2, r.out);
       assert.match(r.out, /код змінився під час прогону/);
@@ -392,8 +408,8 @@ test('gate: код гілки не дістає адреси порталу; з�
   }
 });
 
-test('gate: хибне «є» на погіршеній гілці — 1; у stdout немає ні назв справ, ні цитат, приклади — у звіті', async () => {
-  await degraded('check-references.js', ': { ref, found: false, error: loc.error,', ': { ref, found: true, path: ref, eId: null, error: loc.error,', () => {
+test('gate: хибне «є» на погіршеній гілці — 1; у stdout немає ні назв справ, ні цитат, приклади — у звіті', () => {
+  degraded(FALSE_FOUND, () => {
     const r = gate();
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /Гірше: нові непідтверджені відповіді: «є» — 1/);
@@ -411,13 +427,13 @@ test('gate: хибне «є» на погіршеній гілці — 1; у std
   });
 });
 
-test('gate: хибне «можна застосувати» і зайве «НЕМАЄ» — 1', async () => {
-  await degraded('check-amendments.js', 'let r = a.results?.[k];', "let r = a.results?.[k];\n      if (r?.status === 'no_words') r = { ...r, status: 'ok' };", () => {
+test('gate: хибне «можна застосувати» і зайве «НЕМАЄ» — 1', () => {
+  degraded(FALSE_OK, () => {
     const r = gate();
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /«можна застосувати» — 1/);
   });
-  await degraded('check-references.js', LOCATE, NOT_FOUND, () => {
+  degraded(FALSE_MISSING, () => {
     const r = gate();
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /«НЕМАЄ» більше, ніж у main: 1 → 2/);
