@@ -10,7 +10,7 @@
 // - у кінці тексту — підпис (посада, прізвище, місце, дата, номер), він не є нормою;
 // - «ЗАТВЕРДЖЕНО» починає затверджений документ (порядок, положення) зі своєю нумерацією пунктів.
 
-import { classifyLines, normalizeArticleId, splitLeadNotes } from './text.js';
+import { classifyLines, headingOf, normalizeArticleId, splitLeadNotes } from './text.js';
 
 const CONTAINER_RANK = { book: 1, section: 2, subsection: 3, chapter: 4, paragraph: 5 };
 const CONTAINER_WORD = { книга: 'book', розділ: 'section', підрозділ: 'subsection', глава: 'chapter', параграф: 'paragraph', '§': 'paragraph' };
@@ -1339,8 +1339,6 @@ export function locate(doc, ref, { title = null } = {}) {
   return finish(r);
 }
 
-const HEADING_LINE = /^(?:стаття\s|(?:розділ|глава|параграф|підрозділ|книга)(?:\s|$)|§\s*\d)/iu;
-
 /**
  * Елемента eId (є в doc) немає в розборі іншої редакції other. Перш ніж казати «немає», перевіряємо, чи не збився
  * розбір тієї редакції (лапки без пари, незвичне оформлення). Ідемо від елемента вгору: якщо перший рядок елемента чи
@@ -1356,7 +1354,7 @@ export function unparsedHeading(doc, other, eId) {
   for (let n = r.node; n && n.eId; n = n.parent) {
     if (n !== r.node && locate(other, n.eId).found) return null;
     const head = String(doc.lines[n.lineStart - 1]?.text ?? '').trim();
-    if (!head || !(HEADING_LINE.test(head) || head.length >= 30)) continue;
+    if (!head || !(headingOf(head) || head.length >= 30)) continue;
     otherLines ??= new Set(other.lines.filter((l) => l.kind !== 'meta').map((l) => l.text.trim()));
     if (otherLines.has(head)) return head;
   }

@@ -17,6 +17,31 @@ export function normalizeArticleId(id) {
 const ARTICLE_RE = /^стаття\s+([^\s.]+(?:\s*[-‐-―]\s*\d+)?)/;
 // «§ 32. Загальні вимоги» (Регламент Кабінету Міністрів) — параграф.
 const SECTION_RE = /^(?:(?:розділ|глава|параграф|підрозділ|книга)(?:\s|$)|§\s*\d)/u;
+// Номер розділу: «III», «ІV» (і кириличними літерами), «13-А», «перша», «двадцять перша». У «Розділ I – Загальні положення»
+// після тире — назва, а не частина номера.
+const SECTION_NUM_RE = /^(?:розділ|глава|параграф|підрозділ|книга|§)\s*(?:[ivxlcdmіх]+(?![\p{L}])|\d+|(?:(?:двадцять|тридцять)\s+)?(?:перш|друг|трет|четверт|п['’ʼ]ят|шост|сьом|восьм|дев['’ʼ]ят|десят|\p{L}+надцят|двадцят|тридцят)\p{L}*)(?:\s*[-‐-―]\s*(?:\d+|\p{L}(?!\p{L})))?/u;
+// Після номера — не назва, а продовження речення: «Стаття 29 цього Закону втрачає чинність …», «Розділ V "Акти
+// громадянського стану" зберігає свою чинність …», «Стаття 9 Конституції України передбачає …». «Глава 1 виключена» і
+// «Стаття 6 bis» (міжнародні договори) — заголовки.
+const GOES_ON_RE = /^\s+(?:(?!виключен)[а-щьюяєіїґ]|["«“][^"»”]*["»”]\s+[а-щьюяєіїґ]|(?:Конституції|Конвенції|Закону|Кодексу)\s|(?:\p{L}+ого\s+){1,3}кодексу\s)/u;
+
+/**
+ * Заголовок статті чи розділу; null — звичайний рядок. Те саме слово на початку рядка буває і в переліку («стаття 23 щодо
+ * погодження …;»), і в інструкції змін («розділ III виключити;»), і в реченні («Підрозділ внутрішнього аудиту здійснює …»).
+ * Якщо вважати такий рядок заголовком, елемент, у якому він стоїть, на ньому обривається, і решта тексту зникає.
+ */
+export function headingOf(line) {
+  const t = String(line).trim();
+  if (!/^[\p{Lu}§]/u.test(t)) return null;
+  const low = t.toLowerCase();
+  const m = low.match(ARTICLE_RE);
+  if (m) return GOES_ON_RE.test(t.slice(m[0].length)) ? null : { kind: 'article', articleId: normalizeArticleId(m[1]) };
+  if (!SECTION_RE.test(low)) return null;
+  const num = low.match(SECTION_NUM_RE);
+  if (num) return GOES_ON_RE.test(t.slice(num[0].length)) ? null : { kind: 'section', articleId: null };
+  // Без номера заголовок — лише саме слово або слово великими літерами («КНИГА обліку …» — форма), а не «Книга обліку …».
+  return /^\p{L}+$/u.test(t) || !/\p{Ll}/u.test(t.split(/\s/u)[0]) ? { kind: 'section', articleId: null } : null;
+}
 
 /**
  * Цитований текст змін до іншого акта на кількох рядках: «статті 10 і 11 викласти в такій редакції:» →
@@ -117,10 +142,8 @@ export function splitLeadNotes(raw) {
     rest = rest.slice(end + 1).trim();
   }
   if (!rest) return null;
-  const low = rest.toLowerCase();
-  const m = low.match(ARTICLE_RE);
-  const kind = m ? 'article' : SECTION_RE.test(low) ? 'section' : 'text';
-  return { notes, text: rest, kind, articleId: m ? normalizeArticleId(m[1]) : null };
+  const h = headingOf(rest);
+  return { notes, text: rest, kind: h?.kind ?? 'text', articleId: h?.articleId ?? null };
 }
 
 /** Розбиває текст на рядки з позначками: заголовки статей/розділів і примітки {…}. */
@@ -140,14 +163,8 @@ export function classifyLines(text) {
       kind = 'meta';
       inBrace = !t.includes('}');
     } else if (t) {
-      const low = t.toLowerCase();
-      const m = low.match(ARTICLE_RE);
-      if (m) {
-        kind = 'article';
-        articleId = normalizeArticleId(m[1]);
-      } else if (SECTION_RE.test(low)) {
-        kind = 'section';
-      }
+      const h = headingOf(t);
+      if (h) ({ kind, articleId } = h);
     }
     out.push({ n: i + 1, text: raw, kind, articleId });
   }
