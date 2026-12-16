@@ -1129,13 +1129,61 @@ const stepLabel = (step) => nodeLabel({ type: step.type, num: step.num ?? '' });
 // «{Абзац четвертий пункту 6 виключено …}», «{Абзаци четвертий і п'ятий … виключено}» (так само в src/amendments.js).
 const EXCLUDED_SUBPARA_NOTE = /^\{\s*Абзац(?:и)?\s[^}]*?виключено/iu;
 
+/** Елемент, до якого примітка відносить виключений абзац: «{Абзац третій пункту 2 виключено …}» → {type, num}; не названо — null. */
+function excludedSubparaOwner(noteText) {
+  const words = noteText.split(/\sвиключено/iu)[0].split(/\s+/);
+  for (let k = 1; k < words.length; k++) {
+    const type = kindOf(words[k]);
+    if (!type || type === 'subpara') continue;
+    const r = readNumber(words, k + 1, type);
+    return r && { type, num: r.num };
+  }
+  return null;
+}
+
+/** Чи називає примітка саме цей вузол (портал пише надрядкові номери злито: «пункту 221» — пункт 22¹). */
+function isNamed(owner, node) {
+  const key = (v) => normalizeNum(v).replace(/-/g, '');
+  return (node.dotted || typeMatches(lawType(node), owner.type)) && [node.num, node.rawNum].some((v) => v != null && key(v) === key(owner.num));
+}
+
+/**
+ * Рядки, у яких стоять примітки про виключені абзаци елемента cur. Це примітки вузлів, чиї рядки рахуються як абзаци cur
+ * (counted), і примітки будь-де всередині cur, що називають сам cur: «{Абзац четвертий пункту 2 виключено …}» після «2) …;»
+ * розбір чіпляє до підпункту 2. Тому в підпункті 2 така примітка після останнього рядка — не про його абзаци, а про пункт.
+ */
+function excludedSubparaLines(cur, own, counted) {
+  const last = own.length ? own[own.length - 1].n : 0;
+  const out = [];
+  const walk = (x) => {
+    for (const it of x.items) {
+      if (it.kind === 'child') walk(it.node);
+      const text = it.kind === 'note' ? String(it.note?.text || '') : '';
+      if (!EXCLUDED_SUBPARA_NOTE.test(text)) continue;
+      const owner = excludedSubparaOwner(text);
+      let mine = counted.has(x);
+      if (owner && isNamed(owner, cur)) mine = true;
+      else if (mine && owner && cur.rawNum != null && it.note.n > last) {
+        for (let p = cur.parent; p; p = p.parent) if (isNamed(owner, p)) mine = false;
+      }
+      if (mine) out.push(it.note.n);
+    }
+  };
+  walk(cur);
+  return out;
+}
+
+const COUNT_WHY = 'Сервер рахує лише чинні абзаци; примітки порталу й акти про зміни часто рахують і виключені — ';
+
 function locateIn(scopeNode, steps) {
   let cur = scopeNode;
   let note = null;
+  let countNote; // лічба абзаців непевна: в елементі є виключені (для check_references; note читають інші інструменти)
   for (const [si, step] of steps.entries()) {
     if (step.type === 'subpara') {
       let own = cur.own;
       let ownerOf = () => cur;
+      let counted = new Set([cur]); // вузли, чиї рядки рахуються як абзаци cur
       // У статті без нумерованих частин абзаци — усі рядки її частин по порядку (частина з рядком «…:» і переліком під
       // ним має кілька абзаців: «абзац дванадцятий статті 1» рахує їх усі, а не лише перші рядки частин).
       if (!own.length && cur.type === 'article') {
@@ -1150,17 +1198,25 @@ function locateIn(scopeNode, steps) {
         own = [...owners.keys()].map((it) => ({ n: it.n, text: it.text }));
         const byN = new Map([...owners].map(([it, x]) => [it.n, x]));
         ownerOf = (line) => byN.get(line.n) || cur;
+        counted = new Set([cur, ...owners.values()]);
       } else if (cur.dotted) {
         const lines = dottedLines(cur);
         own = lines.map(({ it }) => ({ n: it.n, text: it.text }));
         const byN = new Map(lines.map(({ it, x }) => [it.n, x]));
         ownerOf = (line) => byN.get(line.n) || cur;
+        counted = new Set([cur, ...byN.values()]);
       }
       const n = Number(step.num);
+      const excluded = excludedSubparaLines(cur, own, counted);
       if (!Number.isInteger(n) || n < 1 || n > own.length) {
-        return { found: false, at: cur, want: step, reason: 'not_found', available: own.length ? `Абзаців у цьому елементі: ${own.length}` : 'Окремих абзаців немає' };
+        // За лічбою з виключеними абзац з таким номером може бути — «немає» не доведено (правило 8).
+        if (n > own.length && excluded.length) {
+          countNote = `${own.length ? `Чинних абзаців тут ${own.length}` : 'Окремих чинних абзаців сервер тут не виділив'}, але є виключені (лишилися примітки). ${COUNT_WHY}за такою лічбою абзац з цим номером може бути. Звірте з офіційним текстом.`;
+        }
+        return { found: false, at: cur, want: step, reason: 'not_found', available: own.length ? `Абзаців у цьому елементі: ${own.length}` : 'Окремих абзаців немає', countNote };
       }
       const line = own[n - 1];
+      if (excluded.some((x) => x <= line.n)) countNote = `Перед цим абзацом є виключені абзаци (лишилися примітки). ${COUNT_WHY}тоді абзац з цим номером інший. Перевірте, чи це той абзац.`;
       const items = [{ kind: 'line', n: line.n, text: line.text }];
       // Примітки про зміни, що стоять одразу після абзацу, стосуються саме його.
       const host = ownerOf(line);
@@ -1249,7 +1305,7 @@ function locateIn(scopeNode, steps) {
         const pick = locateIn(chosen, rest);
         if (!pick.found) return pick;
         const why = `${stepLabel(step)} є в кількох місцях; знайдено за рештою посилання: ${nodePath(pick.node)}.`;
-        return { found: true, node: pick.node, note: [note, why, pick.note].filter(Boolean).join(' ') };
+        return { found: true, node: pick.node, note: [note, why, pick.note].filter(Boolean).join(' '), countNote: pick.countNote };
       }
     }
     return {
@@ -1257,7 +1313,7 @@ function locateIn(scopeNode, steps) {
       available: `Таких елементів кілька: ${found.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання`,
     };
   }
-  return { found: true, node: cur, note };
+  return { found: true, node: cur, note, countNote };
 }
 
 /** Текст елемента (без приміток про зміни) і примітки окремо. */
@@ -1277,7 +1333,9 @@ export function renderNode(node) {
 
 /**
  * Знаходить елемент за посиланням.
- * @returns {{found:true, node, eId, path, text, notes, scopeNote?} | {found:false, error}}
+ * countNote — лічба абзаців непевна, бо в елементі є виключені: знайдений абзац може бути не тим, а незнайдений — бути
+ * (тоді й unverifiable: «не перевірено», а не «немає»).
+ * @returns {{found:true, node, eId, path, text, notes, scopeNote?, countNote?} | {found:false, error, unverifiable?, countNote?}}
  */
 export function locate(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
@@ -1290,10 +1348,10 @@ export function locate(doc, ref, { title = null } = {}) {
     if (!r.found) {
       const where = r.at.type === 'body' ? (doc.attachments.length ? 'В основному тексті' : 'У тексті') : `У «${nodePath(r.at)}»`;
       const what = r.reason === 'ambiguous' ? `${stepLabel(r.want)} — неоднозначно` : `немає: ${stepLabel(r.want)}`;
-      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, ambiguous: r.reason === 'ambiguous' };
+      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, ambiguous: r.reason === 'ambiguous', ...(r.countNote && { countNote: r.countNote, unverifiable: true }) };
     }
     const { text, notes } = renderNode(r.node);
-    return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote: [scopeNote, r.note].filter(Boolean).join(' ') || undefined };
+    return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote: [scopeNote, r.note].filter(Boolean).join(' ') || undefined, countNote: r.countNote };
   };
 
   if (first.type === 'attachment') {
