@@ -50,7 +50,8 @@ export async function checkAmendmentEffects({
       e.notChecked = a.skipped ? 'time' : a.error ? `error: ${a.error}` : 'no_edition';
       continue;
     }
-    e.targets = collectTargets(a);
+    e.unsearched = new Map();
+    e.targets = collectTargets(a, (ins, label) => e.unsearched.set(ins.n, label));
     if (!e.targets.length) continue;
     // Посилання в самому акті: текст уже є, запитів до порталу немає.
     for (const h of internalHits(a.structure, e.targets)) h.target.hits.push(h);
@@ -136,8 +137,9 @@ function currentEdition(card, d) {
 /**
  * Змінювані елементи з результату check_amendments: лише застосовні зміни («можна застосувати»).
  * Один елемент — один запис; виключення важливіше за перенумерацію, а та — за нову редакцію.
+ * unsearched(ins, label) — застосована зміна, для якої посилань не шукаємо, хоч вона й змінює елементи чи їхні номери.
  */
-export function collectTargets(a) {
+export function collectTargets(a, unsearched = () => {}) {
   const doc = a.structure;
   const byEid = new Map();
   const add = (t) => {
@@ -151,19 +153,24 @@ export function collectTargets(a) {
     if (ins.op === 'delete_element' || ins.op === 'restate') {
       const last = ins.target?.[ins.target.length - 1];
       // Назва, речення, вступна частина — на них не посилаються як на елемент.
-      if (!r.eId || /__heading$/.test(r.eId) || ['sentence', 'heading', 'title', 'preamble', 'operative', 'parts'].includes(last?.type)) return;
+      if (/__heading$/.test(r.eId || '') || ['sentence', 'heading', 'title', 'preamble', 'operative', 'parts'].includes(last?.type)) return;
+      if (!r.eId) return unsearched(ins, 'посилань на цей елемент сервер не шукає');
       add({ kind: ins.op === 'delete_element' ? 'delete' : 'restate', eId: r.eId, path: r.path || r.ref, n: ins.n, line: ins.line, hits: [] });
       return;
     }
     if (ins.op === 'renumber') {
       const { from = [], to = [] } = ins.renumber || {};
       from.forEach((steps, j) => {
-        if (!to[j]) return;
-        const loc = findTarget(doc, ins, steps);
-        if (!loc.found || !loc.eId) return;
+        const loc = to[j] ? findTarget(doc, ins, steps) : null;
+        if (!loc?.found || !loc.eId) return unsearched(ins, 'посилань на ці елементи сервер шукав не всі');
         add({ kind: 'renumber', eId: loc.eId, path: loc.path, newLabel: toRef(to[j]), n: ins.n, line: ins.line, hits: [] });
       });
+      return;
     }
+    if (ins.op === 'replace_elements') return unsearched(ins, 'посилань на замінені елементи сервер не шукає');
+    // Новий елемент посередині, а «… вважати відповідно …» немає: наступні дістають інші номери.
+    const mid = ins.op === 'insert_element' && (r.info?.mid || (r.info?.type === 'subpara' && r.info.pos < r.info.total));
+    if (mid && !a.list.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) unsearched(ins, 'номери наступних елементів зсуваються, а посилань на них сервер не шукає');
   });
   return [...byEid.values()].sort((x, y) => KIND_ORDER[x.kind] - KIND_ORDER[y.kind] || x.n - y.n);
 }
@@ -210,19 +217,16 @@ function mayTouchElement(raw) {
  * на ці елементи ніхто не шукав — називаємо кожну (правило 8). Рядок, у якому розбір (parseInstructions) не впізнав
  * інструкції змін, сюди не потрапляє — тому у відповіді лишається й загальне застереження. Не повторюємо того, про що є
  * власний рядок: зміни окремим документом (annexed) і акти, не перевірені цілком (notCheckedActs). Сюди ж — застосовані
- * зміни, елемент яких ціллю не став: заміна елементів («пункти 5 і 6 замінити пунктом 5») чи елемент без позначення.
+ * зміни, для яких посилань не шукали (collectTargets): заміна елементів («пункти 5 і 6 замінити пунктом 5»), вставка зі зсувом номерів.
  */
 function unverifiedChanges(res) {
   const skippedActs = new Set(res.acts.filter((e) => e.notChecked).map((e) => e.nreg));
-  const searched = new Map();
-  for (const t of res.acts.flatMap((e) => e.targets || [])) searched.set(t.n, (searched.get(t.n) || 0) + 1);
-  const unsearched = ({ op, n, renumber }, r) =>
-    op === 'replace_elements' || (op === 'renumber' && (searched.get(n) || 0) < (renumber?.from?.length || 0)) || (['delete_element', 'restate'].includes(op) && !r.eId);
+  const unsearched = new Map(res.acts.flatMap((e) => [...(e.unsearched || [])]));
   return res.rep.results
     .filter(({ ins, r, nreg }) => {
       if (r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
+      if (r.status === 'ok') return unsearched.has(ins.n);
       if (NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return false;
-      if (r.status === 'ok') return unsearched(ins, r);
       return ins.op ? ELEMENT_OPS.has(ins.op) : mayTouchElement(ins.raw);
     })
     .map(({ ins, r, nreg }) => ({
@@ -232,7 +236,7 @@ function unverifiedChanges(res) {
       // Слова проєкту, а не r.path: за іншої лічби абзаців там може бути інший абзац.
       element: (ins.op && ins.op !== 'renumber' && ins.targetRef) || `«${short(ins.raw).replace(/[\s.;]+$/u, '')}»`,
       status: r.status,
-      label: r.status === 'ok' ? `посилань на ${ins.op === 'replace_elements' ? 'замінені елементи' : 'цей елемент'} сервер не шукає` : r.label || STATUS_LABEL[r.status] || r.status,
+      label: (r.status === 'ok' && unsearched.get(ins.n)) || r.label || STATUS_LABEL[r.status] || r.status,
       problem: r.problems?.[0] || null,
     }));
 }
