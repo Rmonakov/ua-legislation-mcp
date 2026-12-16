@@ -132,10 +132,26 @@ test('сторінка: GitHub не відповів або дані старі 
   assert.match(PAGE, /known\.note \? 'Не знаю: GitHub не відповідає\.' : none/);
 });
 
+test('наповнення: ворота — за справжньою часткою, агент — за звичайним часом, не знаємо — не вигадуємо', () => {
+  const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
+  const fillOf = vm.runInNewContext(`${script.slice(script.indexOf('/** Етапи маршруту'), script.indexOf('/** Що вже пройшла'))}(fillOf)`);
+  const s = (x) => ({ start: at(0), end: null, ...x });
+  const now = T0 + 3 * 60000;
+  assert.equal(fillOf(s({ stage: 'gate', phase: 'corpus', done: 5, total: 20 }), {}, now), 0.25);
+  assert.equal(fillOf(s({ stage: 'gate', phase: 'tests' }), {}, now), null);
+  assert.equal(fillOf(s({ stage: 'review' }), { review: 6 }, now), 0.5);
+  assert.equal(fillOf(s({ stage: 'review' }), { review: 1 }, now), 0.95); // довше, ніж зазвичай, — але ще не готово
+  assert.equal(fillOf(s({ stage: 'plan', end: at(1) }), {}, now), 1);
+  // Звичайний час — медіана завершених кроків; двох замало, обірвані не рахуються.
+  const runs = (n) => Array.from({ length: n }, (_, i) => agent('reviewer', `r${i}`, i * 20, i * 20 + [4, 6, 11][i % 3])).flat();
+  assert.deepEqual(buildState(runs(2), [], T0 + 200 * 60000).typical, {});
+  assert.deepEqual(buildState(runs(3), [], T0 + 200 * 60000).typical, { review: 6 });
+});
+
 test('дошка: кожна задача — один рядок і на своєму місці', () => {
   const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
   const part = (from, to) => script.slice(script.indexOf(from), script.indexOf(to));
-  const { linesOf } = vm.runInNewContext(`${part('const REPO', 'let github')}${part('const priority', 'function renderNow(')}${part('/** Що вже пройшла', 'const stood')}({ linesOf })`, { document: {} });
+  const { linesOf } = vm.runInNewContext(`${part('const REPO', 'let github')}${part('const priority', 'function renderNow(')}${part('/** Етапи маршруту', 'const before')}({ linesOf })`, { document: {} });
   const issue = (number, ...labels) => ({ number, pr: false, labels, title: `Задача ${number}`, closes: [] });
   const pr = (number, closes, title = 'т') => ({ number, pr: true, labels: [], title, closes });
   const shape = (rows) => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.map((r) => [r.box, r.at])]))));

@@ -86,6 +86,16 @@ export function readEvents(dir) {
  * Стан заводика з подій: остання зміна з кроками кожної задачі й робота поза зміною.
  * Крок — { stage: plan|code|gate|review, start, end, code, cut, role, round }: code — код воріт; cut — кінця не записано, закрито згодом.
  */
+/** Скільки хвилин зазвичай триває робота агента: медіана останніх 20 завершених кроків, якщо їх не менше трьох. */
+function typicalOf(steps) {
+  const out = {};
+  for (const stage of ['plan', 'code', 'review']) {
+    const took = steps.filter((s) => s.stage === stage && s.end && !s.cut).slice(-20).map((s) => (Date.parse(s.end) - Date.parse(s.start)) / 60000).sort((a, b) => a - b);
+    if (took.length >= 3) out[stage] = Math.max(1, Math.round(took[Math.floor(took.length / 2)]));
+  }
+  return out;
+}
+
 export function buildState(events, reports = [], now = Date.now()) {
   const sorted = events.map((e, i) => ({ ...e, i, t: Date.parse(e.at) })).sort((a, b) => a.t - b.t || a.i - b.i);
   let shift = null;
@@ -137,7 +147,7 @@ export function buildState(events, reports = [], now = Date.now()) {
       if (s) Object.assign(s, { end: e.at, code: e.code ?? null });
     }
   }
-  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, shift, build, outside: outside.slice(-20).reverse(), shifts: reports };
+  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, typical: typicalOf(steps), shift, build, outside: outside.slice(-20).reverse(), shifts: reports };
 }
 
 /** Останні звіти змін — коротко: коли, скільки задач дійшло до PR, чи зупинилася раніше. */
