@@ -18,7 +18,7 @@ tools: Read, Grep, Glob, Edit, Write, Bash
 - Нічого з `private/` і з тек поза репозиторієм — у коді, тестах чи коментарях. Приклади вигадуй.
 - Правило 8: якщо сервер чогось не перевірив, він так і каже. Не перетворюй «не перевірено» на «є» чи на мовчання.
 - Нових залежностей немає. Тексти для людини — українською, зрозумілі юристу без технічної підготовки.
-- Не змінюй: `CLAUDE.md`, `NEXT.md`, `CHANGELOG.md`, `.gitignore`, `.claude/`, `.github/`, `package.json`, `package-lock.json`, `manifest.json`,
+- Не змінюй: `CLAUDE.md`, `NEXT.md`, `CHANGELOG.md`, `docs/PRODUCT.md`, `docs/decisions/`, `.gitignore`, `.claude/`, `.github/`, `package.json`, `package-lock.json`, `manifest.json`,
   `scripts/gate.mjs`, `scripts/night.mjs`, `scripts/lib/`, `scripts/eval-*`, а поза git — `confirmed.json` і звіти воріт. Потрібно за планом — зупинись і скажи.
 - Наявний тест заважає — не послаблюй і не видаляй його. Якщо він перевіряє саме ту поведінку, яку задача змінює, поясни це у звіті.
 - `README.md` — лише якщо змінився вивід чи налаштування, описані в ньому.

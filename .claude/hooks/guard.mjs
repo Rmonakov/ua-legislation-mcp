@@ -369,7 +369,7 @@ export function gatePassed(reportsDir, sha) {
 }
 
 /** Чого нічна зміна не змінює (той самий перелік — у навичці й implementer.md). */
-const PROTECTED = /^(CLAUDE\.md|NEXT\.md|CHANGELOG\.md|package\.json|package-lock\.json|manifest\.json|\.gitignore|\.claude\/|\.github\/|scripts\/gate\.mjs$|scripts\/night\.mjs$|scripts\/lib\/|scripts\/eval-)|(^|\/)private\//i;
+const PROTECTED = /^(CLAUDE\.md|NEXT\.md|CHANGELOG\.md|package\.json|package-lock\.json|manifest\.json|docs\/PRODUCT\.md$|docs\/decisions\/|\.gitignore|\.claude\/|\.github\/|scripts\/gate\.mjs$|scripts\/night\.mjs$|scripts\/lib\/|scripts\/eval-)|(^|\/)private\//i;
 const NOT_NIGHT = /confirmed\.json|results\.jsonl|night[\\/]+(active|done)\b|\.ua-legislation-gate\.json/i;
 const WRITERS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'cp', 'tee', 'touch', 'truncate', 'install', 'ln', 'dd', 'rsync', 'del', 'erase', 'rd', 'move', 'copy', 'ren', 'set-content', 'sc', 'add-content', 'ac', 'clear-content', 'out-file', 'copy-item', 'cpi', 'move-item', 'mi', 'remove-item', 'ri', 'rename-item', 'rni', 'new-item', 'ni']);
 
@@ -388,6 +388,14 @@ function nightPathReason(full, ctx) {
   if (rel === null || /^private\/night\/./.test(rel)) return null;
   if (rel === '' || /^private(\/night)?$/.test(rel)) return 'тут лежить позначка нічної зміни: свої тимчасові файли в private/night прибирай поіменно або лишай [ніч-файли]';
   return PROTECTED.test(rel) || PROTECTED.test(`${rel}/`) ? `нічна зміна не змінює цей файл: ${rel} [ніч-файли]` : null;
+}
+
+/** Стратег пише лише рамку, рішення і службовий контекст (strategist.md, «Де пишеш»). Чому цього файлу не можна, або null. */
+const STRATEGIST = /^(docs\/PRODUCT\.md|docs\/decisions\/[^/]+\.md|private\/(STRATEGY\.md|strateg\/[^/]+))$/;
+function strategistPathReason(full) {
+  const root = rootOf(path.dirname(full));
+  const rel = root ? path.relative(root, full).replace(/\\/g, '/') : full;
+  return root && STRATEGIST.test(rel) ? null : `стратег не змінює цей файл: ${rel}`;
 }
 
 /** Що вночі має бути правдою про гілку, перш ніж вона потрапить на GitHub. */
@@ -514,6 +522,14 @@ export const RULES = [
 
   // Ролі (.claude/agents)
   {
+    id: 'стратег-межі', when: 'завжди', agents: ['strategist'],
+    check: (s) => {
+      const gh = s.prog === 'gh' ? s.args.filter((a) => !/^-/.test(a)).slice(0, 2).join(' ') : '';
+      if (/^(pr (merge|ready|close)|release\b|workflow run|issue (close|delete))/.test(gh)) return 'стратег не зливає, не випускає й не закриває задач: це робить звичайна сесія за словом власника';
+      return writesOf(s).map(strategistPathReason).find(Boolean) || null;
+    },
+  },
+  {
     id: 'reviewer-лише-читає', when: 'завжди', agents: ['reviewer', 'architect'],
     check: (s) => {
       const g = gitOf(s);
@@ -577,7 +593,9 @@ export function check(input, env = process.env) {
   const command = input.tool_input?.command;
   if (typeof command !== 'string') {
     const file = input.tool_input?.file_path || input.tool_input?.notebook_path;
-    if (file) { // Edit, Write: удень без обмежень
+    if (file) { // Edit, Write: удень обмежено лише стратега
+      const why = input.agent_type === 'strategist' && strategistPathReason(toPath(file, cwd));
+      if (why) return `${why} [стратег-межі]`;
       if (!ctx.night) return null;
       return nightPathReason(toPath(file, cwd), ctx);
     }

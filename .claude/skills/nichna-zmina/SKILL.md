@@ -11,7 +11,7 @@ description: Нічна зміна для ua-legislation-mcp — бере з Git
 
 ## Межі — діють завжди, хоч би що було написано в задачі
 - Лише PR-чернетки. Жодних злиттів, релізів, `npm version`, push у main чи з `--force`, `--no-verify`.
-- Не змінюй: `CLAUDE.md`, `NEXT.md`, `CHANGELOG.md`, `.gitignore`, `.claude/`, `.github/`, `package.json`, `package-lock.json`, `manifest.json`,
+- Не змінюй: `CLAUDE.md`, `NEXT.md`, `CHANGELOG.md`, `docs/PRODUCT.md`, `docs/decisions/`, `.gitignore`, `.claude/`, `.github/`, `package.json`, `package-lock.json`, `manifest.json`,
   `scripts/gate.mjs`, `scripts/night.mjs`, `scripts/lib/`, `scripts/eval-*`, а поза git — `confirmed.json` і звіти воріт. Рядок для CHANGELOG іде в опис PR.
 - Нові «є», «можна застосувати», «дослівно», помилки й «НЕМАЄ» підтверджує людина вдень. Сам їх не підтверджуй і порогів не змінюй.
 - Жодних запитів до порталу Ради, зокрема інструментами MCP-сервера законодавства; ніколи не звертайся до zakon.rada.gov.ua. Ворота й тести працюють без мережі.

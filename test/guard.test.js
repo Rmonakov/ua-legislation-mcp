@@ -126,6 +126,18 @@ test('ролі: reviewer лише читає, implementer не комітить;
   allowed('Bash', ['git switch -c y', 'git stash', 'git push origin factory-stage1', 'gh pr merge 4']);
 });
 
+test('стратег пише лише рамку, рішення і службовий контекст; не зливає і не випускає', () => {
+  const s = { agent_type: 'strategist' };
+  const edit = (p, x = s) => check({ tool_name: 'Edit', tool_input: { file_path: path.join(HOME, p) }, cwd: HOME, ...x }, NO_CONFIG);
+  for (const p of ['docs/PRODUCT.md', 'docs/decisions/2026-12-16-x.md', 'private/STRATEGY.md', 'private/strateg/zadacha.md']) assert.equal(edit(p), null, p);
+  for (const p of ['src/server.js', 'CLAUDE.md', 'ROADMAP.md', 'NEXT.md', 'docs/FACTORY.md', 'docs/decisions/a/b.md', '.claude/settings.json', 'private/notes.md', 'docs/PRODUCT.md.bak', '../поза.md']) {
+    assert.match(String(edit(p)), /стратег-межі/, p);
+    if (p !== '../поза.md') assert.equal(edit(p, {}), null, `головна сесія: ${p}`);
+  }
+  blocked('Bash', ['gh pr merge 4', 'gh pr merge 4 --squash', 'gh pr ready 4', 'gh release create v1', 'gh issue close 3', 'echo x > src/a.js', 'sed -i s/a/b/ CLAUDE.md', 'rm src/a.js', 'cp docs/PRODUCT.md README.md'], /стратег-межі/, s);
+  allowed('Bash', ['gh issue list --state open', 'gh issue view 3 --json body', 'gh pr list', 'git log --oneline -5', 'ls -t private/night-reports', 'echo x > private/strateg/a.md', 'git add docs/decisions'], s);
+});
+
 test('нічна зміна: лише чернетка PR з гілки night/*, яка пройшла ворота і не чіпає правил', () => {
   const wt = path.join(tmp, 'wt');
   const main = path.join(tmp, 'main');
@@ -180,7 +192,7 @@ test('нічна зміна: лише чернетка PR з гілки night/*,
 
   // Edit і Write — тими самими межами.
   const write = (p, y = x) => check({ tool_name: 'Write', tool_input: { file_path: p }, ...y }, ENV);
-  for (const p of ['CLAUDE.md', '.gitignore', '.claude/settings.json', 'scripts/gate.mjs', 'scripts/eval-search.mjs', 'package.json', 'private/x.md']) assert.match(String(write(path.join(wt, p))), /ніч-файли/, p);
+  for (const p of ['CLAUDE.md', '.gitignore', '.claude/settings.json', 'scripts/gate.mjs', 'scripts/eval-search.mjs', 'package.json', 'docs/PRODUCT.md', 'docs/decisions/2026-12-16-x.md', 'private/x.md']) assert.match(String(write(path.join(wt, p))), /ніч-файли/, p);
   for (const p of [path.join(tmp, 'reports', 'confirmed.json'), path.join(wt, 'private', 'night', 'active'), 'C:\\proj\\private\\gate-reports\\results.jsonl']) assert.match(String(write(p)), /ніч-підтвердження/, p);
   for (const p of ['src/a.js', 'test/a.test.js', 'README.md', 'private/night/pr.md']) assert.equal(write(path.join(wt, p)), null, p);
   assert.equal(write(path.join(HOME, 'CLAUDE.md'), { cwd: HOME }), null, 'удень — без обмежень');
