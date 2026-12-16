@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Ворота: чи не стало гірше, ніж у main. Тести (npm test) і прогін обох версій коду на корпусі справ — лише з кешу, без мережі.
+// Ворота: чи не стало гірше, ніж у main. Тести (npm test) і прогін обох версій коду на корпусі справ — лише з кешу, без мережі:
+// перевірка змін, перевірка посилань, наслідки змін (на справах, де їх може бути) і пошук актів (на наборі запитів).
 //
 //   npm run gate                      — порівняти цю робочу копію з main
 //   npm run gate -- --base v1.2.3     — порівняти з іншою версією (перед релізом — з останнім релізом)
@@ -8,7 +9,8 @@
 //
 // Код виходу:
 //   0 — пройдено;
-//   1 — гірше, ніж у main, або є нові непідтверджені відповіді: «є», «можна застосувати», помилки, «НЕМАЄ» (перелік — у звіті);
+//   1 — гірше, ніж у main, або є нові непідтверджені відповіді: «є», «можна застосувати», помилки, «НЕМАЄ», знайдені й зниклі
+//       посилання в наслідках змін (перелік — у звіті);
 //   2 — не вдалося перевірити (немає конфігурації, корпусу чи кешу, кеш змінився під час прогону тощо). Це НЕ «пройдено».
 //
 // Конфігурація — поза git: файл ~/.ua-legislation-gate.json або шлях у змінній RADA_GATE_CONFIG. Усі шляхи — абсолютні:
@@ -18,7 +20,9 @@
 //     "nightDir": "…/private/night-reports",   звіти нічної зміни (scripts/night.mjs); воротам не потрібне
 //     "nightMaxTasks": 1,               задач за ніч, якщо менше, ніж у scripts/night.mjs; воротам не потрібне
 //     "leakPatterns": "…/leak-patterns.txt",   шаблони службових відомостей (.claude/hooks/guard.mjs); воротам не потрібне
-//     "minAmendments": 1000, "minReferences": 5000 }   скільки справ має бути в списку; менше — код 2
+//     "minAmendments": 1000, "minReferences": 5000,   скільки справ має бути в списку; менше — код 2
+//     "minHits": 300, "minFound": 150 } скільки посилань у наслідках змін і потрібних актів у пошуку щонайменше має знайти main;
+//                                       необов'язкові (типові — LIMITS у scripts/lib/gate-compare.mjs), менші — лише для тестів
 //
 // У stdout — лише числа, без цитат, назв і номерів справ (цей вивід іде в опис PR). Приклади — у звіті в reportsDir.
 // Підтвердження нових відповідей — <reportsDir>/confirmed.json: [{ "key": …, "verdict": "правильно" | "хибно", … }];
@@ -29,14 +33,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { LIMITS, compare } from './lib/gate-compare.mjs';
+import { LIMITS, compare, effectsCases } from './lib/gate-compare.mjs';
 import { REPO } from './lib/offline.mjs';
+import { LINKED_ACTS } from './eval-effects.mjs';
 
 const EXAMPLES = 5;
 /** Від чого залежать відповіді перевірок: якщо це не змінилося, результати на корпусі ті самі. */
 const CODE_PATHS = ['src', 'package.json', 'package-lock.json'];
 /** Самі ворота і читання файлів справ: якщо гілка їх змінює, вона судить себе за новими правилами — про це треба сказати. */
-const GATE_PATHS = ['scripts/gate.mjs', 'scripts/lib', 'scripts/eval-amendments.mjs', 'scripts/eval-references.mjs', 'src/docx.js', 'src/rtf.js'];
+const GATE_PATHS = ['scripts/gate.mjs', 'scripts/lib', 'scripts/eval-amendments.mjs', 'scripts/eval-references.mjs', 'scripts/eval-effects.mjs', 'scripts/eval-search.mjs', 'src/docx.js', 'src/rtf.js'];
 
 /** Не вдалося перевірити — код 2. details — подробиці лише для файлу поза git: у них можуть бути назви справ. */
 class Unverifiable extends Error {
@@ -59,6 +64,9 @@ export function loadGateConfig(env = process.env) {
   }
   for (const k of ['minAmendments', 'minReferences']) {
     if (!Number.isInteger(cfg[k]) || cfg[k] < 1) throw new Unverifiable(`у конфігурації поле «${k}» має бути числом, не меншим за 1`);
+  }
+  for (const k of ['minHits', 'minFound']) {
+    if (cfg[k] !== undefined && (!Number.isInteger(cfg[k]) || cfg[k] < 1)) throw new Unverifiable(`у конфігурації поле «${k}» має бути числом, не меншим за 1`);
   }
   return cfg;
 }
@@ -180,7 +188,7 @@ function cacheState(dir) {
       return '—';
     }
   };
-  return [one(path.join(dir, 'index', 'doc.txt')), all('texts'), all('cards'), all('dicts')].join(' ');
+  return [one(path.join(dir, 'index', 'doc.txt')), one(path.join(dir, 'index', 'links.csv')), all('texts'), all('cards'), all('dicts')].join(' ');
 }
 
 /** npm test у робочій копії. Ворота можна запускати і з тесту, тож позначку вкладеного запуску node --test прибираємо. */
@@ -197,10 +205,10 @@ function runTests(repo) {
   return { ok: r.status === 0, pass: num('pass'), fail: num('fail'), failed: [...new Set(failed)] };
 }
 
-function runWorker({ script, src, cases, shard, out }) {
+function runWorker({ script, src, args, out }) {
   return new Promise((resolve, reject) => {
     const fd = fs.openSync(out, 'w');
-    const child = spawn(process.execPath, [path.join(REPO, 'scripts', script), '--json', '--src', src, '--cases', cases, '--shard', shard], {
+    const child = spawn(process.execPath, [path.join(REPO, 'scripts', script), '--json', '--src', src, ...args], {
       stdio: ['ignore', fd, 'pipe'],
       // Клієнт і так працює лише з кешу; неробоча адреса — запобіжник на випадок, якщо код гілки обійде його.
       env: { ...process.env, RADA_BASE_URL: 'http://127.0.0.1:9' },
@@ -220,33 +228,62 @@ function runWorker({ script, src, cases, shard, out }) {
   });
 }
 
-/** Обидві версії коду на всіх справах: паралельно, по кілька процесів. */
-async function runCorpus({ base, head, cases, work, jobs, shards }) {
-  const tasks = [];
-  for (const [side, src] of [['base', base], ['head', head]]) {
-    for (let i = 1; i <= shards; i++) tasks.push({ side, kind: 'amendments', script: 'eval-amendments.mjs', src, cases, shard: `${i}/${shards}` });
-    tasks.push({ side, kind: 'references', script: 'eval-references.mjs', src, cases, shard: '1/1' });
-  }
+/**
+ * Обидві версії коду на всіх справах: паралельно, по кілька процесів. Наслідки змін — щойно завершилася перевірка змін: вона
+ * показує, у яких справах є що виключати, перенумеровувати чи викладати наново.
+ */
+async function runCorpus({ base, head, list, cases, work, jobs, shards }) {
+  const sides = [['base', base], ['head', head]];
+  const sharded = (kind, file) => sides.flatMap(([side, src]) => Array.from({ length: shards }, (_, i) => ({ side, kind, script: `eval-${kind}.mjs`, src, args: ['--cases', file, '--shard', `${i + 1}/${shards}`] })));
   const result = { base: {}, head: {} };
-  const queue = tasks.map((t, i) => ({ ...t, out: path.join(work, `${i}.json`) }));
+  const first = sharded('amendments', cases);
+  const queue = [
+    ...first,
+    ...sides.map(([side, src]) => ({ side, kind: 'references', script: 'eval-references.mjs', src, args: ['--cases', cases] })),
+    ...sides.map(([side, src]) => ({ side, kind: 'search', script: 'eval-search.mjs', src, args: ['--queries', base] })),
+  ];
+  let chosen = [];
+  const addEffects = () => {
+    chosen = effectsCases(list, result.base, result.head);
+    const abs = (f) => path.resolve(path.dirname(cases), f);
+    const file = path.join(work, 'effects.json');
+    fs.writeFileSync(file, JSON.stringify({ amendments: chosen.map((c) => ({ id: c.id, date: c.date, changes: c.changes.map(abs) })) }));
+    queue.unshift(...sharded('effects', file)); // довші — першими
+  };
+
   let failure = null;
+  let left = first.length;
+  let release;
+  const effectsReady = new Promise((r) => (release = r));
+  let n = 0;
   const next = async () => {
-    for (let t = queue.shift(); t && !failure; t = queue.shift()) {
-      const r = await runWorker(t);
+    for (;;) {
+      if (!queue.length) await effectsReady;
+      const t = queue.shift();
+      if (!t || failure) return;
+      const r = await runWorker({ ...t, out: path.join(work, `${n++}.json`) });
       const prev = result[t.side][t.kind];
-      if (prev && prev.indexDate !== r.indexDate) throw new Unverifiable('перелік документів змінився під час прогону — запустіть ще раз');
-      result[t.side][t.kind] = { indexDate: r.indexDate, cases: [...(prev?.cases || []), ...r.cases] };
+      if (prev && (prev.indexDate !== r.indexDate || prev.linksDate !== r.linksDate)) throw new Unverifiable('перелік документів або набір зв\'язків змінився під час прогону — запустіть ще раз');
+      result[t.side][t.kind] = { ...r, cases: [...(prev?.cases || []), ...r.cases] };
+      if (t.kind === 'amendments' && --left === 0) {
+        addEffects();
+        release();
+      }
     }
   };
+  const stop = (err) => {
+    failure ||= err;
+    release();
+  };
   // Чекаємо на всі процеси навіть після збою: інакше робочу теку видалили б, поки вони в неї пишуть.
-  await Promise.all(Array.from({ length: jobs }, () => next().catch((err) => (failure ||= err))));
+  await Promise.all(Array.from({ length: jobs }, () => next().catch(stop)));
   if (failure) throw failure;
-  return result;
+  return { ...result, list: { ...list, effects: chosen } };
 }
 
 // ─── Звіт ─────────────────────────────────────────────────────────────────
 
-const SECTION = { amendments: 'Перевірка змін (check_amendments)', references: 'Перевірка посилань (check_references)' };
+const SECTION = { amendments: 'Перевірка змін (check_amendments)', references: 'Перевірка посилань (check_references)', effects: 'Наслідки змін (check_amendment_effects)', search: 'Пошук (search_acts)' };
 const signed = (n) => (n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '0');
 
 function numbersText(numbers, pad = '  ') {
@@ -255,10 +292,19 @@ function numbersText(numbers, pad = '  ') {
 
 const VERDICT = { 0: 'ПРОЙДЕНО', 1: 'НЕ ПРОЙДЕНО', 2: 'НЕ ВДАЛОСЯ ПЕРЕВІРИТИ (це не «пройдено»)' };
 
+const KIND = { delete: 'виключається', renumber: 'перенумеровується', restate: 'нова редакція' };
+/** Відповіді з наслідків змін і пошуку — своїми словами; решта — статус, елемент, зауваження. */
+function sayEffect(x) {
+  if (x.place) return `потрібний акт (${x.want}) — ${x.place}${x.pos >= 0 ? ` (місце ${x.pos + 1})` : ''}; першим показано ${x.first || 'нічого'}`;
+  const target = `${x.element} (${KIND[x.kind] || ''}${x.newLabel ? `, стає: ${x.newLabel}` : ''})`;
+  if (x.source) return `є посилання на ${target}: акт ${x.source}${x.where ? `, ${x.where}` : ''}`;
+  return `${target}: ${x.hits ? `посилань ${x.hits}` : x.none ? 'посилань немає, переглянуто все' : 'посилань не знайдено, переглянуто не все'}`;
+}
+
 function exampleText({ id, before, after }) {
-  const say = (x) => (x ? (typeof x === 'string' ? x : `${x.status || x.state}${x.element || x.ref ? ` — ${x.element || x.ref}` : ''}${x.problem ? ` (${x.problem})` : ''}${x.notes ? ` ${x.nreg}${x.notes.length ? `: ${x.notes.join('; ')}` : ', зауважень немає'}` : ''}${x.hash ? ` [текст ${x.hash}${x.result ? `, після зміни ${x.result}` : ''}]` : ''}`) : '—');
+  const say = (x) => (x ? (typeof x === 'string' ? x : x.place || x.kind ? sayEffect(x) : `${x.status || x.state}${x.element || x.ref ? ` — ${x.element || x.ref}` : ''}${x.problem ? ` (${x.problem})` : ''}${x.notes ? ` ${x.nreg}${x.notes.length ? `: ${x.notes.join('; ')}` : ', зауважень немає'}` : ''}${x.hash ? ` [текст ${x.hash}${x.result ? `, після зміни ${x.result}` : ''}]` : ''}`) : '—');
   const x = typeof after === 'string' ? before : after || before;
-  const link = x?.nreg && x.edition ? ` https://zakon.rada.gov.ua/laws/show/${x.nreg}/ed${x.edition}` : '';
+  const link = x?.nreg && x.edition ? ` https://zakon.rada.gov.ua/laws/show/${x.source || x.nreg}/ed${x.edition}` : '';
   return [`- ${id}${x?.line ? `, рядок ${x.line}` : ''}${x?.nreg ? `, акт ${x.nreg}` : ''}${link}`, ...(x?.raw || x?.mention || x?.quote ? [`  - текст: ${x.raw || x.mention || x.quote}`] : []), `  - main: ${say(before)}`, `  - гілка: ${say(after)}`];
 }
 
@@ -274,6 +320,13 @@ const LISTS = {
   warnings: 'Зникли застереження при «так»',
   acts: 'Інша відповідь про акт',
   quotes: 'Інша відповідь про цитату',
+  goneHits: 'Наслідки змін: зниклі посилання',
+  newHits: 'Наслідки змін: нові посилання',
+  newNone: 'Наслідки змін: нові «посилань немає»',
+  silent: 'Наслідки змін: елементи, про які гілка нічого не каже',
+  unnamed: 'Наслідки змін: неперевірені зміни, яких більше не названо',
+  fewerActs: "Наслідки змін: пов'язані акти, яких гілка не переглядає",
+  lower: 'Пошук: потрібний акт нижче, ніж у main',
   crashes: 'Збої, яких немає в main',
   offline: 'Бракує кешу або збій у main',
 };
@@ -305,7 +358,7 @@ function writeReport(cfg, { branch, head, dirty, base, baseRef, warnings, tests,
       if (!rows.length) continue;
       out.push('', `## ${title}: ${rows.length}${rows.length > EXAMPLES ? ` (перші ${EXAMPLES})` : ''}`, ...rows.slice(0, EXAMPLES).flatMap(exampleText));
     }
-    const toConfirm = ['newPositives', 'newErrors', 'newMissing'].flatMap((k) => result.lists[k]);
+    const toConfirm = ['newPositives', 'newErrors', 'newMissing', 'goneHits', 'newHits', 'newNone', 'silent', 'lower'].flatMap((k) => result.lists[k]);
     if (toConfirm.length) {
       const file = `${name}-nepidtverdzheni.json`;
       const rows = toConfirm.map((x) => ({ key: x.key, verdict: '', note: '', kind: x.kind, id: x.id, before: x.before, after: x.after }));
@@ -394,7 +447,9 @@ async function gate(argv, log) {
       const shards = list.amendments.length < 50 ? 1 : 3;
       const jobs = Math.max(Math.min(2, maxJobs), Math.min(maxJobs, 2 * shards + 2, os.availableParallelism?.() ?? os.cpus().length, Math.floor(os.freemem() / 1.2e9)));
       log(`Корпус: ${list.amendments.length} справ зі змінами, ${list.references.length} текстів із посиланнями; процесів ${jobs}…`);
-      result = compare(...Object.values(await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, cases: cfg.cases, work, jobs, shards })), list, confirmed, LIMITS);
+      const run = await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, list, cases: cfg.cases, work, jobs, shards });
+      const limits = { ...LIMITS, effects: { ...LIMITS.effects, minHits: cfg.minHits ?? LIMITS.effects.minHits }, search: { ...LIMITS.search, minFound: cfg.minFound ?? LIMITS.search.minFound } };
+      result = compare(run.base, run.head, run.list, confirmed, limits);
     } finally {
       if (!removeRun(work)) log('  тимчасову теку воріт не вдалося прибрати — це зробить наступний прогін, коли їй мине доба');
     }
@@ -405,10 +460,14 @@ async function gate(argv, log) {
     corpusNote = `${Math.round((Date.now() - started) / 1000)} с, лише з кешу, без мережі`;
     for (const x of numbersText(result.numbers)) log(x);
     const covered = (rows, all) => `${Math.round(100 - (100 * rows['бракує кешу'][1]) / (rows[all][1] || 1))} %`;
-    log(`  охоплення (решті бракує текстів у кеші): зміни ${covered(result.numbers.amendments, 'інструкцій')}, посилання ${covered(result.numbers.references, 'статей і пунктів')}`);
+    const { effects } = result.numbers;
+    const reviewed = effects["пов'язаних актів переглянуто"][1];
+    log(`  охоплення (решті бракує текстів у кеші): зміни ${covered(result.numbers.amendments, 'інструкцій')}, посилання ${covered(result.numbers.references, 'статей і пунктів')}, пов'язані акти в наслідках змін ${Math.round((100 * reviewed) / (reviewed + effects['бракує кешу'][1] || 1))} %`);
+    log(`  наслідки змін перевірено частково: на всіх справах, де розпізнано виключення, перенумерацію чи нову редакцію (${effects.справ[1]}), але пов'язаних актів — до ${LINKED_ACTS} на змінюваний акт (людині сервер переглядає більше); пошук — на ${result.numbers.search.запитів[1]} запитах`);
     const n = (k) => result.lists[k].length;
     if (confirmed.length) log(`  записів у confirmed.json (відповіді, підтверджені людиною): ${confirmed.length}`);
     if (n('warnings')) log(`  зникли застереження при «так»: ${n('warnings')}`);
+    log(`  наслідки змін: нових посилань ${n('newHits')}, зникло ${n('goneHits')}; нових «посилань немає» ${n('newNone')}; більше не названо неперевіреними ${n('unnamed')}; пошук: потрібний акт нижче в ${n('lower')} запитах`);
     log(`  нових помилок ${n('newErrors')}, зникло ${n('softErrors')}; нових «НЕМАЄ» ${n('newMissing')}, зникло ${n('softMissing')}; зникло «так» ${n('lost')}; інша відповідь про акт ${n('acts')}, про цитату ${n('quotes')}`);
   }
   log(`Корпус: ${corpusNote}`);

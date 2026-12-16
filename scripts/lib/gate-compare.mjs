@@ -16,10 +16,36 @@ export const LIMITS = {
   fewerChecks: 10, // на скільки менше інструкцій, згадок актів чи згаданих статей може бути у відповіді
   changed: { acts: 10, quotes: 3, warnings: 10 }, // скільки відповідей про акт чи цитату може стати іншими; скільки застережень при «так» — зникнути
   table: 50, // на скільки більше чи менше абзаців порівняльних таблиць може збігатися
-  // Яка частка може лишитися неперевіреною, бо в кеші немає тексту акта. Корпус 16.12.2026: зміни — 0,6 %, посилання — 25 %.
-  // Межа ловить зникнення кешу; саме охоплення ворота показують щоразу.
-  offlineShare: { amendments: 0.05, references: 0.3 },
+  // Яка частка може лишитися неперевіреною, бо в кеші немає тексту акта. Корпус 16.12.2026: зміни — 0,6 %, посилання — 25 %,
+  // пов'язані акти в наслідках змін — 54 % (740 з 1369). Межа ловить зникнення кешу; саме охоплення ворота показують щоразу.
+  offlineShare: { amendments: 0.05, references: 0.3, effects: 0.7 },
+
+  // Наслідки змін (check_amendment_effects). Та сама версія коду дає ті самі відповіді до букви, тож запасу на випадкове немає:
+  // кожне зникле чи нове посилання — від зміни коду, і його звіряє людина.
+  effects: {
+    gone: 0, // посилань, які знаходить main, а гілка — ні
+    found: 0, // нових непідтверджених посилань
+    none: 0, // нових непідтверджених «посилань немає» (переглянуто всі акти повного переліку)
+    silent: 0, // змінюваних елементів, про які гілка не каже нічого — ні про посилання, ні що їх не перевірено
+    unnamed: 10, // змін із переліку «наслідків не перевірено», які з нього зникли, хоч сервер їх так і не застосував
+    fewerActs: 10, // пов'язаних актів, які main переглядає, а гілка — ні
+    minHits: 300, // скільки посилань щонайменше має знайти main: інакше нема чого порівнювати
+  },
+  // Пошук (search_acts): запит, для якого потрібний акт став нижче — уже не перший, поза першими 10 чи зник.
+  search: {
+    known: 0, // звичні запити, номер і дата акта: потрібний акт відомий напевно
+    // Запити, складені автоматично з назв: близьких назв багато. Замір 16.12.2026 на 140 таких запитах: п'ять дрібних змін ваг
+    // у пошуку не опустили жодного акта, а вади — 6 (чинні не першими), 18 (без бонусу за фразу) і 94 (без інших форм слова).
+    auto: 3,
+    fewerDocs: 10, // на скільки менше документів у переліку, прочитаному гілкою
+    minFound: 150, // для скількох запитів main щонайменше має знаходити потрібний акт
+  },
 };
+
+/** Набори запитів, де потрібний акт відомий напевно (назви — зі scripts/eval-search.mjs). */
+const KNOWN_SETS = new Set(['звичні', '«№ … від …»']);
+/** Після таких змін посилання на елемент можуть стати битими чи застаріти. */
+const EFFECT_OPS = new Set(['delete_element', 'restate', 'renumber', 'replace_elements']);
 
 const ERRORS = new Set(['no_element', 'no_words', 'many_words', 'numbering']);
 const STATUSES = new Set(['ok', 'check_element', 'unrecognized', 'unsupported', 'not_checked', 'offline', 'failed', ...ERRORS]);
@@ -45,7 +71,20 @@ const CLAIMS = {
   ...POSITIVE,
   error: { label: 'помилка', key: (x) => [x.line, x.nreg, x.eId || x.element, x.op, x.change, x.status, x.hash, x.edition].join('|') },
   missing: { label: '«НЕМАЄ»', key: (x) => [x.line, x.nreg, x.ref, x.edition].join('|') },
+  // Наслідки змін: посилання на змінюваний елемент знайдено / більше не знайдено; «посилань немає»; про елемент — нічого.
+  hit: { label: 'посилання на змінюваний елемент', key: (x) => [placeOf(x), x.hash].join('|') },
+  gone: { label: 'зникле посилання', key: (x) => [placeOf(x), x.hash].join('|') },
+  none: { label: '«посилань немає»', key: (x) => [targetOf(x), x.edition].join('|') },
+  silent: { label: 'зниклий змінюваний елемент', key: (x) => [targetOf(x), x.edition].join('|') },
+  // Пошук: замість потрібного акта на його місці — інший (first).
+  lower: { label: 'потрібний акт нижче в пошуку', key: (x) => [x.set, x.want, x.place, x.first].join('|') },
 };
+
+const targetOf = (x) => [x.line, x.nreg, x.kind, x.eId, x.newLabel].join('|');
+/** Де саме знайдено посилання: елемент, на який посилаються, акт і його редакція, місце в ньому. */
+const placeOf = (x) => [targetOf(x), x.source, x.edition, x.where].join('|');
+const placeInList = ({ pos, partial }) => (pos < 0 ? 'немає' : partial ? 'лише серед найближчих' : pos === 0 ? 'перший' : pos < 10 ? 'у перших 10' : 'далі 10');
+const PLACES = ['перший', 'у перших 10', 'далі 10', 'лише серед найближчих', 'немає'];
 
 const group = (items, key) => {
   const map = new Map();
@@ -63,6 +102,65 @@ function differences(a, b, place, answer) {
   const gone = group(extra(b, a, full), place);
   const out = extra(a, b, full).map((after) => ({ before: gone.get(place(after))?.shift() || null, after }));
   return [...out, ...[...gone.values()].flat().map((before) => ({ before, after: null }))];
+}
+
+/**
+ * Посилання, які є лише в a (зникли) чи лише в b (нові). Те саме — коли збігаються місце й уривок; уривок того самого речення
+ * може бути трохи довший чи коротший.
+ */
+function hitChanges(a, b) {
+  const core = (x) => x.quote.replace(/^…|…$/gu, '').trim();
+  const left = group(a, placeOf);
+  const found = [];
+  for (const [k, ys] of group(b, placeOf)) {
+    const xs = left.get(k) || [];
+    let rest = ys;
+    for (const same of [(x, y) => x.hash === y.hash, (x, y) => core(x).includes(core(y)) || core(y).includes(core(x))]) {
+      rest = rest.filter((y) => {
+        const i = xs.findIndex((x) => same(x, y));
+        if (i >= 0) xs.splice(i, 1);
+        return i < 0;
+      });
+    }
+    found.push(...rest);
+  }
+  return { gone: [...left.values()].flat(), found };
+}
+
+/** Номер кожної відповіді серед однакових (для ключа підтвердження). */
+function numbered(items, key) {
+  const seen = new Map();
+  return new Map(items.map((x) => [x, seen.set(key(x), (seen.get(key(x)) || 0) + 1).get(key(x))]));
+}
+
+/** Сказано, що акт не перевірено цілком, — тоді про його елементи окремо не кажуть. */
+const saidUnchecked = (c, nreg) => c.acts.some((y) => y.nreg === nreg && y.state !== 'checked');
+
+/**
+ * Змінювані елементи, про які гілка мовчить: main їх перевіряв, а в гілці їх немає ні серед перевірених, ні серед названих
+ * неперевіреними. «Мовчить» гірше за «не перевірено»: людина прочитає це як «наслідків немає». Нова неперевірена зміна
+ * пояснює елементи однієї зміни того самого рядка (n); та, яку називав і main, не пояснює нічого.
+ */
+function silentTargets(a, b) {
+  const has = (xs, x) => xs.some((y) => y.nreg === x.nreg && y.eId === x.eId && y.kind === x.kind);
+  const replaced = group(b.targets.filter((x) => !has(a.targets, x)), byLine); // у тому самому рядку тепер інший елемент
+  const gone = a.targets.filter((x) => !has(b.targets, x) && !replaced.get(x.line)?.pop() && !saidUnchecked(b, x.nreg));
+  const said = group(extra(a.unverified, b.unverified, byLine), byLine);
+  return [...group(gone, (x) => [x.line, x.n ?? x.eId].join('|')).values()].flatMap((xs) => (said.get(xs[0].line)?.pop() ? [] : xs));
+}
+
+/** Зміни, які main називав неперевіреними, а гілка не називає — хоч і не застосувала. */
+function unnamedChanges(a, b) {
+  const applied = group(extra(a.applied, b.applied, (line) => line), (line) => line); // застосовані лише в гілці
+  return extra(b.unverified, a.unverified, byLine).filter((x) => !saidUnchecked(b, x.nreg) && !applied.get(x.line)?.pop());
+}
+
+/**
+ * Справи для check_amendment_effects: ті, де main чи гілка бачить виключення, перенумерацію чи нову редакцію елемента.
+ */
+export function effectsCases(list, base, head) {
+  const touched = new Set([...base.amendments.cases, ...head.amendments.cases].filter((c) => c.items?.some((x) => EFFECT_OPS.has(x.op))).map((c) => c.id));
+  return list.amendments.filter((c) => touched.has(c.id));
 }
 
 /** Чого в b більше, ніж в a (однакові рахуються поштучно). */
@@ -115,20 +213,29 @@ const SECTIONS = [
 
 /**
  * Порівнює результати main (base) і гілки (head).
- * @param {{amendments: {cases}, references: {cases}}} base, head — вивід eval-*.mjs --json
- * @param {{amendments: Array, references: Array}} list — список справ (щоб помітити втрачені справи і взяти розмітку)
+ * @param {{amendments: {cases}, references: {cases}, effects: {cases}, search: {cases}}} base, head — вивід eval-*.mjs --json
+ * @param {{amendments: Array, references: Array, effects: Array}} list — список справ (щоб помітити втрачені справи і взяти
+ *   розмітку); effects — справи, які відібрав effectsCases
  * @param {Array<{key, verdict}>} confirmed — підтвердження: verdict «правильно» | «хибно»
  * @returns {{code: 0|1|2, worse: string[], unverifiable: string[], numbers, lists}}
  */
 export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   const worse = [];
   const unverifiable = [];
-  const lists = { rejected: [], newPositives: [], newErrors: [], newMissing: [], softErrors: [], softMissing: [], lost: [], labels: [], warnings: [], acts: [], quotes: [], crashes: [], offline: [] };
+  const lists = { rejected: [], newPositives: [], newErrors: [], newMissing: [], softErrors: [], softMissing: [], lost: [], labels: [], warnings: [], acts: [], quotes: [], goneHits: [], newHits: [], newNone: [], silent: [], unnamed: [], fewerActs: [], lower: [], crashes: [], offline: [] };
   const verdict = verdictsOf(confirmed);
   const real = { error: 0, missing: 0 }; // нові помилки й «НЕМАЄ», підтверджені як справжні
   const numbers = {};
 
-  for (const { name, title, kinds } of SECTIONS) {
+  /** Нове твердження: підтверджене «правильно» — пропускаємо, «хибно» — окремо, решта — у список to. */
+  const judge = (kind, id, n, { before = null, after = null }, to) => {
+    const key = confirmKey(kind, id, after || before, n);
+    const v = verdict(key);
+    if (v !== 'правильно') (v === 'хибно' ? lists.rejected : to).push({ key, kind, id, before, after });
+  };
+
+  /** Відповіді main і гілки на ту саму справу. Чого порівняти не можна — у unverifiable; збої — у lists. */
+  const pairs = (name, title) => {
     const want = list[name] || [];
     if (!want.length) unverifiable.push(`${title}: у списку немає жодної справи`);
     if ([want, base[name].cases, head[name].cases].some(duplicates)) unverifiable.push(`${title}: є справи з однаковим позначенням — їх не розрізнити`);
@@ -137,19 +244,29 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
     const gone = count(want, (c) => !before.has(c.id) || !after.has(c.id));
     if (gone) unverifiable.push(`${title}: немає результату для ${gone} справ зі списку`);
     if (base[name].indexDate !== head[name].indexDate) unverifiable.push(`${title}: main і гілка перевірялися за різними переліками документів`);
-
-    for (const c of want) {
+    return want.flatMap((c) => {
       const a = before.get(c.id);
       const b = after.get(c.id);
-      if (!a || !b) continue;
+      if (!a || !b) return [];
       if (a.error) {
         lists.offline.push({ id: c.id, after: `збій у main: ${a.error}${b.error ? `; у гілці: ${b.error}` : ''}` });
-        continue; // порівняти нема з чим — це «не вдалося перевірити»
+        return []; // порівняти нема з чим — це «не вдалося перевірити»
       }
       if (b.error) {
         lists.crashes.push({ id: c.id, after: b.error });
-        continue;
+        return [];
       }
+      return [[c, a, b]];
+    });
+  };
+  const cached = (name, title, [off], [total]) => {
+    if ((list[name] || []).length && (!total || off / total > limits.offlineShare[name])) {
+      unverifiable.push(`${title}: у main не перевірено ${off} з ${total} — бракує кешу (межа ${Math.round(limits.offlineShare[name] * 100)} %)`);
+    }
+  };
+
+  for (const { name, title, kinds } of SECTIONS) {
+    for (const [c, a, b] of pairs(name, title)) {
       const errors = name === 'amendments';
       const wrongKind = errors ? 'error' : 'missing';
       const [wrong, positive, newWrong, soft] = errors ? [isError, POSITIVE.amendment.test, lists.newErrors, lists.softErrors] : [isMissing, POSITIVE.element.test, lists.newMissing, lists.softMissing];
@@ -246,11 +363,79 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
             'цитат із зауваженнями': row((x) => !POSITIVE.quote.test(x) && x.status !== 'not_checked', 'quotes'),
             'цитат не перевірено': row((x) => x.status === 'not_checked', 'quotes'),
           };
-    const [off] = numbers[name]['бракує кешу'];
-    const [total] = row(() => true);
-    if (want.length && (!total || off / total > limits.offlineShare[name])) {
-      unverifiable.push(`${title}: у main не перевірено ${off} з ${total} — бракує кешу (межа ${Math.round(limits.offlineShare[name] * 100)} %)`);
+    cached(name, title, numbers[name]['бракує кешу'], row(() => true));
+  }
+
+  // ─── Наслідки змін ───
+  for (const [c, a, b] of pairs('effects', 'наслідки змін')) {
+    const { gone, found } = hitChanges(a.hits, b.hits);
+    const inMain = numbered(a.hits, CLAIMS.gone.key);
+    const inHead = numbered(b.hits, CLAIMS.hit.key);
+    const sameTarget = (xs, x) => xs.find((y) => targetOf(y) === targetOf(x)) || null;
+    for (const x of gone) judge('gone', c.id, inMain.get(x), { before: x }, lists.goneHits);
+    for (const x of found) judge('hit', c.id, inHead.get(x), { after: x }, lists.newHits);
+    const none = (xs) => xs.filter((x) => x.none);
+    const nth = numbered(none(b.targets), CLAIMS.none.key);
+    for (const x of extra(none(a.targets), none(b.targets), CLAIMS.none.key)) judge('none', c.id, nth.get(x), { before: sameTarget(a.targets, x), after: x }, lists.newNone);
+    const was = numbered(a.targets, CLAIMS.silent.key);
+    for (const x of silentTargets(a, b)) judge('silent', c.id, was.get(x), { before: x }, lists.silent);
+    for (const x of unnamedChanges(a, b)) lists.unnamed.push({ id: c.id, before: x, after: null });
+    if (a.annexed > b.annexed) lists.unnamed.push({ id: c.id, before: `змін окремим документом: ${a.annexed}`, after: `${b.annexed}` });
+    const actOf = new Map(b.acts.map((x) => [x.nreg, x]));
+    for (const x of a.acts) for (const r of x.reviewed) if (!actOf.get(x.nreg)?.reviewed.includes(r)) lists.fewerActs.push({ id: c.id, before: `переглянуто ${r} (посилається на ${x.nreg})`, after: 'не переглянуто' });
+    const total = (xs, field, state) => xs.reduce((n, x) => n + (x[field] || 0) + (x.state === state ? 1 : 0), 0);
+    if (total(b.acts, 'failed', 'failed') > total(a.acts, 'failed', 'failed')) lists.crashes.push({ id: c.id, before: null, after: b.acts.find((x) => x.failed || x.state === 'failed') });
+    const offline = total(b.acts, 'offline', 'offline') - total(a.acts, 'offline', 'offline');
+    if (offline > 0) lists.offline.push({ id: c.id, n: offline, after: `пов'язаних актів, яких немає в кеші: ${offline}` });
+  }
+  {
+    const row = (field, f = () => true) => [base, head].map((side) => side.effects.cases.reduce((s, c) => s + count(c[field] || [], f), 0));
+    const sum = (f) => [base, head].map((side) => side.effects.cases.reduce((s, c) => s + (c.acts || []).reduce((n, x) => n + f(x), 0), 0));
+    numbers.effects = {
+      справ: [base.effects.cases.length, head.effects.cases.length],
+      'елементів, що виключаються чи перенумеровуються': row('targets', (x) => x.kind !== 'restate'),
+      'елементів у новій редакції': row('targets', (x) => x.kind === 'restate'),
+      'посилань знайдено': row('hits'),
+      'з них у самому акті': row('hits', (x) => x.self),
+      '«посилань немає»': row('targets', (x) => x.none),
+      'неперевірених змін названо': row('unverified'),
+      "пов'язаних актів переглянуто": sum((x) => x.reviewed.length),
+      'бракує кешу': sum((x) => x.offline + (x.state === 'offline' ? 1 : 0)),
+      'понад межу перегляду': sum((x) => x.overLimit),
+      'інша помилка': sum((x) => x.failed + (x.state === 'failed' ? 1 : 0)),
+    };
+    const E = numbers.effects;
+    cached('effects', 'наслідки змін', E['бракує кешу'], E['бракує кешу'].map((n, i) => n + E["пов'язаних актів переглянуто"][i]));
+    if (E['посилань знайдено'][0] < limits.effects.minHits) unverifiable.push(`наслідки змін: у main знайдено лише ${E['посилань знайдено'][0]} посилань, а має бути не менше ${limits.effects.minHits} — порівнювати нема чого`);
+    if (base.effects.linksDate !== head.effects.linksDate) unverifiable.push("наслідки змін: main і гілка перевірялися за різними наборами зв'язків");
+  }
+
+  // ─── Пошук ───
+  {
+    const [A, B] = [base.search, head.search];
+    const query = (x) => [x.set, x.q, x.want].join('|');
+    if (A.cases.length !== B.cases.length || A.cases.some((x, i) => query(x) !== query(B.cases[i]))) unverifiable.push('пошук: main і гілка відповідали на різні запити');
+    else {
+      const nth = numbered(B.cases, query);
+      A.cases.forEach((a, i) => {
+        const b = B.cases[i];
+        const [was, now] = [a, b].map(placeInList);
+        if (PLACES.indexOf(now) > PLACES.indexOf(was)) judge('lower', b.q, nth.get(b), { before: { ...a, place: was }, after: { ...b, place: now } }, lists.lower);
+      });
     }
+    if (A.indexDate !== B.indexDate) unverifiable.push('пошук: main і гілка шукали в різних переліках документів');
+    const row = (f) => [A, B].map((side) => count(side.cases, f));
+    numbers.search = {
+      'документів у переліку': [A.docs, B.docs],
+      запитів: row(() => true),
+      'потрібний акт перший': row((x) => placeInList(x) === 'перший'),
+      'у перших 10': row((x) => PLACES.indexOf(placeInList(x)) < 2),
+      'серед перших 50': row((x) => x.pos >= 0),
+      'звичних запитів, де він перший': row((x) => x.set === 'звичні' && placeInList(x) === 'перший'),
+      'без повного збігу': row((x) => x.partial || !x.found),
+    };
+    const [known] = numbers.search['серед перших 50'];
+    if (known < limits.search.minFound) unverifiable.push(`пошук: main знаходить потрібний акт лише для ${known} запитів, а має — не менше ніж для ${limits.search.minFound}`);
   }
 
   const A = numbers.amendments;
@@ -289,6 +474,22 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   over(lists.quotes.length, limits.changed.quotes, `інша відповідь про цитату: ${lists.quotes.length} (межа ${limits.changed.quotes})`);
   const tables = A['абзаців таблиць збігаються'];
   over(Math.abs(up(tables)), limits.table, `у порівняльних таблицях збігається інша кількість абзаців: ${was(tables)} (межа ±${limits.table})`);
+
+  const E = limits.effects;
+  const check = '(звірте з офіційним текстом)';
+  over(lists.goneHits.length, E.gone, `наслідки змін: зникло посилань, які знаходить main: ${lists.goneHits.length} ${check}`);
+  over(lists.newHits.length, E.found, `наслідки змін: нових непідтверджених посилань: ${lists.newHits.length} ${check}`);
+  over(lists.newNone.length, E.none, `наслідки змін: нових непідтверджених «посилань немає»: ${lists.newNone.length} ${check}`);
+  over(lists.silent.length, E.silent, `наслідки змін: елементів, про які main каже, а гілка — нічого, навіть що їх не перевірено: ${lists.silent.length}`);
+  over(lists.unnamed.length, E.unnamed, `наслідки змін: неперевірених змін, яких більше не названо: ${lists.unnamed.length} (межа ${E.unnamed})`);
+  over(lists.fewerActs.length, E.fewerActs, `наслідки змін: пов'язаних актів, яких гілка більше не переглядає: ${lists.fewerActs.length} (межа ${E.fewerActs})`);
+
+  const S = limits.search;
+  const [knownLower, autoLower] = [true, false].map((k) => lists.lower.filter((x) => KNOWN_SETS.has(x.after.set) === k).length);
+  over(knownLower, S.known, `пошук: потрібний акт нижче, ніж у main, у звичних запитах і за номером: ${knownLower}`);
+  over(autoLower, S.auto, `пошук: потрібний акт нижче, ніж у main, в автоматичних запитах: ${autoLower} (межа ${S.auto})`);
+  over(-up(numbers.search['документів у переліку']), S.fewerDocs, `пошук: у переліку менше документів, ніж у main: ${was(numbers.search['документів у переліку'])} (межа −${S.fewerDocs})`);
+
   over(lists.labels.length, 0, `зникли помилки, які людина визнала справжніми: ${lists.labels.length}`);
   over(lists.crashes.length, 0, `збої, яких немає в main: справ ${lists.crashes.length}`);
   const offline = lists.offline.filter((x) => x.n);
