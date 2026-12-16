@@ -30,6 +30,18 @@ const ACTIVE = path.join('private', 'night', 'active');
 const READY = 'можна-вночі';
 const STUCK = 'потрібна-людина';
 const RESULTS = ['pr', STUCK, 'питання', 'не-завершено'];
+/** Види зауважень рецензента (ті самі — у .claude/agents/reviewer.md). За ними ретроспектива бачить, що повторюється. */
+export const FINDING_KINDS = {
+  'хибне-так': 'неперевірене видано за перевірене',
+  мовчання: 'зникла помилка чи застереження',
+  критерій: 'критерій задачі не виконано',
+  тест: 'тест нічого не доводить',
+  зайве: 'змінено те, чого задача не просила',
+  правила: 'джерела, публічність чи залежності',
+  текст: 'людині незрозуміло',
+  інше: 'інше',
+};
+const FINDING_LEVELS = ['блокує', 'бажано', 'поза-задачею'];
 
 /** Файли коду з розділу «Файли, яких стосується» (тести не рахуємо: їх доповнюють, а не переписують). */
 export function filesOf(body) {
@@ -98,6 +110,14 @@ export function reportProblems(r) {
     if (![0, 1, 2, null].includes(t.gate)) bad('gate має бути 0, 1, 2 або null (ворота не запускалися)');
     for (const k of ['rounds', 'blocks']) if (t[k] !== null && !(Number.isInteger(t[k]) && t[k] >= 0)) bad(`${k} має бути числом або null`);
     if (Number.isNaN(time(t.start)) || Number.isNaN(time(t.end))) bad('start і end мають бути датою й часом (ISO)');
+    // Зауваження, які вже виправлено, більше ніде не лишаються: без них ретроспективі ні з чого вчитися.
+    if (t.blocks !== null && !Array.isArray(t.findings)) bad('немає findings — усіх зауважень рецензента за всі кола (не було жодного — [])');
+    for (const f of Array.isArray(t.findings) ? t.findings : []) {
+      if (!Object.hasOwn(FINDING_KINDS, f?.kind)) bad(`findings: kind має бути одним із: ${Object.keys(FINDING_KINDS).join(', ')}`);
+      if (!FINDING_LEVELS.includes(f?.level)) bad(`findings: level має бути одним із: ${FINDING_LEVELS.join(', ')}`);
+      if (!String(f?.text || '').trim()) bad('findings: немає text — одного речення, що не так');
+    }
+    if (t.rounds > 0 && t.gate === 0 && t.blocks === 0 && Array.isArray(t.findings) && !t.findings.length && !String(t.note || '').trim()) bad('були кола виправлень, а що виправляли — не сказано (findings або note)');
     if (t.result === 'pr') {
       if (t.gate !== 0) bad('result «pr», але ворота не пройдено');
       if (t.blocks !== 0) bad('result «pr», але є «Блокує» або рецензента не було');

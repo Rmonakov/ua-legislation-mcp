@@ -207,7 +207,7 @@ test('нічна зміна: лише чернетка PR з гілки night/*,
 
   // Edit і Write — тими самими межами.
   const write = (p, y = x) => check({ tool_name: 'Write', tool_input: { file_path: p }, ...y }, ENV);
-  for (const p of ['CLAUDE.md', '.gitignore', '.claude/settings.json', 'scripts/gate.mjs', 'scripts/eval-search.mjs', 'package.json', 'docs/PRODUCT.md', 'docs/decisions/2026-12-16-x.md', 'private/x.md']) assert.match(String(write(path.join(wt, p))), /ніч-файли/, p);
+  for (const p of ['CLAUDE.md', '.gitignore', '.claude/settings.json', 'scripts/gate.mjs', 'scripts/retro.mjs', 'scripts/eval-search.mjs', 'package.json', 'docs/PRODUCT.md', 'docs/decisions/2026-12-16-x.md', 'private/x.md']) assert.match(String(write(path.join(wt, p))), /ніч-файли/, p);
   for (const p of [path.join(tmp, 'reports', 'confirmed.json'), path.join(wt, 'private', 'night', 'active'), 'C:\\proj\\private\\gate-reports\\results.jsonl']) assert.match(String(write(p)), /ніч-підтвердження/, p);
   for (const p of ['src/a.js', 'test/a.test.js', 'README.md', 'private/night/pr.md']) assert.equal(write(path.join(wt, p)), null, p);
   assert.equal(write(path.join(HOME, 'CLAUDE.md'), { cwd: HOME }), null, 'удень — без обмежень');

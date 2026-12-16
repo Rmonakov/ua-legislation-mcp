@@ -88,7 +88,7 @@ test('пропущена ніч: запуск за розкладом удень
 });
 
 const T = { start: '2026-12-17T01:30:00+02:00', end: '2026-12-17T02:15:00+02:00' };
-const done = (x = {}) => ({ number: 4, title: 'Довідка', branch: 'night/4-a', result: 'pr', gate: 0, rounds: 1, blocks: 0, pr: 'https://github.com/o/r/pull/9', ...T, ...x });
+const done = (x = {}) => ({ number: 4, title: 'Довідка', branch: 'night/4-a', result: 'pr', gate: 0, rounds: 1, blocks: 0, findings: [{ kind: 'тест', level: 'блокує', text: 'проходить і на старому коді' }], pr: 'https://github.com/o/r/pull/9', ...T, ...x });
 
 test('звіт: «pr» неможливий без пройдених воріт, без рецензента чи без адреси PR', () => {
   assert.deepEqual(reportProblems({ ...T, tasks: [done()] }), []);
@@ -98,6 +98,19 @@ test('звіт: «pr» неможливий без пройдених воріт
   assert.match(reportProblems({ ...T, tasks: [done({ result: 'потрібна-людина', gate: 1 })] }).join(), /чому не завершено/);
   assert.match(reportProblems({ ...T, tasks: [done({ result: 'готово' })] }).join(), /result має бути/);
   assert.match(reportProblems({ ...T, tasks: [done({ gate: undefined })] }).join(), /gate має бути/);
+});
+
+test('звіт: зауваження рецензента, і виправлені теж, мають бути записані — інакше ретроспективі ні з чого вчитися', () => {
+  const said = (x) => reportProblems({ ...T, tasks: [done(x)] }).join('; ');
+  assert.match(said({ findings: undefined }), /немає findings/);
+  assert.equal(said({ findings: [], rounds: 0 }), '');
+  assert.match(said({ findings: [] }), /що виправляли — не сказано/);
+  assert.match(said({ findings: [{ kind: 'якість', level: 'блокує', text: 'x' }] }), /kind має бути/);
+  assert.match(said({ findings: [{ kind: 'toString', level: 'блокує', text: 'x' }] }), /kind має бути/);
+  assert.match(said({ findings: [{ kind: 'тест', level: 'високий', text: 'x' }] }), /level має бути/);
+  assert.match(said({ findings: [{ kind: 'тест', level: 'бажано', text: '' }] }), /немає text/);
+  // Рецензента не було — і зауважень немає.
+  assert.equal(said({ result: 'питання', gate: null, blocks: null, rounds: 0, findings: undefined, note: 'Яку форму?' }), '');
 });
 
 test('звіт: до 15 рядків, зрозуміло, що сталося; невиміряний ліміт так і названо', () => {

@@ -153,6 +153,18 @@ export function readReports(nightDir, max = 10) {
   }
 }
 
+/** Остання ретроспектива: коли й скільки пропозицій. */
+export function lastRetro(nightDir) {
+  try {
+    const dir = path.join(path.dirname(nightDir), 'retro');
+    const name = fs.readdirSync(dir).filter((f) => /^\d{4}-\d\d-\d\d(-\d+)?\.json$/.test(f)).sort((a, b) => fs.statSync(path.join(dir, a)).mtimeMs - fs.statSync(path.join(dir, b)).mtimeMs).at(-1);
+    const r = readJson(path.join(dir, name));
+    return { date: r.date, clean: r.clean || null, proposals: r.proposals.map((p) => ({ title: p.title, label: p.label })) };
+  } catch {
+    return null;
+  }
+}
+
 /** Записати поруч і перейменувати: сторінка читає файл щокілька секунд і не має побачити половину. */
 function replaceFile(file, text) {
   const tmp = `${file}.${process.pid}.tmp`;
@@ -181,7 +193,7 @@ export function writeState({ dir, nightDir }, now = Date.now()) {
   // Поки писали, інший процес міг додати подію — тоді ще раз, щоб не лишити старішого стану.
   for (let tries = 3; tries > 0; tries -= 1) {
     const before = size();
-    state = buildState(readEvents(dir), readReports(nightDir), now);
+    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null };
     // «<» екрануємо: назва задачі не має закрити тег сторінки.
     replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
     if (size() === before) break;
@@ -222,6 +234,17 @@ export function note(event, { paths = factoryPaths(), now = Date.now() } = {}) {
     if (event.kind === 'shift-start') trim(paths.dir, now);
     fs.appendFileSync(path.join(paths.dir, 'events.jsonl'), `${JSON.stringify({ at: new Date(now).toISOString(), ...event })}\n`);
     writeState(paths, now);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Оновити сторінку без нової події (є новий звіт ретроспективи). Помилок не кидає, як і note. */
+export function writeFactoryPage(paths = factoryPaths()) {
+  try {
+    makeDir(paths.dir);
+    writeState(paths);
     return true;
   } catch {
     return false;
