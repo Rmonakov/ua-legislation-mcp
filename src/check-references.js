@@ -301,7 +301,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           if (row.m.elementsUncertain) continue;
           row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref, { title: row.m.elementsDoc });
-            return loc.found ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionNote(loc.node) } : { ref, found: false, error: loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
+            // countNote — в елементі є виключені абзаци, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
+            return loc.found
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionNote(loc.node), countNote: loc.countNote || null }
+              : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
           });
         }
         let toks = null;
@@ -312,7 +315,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             const targets = (row.elements || []).filter((e) => e.found).map((e) => ({ label: e.path, toks: tokenize(e.text) }));
             q.targetLabels = targets.map((t) => t.label);
             if (!actOnly && !targets.length) {
-              q.result = { status: 'not_checked', reason: row.m.elementsUncertain ? 'номер згаданого елемента неоднозначний (див. посилання)' : 'згаданого елемента в акті немає' };
+              const unsure = row.elements?.some((e) => e.unverifiable);
+              q.result = { status: 'not_checked', reason: row.m.elementsUncertain ? 'номер згаданого елемента неоднозначний (див. посилання)' : unsure ? 'згаданий елемент не перевірено (див. посилання)' : 'згаданого елемента в акті немає' };
               continue;
             }
             toks ??= docTokens(doc);
@@ -423,8 +427,12 @@ function rowView(row, acts) {
   if (m.elements.length) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
-      for (const e of row.elements) if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${e.error.charAt(0).toLowerCase()}${e.error.slice(1)}`);
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ' (перевірте лічбу: перед ним є виключені абзаци)' : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
+      for (const e of row.elements) {
+        if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
+        else if (e.countNote) issues.push(`елемент «${e.ref}» — перевірте лічбу: ${low(e.countNote)}`);
+      }
     } else if (m.elementsUncertain) {
       elements = `${m.elements.join('; ')}: не перевірено`;
       issues.push(`елемент «${m.elements.join('; ')}» не перевірено: ${m.elementsUncertain}`);
@@ -617,6 +625,7 @@ function summaryOf(rep, items, unresolved) {
   const elMissing = [];
   const elUnchecked = [];
   const elSuspended = [];
+  const elRecount = []; // знайдені абзаци, перед якими є виключені
   const quoted = new Set((rep.quotes || []).filter((q) => q.mention).map((q) => q.mention));
   const paraphrase = [];
   for (const row of rep.rows) {
@@ -631,6 +640,7 @@ function summaryOf(rep, items, unresolved) {
       for (const e of row.elements) if (!e.found && !e.unverifiable) elMissing.push(row.m.line);
       for (const e of row.elements) if (e.unverifiable) elUnchecked.push(row.m.line);
       for (const e of row.elements) if (e.suspended) elSuspended.push(row.m.line);
+      for (const e of row.elements) if (e.countNote) elRecount.push(row.m.line);
     } else elUnchecked.push(row.m.line);
     if (row.m.elementsMore && row.elements) elUnchecked.push(row.m.line);
     if (!quoted.has(row.m)) paraphrase.push(row.m.line);
@@ -650,7 +660,7 @@ function summaryOf(rep, items, unresolved) {
     date: rep.date,
     coverage: rep.coverage || null,
     acts: { mentions: items.length, problems: actProblems.length, problemLines: lines(actProblems.map((x) => x.line)), unchecked: unchecked.length, indexOnly: indexOnly.length },
-    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended) },
+    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended), recount: elRecount.length, recountLines: lines(elRecount) },
     quotes: {
       total: qs.length,
       exact: qBy('exact').length,
@@ -694,7 +704,9 @@ export function summaryText(sm) {
   if (e.total) {
     if (e.missing) out.push(`⚠ Статті й пункти: ${e.total} — немає в редакції: ${e.missing}${linesText(e.missingLines)}.`);
     else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»).`);
+    else if (e.recount) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу абзаців (наступний рядок).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
+    if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — перед ними є виключені; перевірте, чи це ті абзаци.`);
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
     if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);
   }

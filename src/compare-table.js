@@ -39,11 +39,27 @@ const isJunk = (t) => (!/\s/.test(t) && t.length <= 30 && (t.match(/[%@$<>`^~*{}
 const PARA_START = /^(?:\d+(?:[.-]\d+)*\s?[.)]\s|[а-яґєії]\)\s|(?:Стаття|Розділ|Глава|Підрозділ|Пункт|Абзац)\s|\p{Lu}{4,}(?:\s|$))/u;
 // «Господарський процесуальний кодекс України» — назва кодексу, що не починається словом «Кодекс».
 const CODE_TITLE = /^\p{Lu}[\p{Ll}'’-]+\s+(?:[\p{Ll}'’-]+\s+){0,2}кодекс\s+України$/u;
+// Рядок підпису під таблицею: «посада | Ім'я ПРІЗВИЩЕ». Перелік посад закритий: нерозпізнаний підпис лишається розбіжністю.
+const POSITION_START = /^(?:Міністр|(?:Віце-прем|Прем)['’ʼ]єр-міністр|Президент|Голова|(?:Генеральний\s+д|Д)иректор|Начальник|Керівник|Завідувач|(?:Державний\s+с|С)екретар|(?:Перший\s+з|З)аступник|Виконувач\s+обов['’ʼ]язків|(?:В|Т\.\s?в)\.\s?о\.)(?!\p{L})/u;
+// Одне ім'я (велика літера, далі малі) і одне прізвище великими літерами, від трьох; дефіс і апостроф дозволено.
+const PERSON_NAME = /^\p{Lu}(?:['’ʼ]?\p{Ll})+(?:-\p{Lu}(?:['’ʼ]?\p{Ll})+)*\s+\p{Lu}(?:['’ʼ-]?\p{Lu}){2,}$/u;
+
+/**
+ * Чи має рядок із двох непорожніх клітинок вигляд підпису. Спільне слово в клітинках — ознака двох редакцій одного тексту.
+ * Самого вигляду замало: «Начальник управління | Представник ЦНАП» — рядок додатка. Чи це підпис, вирішує compareBlock.
+ */
+function isSignature(left, right) {
+  if (!POSITION_START.test(left) || /[.;:,]$/.test(left) || BR.test(left)) return false;
+  if (!PERSON_NAME.test(right) || POSITION_START.test(right)) return false;
+  const words = new Set(stems(left));
+  return !stems(right).some((w) => words.has(w));
+}
 
 /**
  * Розбір таблиці: блоки за рядками-назвами актів, у кожному — абзаци з колонкою (left / right / unknown).
  * @returns {{blocks: Array<{heading, line, act, attachment, paras: Array<{text, side, line}>}>, wide: number, orphans: number,
  *   orphanParas: Array<{text, side, line}>, pdfLike: boolean}}
+ *   Абзаци останніх рядків блоку, схожих на підпис, мають ще sign: [ліва клітинка, права клітинка].
  */
 export function parseTable(text, { codes = [] } = {}) {
   const blocks = [];
@@ -56,9 +72,18 @@ export function parseTable(text, { codes = [] } = {}) {
   // Сміття з PDF (штрихкод, підпис) буває з «|» — таблицею з «|» вважаємо лише кілька рядків з двома «|» і більше.
   const pipeRows = lines.filter((l) => (l.match(/\|/g) || []).length >= 2).length;
   const pdfLike = !lines.some((l) => l.includes('\t')) && pipeRows < 2;
+  // Рядки, схожі на підпис, після яких у блоці ще нічого немає (номер рядка → клітинки): підпис стоїть у кінці таблиці.
+  const tail = new Map();
+  const markTail = () => {
+    for (const p of block ? block.paras : orphanParas) if (tail.has(p.line)) p.sign = tail.get(p.line);
+    tail.clear();
+  };
   const add = (t, side, line) => {
     const s = t.replace(/\s+/g, ' ').trim();
-    if (!s || PLACEHOLDER.test(s) || SERVER_MARK.test(s) || !/\p{L}.*\p{L}/u.test(s)) return;
+    const skip = PLACEHOLDER.test(s) || SERVER_MARK.test(s);
+    if (!skip && !/\p{L}.*\p{L}/u.test(s)) return;
+    tail.clear(); // таблиця триває (і «…» — теж її рядок)
+    if (skip) return;
     if (!block) {
       orphans++;
       orphanParas.push({ text: s, side, line });
@@ -97,6 +122,7 @@ export function parseTable(text, { codes = [] } = {}) {
     }
     if (cells.length > 2 && nonEmpty.length > 2) {
       wide++;
+      tail.clear();
       continue;
     }
     if (pdfLike && /^\s*(?:\d+|-\s*\d+\s*-)\s*$/.test(raw)) continue; // номер сторінки посеред абзацу
@@ -119,6 +145,7 @@ export function parseTable(text, { codes = [] } = {}) {
         }
         if (h?.act) {
           flush();
+          markTail();
           block = { heading: joined, line, act: h.act, attachment: h.attachment, paras: [], pdf: pdfLike };
           blocks.push(block);
           k += used;
@@ -143,10 +170,14 @@ export function parseTable(text, { codes = [] } = {}) {
       }
       continue;
     }
+    const signs = [...tail];
     for (const p of cells[0].split(BR)) add(p, 'left', line);
     for (const p of cells.slice(1).join(' ').split(BR)) add(p, 'right', line);
+    const pair = nonEmpty.map((c) => c.replace(/\s+/g, ' ').trim());
+    if (isSignature(...pair)) for (const [n, c] of [...signs, [line, pair]]) tail.set(n, c);
   }
   flush();
+  markTail();
   return { blocks, wide, orphans, orphanParas, pdfLike };
 }
 
@@ -212,16 +243,12 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
   };
   const B = prep(before);
   const A = prep(after);
-  const items = [];
-  let matched = 0;
-  for (const p of block.paras) {
+  /** Розбіжність абзацу або null, якщо він збігається. */
+  const check = (p) => {
     const inB = present(p.text, B.set, B.joined);
     const inA = present(p.text, A.set, A.joined);
     const ok = p.side === 'left' ? inB : p.side === 'right' ? inA : inB || inA;
-    if (ok) {
-      matched++;
-      continue;
-    }
+    if (ok) return null;
     // Найближчий абзац: для лівої колонки — у чинному тексті, для правої — у тексті після змін, для невизначеної — де ближче.
     let against = p.side === 'right' ? 'after' : 'before';
     const min = block.pdf && p.side === 'unknown' ? UNKNOWN_MIN : 0.5;
@@ -244,9 +271,25 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
       it.official = near;
       it.fragment = changedFragment(near, p.text, 6);
     }
-    items.push(it);
+    return it;
+  };
+  // Підпис — останні рядки, схожі на нього, якщо ні рядка, ні його клітинок немає ні в чинному тексті, ні в тексті після змін.
+  // Клітинка знайшлася хоча б в одному з них, навіть не у своїй колонці (колонки переплутано), — це рядок таблиці.
+  // Шукаємо за обома колонками, а не «без колонки»: для тексту з PDF там вищий поріг схожості.
+  // Рядок не відкидаємо: якщо це все ж положення, він лишається в підрахунку «не вдалося зіставити», а не зникає мовчки.
+  const nowhere = (text) => ['left', 'right'].every((side) => check({ text, side })?.status === 'not_found');
+  const paras = [...block.paras];
+  const signatures = [];
+  while (paras.at(-1)?.sign) {
+    const { line, sign: [left, right] } = paras.at(-1);
+    const row = paras.filter((p) => p.line === line);
+    if (![...row.map((p) => p.text), left, right].every(nowhere)) break;
+    paras.splice(-row.length);
+    signatures.unshift({ line, side: 'unknown', text: `${left} ${right}`, against: 'after', status: 'not_found' });
   }
+  const items = paras.map(check).filter(Boolean);
+  const matched = paras.length - items.length;
   // Майже всі абзаци без колонки (текст таблиці з PDF): звірка лише приблизна — людині варто знати чому.
   const noColumns = Boolean(block.pdf) || (block.paras.length >= 10 && block.paras.filter((p) => p.side === 'unknown').length > 0.8 * block.paras.length);
-  return { checked: block.paras.length, matched, items, noColumns };
+  return { checked: paras.length + signatures.length, matched, items: [...items, ...signatures], noColumns };
 }
