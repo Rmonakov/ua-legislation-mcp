@@ -390,12 +390,22 @@ function nightPathReason(full, ctx) {
   return PROTECTED.test(rel) || PROTECTED.test(`${rel}/`) ? `нічна зміна не змінює цей файл: ${rel} [ніч-файли]` : null;
 }
 
-/** Стратег пише лише рамку, рішення і службовий контекст (strategist.md, «Де пишеш»). Чому цього файлу не можна, або null. */
-const STRATEGIST = /^(docs\/PRODUCT\.md|docs\/decisions\/[^/]+\.md|private\/(STRATEGY\.md|strateg\/[^/]+))$/;
+/** Стратег пише рамку й рішення в окремій копії, службовий контекст — в основній теці (strategist.md, «Де пишеш»). Чому цього файлу не можна, або null. */
 function strategistPathReason(full) {
   const root = rootOf(path.dirname(full));
   const rel = root ? path.relative(root, full).replace(/\\/g, '/') : full;
-  return root && STRATEGIST.test(rel) ? null : `стратег не змінює цей файл: ${rel}`;
+  const copy = root && fs.statSync(path.join(root, '.git')).isFile(); // .git-файл — ознака окремої робочої копії
+  if (root && /^docs\/(PRODUCT\.md|decisions\/[^/]+\.md)$/.test(rel)) return copy ? null : `рамку й рішення стратег пише в окремій робочій копії, а не в основній теці: ${rel}`;
+  if (root && /^private\/(STRATEGY\.md|strateg\/[^/]+)$/.test(rel)) return copy ? `private/ є лише в основній теці, а ця копія тимчасова: ${rel}` : null;
+  return `стратег не змінює цей файл: ${rel}`;
+}
+/** Що записує команда стратега: вираз sed і джерело cp — не файли, які він змінює. */
+function strategistWrites(s) {
+  const plain = s.args.filter((a) => !/^-/.test(a));
+  let { args } = s;
+  if (s.prog === 'sed' && !s.args.some((a) => /^(-[ef]|--expression|--file)/.test(a))) args = args.filter((a) => a !== plain[0]);
+  if (/^(cp|copy)$/.test(s.prog) && !s.args.some((a) => /^(-[A-Za-z]*t|--target-directory)/.test(a))) args = plain.slice(-1);
+  return writesOf({ ...s, args });
 }
 
 /** Що вночі має бути правдою про гілку, перш ніж вона потрапить на GitHub. */
@@ -524,9 +534,24 @@ export const RULES = [
   {
     id: 'стратег-межі', when: 'завжди', agents: ['strategist'],
     check: (s) => {
-      const gh = s.prog === 'gh' ? s.args.filter((a) => !/^-/.test(a)).slice(0, 2).join(' ') : '';
-      if (/^(pr (merge|ready|close)|release\b|workflow run|issue (close|delete))/.test(gh)) return 'стратег не зливає, не випускає й не закриває задач: це робить звичайна сесія за словом власника';
-      return writesOf(s).map(strategistPathReason).find(Boolean) || null;
+      const g = gitOf(s);
+      if (g?.sub === 'push') {
+        const [remote, ref, ...more] = g.args.filter((a) => !/^-/.test(a));
+        const ok = remote === 'origin' && !more.length && /^rishennia-[\w.-]+$/.test(ref || '') && g.args.every((a) => !/^-/.test(a) || /^(-u|--set-upstream)$/.test(a));
+        return ok ? null : 'стратегові дозволено лише «git push -u origin rishennia-<дата>-<коротко>»';
+      }
+      if (g && !READ_GIT.test(g.sub) && !/^(fetch|add|commit|worktree|branch|switch)$/.test(g.sub)) return `«git ${g.sub}» — не для стратега`;
+      if (s.prog === 'gh') {
+        const name = s.args.slice(0, 2).join(' ');
+        if (s.args[0] === 'api') return ghWrites(s) ? 'стратегові gh api — лише для читання' : null;
+        if (/^(issue|pr|repo|label|release|run) (list|view|status|diff|checks)$|^auth status$|^issue (create|edit|comment)$/.test(name)) return null;
+        if (name === 'pr create') return s.args.some((a) => a === '--draft' || a === '-d') ? null : 'PR стратега — лише чернетка (--draft)';
+        return `«gh ${name}» — не для стратега: зливає, випускає й закриває звичайна сесія за словом власника`;
+      }
+      if (CODE.has(s.prog) || ['npm', 'npx'].includes(s.prog)) return 'стратег скриптів не запускає';
+      const writes = strategistWrites(s);
+      if (writes.some((p) => /[\\/]docs[\\/]PRODUCT\.md$/i.test(p))) return 'рамку змінюй лише інструментом Edit: він питає дозволу у власника';
+      return writes.map(strategistPathReason).find(Boolean) || null;
     },
   },
   {

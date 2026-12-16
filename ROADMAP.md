@@ -34,7 +34,7 @@
 | `core` | `search_acts`, `get_act_card`, `get_act_text`, `check_act_editions`, `list_recent_updates`, `service_status` | є |
 | `check` | `check_references`, `check_amendments`, `check_amendment_effects`, `make_comparison_table`, `draft_amendments` | є |
 | `relations` | `get_act_links` (є), `compare_editions` | 0.3 |
-| `bills` | пошук законопроєктів, зокрема конкуруючих | 0.4 |
+| `bills` | пошук законопроєктів, зокрема конкуруючих | заморожено |
 | `graph` | запити до графа законодавства | заморожено |
 | `feedback` | `send_feedback` (лише з `RADA_FEEDBACK_FILE`), команда `report` — зведення журналу звернень і відгуків | 0.4.1 |
 
