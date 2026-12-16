@@ -224,9 +224,10 @@ const titleNote = (written, official) => {
  * @param {IndexStore} p.index — уже завантажений
  * @param {object|null} p.dicts — довідники (typ, organs)
  * @param {number} p.budgetMs — скільки часу можна чекати на нові запити до порталу
+ * @param {boolean|null} [p.mayOverrun] — для check_project, де ліміт часу спільний з іншими перевірками: чи може перший новий документ вийти за нього
  * @param {(done:number,total:number,message:string)=>void} [p.onProgress]
  */
-export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
+export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, mayOverrun = null, onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
   const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true });
@@ -281,7 +282,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   const overBudget = (a) => now() - started + (client.estimateWaitMs?.(need(a)) ?? 0) > budgetMs;
   for (const { a, cached } of order) {
     onProgress(done, order.length, `Перевірка: ${a.doc.title.slice(0, 80)}`);
-    if (!cached && (stopReason || (fetched > 0 && overBudget(a)))) {
+    if (!cached && (stopReason || ((fetched > 0 || mayOverrun === false) && overBudget(a)))) {
       a.skipped = stopReason || 'time';
       continue;
     }
@@ -339,10 +340,11 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       const key = `${a.nreg}@${e.date}`;
       if (!oldTexts.has(key)) {
         const cached = client.hasText?.(a.nreg, e.date);
-        if (!cached && (stopReason || now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs)) {
+        if (!cached && (stopReason || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
           q.result.oldSkipped = true;
           break;
         }
+        if (!cached) fetched++;
         try {
           oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date)).text));
         } catch (err) {
