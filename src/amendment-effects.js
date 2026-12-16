@@ -486,6 +486,7 @@ export function relativeHits(doc, targets) {
     const line = lineAt(m.index);
     const here = type === 'subpara' ? owner : up(owner).find((x) => named(x, type));
     if (!here) continue;
+    const moved = list.find((x) => x.t.kind === 'renumber' && x.t.eId === here.eId);
     for (const x of list) {
       if (!named(x.node, type) || x.parent !== (type === 'subpara' ? here.eId : here.parent?.eId ?? null)) continue;
       // Сусід — за порядком у тексті: абзаци — рядки пункту, інші елементи — сусідні елементи того самого виду.
@@ -493,11 +494,18 @@ export function relativeHits(doc, targets) {
       const i = order.indexOf(type === 'subpara' ? line : here.eId);
       const j = order.indexOf(type === 'subpara' ? x.node.lineStart : x.t.eId);
       const gap = back ? i - j : j - i;
+      // Обидва пункти зсунулися разом: «попередній» і після перенумерації — той самий.
+      if (gap === 1 && !many && moved && x.t.kind === 'renumber' && shiftOf(moved) !== null && shiftOf(moved) === shiftOf(x)) continue;
       if (i < 0 || j < 0 ? x.t.kind !== 'renumber' : gap === 1 || (many && gap > 0)) put(x, owner, m.index, m.index + m[0].length, flatRef(m[0]));
     }
   }
   return hits;
 }
+/** На скільки зсунувся номер: «пункт 4» → «пункт 5» — 1; null — номери не прості числа. */
+const shiftOf = (x) => {
+  const to = String(parseReference(x.t.newLabel || '').steps?.at(-1)?.num ?? '');
+  return /^\d+$/.test(x.num) && /^\d+$/.test(to) ? Number(to) - Number(x.num) : null;
+};
 const flatRef = (s) => s.replace(/\s+/gu, ' ').trim();
 
 function nodePathOf(node) {

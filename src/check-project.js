@@ -63,6 +63,28 @@ export const REPORT_FIELDS = {
   future: { edition: '—', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', more: '«є ще пізніші редакції»' },
   tableBlock: { checked: '«збігаються X з Y»', matched: '«збігаються X з Y»', items: 'рядки таблиці', noColumns: '«звірка приблизна»' },
   tableItem: { line: 'рядок', side: 'колонка', text: 'приклад', against: '«Після змін» / «Офіційно»', status: '«не збігаються», «не зіставлено», «не звірено»', official: 'приклад', fragment: 'приклад' },
+  // Верхній рівень трьох відповідей — як їх повертає перевірка і як бачать програми (reportView).
+  references: {
+    date: 'дата редакцій', rows: 'згадки', acts: 'акти', quotes: 'цитати', selfRefs: '«посилання на сам проєкт»', drafts: '«згадки інших проєктів»', euActs: '«Акти ЄС»', indexDate: '«станом на …»', coverage: '«Отримано текст»',
+  },
+  referencesView: {
+    summaryText: '— (довідка окремого інструмента)', date: 'дата редакцій', mentions: '—', acts: '—', checkedActs: '—', items: 'згадки', unresolved: '«не розпізнав»', selfRefs: '«посилання на сам проєкт»', drafts: '«згадки інших проєктів»',
+    euActs: '«Акти ЄС»', future: '«Майбутня редакція»', quotes: 'цитати', skipped: '«Не перевірено»', indexDate: '«станом на …»', summary: '— (лічильники тих самих записів)',
+  },
+  amendments: { date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
+  amendmentsView: {
+    date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
+    unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»',
+  },
+  table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', pdfLike: '«скопійована з PDF»' },
+  tableView: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»' },
+  effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', limits: '—' },
+  effectsView: {
+    date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', limits: '—',
+  },
+  effectAct: {
+    nreg: '—', title: '—', status: '—', edition: '«За якими текстами перевірено»', link: '—', notChecked: '«Не перевірено»', targets: 'посилання на елементи', linked: '«Посилання з інших актів»', complete: '«без зауважень» лише коли так',
+  },
   // check_amendment_effects
   linked: {
     state: '«інших актів сервер не переглядав»', inLinks: '«у відкритому переліку — …»', inCard: '«у картці акта … — …»', listIncomplete: '«у картці акта …»', cardUnknown: '«перелік може бути неповним»', notInIndex: '«нових актів …»',
@@ -73,7 +95,9 @@ const unknownFields = (kind, x) => Object.keys(x || {}).filter((k) => !Object.ha
 /** Застереження, якого звіт не знає, — словами для людини; '' — таких немає. */
 const unknownNote = (kind, x) => {
   const said = unknownFields(kind, x).map((k) => x[k]);
-  return said.length ? `сервер має до цього застереження${said.filter((y) => typeof y === 'string').map((y) => `: ${noDot(short(noTools(y), 260))}`).join('')}` : '';
+  // Перелік — це рядки або записи з рядками: «[{line, note}]».
+  const texts = (y) => (typeof y === 'string' ? [y] : Array.isArray(y) ? y.flatMap(texts) : y && typeof y === 'object' ? Object.values(y).filter((z) => typeof z === 'string') : []);
+  return said.length ? `сервер має до цього застереження${firstOf(said.flatMap(texts).map((y) => `: ${noDot(short(noTools(y), 260))}`), SHOW_LIST, '')}` : '';
 };
 
 // ─── Запуск ────────────────────────────────────────────────────────────────
@@ -810,7 +834,7 @@ export function projectView(res) {
 
   const missed = missedChanges(res.text, rep.instructions || []);
   for (const [head, text] of [
-    [false, 'сервер таких змін не розбирає («вилучити», «скасувати», «визнати таким, що втратив чинність»), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено'],
+    [false, 'сервер таких змін не розбирає («вилучити», «скасувати», «перенести», «визнати таким, що втратив чинність»), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено'],
     [true, 'сказано про зміни, але жодної зміни після цього рядка сервер не розпізнав'],
   ]) {
     const list = missed.filter((x) => x.head === head);
@@ -1192,7 +1216,13 @@ export function projectView(res) {
     });
   }
   // Застереження до самого акта, якого звіт не знає.
-  const oddActs = [...[...refs.acts.values()].map((a) => [a.nreg, unknownNote('refAct', a)]), ...[...rep.acts.values()].map((a) => [a.nreg, unknownNote('amendAct', a)])].filter(([, x]) => x);
+  const oddActs = [...[...refs.acts.values()].map((a) => [a.nreg, unknownNote('refAct', a)]), ...[...rep.acts.values()].map((a) => [a.nreg, unknownNote('amendAct', a)]), ...effActs.map((e) => [e.nreg, unknownNote('effectAct', e)])].filter(([, x]) => x);
+  // Новий перелік застережень на верхньому рівні відповіді, про який звіт ще не знає: мовчки не зникає.
+  const oddTop = uniq([
+    ['references', refs], ['referencesView', references], ['amendments', rep], ['amendmentsView', amendments], ['table', rep.table], ['tableView', amendments.table], ['effects', eff], ['effectsView', effects],
+  ].map(([kind, x]) => unknownNote(kind, x)).filter(Boolean));
+  for (const text of oddTop) addSelf({ kind: 'other', title: 'Перевірка в цілому', text });
+  const doubtedActs = new Set([...oddIssues.map((x) => x.nreg), ...oddActs.map(([nreg]) => nreg), ...found.filter((row) => unknownNote('mention', row.m) || unknownNote('resolved', row.r)).map((row) => row.r.doc.nreg)]);
   for (const [nreg, text] of oddActs) addSelf({ kind: 'other', acts: [nreg], changes: of(nreg).map((c) => c.n), lines: linesOf(nreg), title: cap(actIn(nreg)), text });
   if (suspended.length) {
     addSelf({
@@ -1325,6 +1355,7 @@ export function projectView(res) {
       let checked = 0;
       let matched = 0;
       let empty = false;
+      let sureMatch = 0; // абзаци частин, до яких немає невідомого звіту застереження
       const noColumns = parts.some((x) => x.v.noColumns);
       for (const { b, v } of parts) {
         if (v.implicit) {
@@ -1343,6 +1374,7 @@ export function projectView(res) {
         }
         checked += v.checked;
         matched += v.matched;
+        if (!unknown.length) sureMatch += v.matched;
         if (!v.checked) {
           empty = true;
           lines.push(b.line);
@@ -1358,7 +1390,7 @@ export function projectView(res) {
         }));
       }
       tableOk.checked += checked;
-      tableOk.matched += matched;
+      tableOk.matched += sureMatch;
       tableOk.noColumns ||= noColumns;
       tableOk.acts.push(nreg);
       const unapplied = a.list.some((ins, i) => a.results[i]?.status !== 'ok');
@@ -1472,7 +1504,7 @@ export function projectView(res) {
     : clean.map((c) => `${cap(c.where)}: ${checkedWhat(c)}.`);
   // Згадані акти.
   const mentioned = [...refs.acts.keys()];
-  const cleanActs = mentioned.filter((n) => refs.acts.get(n).summary && !refs.acts.get(n).error && !refs.acts.get(n).noEditionAtDate && IN_FORCE.has(statusOf(n).code) && !badActs.has(n) && !regMissing.some((x) => x.nreg === n));
+  const cleanActs = mentioned.filter((n) => refs.acts.get(n).summary && !refs.acts.get(n).error && !refs.acts.get(n).noEditionAtDate && IN_FORCE.has(statusOf(n).code) && !badActs.has(n) && !doubtedActs.has(n) && !regMissing.some((x) => x.nreg === n));
   if (cleanActs.length) {
     // З датою: назву, реквізити й стан база дає на сьогодні, а не на цю дату.
     const one = `чинний${date ? ' сьогодні' : ''}, назва й реквізити правильні`;
