@@ -168,14 +168,20 @@ export function collectTargets(a) {
 
 /** На речення, назву, вступну частину не посилаються як на елемент акта. */
 const NOT_REFERENCED = new Set(['sentence', 'heading', 'title', 'preamble']);
-const ELEMENT_OPS = new Set(['delete_element', 'restate', 'renumber']);
-const ELEMENT_VERB = /(?<![\p{L}])(виключити|викласти|вважати)(?![\p{L}])/giu;
-const WORDS_MARK = /(?<![\p{L}])(?:слова|слово|цифри|цифру|число|знаки|знак)(?![\p{L}])/giu;
+const ELEMENT_OPS = new Set(['delete_element', 'restate', 'renumber', 'replace_elements']);
+const WORDS_MARK = /(?<![\p{L}])(?:слова|слово|цифри|цифру|число|знаки|знак)(?![\p{L}])/iu;
+const WORDS_VERB = /(?<![\p{L}])(?:виключити|замінити)(?![\p{L}])/giu;
+const INSERT_VERB = /(?<![\p{L}])доповнити(?![\p{L}])/iu;
+/** Будь-яке інше дієслово чи дієприслівник («вилучити», «визнати», «виклавши»), зокрема «викласти» й «вважати». */
+const OTHER_VERB = /(?<![\p{L}])(?!(?:доповнити|виключити|замінити|доповнивши|(?:під)?пункти)(?![\p{L}]))\p{L}+(?:ти|тися|вши|вшись)(?![\p{L}])/iu;
 const ELEMENT_WORD = /(?<![\p{L}])(?:(?:під)?пункт|абзац|стат(?:т|ей)|частин|(?:під)?розділ|глав|додат|позиці|приміт|речен)/iu;
+/** Елемент на початку інструкції чи її частини: «…, а пункт 5 втрачає чинність» — окрема зміна, хоч дієслова й не впізнано. */
+const ELEMENT_FIRST = /(^|[,;.:]\s*)(?:(?:а|та|і|й|також)\s+)*(?:(?:під)?пункти?|абзаци?|статт[яю]|частин[ау]|(?:під)?розділи?|глав[ау]|додат(?:ок|ки))(?![\p{L}])/giu;
 
 /**
- * Нерозібрана інструкція може виключати, перенумеровувати чи викладати елемент: таке дієслово є поза лапками. Виключення
- * самих слів («слово «…» виключити») — ні; якщо між «слово» і «виключити» названо ще й елемент — вважаємо, що може.
+ * Чи може нерозібрана інструкція виключати, перенумеровувати чи викладати елемент. «Ні» — лише для явних змін самих слів
+ * («слова «…» замінити / виключити», елемента після них не названо) і доповнень («доповнити …»); усе інше, зокрема з
+ * незнайомим дієсловом, — «може». Текст у лапках не рахуємо.
  */
 function mayTouchElement(raw) {
   let t = String(raw ?? '');
@@ -184,18 +190,24 @@ function mayTouchElement(raw) {
     t = t.replace(/«[^«»]*»/gu, ' ');
   }
   t = t.replace(/«[^«»]*…$/u, ' '); // текст у лапках триває в наступних рядках
-  return [...t.matchAll(ELEMENT_VERB)].some((m) => {
-    if (m[1].toLowerCase() !== 'виключити') return true;
-    const before = t.slice(0, m.index);
-    const mark = [...before.matchAll(WORDS_MARK)].pop();
-    return !mark || ELEMENT_WORD.test(before.slice(mark.index));
-  });
+  t = t.trim();
+  if (OTHER_VERB.test(t)) return true;
+  const first = [...t.matchAll(ELEMENT_FIRST)];
+  const verbs = [...t.matchAll(WORDS_VERB)];
+  if (!verbs.length) return !INSERT_VERB.test(t) || first.some((m) => m[1]);
+  let from = 0;
+  for (const m of verbs) {
+    if (!WORDS_MARK.test(t.slice(from, m.index))) return true; // виключають чи замінюють не слова
+    from = m.index + m[0].length;
+  }
+  return first.length > 0 || ELEMENT_WORD.test(t.slice(t.search(WORDS_MARK)));
 }
 
 /**
- * Виключення, перенумерації й нові редакції, яких сервер не застосував: цілями вони не стали, тож посилань на ці елементи
- * ніхто не шукав — називаємо кожну (правило 8). Не повторюємо того, про що є власний рядок: зміни окремим документом
- * (annexed) і акти, не перевірені цілком (notCheckedActs).
+ * Виключення, перенумерації, заміни елементів і нові редакції, яких сервер не застосував: цілями вони не стали, тож посилань
+ * на ці елементи ніхто не шукав — називаємо кожну (правило 8). Рядок, у якому розбір (parseInstructions) не впізнав
+ * інструкції змін, сюди не потрапляє — тому у відповіді лишається й загальне застереження. Не повторюємо того, про що є
+ * власний рядок: зміни окремим документом (annexed) і акти, не перевірені цілком (notCheckedActs).
  */
 function unverifiedChanges(res) {
   const skippedActs = new Set(res.acts.filter((e) => e.notChecked).map((e) => e.nreg));
@@ -489,16 +501,22 @@ export function effectsView(res) {
   };
 }
 
-/** Перелік повний, без «і ще N»: пропущене людина прочитала б як перевірене. */
+const actLine = (a) => `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}: ${a.link}`;
+
+/**
+ * Незастосовані зміни — усі з v.unverified, без «і ще N»: пропущене людина прочитала б як перевірене. Акт із редакцією й
+ * посиланням — під переліком, якщо своєї шапки (з цілями) він у відповіді не має.
+ */
 function unverifiedNote(v) {
   if (!v.unverified.length) return [];
   return [
     '',
-    `Наслідків цих змін не перевірено (сервер їх не застосував): ${v.unverified.length}. Посилання на ці елементи звірте вручну:`,
+    `Наслідків цих змін не перевірено (сервер їх не застосував; чому — дивіться check_amendments): ${v.unverified.length}. Посилання на ці елементи звірте вручну:`,
     ...v.unverified.map((u) => {
       const why = u.problem && (u.status === 'unrecognized' || u.status === 'unsupported') ? ` — ${u.problem}` : '';
       return `• зміна № ${u.instruction}, рядок ${u.line}${u.nreg ? ` (${u.nreg})` : ''} — ${u.element}: ${u.label}${why}`;
     }),
+    ...v.acts.filter((a) => a.link && !a.targets.length && v.unverified.some((u) => u.nreg === a.nreg)).map(actLine),
   ];
 }
 
@@ -514,7 +532,9 @@ export function effectsText(v) {
   // Нова редакція чи зміни окремим документом («що додається») сервер не застосовує — і їхніх наслідків не бачить.
   const annexedNote = v.annexed ? ['', `Змін, викладених окремим документом («в редакції, що додається», «зміни, що додаються»): ${v.annexed}. Їх сервер не застосовував, тож посилання на елементи, які вони викладають наново, виключають чи перенумеровують, не перевірено — звірте вручну.`] : [];
   if (!v.targets) {
-    out.push('', `Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів${v.unverified.length ? '' : ' — посилань для перевірки немає'}.`);
+    // Щось не перевірено — не пишемо, що перевіряти нічого.
+    const gaps = v.unverified.length || v.annexed || v.notChecked || v.acts.some((a) => a.notChecked);
+    out.push('', `Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів${gaps ? '' : ' — посилань для перевірки немає'}.`);
     out.push(...annexedNote, ...unverifiedNote(v));
     const pending = v.acts.filter((a) => a.notChecked);
     if (pending.length || v.notChecked) out.push(...notCheckedActs(v));
@@ -532,7 +552,7 @@ export function effectsText(v) {
 
   for (const a of v.acts) {
     if (!a.targets.length) continue;
-    out.push('', `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}: ${a.link}`);
+    out.push('', actLine(a));
     let k = 0;
     for (const t of a.targets) {
       if (!t.hits.length) continue;
