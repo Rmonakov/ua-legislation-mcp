@@ -5,14 +5,14 @@
 // кеш), з межею кількості актів і тим самим лімітом часу, що в check_references. Що не переглянуто — так і кажемо;
 // «посилань немає» — лише коли переглянуто всі акти повного переліку (правило 8 CLAUDE.md). Форму погодив власник 10.12.2026.
 
-import { STATUS_LABEL, findTarget, toRef } from './amendments.js';
+import { STATUS_LABEL, findTarget, nodeLines, toRef } from './amendments.js';
 import { checkAmendments } from './check-amendments.js';
 import { resolveAll } from './check-references.js';
 import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
-import { locate, locateScoped, parseStructure } from './structure.js';
+import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
 export const PER_ACT_LIMIT = 15;
@@ -378,6 +378,127 @@ export function internalHits(doc, targets) {
   }
   return hits;
 }
+
+const TYPE_BY_STEM = { підпункт: 'subpoint', пункт: 'point', абзац: 'subpara', стат: 'article', частин: 'para', підрозділ: 'subsection', розділ: 'section', глав: 'chapter', параграф: 'paragraph' };
+const NUMBERED = new Set(['point', 'subpoint', 'item']);
+const CONTAINER_SCAN = /(?<![\p{L}'’])(?:цього|цієї|цим|цією|цьому|цій|даного|даної|даним|даною)\s+(підпункт|пункт|стат|частин|підрозділ|розділ|глав|параграф)\p{L}*/giu;
+const NEIGHBOUR_SCAN = /(?<![\p{L}'’])(попередн|наступн)(\p{L}*)\s+(підпункт|пункт|абзац|стат|частин)\p{L}*/giu;
+/** Перед «цього пункту» є назва елемента, але розібрати її не вдалося: «підпунктами, зазначеними вище, цього пункту». */
+const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
+
+/**
+ * Відносні посилання в самому акті, яких internalHits не розбирає: «абзацом другим цього пункту», «частиною третьою цієї
+ * статті», «підпункту 2» без назви пункту, «попереднього абзацу». Лише для check_project: такий збіг — привід перевірити, а не
+ * доведена помилка. Посилання, що зникає чи переміщується разом зі змінюваним елементом («цього пункту» в самому пункті), не рахуємо.
+ */
+export function relativeHits(doc, targets) {
+  const list = targets.filter((t) => t.eId).map((t) => {
+    const node = locate(doc, t.eId).node;
+    return node ? { t, node, lines: new Set(nodeLines(node)), num: normalizeNum(node.num), parent: node.parent?.eId ?? null } : null;
+  }).filter(Boolean);
+  if (!list.length) return [];
+  const text = doc.lines.map((l) => l.text).join('\n');
+  const lineAt = lineIndex(text);
+  const owners = lineOwners(doc);
+  const meta = noteLines(doc);
+  const named = (node, type) => node.type === type || lawType(node) === type || (type === 'subpoint' && node.type === 'item');
+  const up = (node) => {
+    const out = [];
+    for (let x = node; x && x.type !== 'body' && x.type !== 'attachment'; x = x.parent) out.push(x);
+    return out;
+  };
+  const hits = [];
+  const seen = new Set();
+  const put = (x, owner, start, end, ref) => {
+    // Рядок самого виключеного чи викладеного наново елемента зникає разом із ним.
+    if (x.t.kind !== 'renumber' && x.lines.has(lineAt(start))) return;
+    const key = `${x.t.eId}|${start}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    hits.push({ target: x.t, self: true, where: nodePathOf(owner), ref, snippet: snippet(text, start, end) });
+  };
+  const inside = (node) => list.filter((x) => x.t.eId !== node.eId && within(x.t.eId, node.eId));
+  const at = (m) => {
+    const line = lineAt(m.index);
+    return meta.has(line) ? null : owners.get(line) || null;
+  };
+  const resolve = (refs, box, owner, start, end) => {
+    for (const ref of refs) {
+      const loc = locateScoped(doc, box, ref);
+      // «підпунктом 1 цієї частини», а в розборі це пункт 1: вид названо інакше — збіг номера теж привід перевірити.
+      const last = loc.found ? null : parseReference(ref).steps?.at(-1);
+      const loose = last && NUMBERED.has(last.type);
+      for (const x of inside(box)) {
+        if (loc.found ? loc.eId && within(loc.eId, x.t.eId) : loose && NUMBERED.has(x.node.type) && normalizeNum(last.num) === x.num) put(x, owner, start, end, ref);
+      }
+    }
+  };
+  for (const m of text.matchAll(CONTAINER_SCAN)) {
+    const owner = at(m);
+    if (!owner) continue;
+    const type = TYPE_BY_STEM[m[1].toLowerCase()];
+    const end = m.index + m[0].length;
+    const box = up(owner).find((x) => named(x, type));
+    if (box && !inside(box).length) continue;
+    const el = elementsBefore(text, m.index, { limit: Infinity });
+    if (el.refs.length && el.start != null) {
+      if (inAmendment(text, el.start, end)) continue;
+      if (box) resolve(el.refs, box, owner, el.start, end);
+      else {
+        // Розбір не виділив цього пункту чи статті: збіг виду й номера — уже привід перевірити.
+        for (const x of list) {
+          const hit = el.refs.find((ref) => parseReference(ref).steps?.some((s) => named(x.node, s.type) && normalizeNum(s.num) === x.num));
+          if (hit) put(x, owner, el.start, end, hit);
+        }
+      }
+      continue;
+    }
+    const from = text.lastIndexOf('\n', m.index) + 1;
+    const near = text.slice(Math.max(from, m.index - 90), m.index).match(ELEMENT_NEAR);
+    if (!near || !box || inAmendment(text, m.index, end)) continue;
+    const want = TYPE_BY_STEM[near[1].toLowerCase()];
+    for (const x of inside(box)) if (named(x.node, want)) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
+  }
+  // «відповідно до підпункту 2» усередині пункту, «частиною першою» усередині статті: у межах усього документа таких кілька.
+  for (const m of text.matchAll(CHAIN_SCAN)) {
+    const owner = at(m);
+    if (!owner) continue;
+    const end = m.index + m[0].length;
+    const rest = text.slice(end, end + 60);
+    if (NEXT_ELEM.test(rest) || NEXT_OTHER.test(rest)) continue;
+    const boxes = up(owner);
+    if (!boxes.some((x) => inside(x).length)) continue;
+    const el = elementsBefore(text, end, { limit: Infinity });
+    if (!el.refs.length || el.start == null || inAmendment(text, el.start, end)) continue;
+    const root = boxes[boxes.length - 1].parent || doc.root;
+    for (const ref of el.refs) {
+      if (locateScoped(doc, root, ref).found) continue; // таке знаходить internalHits
+      const box = boxes.find((x) => locateScoped(doc, x, ref).found);
+      if (box) resolve([ref], box, owner, el.start, end);
+    }
+  }
+  for (const m of text.matchAll(NEIGHBOUR_SCAN)) {
+    const owner = at(m);
+    if (!owner) continue;
+    const back = m[1].toLowerCase() === 'попередн';
+    const many = /^(?:і|их|іх|им|ім|ими|іми)$/iu.test(m[2]) && !/^(?:им|ім)$/iu.test(m[2]);
+    const type = TYPE_BY_STEM[m[3].toLowerCase()];
+    const line = lineAt(m.index);
+    const here = type === 'subpara' ? owner : up(owner).find((x) => named(x, type));
+    if (!here) continue;
+    for (const x of list) {
+      if (!named(x.node, type) || x.parent !== (type === 'subpara' ? here.eId : here.parent?.eId ?? null)) continue;
+      // Сусід — за порядком у тексті: абзаци — рядки пункту, інші елементи — сусідні елементи того самого виду.
+      const order = type === 'subpara' ? here.own.map((l) => l.n) : childrenNamed(here.parent, type).map((c) => c.eId);
+      const i = order.indexOf(type === 'subpara' ? line : here.eId);
+      const j = order.indexOf(type === 'subpara' ? x.node.lineStart : x.t.eId);
+      const gap = back ? i - j : j - i;
+      if (i < 0 || j < 0 ? x.t.kind !== 'renumber' : gap === 1 || (many && gap > 0)) put(x, owner, m.index, m.index + m[0].length, flatRef(m[0]));
+    }
+  }
+  return hits;
+}
+const flatRef = (s) => s.replace(/\s+/gu, ' ').trim();
 
 function nodePathOf(node) {
   const parts = [];

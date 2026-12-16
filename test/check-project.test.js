@@ -8,10 +8,13 @@ import path from 'node:path';
 import { IndexStore } from '../src/index-store.js';
 import { checkAmendments, reportView as amendmentsView } from '../src/check-amendments.js';
 import { checkReferences, reportView as referencesView } from '../src/check-references.js';
-import { checkAmendmentEffects, effectsView } from '../src/amendment-effects.js';
-import { checkProject, projectText, projectView, similarPhrase } from '../src/check-project.js';
+import { checkAmendmentEffects, effectsView, relativeHits } from '../src/amendment-effects.js';
+import { parseInstructions } from '../src/amendments.js';
+import { REPORT_FIELDS, checkProject, projectText, projectView, similarPhrase } from '../src/check-project.js';
 import { parseLinks } from '../src/links.js';
+import { missedChanges } from '../src/missed-changes.js';
 import { RadaError } from '../src/rada-client.js';
+import { locate, parseStructure } from '../src/structure.js';
 import { DOC_TXT, EXTRA_ACTS, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
 const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
@@ -257,11 +260,13 @@ async function separately(w, text, table = null) {
 for (const [name, w, text, table] of [
   ['приклад із реєстром', REGISTER, REGISTER_PROJECT, REGISTER_TABLE],
   ['два акти, посилання й цитата', SAMPLES, MIXED, MIXED_TABLE],
+  ['застереження: лічба абзаців, форми слів, зупинена дія, відносне посилання', () => CAVEATS, () => WITH_CAVEATS, null],
   ['лише посилання', SAMPLES, 'Статтею 9 Закону України «Про облік зразків» та пунктом 4 Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9101, передбачено облік.', null],
 ]) {
   test(`збіг з окремими інструментами: ${name}`, async () => {
-    const { v, t } = await check(w, text, { table });
-    const s = await separately(w, text, table);
+    const [base, project] = [w, text].map((x) => (typeof x === 'function' ? x() : x));
+    const { v, t } = await check(base, project, { table });
+    const s = await separately(base, project, table);
     // Подробиці — ті самі дані, що дають окремі інструменти.
     assert.deepEqual(v.amendments, s.amendments);
     assert.deepEqual(v.references, s.references);
@@ -285,6 +290,13 @@ for (const [name, w, text, table] of [
       ...s.references.quotes.filter((q) => q.status !== 'exact').map((q) => q.line),
     ];
     for (const l of bad) assert.ok(lines.has(l), `рядок ${l} — зауваження до посилання`);
+    // Застереження до знайденого елемента («є (перевірте лічбу …)», «є (примітка бази …)») — теж зауваження, а не «статті й пункти є».
+    for (const x of s.references.items.filter((y) => /: є \(/u.test(y.elements))) {
+      for (const l of x.lines) assert.ok(noted.some((y) => ['recount', 'suspended'].includes(y.kind) && y.lines.includes(l)), `рядок ${l} — застереження до елемента`);
+    }
+    const sm = s.references.summary.elements;
+    const said = Number(t.match(/статті й пункти в текстах актів є \((\d+)\)/u)?.[1] || 0);
+    assert.ok(said <= sm.total - sm.missing - sm.unchecked - Math.max(sm.recount, sm.suspended), `«є» — ${said} з ${sm.total}`);
     // Наслідки: кожен акт, що посилається, названо.
     for (const h of s.effects.acts.flatMap((a) => a.targets).flatMap((x) => x.hits)) assert.ok(noted.some((x) => x.acts.includes(h.nreg)), h.nreg);
     // Таблиця: кожен рядок із розбіжністю.
@@ -315,7 +327,7 @@ test('два акти: наслідки в інших актах, майбутн
   assert.match(self, /рядок 5 \(ліва колонка\) — «Зовсім сторонній текст про погоду та врожай яблук\.»/);
   // Без зауважень — лише те, що перевірено до кінця: пункт 12 (переглянуто всі акти), слова в пунктах 3, 11 і в Правилах.
   assert.deepEqual(v.clean.changes, [3, 4, 6, 8]);
-  assert.match(section(t, 'Без зауважень'), /Підпункт 4, рядок 7 \(пункт 12 — виключити\): такий елемент у чинному тексті є; посилань на нього не знайдено ні в самому акті, ні в 2 переглянутих актах/);
+  assert.match(section(t, 'Без зауважень'), /Підпункт 4, рядок 7 \(пункт 12 — виключити\): такий елемент у чинному тексті є; посилань на нього з назвою акта й номером не знайдено ні в самому акті, ні в 2 переглянутих актах\. Записаних інакше .* сервер міг не помітити/);
 });
 
 // ─── 3. Час, повторні виклики, ліміт порталу, помилка ──────────────────────
@@ -350,11 +362,11 @@ test('час: поки акт не отримано, його зміни — у 
   // Змінюваний акт уже є, пов'язаних ще не переглянуто: виключення пункту — не «без зауважень».
   assert.deepEqual(first.v.clean.changes, [2]);
   assert.match(section(first.t, 'Перевірити самостійно'), /Посилання з інших актів\*\* на пункт 12: .*переглянуто 0 з 2 актів; не встигли — 2, повторіть перевірку\)\. Висновку «ніхто не посилається» робити не можна/);
-  assert.doesNotMatch(first.t, /посилань на нього не знайдено/);
+  assert.doesNotMatch(first.t, /посилань на нього .*не знайдено/);
   let last = first;
   for (let k = 0; k < 5 && last.v.incomplete.length; k++) last = await check(SAMPLES, text, { client, budgetMs: 10000 });
   assert.equal(last.t.split('\n')[0], '**Перевірка проєкту: зауважень у сервера немає; без зауважень — 2 зміни з 2**');
-  assert.match(last.t, /посилань на нього не знайдено ні в самому акті, ні в 2 переглянутих актах/);
+  assert.match(last.t, /посилань на нього з назвою акта й номером не знайдено ні в самому акті, ні в 2 переглянутих актах/);
 });
 
 test('ліміт порталу в одній перевірці: решта — лише з кешу, без нових запитів; сказано, коли повторити', async () => {
@@ -468,7 +480,7 @@ test('таблиця з PDF (без колонок): розбіжності пр
   assert.equal(bad.v.amendments.table.blocks[0].noColumns, true);
   assert.equal(bad.v.amendments.table.blocks[0].items[0]?.status, 'differs', 'розбіжність є');
   assert.ok(!bad.v.fix.some((x) => x.tableLines.length), bad.t);
-  assert.match(section(bad.t, 'Перевірити самостійно'), /Розбіжності в порівняльній таблиці\*\*.*схоже, текст скопійовано з PDF.*приблизна: рядок 2 — у таблиці: «/);
+  assert.match(section(bad.t, 'Перевірити самостійно'), /Порівняльна таблиця\*\*: схоже, скопійована з PDF, тож звірка приблизна: збігаються 1 з 2 абзаців\. Не збігаються рядок 2 — у таблиці «.*\*\*календарних\*\* днів\.», офіційно «.*\*\*робочих\*\* днів\.»\. Для точної звірки вставте таблицю з Word/);
   // Усе збігається — теж не мовчимо: колонок не видно, тож звірка приблизна.
   const same = await check(SAMPLES, project, { table: [title, '4. Заява розглядається', 'безоплатно.', '7. Відомості реєстру відкриті.'].join('\n') });
   assert.match(section(same.t, 'Перевірити самостійно'), /Порівняльна таблиця\*\*.*звірка приблизна: збігаються 2 з 2 абзаців/);
@@ -537,4 +549,359 @@ test('перевірка на дату: у відповіді сказано, н
   const { t } = await check(SAMPLES, [ORDER_HEAD, '1) пункт 20 виключити.'].join('\n'), { date: '20251001' });
   assert.match(t, /Редакції, чинні на 01\.10\.2025\./);
   assert.match(t, /Пункту 20 в Порядку немає: останній — 12/);
+});
+
+// ─── 6. Застереження окремих перевірок не губляться ────────────────────────
+
+// Вигадані акти: Порядок із виключеним абзацом, відносними посиланнями й зупиненим пунктом; закон із «цієї статті»; акт із попередньою редакцією.
+const APPROVED = (num, title, doc, name, body) => [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', `від 5 травня 2023 р. № ${num}`, title, 'Кабінет Міністрів України постановляє:', `1. Затвердити ${doc}, що додається.`, "Прем'єр-міністр України ТЕСТ",
+  'ЗАТВЕРДЖЕНО', 'постановою Кабінету Міністрів України', `від 5 травня 2023 р. № ${num}`, ...name, ...body,
+];
+const REPORTS = APPROVED('9107', 'Про затвердження Порядку звітування про зразки', 'Порядок звітування про зразки', ['ПОРЯДОК', 'звітування про зразки'], [
+  '1. Цей Порядок визначає тестові правила звітування.',
+  '2. Звіт про зразки містить:',
+  'відомості про заявника;',
+  '{Абзац третій пункту 2 виключено на підставі Постанови КМ № 9102 від 12.03.2024}',
+  'відомості про зразок;',
+  'відомості про строк обліку.',
+  '3. Звіт подають щороку. Строк подання звіту становить 3 дні.',
+  '4. Звіт розглядають протягом місяця.',
+  'Заявника повідомляють про результат розгляду.',
+  'Повідомлення, передбачене абзацом другим цього пункту, надсилають поштою.',
+  '5. Копію звіту зберігають протягом року.',
+  '{Дію пункту 5 зупинено до 1 січня 2027 року згідно з Постановою КМ № 9102 від 12.03.2024}',
+  '6. Відомості зі звіту оприлюднюють. Такі відомості є відкритими.',
+  '7. Звіт підписує заявник.',
+  '8. Форма звіту є довільною.',
+]);
+const REPORTING_LAW = [
+  'ЗАКОН УКРАЇНИ', 'Про звітність щодо зразків',
+  'Стаття 1. Звітність', '1. Звітність ведуть заявники, крім випадків, визначених частиною третьою цієї статті.', '2. Звітність подають щороку.', '3. Звітність не подають щодо зразків, знищених до внесення в реєстр.',
+  'Стаття 2. Набрання чинності', '1. Цей Закон набирає чинності з дня його опублікування.',
+];
+const STORE = (body) => APPROVED('9109', 'Про затвердження Порядку знищення зразків', 'Порядок знищення зразків', ['ПОРЯДОК', 'знищення зразків'], body);
+const CAVEATS = world([
+  ...ACTS,
+  { dokid: 207, nreg: '9107-2023-п', title: 'Про затвердження Порядку звітування про зразки', date: '20230505', num: '9107', editions: { 20250101: REPORTS }, links: '1000##6:0#' },
+  { dokid: 208, nreg: '9108-22', title: 'Про звітність щодо зразків', date: '20220606', num: '9108-IX', law: true, editions: { 20250101: REPORTING_LAW }, links: '1000##6:0#' },
+  {
+    dokid: 209, nreg: '9109-2023-п', title: 'Про затвердження Порядку знищення зразків', date: '20230505', num: '9109', current: '20250101', links: '1000##6:0#',
+    editions: {
+      20240101: STORE(['1. Зразок знищують за рішенням тестового органу у присутності двох свідків.', '2. Про знищення складають акт.']),
+      20250101: STORE(['1. Зразок знищують за висновком комісії та фіксують це на відео протягом доби.', '2. Про знищення складають акт.']),
+    },
+  },
+], ['202,201,p,6', '203,201,p,6']);
+const REPORTS_ACT = 'Порядку звітування про зразки, затвердженого постановою Кабінету Міністрів України від 5 травня 2023 р. № 9107';
+const REPORTS_HEAD = `Внести до ${REPORTS_ACT}, такі зміни:`;
+const WITH_CAVEATS = [
+  `Згідно з абзацом третім пункту 2 ${REPORTS_ACT}, подають звіт, а згідно з пунктом 7 ${REPORTS_ACT}, його підписують.`,
+  `Згідно з пунктом 5 ${REPORTS_ACT}, зберігають копію.`,
+  'У статті 2 Закону України «Про облік зразків» вжито термін «заявкою».',
+  REPORTS_HEAD,
+  '1) абзац другий пункту 4 виключити;',
+  '2) в абзаці третьому пункту 2 слово «зразок» замінити словом «проба»;',
+  '3) пункт 8 виключити.',
+].join('\n');
+const selfOf = (t) => section(t, 'Перевірити самостійно');
+const cleanOf = (t) => section(t, 'Без зауважень');
+
+test('лічба абзаців: перед абзацом є виключені — «перевірте самостійно», а не «статті й пункти є»', async () => {
+  const { v, t } = await check(CAVEATS, `Згідно з абзацом третім пункту 2 ${REPORTS_ACT}, подають звіт.`);
+  assert.match(v.references.items[0].elements, /перевірте лічбу/, 'передумова: застереження окремого інструмента');
+  assert.doesNotMatch(cleanOf(t), /статті й пункти/);
+  assert.match(selfOf(t), /рядок 1 — абзац третій пункту 2 \(постанова № 9107\).*є виключені/);
+  assert.match(head(t), /перевірити самостійно — 1/);
+});
+
+test('цитата з одного-двох слів у іншій формі — не «збігається», а пара слів для людини', async () => {
+  const { v, t } = await check(CAVEATS, 'У статті 2 Закону України «Про облік зразків» вжито термін «заявкою».');
+  assert.equal(v.references.quotes[0]?.status, 'forms', JSON.stringify(v.references.quotes));
+  assert.equal(v.references.quotes[0].short, true);
+  assert.doesNotMatch(t, /збігаються з офіційним текстом/);
+  assert.match(selfOf(t), /«заявкою» \(офіційно «[^»]+»\)/);
+});
+
+test('відносне посилання («абзацом другим цього пункту», «частиною третьою цієї статті») на виключене — не «без зауважень»', async () => {
+  const point = await check(CAVEATS, [REPORTS_HEAD, '1) абзац другий пункту 4 виключити.'].join('\n'));
+  assert.equal(point.v.amendments.items[0].status, 'ok', point.t);
+  assert.deepEqual(point.v.clean.changes, [], point.t);
+  assert.match(selfOf(point.t), /Повідомлення, передбачене абзацом другим цього пункту/);
+  const law = await check(CAVEATS, ['У Законі України «Про звітність щодо зразків»:', '1) частину третю статті 1 виключити.'].join('\n'));
+  assert.equal(law.v.amendments.items[0].status, 'ok', law.t);
+  assert.deepEqual(law.v.clean.changes, [], law.t);
+  assert.match(selfOf(law.t), /визначених частиною третьою цієї статті/);
+  // Де відносних посилань немає — «без зауважень», але прямо сказано, що саме шукали.
+  const none = await check(CAVEATS, [REPORTS_HEAD, '1) пункт 8 виключити.'].join('\n'));
+  assert.deepEqual(none.v.clean.changes, [1], none.t);
+  assert.match(cleanOf(none.t), /посилань на нього з назвою акта й номером/);
+});
+
+test('«визнати таким, що втратив чинність», «вилучити», «скасувати» — у «Перевірити самостійно», і заголовок не каже, що змін не знайдено', async () => {
+  for (const line of [`1. Визнати пункт 5 ${ORDER_ACT}, таким, що втратив чинність.`, `1. Вилучити пункт 9 ${ORDER_ACT}.`, `1. Пункт 9 ${ORDER_ACT}, вилучити.`, `1. Скасувати пункт 2 ${ORDER_ACT}.`, '1. Визнати такою, що втратила чинність, постанову Кабінету Міністрів України від 12 березня 2024 р. № 9102.']) {
+    const { v, t } = await check(CAVEATS, line);
+    assert.equal(v.amendments.total, 0, `передумова: розбір змін такого рядка не показує — ${line}`);
+    assert.doesNotMatch(head(t), /змін до інших актів у тексті не знайдено|зауважень у сервера немає/, line);
+    assert.match(selfOf(t), /рядок 1/i, line);
+  }
+});
+
+test('слова в іншому реченні, число — номер самого пункту: «попередню зміну» не вигадуємо', async () => {
+  const { v, t } = await check(CAVEATS, [REPORTS_HEAD, '1) у першому реченні пункту 3 слово «Строк» замінити словом «Термін»;', '2) у пункті 4 цифру «4» замінити цифрою «5»;', '3) у пункті 3 цифру «3» замінити цифрою «5».'].join('\n'));
+  assert.deepEqual(v.amendments.items.map((x) => x.status), ['no_words', 'no_words', 'ok'], t);
+  assert.doesNotMatch(t, /попередн/, t);
+});
+
+test('дата: пов’язані акти взято в поточній редакції — їх названо окремо від редакцій на дату', async () => {
+  const { t } = await check(CAVEATS, [ORDER_HEAD, '1) пункт 5 виключити;', '2) пункт 12 виключити.'].join('\n'), { date: '20251001' });
+  const sources = section(t, 'За якими текстами перевірено');
+  const [atDate, now] = sources.split(/^.*поточн.*$/imu);
+  assert.match(atDate, /постановою № 9101, — редакція від 05\.06\.2025/);
+  assert.doesNotMatch(atDate, /9102/, 'редакція від 12.03.2026 на 01.10.2025 ще не діяла');
+  assert.match(now || '', /9102.* — редакція від 12\.03\.2026/);
+  assert.match(cleanOf(t), /переглянутих актах \(у їхніх поточних редакціях\)/);
+});
+
+test('майбутня редакція змінюваного акта: зміну не розпізнано чи елемента немає — попередження не зникає', async () => {
+  for (const line of ['1) пункт 2 переставити.', '1) пункт 20 виключити.']) {
+    const { v, t } = await check(CAVEATS, [RULES_HEAD, line].join('\n'));
+    assert.notEqual([...v.amendments.items, ...v.amendments.unrecognized][0].status, 'ok');
+    assert.match(selfOf(t), /Майбутн[яі] редакці[яї].*9106.*не порівн/, `${line}\n${t}`);
+  }
+});
+
+test('рядки, яких розбір змін не показує: що вважаємо зміною, а що — ні', () => {
+  const lines = (...text) => missedChanges(text.join('\n'), parseInstructions(text.join('\n')).instructions).map((x) => x.line);
+  // Посеред розібраних змін теж: «без зауважень — 1 з 1» було б неправдою.
+  assert.deepEqual(lines(ORDER_HEAD, '1) пункт 12 виключити;', '2) визнати пункт 5 таким, що втратив чинність;'), [3]);
+  assert.deepEqual(lines('1. Визнати такими, що втратили чинність:', 'постанову Кабінету Міністрів України від 12 березня 2024 р. № 9102.'), [1]);
+  assert.deepEqual(lines('2. Визнати такою, що втратила', 'чинність, постанову Кабінету Міністрів України від 12 березня 2024 р. № 9102.'), [1], 'рядок розірвано в PDF');
+  assert.deepEqual(lines('Скасувати наказ Міністерства зразків України від 5 травня 2020 р. № 5.'), [1]);
+  assert.deepEqual(lines(ORDER_HEAD, 'Графа перша без змісту.'), [1], '«такі зміни:», а жодної не розібрано');
+  // Те, що розбір уже показав нерозібраним, удруге не називаємо.
+  assert.deepEqual(lines(ORDER_HEAD, '1) пункт 9 вилучити.'), []);
+  // Нова редакція в лапках, згадка в дужках, правило самого проєкту — не зміни.
+  assert.deepEqual(lines(ORDER_HEAD, '1) пункт 5 викласти в такій редакції:', '«5. Визнати пункт 5 таким, що втратив чинність.', 'Вилучити пункт 9.»;', '2) пункт 12 виключити.'), []);
+  assert.deepEqual(lines('Постанова Кабінету Міністрів України від 1 березня 2023 р. № 9101 (втратила чинність) діяла рік.'), []);
+  assert.deepEqual(lines('Закон України «Про облік зразків», що втратив чинність, не застосовується.'), []);
+  assert.deepEqual(lines('5. Тестовий орган може скасувати рішення, прийняте відповідно до пункту 5 цього Порядку.', '6. Дозвіл втрачає чинність через рік.', '7. Вилучити зразок із реєстру.', '8. Цей Закон втрачає чинність 1 січня 2030 року.'), []);
+});
+
+test('рядок, якого розбір не показав, рахується в підсумку: «без зауважень — 1 зміна з 2»', async () => {
+  const { v, t } = await check(CAVEATS, [ORDER_HEAD, '1) пункт 12 виключити;', '2) визнати пункт 5 таким, що втратив чинність.'].join('\n'));
+  assert.deepEqual([v.counts.total, v.counts.missed, v.counts.clean], [1, 1, 1]);
+  assert.match(head(t), /без зауважень — 1 зміна з 2\*\*$/);
+  assert.match(selfOf(t), /Підпункт 2, рядок 3\*\* \(«визнати пункт 5 таким, що втратив чинність\.?»\): сервер таких змін не розбирає/);
+});
+
+test('відносні посилання: на сам змінюваний пункт не рахуємо, «попередньої частини» й «підпунктом 1 цієї частини» — так', () => {
+  const doc = parseStructure([
+    'ЗАКОН УКРАЇНИ', 'Про зразки',
+    'Стаття 1. Облік', '1. Облік ведуть, крім випадків, визначених частиною третьою цієї статті.', '2. Порушення частини першої тягне відповідальність.', '3. Облік не ведуть щодо знищених зразків.',
+    'Стаття 2. Орган', '1. Орган:', '1) веде облік;', '2) надає відомості, крім випадку, передбаченого підпунктом 1 цієї частини.', '2. Вимоги попередньої частини діють завжди.', '3. Вимоги цієї частини є окремими.',
+  ].join('\n'));
+  const where = (ref, kind = 'delete') => {
+    const loc = locate(doc, ref);
+    assert.ok(loc.found, ref);
+    return relativeHits(doc, [{ kind, eId: loc.eId, path: loc.path, hits: [] }]).map((h) => h.where);
+  };
+  assert.deepEqual(where('частина третя статті 1'), ['стаття 1 → частина 1']);
+  assert.deepEqual(where('частина перша статті 1'), ['стаття 1 → частина 2']);
+  assert.deepEqual(where('пункт 1 частини першої статті 2'), ['стаття 2 → частина 1 → пункт 2']);
+  assert.deepEqual(where('частина перша статті 2'), ['стаття 2 → частина 2']);
+  // «Вимоги цієї частини» в самій частині 3 зникають або переїжджають разом із нею.
+  assert.deepEqual(where('частина третя статті 2'), []);
+  assert.deepEqual(where('частина третя статті 2', 'renumber'), []);
+});
+
+// ─── 7. Таблиця — один пункт; довгі переліки — з межею ─────────────────────
+
+const tableItems = (v) => v.self.filter((x) => x.kind === 'table');
+
+test('таблиця з PDF: один пункт на акт — лічба, рядки діапазонами, до трьох прикладів; усі рядки — в даних', async () => {
+  const rows = [];
+  for (let k = 0; k < 60; k++) {
+    const line = ORDER.findLast((l) => l.startsWith(`${(k % 12) + 1}. `));
+    rows.push(k % 3 === 0 ? line : k % 3 === 1 ? line.replace(/(\p{L}+) (\p{L}+)\.$/u, '$1 хибне.') : `Сторонній абзац ${k} про погоду, врожай та яблука в саду, яких у жодному акті немає.`);
+  }
+  const { v, t } = await check(SAMPLES, [ORDER_HEAD, '1) у пункті 3 слова «за заявою» виключити.'].join('\n'), { table: [TABLE_HEAD[1], ...rows].join('\n') });
+  const [item, ...others] = tableItems(v);
+  assert.equal(others.length, 0, t);
+  const b = v.amendments.table.blocks[0];
+  assert.ok(b.items.length > 30, 'передумова: розбіжностей багато');
+  assert.ok(b.items.some((x) => x.status === 'differs') && b.items.some((x) => x.status === 'not_found'));
+  assert.deepEqual([...item.tableLines].sort((x, y) => x - y), [...new Set(b.items.map((x) => x.line))].sort((x, y) => x - y), 'tableLines — усі рядки');
+  assert.match(item.text, new RegExp(`^схоже, скопійована з PDF, тож звірка приблизна: збігаються ${b.matched} з ${b.checked} абзаців\\. Не збігаються рядки [\\d, –]+, наприклад: .*Не зіставлено рядки .* і ще \\d+\\. Для точної звірки вставте таблицю з Word$`));
+  assert.equal(item.text.match(/у таблиці «/g).length, 3);
+  assert.ok(item.text.length < 1400, `пункт завдовжки ${item.text.length} знаків`);
+  assert.ok(!v.fix.some((x) => x.tableLines.length), 'приблизне — не «виправити»');
+});
+
+test('звичайна таблиця: усе, крім точних розбіжностей, — одним пунктом', async () => {
+  const table = [
+    'Порядок роботи колегії тестового органу\tЗовсім інше', ...TABLE_HEAD,
+    '4. Заява розглядається платно.\t4. Заява розглядається безоплатно.',
+    ...[1, 2, 3, 4].map((k) => `Сторонній ${k} про погоду та яблука.\t7. Відомості реєстру закриті.`),
+    'Порядок нарахування балів, затверджений постановою Кабінету Міністрів України від 7 липня 2021 р. № 9199', '1. Бали.\t2. Бали.',
+  ].join('\n');
+  const { v, t } = await check(SAMPLES, [ORDER_HEAD, '1) у пункті 3 слова «за заявою» виключити;', '2) пункт 7 переставити.'].join('\n'), { table });
+  assert.equal(tableItems(v).length, 1, t);
+  const [{ text, tableLines }] = tableItems(v);
+  assert.match(text, /^подібних абзаців немає ні в офіційному тексті, ні після змін: рядки 5–8, наприклад: (?:рядок \d \(ліва колонка\) — «[^»]+»(?:; )?){3}\. /);
+  assert.match(text, /Нову редакцію до змін, яких сервер не вніс, не звірено — рядки 5–8\./);
+  assert.match(text, /Не звірено абзаци до першої назви акта — рядок 1:/);
+  assert.match(text, /не визначив акт, — рядок 9 «Порядок нарахування балів/);
+  assert.deepEqual([...tableLines].sort((a, b) => a - b), [1, 5, 6, 7, 8, 9]);
+  // Точна розбіжність — як і була, окремим рядком.
+  assert.deepEqual(v.fix.map((x) => x.tableLines), [[4]]);
+});
+
+test('таблиця про акт, якого проєкт не змінює: названо акт, його редакцію й посилання', async () => {
+  const rule = '3. Доступ до сховища обмежено.';
+  const { t } = await check(SAMPLES, [ORDER_HEAD, '1) у пункті 3 слова «за заявою» виключити.'].join('\n'), {
+    table: [...TABLE_HEAD, '4. Заява розглядається безоплатно.\t4. Заява розглядається безоплатно.', 'Правила зберігання зразків, затверджені постановою Кабінету Міністрів України від 3 квітня 2022 р. № 9106', `${rule}\t${rule}`].join('\n'),
+  });
+  assert.match(cleanOf(t), /Порівняльна таблиця \(у ній є постанова № 9106, змін до цього акта сервер у проєкті не знайшов\)/);
+  assert.match(section(t, 'За якими текстами перевірено'), /9106.*редакція від 01\.01\.2024: https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/9106-2022-п\/ed20240101/);
+});
+
+test('довгі пункти: нерозібрані зміни однієї причини й майбутні редакції — п’ять прикладів словами, далі рядки', async () => {
+  const many = (h, n, say) => [h, ...Array.from({ length: n }, (_, k) => `${k + 1}) ${say(k + 1)};`)].join('\n');
+  const a = await check(SAMPLES, many(ORDER_HEAD, 12, (k) => `пункт ${k} переставити`));
+  assert.match(selfOf(a.t), /^- \*\*12 змін\*\* \(підпункт 1, рядок 2 — «пункт 1 переставити»; .*підпункт 5, рядок 6 — «пункт 5 переставити»; ще 7 — рядки 7–13\): сервер не зрозумів/m);
+  assert.deepEqual(a.v.self[0].lines, Array.from({ length: 12 }, (_, k) => k + 2), 'у даних — усі');
+  const b = await check(SAMPLES, many(RULES_HEAD, 9, () => 'у пункті 2 слово «сховищі» замінити словом «архіві»'));
+  assert.match(selfOf(b.t), /Майбутня редакція.*змінюється — (?:пункт 2 \(підпункт \d, рядок \d\); ){5}ще 4 — рядки 7–10\./);
+});
+
+test('понад 15 актів без зауважень: решту названо коротко, кожен — із датою редакції і посиланням', async () => {
+  const laws = Array.from({ length: 19 }, (_, k) => ({ dokid: 300 + k, nreg: `94${10 + k}-20`, title: `Про облік зразків виду ${k + 1}`, date: `202001${10 + k}`, num: `94${10 + k}-IX`, law: true, editions: { 20250101: LAW } }));
+  const { t } = await check(world(laws), laws.map((a) => `Врахувати Закон України «${a.title}».`).join('\n'));
+  const sources = section(t, 'За якими текстами перевірено');
+  assert.match(sources, /^- ще 4 — без зауважень: Закон «Про облік зразків виду 16» \(01\.01\.2025/m);
+  for (const a of laws) assert.ok(sources.includes(`/laws/show/${a.nreg}/ed20250101`), a.nreg);
+});
+
+// ─── 8. Решта станів ───────────────────────────────────────────────────────
+
+const DESTROY_ACT = 'Порядку знищення зразків, затвердженого постановою Кабінету Міністрів України від 5 травня 2023 р. № 9109';
+const QUOTES = [
+  'Статтею 3 Закону України «Про облік зразків» визначено, що «Заявник відповідає за достовірність поданих відомостей».',
+  'Статтею 3 Закону України «Про облік зразків» визначено, що «заявники відповідають за достовірності поданих відомостей».',
+  'Статтею 3 Закону України «Про облік зразків» визначено, що «реєстрація суден здійснюється морською адміністрацією порту».',
+  `Пунктом 1 ${DESTROY_ACT}, визначено, що «Зразок знищують за рішенням тестового органу у присутності двох свідків».`,
+  `Абзацом третім пункту 2 ${REPORTS_ACT}, визначено, що «звіт містить детальні відомості про строк обліку».`,
+].join('\n');
+
+test('цитати: в іншому місці, в іншій формі, відсутня, застаріла; за непевної лічби абзаців — не «виправити»', async () => {
+  const { v, t } = await check(CAVEATS, QUOTES);
+  assert.deepEqual(v.references.quotes.map((q) => q.status), ['elsewhere', 'elsewhere', 'absent', 'old', 'absent']);
+  const wrong = (line) => v.fix.find((x) => x.lines.includes(line))?.wrong;
+  assert.equal(wrong(1), 'У статті 3 такого тексту немає, він є в іншому місці: частина друга статті 2');
+  assert.match(wrong(2), /частина друга статті 2 \(там збігаються не всі форми слів\)$/);
+  assert.equal(wrong(3), 'У статті 3 такого тексту немає');
+  assert.match(wrong(4), /^У чинній редакції інакше: такий текст був у редакції від 01\.01\.2024 \(шукали в усьому акті\), його змінено 01\.01\.2025$/);
+  assert.equal(wrong(5), undefined, 'лічба абзаців непевна — «такого тексту немає» не доведено');
+  assert.match(selfOf(t), /рядок 5 — «звіт містить детальні.*перед цим абзацом є виключені/);
+  assert.doesNotMatch(t, /збігаються з офіційним текстом/);
+});
+
+test('сервер не певен, що це той елемент; слова трапляються кілька разів; дію норми зупинено', async () => {
+  const { v, t } = await check(CAVEATS, [
+    `Відповідно до пункту 5 ${REPORTS_ACT}:`,
+    `1. ${ORDER_HEAD}`,
+    '1) пункт 5 викласти в такій редакції:', '«5. Автомобілі паркують біля головного входу щоранку безкоштовно для відвідувачів музею.».',
+    '2. У статті 1 Закону України «Про облік зразків»:', 'слово «Облік» замінити словом «Реєстрація».',
+  ].join('\n'));
+  assert.deepEqual(v.amendments.items.map((x) => x.status), ['check_element', 'many_words'], t);
+  assert.match(selfOf(t), /\(пункт 5 — викласти\)\*\*: зміну можна внести, але сервер не певен, що це той елемент: .* Чинний текст: «5\. Зразок вноситься.*Після зміни: «5\. Автомобілі/);
+  assert.match(section(t, 'Виправити'), /Слова «Облік» трапляються 2 рази у статті 1 \| Уточнити, у якому саме абзаці чи реченні їх змінити/);
+  assert.match(selfOf(t), /Дію норми зупинено\*\* \(за приміткою бази\): рядок 1 — пункт 5 \(постанова № 9107\): «Дію пункту 5 зупинено до 1 січня 2027 року/);
+  // «Є» — лише стаття 1 закону: зупинений пункт 5 сюди не входить.
+  assert.match(cleanOf(t), /Інші згадані статті й пункти в текстах актів є \(1\)/);
+  assert.equal(v.counts.clean, 0);
+});
+
+test('перенумерація: посилання на старі номери — «виправити»; номер, який проєкт сам звільняє, — не «ще немає»', async () => {
+  const bad = await check(SAMPLES, [ORDER_HEAD, '1) пункт 4 виключити.', 'У зв’язку з цим пункти 5–12 вважати відповідно пунктами 4–11;', '2) у пункті 6 слово «відкриті» виключити;', '3) у пункті 10 слово «щодня» виключити.'].join('\n'));
+  assert.match(bad.v.fix[0].wrong, /^На старі номери посилаються: на пункт 5 \(стане пункт 4\) — пункт 6 того самого Порядку: «.*»; .*пункт 2 постанови № 9102.*; .*на пункт 8 \(стане пункт 7\) — пункт 1 постанови № 9103.*Після перенумерації посилання вкажуть не на той елемент/);
+  // Номери після перенумерації — нові: людина має бачити, якого чинного пункту стосується зміна.
+  assert.match(cleanOf(bad.t), /\(пункт 6 — виключити слова\): .* \(у чинному тексті це пункт 7: проєкт змінив нумерацію\)/);
+  const ok = await check(SAMPLES, [ORDER_HEAD, '1) доповнити новим пунктом 9 такого змісту:', '«9. Новий пункт.».', 'У зв’язку з цим пункти 9–12 вважати відповідно пунктами 10–13.'].join('\n'));
+  assert.equal(ok.v.counts.clean, 2, ok.t);
+  assert.match(cleanOf(ok.t), /\(доповнити пунктом 9\): такий номер зараз зайнятий, але проєкт сам його звільняє \(рядок 4\)/);
+  assert.doesNotMatch(ok.t, /такого номера ще немає/);
+});
+
+test('дві заміни в одному рядку розрізнено словами; слова вже змінила попередня зміна — названо її рядок', async () => {
+  const two = await check(SAMPLES, [ORDER_HEAD, '1) у пункті 3 слова «за заявою» замінити словами «за зверненням», слово «заявника» замінити словом «особи».'].join('\n'));
+  assert.match(cleanOf(two.t), /пункт 3 — замінити слова «за заявою»\)[\s\S]*пункт 3 — замінити слова «заявника»\)/);
+  const again = await check(SAMPLES, [ORDER_HEAD, '1) у пункті 3 слово «Зразки» замінити словом «Проби»;', '2) у пункті 3 слово «заявника» замінити словом «особи»;', '3) у пункті 3 слово «заявника» виключити.'].join('\n'));
+  assert.match(again.v.fix[0].wrong, /є в чинному тексті, але їх уже змінює попередня зміна цього проєкту \(рядок 3\)/);
+});
+
+// ─── 9. Жодне поле-застереження не губиться ────────────────────────────────
+
+/** Усі ключі записів, які повертають три перевірки, — за видами з REPORT_FIELDS. */
+function recordsOf({ rep, refs, eff }) {
+  const linked = effectsView(eff).acts.map((e) => e.linked).filter(Boolean);
+  const blocks = (rep.table?.blocks || []).map((b) => b.result).filter(Boolean);
+  return {
+    element: refs.rows.flatMap((r) => r.elements || []), mention: refs.rows.map((r) => r.m), resolved: refs.rows.map((r) => r.r), quote: refs.quotes.map((q) => q.result), refAct: [...refs.acts.values()],
+    change: rep.results.map((x) => x.r), amendAct: [...rep.acts.values()], future: [...rep.acts.values()].flatMap((a) => a.future || []), tableBlock: blocks, tableItem: blocks.flatMap((b) => b.items), linked,
+  };
+}
+const run = (w, text, { table = null, date = null, client = portal(w), budgetMs = 40000 } = {}) => checkProject({ ...common(w, client), text, table, date, links: w.links, linksState: 'ready', budgetMs });
+
+test('нове поле в елементі, зміні, цитаті, акті чи таблиці — тест падає, доки звіт його не знає', async () => {
+  const seen = {};
+  for (const [w, text, o] of [
+    [REGISTER, REGISTER_PROJECT, { table: REGISTER_TABLE }], [SAMPLES, MIXED, { table: MIXED_TABLE }], [CAVEATS, WITH_CAVEATS], [CAVEATS, QUOTES], [SAMPLES, MIXED, { date: '20251001' }], [SAMPLES, MIXED, { date: '20200101' }],
+    [SAMPLES, MIXED, { client: portal(SAMPLES, { paceMs: 6000 }), budgetMs: 10000 }], [SAMPLES, MIXED, { client: portal(SAMPLES, { fail: () => new RadaError('network', 'немає зв’язку') }) }],
+    [CAVEATS, [ORDER_HEAD, '1) пункт 4 виключити.', 'У зв’язку з цим пункти 5–12 вважати відповідно пунктами 4–11;', '2) пункт 20 виключити;', '3) пункт 5 переставити;', '4) у пункті 10 слова «немає таких» виключити.'].join('\n')],
+  ]) {
+    for (const [kind, list] of Object.entries(recordsOf(await run(w, text, o)))) for (const x of list) for (const k of Object.keys(x)) (seen[kind] ||= new Set()).add(k);
+  }
+  assert.deepEqual(Object.keys(seen).sort(), Object.keys(REPORT_FIELDS).sort(), 'кожен вид записів трапився');
+  for (const [kind, keys] of Object.entries(seen)) {
+    const unknown = [...keys].filter((k) => !Object.hasOwn(REPORT_FIELDS[kind], k));
+    assert.deepEqual(unknown, [], `${kind}: додайте поле в REPORT_FIELDS і скажіть про нього у звіті`);
+  }
+});
+
+test('кількість зв’язків не звірено з карткою акта — причину названо, а зміна не «без зауважень»', async () => {
+  const res = await run(SAMPLES, [ORDER_HEAD, '1) пункт 12 виключити.'].join('\n'));
+  assert.equal(projectView(res).counts.clean, 1, 'передумова: з повною карткою зауважень немає');
+  for (const e of res.eff.acts) e.linked.inCard = null;
+  const v = projectView(res);
+  assert.equal(v.counts.clean, 0);
+  assert.match(selfOf(projectText(v)), /Посилання з інших актів\*\* на пункт 12: .*кількість зв'язків не звірено з карткою акта.*Висновку «ніхто не посилається» робити не можна/);
+});
+
+test('застереження, якого звіт не знає, не дає нічому стати «без зауважень»', async () => {
+  const text = [ORDER_HEAD, '1) у пункті 3 слова «за заявою» виключити.', 'Статтею 3 Закону України «Про облік зразків» визначено, що «Відомості про зразки є відкритими».'].join('\n');
+  const table = [...TABLE_HEAD, '4. Заява розглядається безоплатно.\t4. Заява розглядається безоплатно.'].join('\n');
+  const fresh = () => run(SAMPLES, text, { table });
+  const plain = projectText(projectView(await fresh()));
+  assert.match(cleanOf(plain), /рядок 2/);
+  assert.match(cleanOf(plain), /статті й пункти в текстах актів є \(1\)/);
+  assert.match(cleanOf(plain), /Цитати збігаються з офіційним текстом \(1\)/);
+  const NEW = 'зовсім нове застереження';
+  for (const [name, put, gone] of [
+    ['елемент', (r) => (r.refs.rows.find((x) => x.elements).elements[0].novelty = NEW), /статті й пункти/],
+    ['зміна', (r) => (r.rep.results[0].r.novelty = NEW), /рядок 2/],
+    ['цитата', (r) => (r.refs.quotes[0].result.novelty = NEW), /Цитати збігаються/],
+    ['акт у посиланнях', (r) => ([...r.refs.acts.values()][0].novelty = NEW), null],
+    ['змінюваний акт', (r) => ([...r.rep.acts.values()][0].novelty = NEW), /рядок 2/],
+    ['таблиця', (r) => (r.rep.table.blocks[0].result.novelty = NEW), null],
+    ['невідомий стан цитати', (r) => Object.assign(r.refs.quotes[0].result, { status: 'novelty' }), /Цитати збігаються/],
+  ]) {
+    const res = await fresh();
+    put(res);
+    const t = projectText(projectView(res));
+    assert.match(selfOf(t), name === 'невідомий стан цитати' ? /сервер позначив її/ : new RegExp(NEW), `${name}\n${t}`);
+    if (gone) assert.doesNotMatch(cleanOf(t), gone, name);
+    assert.doesNotMatch(head(t), /зауважень у сервера немає/, name);
+  }
 });

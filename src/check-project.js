@@ -4,14 +4,15 @@
 // Правило 8: те, що прочитають у «Без зауважень», удруге не перевіряють, тож кожен сумнів — у «Перевірити самостійно».
 
 import { findWords } from './amendments.js';
-import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView } from './amendment-effects.js';
+import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, relativeHits } from './amendment-effects.js';
 import { checkAmendments, reportView as amendmentsView } from './check-amendments.js';
 import { checkReferences, coverageOf, reportView as referencesView } from './check-references.js';
 import { fmtDate, siteLink } from './format.js';
 import { titleKey } from './index-store.js';
+import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { RadaError } from './rada-client.js';
-import { displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference } from './structure.js';
+import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
 const SHOW_HITS = 3;
@@ -19,6 +20,61 @@ const SHOW_TABLE = 5;
 const SHOW_CLEAN = 5;
 const SHOW_LIST = 5;
 const SHOW_ACTS = 15;
+const SHOW_EXAMPLES = 3;
+const SHOW_RANGES = 12;
+
+/**
+ * Усі поля, які повертають три перевірки, і де кожне видно у звіті. Це не довідка, а запобіжник: поле з непорожнім значенням,
+ * якого тут немає, означає застереження, якого звіт не вміє показати, — такий елемент, зміна, цитата чи акт ніколи не
+ * потрапляє в «Без зауважень», а йде в «Перевірити самостійно» (unknownNote). Додаєш поле в перевірку — додай і сюди, і в звіт.
+ */
+export const REPORT_FIELDS = {
+  // check_references: згаданий елемент
+  element: {
+    ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', unverifiable: '«Посилання, які сервер не перевірив»',
+  },
+  // check_references: згадка акта
+  mention: {
+    kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
+    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»',
+    elementsDoc: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
+  },
+  // check_references: який це акт
+  resolved: { state: '«не розпізнав»', doc: '—', via: '«Скорочені назви актів»', candidates: '«можливо: …»', reason: '«не розпізнав»', issues: '«Виправити» або «Реєстрація в Мін’юсті»' },
+  // check_references: цитата
+  quote: {
+    status: 'розділ', where: '«є в іншому місці»', short: '«такого виразу немає»', forms: '«Цитати збігаються не в усіх словах»', exact: '«крім форм слів»', diff: '«У проєкті … Офіційно …»', needOld: '—',
+    oldSkipped: '«повторіть перевірку»', oldError: '«попередню редакцію отримати не вдалося»', oldEdition: '«був у редакції від …»', oldMatch: '«крім форм слів»', changedIn: '«його змінено …»', reason: '«не звірив»',
+  },
+  refAct: {
+    nreg: '—', doc: '—', rows: '—', needsText: '—', summary: 'стан, назва, майбутні редакції', edition: '«За якими текстами перевірено»',
+    noEditionAtDate: '«Не перевірено»', skipped: '«Не перевірено»', error: '«Не перевірено»',
+  },
+  // check_amendments: результат зміни
+  change: {
+    n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
+    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', remap: '—',
+  },
+  amendAct: {
+    nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
+    structure: '—', results: 'зміни', future: '«Майбутня редакція»', error: '«Не перевірено»',
+  },
+  future: { edition: '—', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', more: '«є ще пізніші редакції»' },
+  tableBlock: { checked: '«збігаються X з Y»', matched: '«збігаються X з Y»', items: 'рядки таблиці', noColumns: '«звірка приблизна»' },
+  tableItem: { line: 'рядок', side: 'колонка', text: 'приклад', against: '«Після змін» / «Офіційно»', status: '«не збігаються», «не зіставлено», «не звірено»', official: 'приклад', fragment: 'приклад' },
+  // check_amendment_effects
+  linked: {
+    state: '«інших актів сервер не переглядав»', inLinks: '«у відкритому переліку — …»', inCard: '«у картці акта … — …»', listIncomplete: '«у картці акта …»', cardUnknown: '«перелік може бути неповним»', notInIndex: '«нових актів …»',
+    inactive: '«нечинних не переглядали»', eligible: '«переглянуто X з Y»', reviewed: '«переглянуто X з Y»', notReviewedTime: '«не встигли»', notReviewedStopped: '«через ліміт порталу»', overLimit: '«понад межу перегляду»', errors: '«не вдалося отримати»',
+  },
+};
+const unknownFields = (kind, x) => Object.keys(x || {}).filter((k) => !Object.hasOwn(REPORT_FIELDS[kind], k) && x[k] != null && x[k] !== false && x[k] !== '' && !(Array.isArray(x[k]) && !x[k].length));
+/** Застереження, якого звіт не знає, — словами для людини; '' — таких немає. */
+const unknownNote = (kind, x) => {
+  const said = unknownFields(kind, x).map((k) => x[k]);
+  return said.length ? `сервер має до цього застереження${said.filter((y) => typeof y === 'string').map((y) => `: ${noDot(short(noTools(y), 260))}`).join('')}` : '';
+};
 
 // ─── Запуск ────────────────────────────────────────────────────────────────
 
@@ -233,7 +289,15 @@ function ranges(list) {
   }
   return out.join(', ');
 }
-const atLines = (list) => (uniq(list).length === 1 ? `рядок ${list[0]}` : `рядки ${ranges(list)}`);
+/** «рядок 5», «рядки 5–12, 40»; дуже довгий перелік — перші діапазони й «ще N» (повний — у даних). */
+const atLines = (list) => {
+  const xs = uniq(list).sort((a, b) => a - b);
+  if (xs.length === 1) return `рядок ${xs[0]}`;
+  const all = ranges(xs).split(', ');
+  if (all.length <= SHOW_RANGES + 1) return `рядки ${all.join(', ')}`;
+  const last = all[SHOW_RANGES - 1].split('–').at(-1);
+  return `рядки ${all.slice(0, SHOW_RANGES).join(', ')} і ще ${xs.filter((x) => x > Number(last)).length}`;
+};
 /** Перші n записів через «; », решта — «ще N». */
 const firstOf = (xs, n = SHOW_LIST, sep = '; ') => `${xs.slice(0, n).join(sep)}${xs.length > n ? `${sep}ще ${xs.length - n}` : ''}`;
 /** Те саме для рядків проєкту: у решти названо хоча б рядки, щоб людина могла їх знайти. */
@@ -248,6 +312,19 @@ const noTools = (s) => flat(s)
   .replace(/\s*\([^()]*\b(?:get|check|make|search|draft)_\w+[^()]*\)/gu, '')
   .replace(/\b(?:get|check|make|search|draft)_\w+/gu, 'окремою перевіркою')
   .replace(/(?<![\p{L}\d_])(?:att|art|sec|chp|point|para)_\w+\s+—\s+/gu, '');
+/** Уривок довкола відмінності, виділеної в [дужках]: до n знаків. */
+const around = (s, n = 90) => {
+  const a = s.indexOf('[');
+  const b = s.lastIndexOf(']');
+  if (s.length <= n || a < 0 || b < a) return short(s, n);
+  const mid = short(s.slice(a + 1, b), n - 20);
+  const room = Math.max(10, Math.floor((n - mid.length) / 2));
+  const left = s.slice(0, a);
+  const right = s.slice(b + 1);
+  const l = left.length > room ? `…${left.slice(-room).replace(/^\S*\s/u, '')}` : left;
+  const r = right.length > room ? `${right.slice(0, room).replace(/\s\S*$/u, '')}…` : right;
+  return `${l}[${mid}]${r}`;
+};
 /** Виділене в [дужках] слово з порівняння абзаців → жирним (лише коли дужки — наші, а не з тексту). */
 const boldMark = (s) => ((s.match(/\[/g) || []).length === 1 && (s.match(/\]/g) || []).length === 1 ? s.replace(/\[([^\]]*)\]/u, (_, x) => (x === 'немає' ? '**[слів немає]**' : x.replace(/^(.*?)([.,;:]*)$/u, '**$1**$2'))) : s);
 
@@ -301,7 +378,7 @@ const OP_TEXT = {
   restate: 'викласти', replace_elements: 'замінити', insert_sentence: 'доповнити реченням', delete_element: 'виключити', renumber: 'перенумерувати',
 };
 /** Порядок у «Перевірити самостійно»: спершу зміни, далі їхні наслідки, посилання, таблиця. */
-const SELF_ORDER = ['check_element', 'unrecognized', 'unsupported', 'annexed', 'time', 'error', 'date', 'note', 'other', 'future', 'effects', 'effects_partial', 'effects_unseen', 'status', 'elements', 'suspended', 'unresolved', 'registration', 'alias', 'quotes', 'eu', 'table'];
+const SELF_ORDER = ['check_element', 'unrecognized', 'unsupported', 'annexed', 'missed', 'time', 'error', 'date', 'note', 'other', 'future', 'effects', 'effects_relative', 'effects_partial', 'effects_unseen', 'status', 'elements', 'recount', 'suspended', 'unresolved', 'registration', 'alias', 'quotes', 'eu', 'table'];
 /** На ці частини акта не посилаються як на елемент — наслідків для посилань зміна не має. */
 const NOT_REFERENCED = new Set(['sentence', 'heading', 'title', 'preamble']);
 const IN_FORCE = new Set([4, 5]);
@@ -409,7 +486,26 @@ export function projectView(res) {
     c.where = l ? `${c.place}${w ? ` (${w})` : `: ${start}`}` : `${c.place}: ${start}${w && perLine.get(ins.line) > 1 ? ` (${w})` : ''}`;
     return c;
   });
+  // Дві зміни з однаковим підписом («пункт 3 — замінити слова» двічі в рядку) розрізняє лише те, які слова змінюють.
+  const sameWhere = new Map();
+  for (const c of changes) sameWhere.set(c.where, (sameWhere.get(c.where) || 0) + 1);
+  for (const c of changes.filter((x) => sameWhere.get(x.where) > 1 && x.ins.words)) {
+    const w = c.ins.words;
+    const said = c.ins.op === 'insert_after_words' ? `після ${inQuotes(w.after, 50)}` : inQuotes(w.old ?? w.new, 50);
+    c.where = `${c.place}${c.label ? '' : `: ${inQuotes(wording(c.ins), 70)}`} (${what(c.ins)} ${said})`;
+  }
   const byN = new Map(changes.map((c) => [c.n, c]));
+  /** Попередні зміни проєкту, які вже змінили текст цього самого елемента. */
+  const within = (a, b) => a === b || a.startsWith(`${b}__`);
+  const earlier = (c, official) => {
+    if (!c.r.eId || c.r.oldText == null || flat(official) === flat(c.r.oldText)) return [];
+    return changes.filter((x) => x.n < c.n && x.nreg === c.nreg && x.r.status === 'ok' && x.r.eId && (within(x.r.eId, c.r.eId) || within(c.r.eId, x.r.eId)));
+  };
+  /** Після перенумерації в проєкті «пункт 5» — це чинний пункт 6: інакше людина шукатиме не там. */
+  const asNow = (c) => {
+    const now = /\(у тексті змін — /u.test(c.r.ref || '') ? describe(elementSteps(c.r.ref.split(' (у тексті змін — ')[0])) : null;
+    return now ? ` (у чинному тексті це ${now}: проєкт змінив нумерацію)` : '';
+  };
   const of = (nreg) => changes.filter((c) => c.nreg === nreg);
   const firstChange = changes.length ? Math.min(...changes.map((c) => c.line)) : null;
 
@@ -493,6 +589,7 @@ export function projectView(res) {
     if (ins.op !== 'renumber' && ins.op !== 'replace_elements' && NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return 'none';
     const act = effActs.find((e) => e.nreg === c.nreg);
     if (!act || ins.op === 'replace_elements') return 'unseen';
+    if (act.linked && unknownFields('linked', act.linked).length) return 'partial';
     let targets;
     if (ins.op === 'renumber') {
       targets = act.targets.filter((t) => t.instruction === c.n);
@@ -526,7 +623,7 @@ export function projectView(res) {
   };
   const hitText = (nreg, t, h) => {
     const raw = rawTargets.get(`${nreg}|${t.eId}`)?.hits[t.hits.indexOf(h)];
-    return `${hitPlace(nreg, t, h)}: «${inner(excerpt(h, raw?.ref))}»`;
+    return `${hitPlace(nreg, t, h)}${date && !h.self ? ' (поточна редакція)' : ''}: «${inner(excerpt(h, raw?.ref))}»`;
   };
   // Положення з посиланням проєкт теж змінює — можливо, посилання вже враховано.
   const alsoChanged = (nreg, h) => changes.find((c) => {
@@ -575,7 +672,7 @@ export function projectView(res) {
   const alsoUnseen = (c) => (unverified.has(c.n) ? `. Посилань на ${c.steps.length ? ({ f: 'цю', n: 'це' }[NOUN[c.steps.at(-1).type]?.[5]] || 'цей') : 'цей'} ${NOUN[c.steps.at(-1)?.type]?.[2] || 'елемент'} сервер теж не перевіряв` : '');
   const inElement = (c) => {
     const el = describe(c.steps, 'loc');
-    return el ? `${el.startsWith('а') ? 'в' : 'у'} ${el}` : `в елементі «${c.ins.targetRef || c.it.element}»`;
+    return el ? `${el.startsWith('а') ? 'в' : 'у'} ${el}${asNow(c)}` : `в елементі «${c.ins.targetRef || c.it.element}»`;
   };
   const phrases = new Map(); // n → схожа фраза в офіційному тексті
   for (const c of changes) {
@@ -597,9 +694,20 @@ export function projectView(res) {
       const head = `Слів ${inQuotes(words, 160)} ${inElement(c)} немає`;
       let wrong = head;
       let todo = 'Звірити слова з офіційним текстом';
-      if (findWords(official, words).length) {
-        wrong = `Слова ${inQuotes(words, 160)} є в чинному тексті, але їх уже змінює попередня зміна цього проєкту`;
-        todo = 'Узгодити ці дві зміни між собою';
+      const prior = findWords(official, words).length && !findWords(r.oldText ?? '', words).length ? earlier(c, official) : [];
+      // Саме ті попередні зміни, що зачепили ці слова (а не будь-які зміни в тому самому пункті).
+      const same = prior.filter((x) => !x.ins.words || [x.ins.words.old, x.ins.words.after].some((w) => w && (findWords(w, words).length || findWords(words, w).length)));
+      const before = same.length ? same : prior;
+      const last = c.steps.at(-1)?.type;
+      if (before.length) {
+        wrong = `Слова ${inQuotes(words, 160)} є в чинному тексті, але їх уже ${before.length > 1 ? 'змінюють попередні зміни' : 'змінює попередня зміна'} цього проєкту (${atLines(before.map((x) => x.line))})`;
+        todo = 'Узгодити ці зміни між собою';
+      } else if (last === 'sentence' && findWords(r.oldText ?? official, words).length) {
+        wrong = `${head}: вони в іншому реченні`;
+        todo = 'Уточнити, у якому реченні змінити слова';
+      } else if (findWords(r.oldText ?? official, words).length) {
+        // Розбір знайшов ці цифри лише в номері самого елемента («4. …») і зміною слів цього не вважає.
+        wrong = `У тексті ${describe(c.steps, 'gen') || 'цього елемента'}${asNow(c)} ${inQuotes(words, 160)} немає: це лише номер на початку`;
       } else if (/^в елементі є: /u.test(hint)) {
         wrong = `${head}. Офіційно: ${hint.replace(/^в елементі є: /u, '')}`;
         todo = 'Записати слова так, як в офіційному тексті';
@@ -623,7 +731,7 @@ export function projectView(res) {
       const k = Number((r.problems?.[0]?.match(/(\d+) рази$/u) || [])[1]) || 2;
       addFix({
         ...base, group: GROUP.words,
-        wrong: `Слова ${inQuotes(words, 160)} трапляються ${inElement(c)} ${k} ${plural(k, 'раз', 'рази', 'разів')}${alsoUnseen(c)}`,
+        wrong: `Слова ${inQuotes(words, 160)} трапляються ${k} ${plural(k, 'раз', 'рази', 'разів')} ${inElement(c)}${alsoUnseen(c)}`,
         todo: 'Уточнити, у якому саме абзаці чи реченні їх змінити',
       });
     } else if (r.status === 'numbering') {
@@ -694,15 +802,41 @@ export function projectView(res) {
     const candidates = g.act ? amendments.unresolvedActs.find((u) => u.instructions.includes(first.n))?.candidates || [] : [];
     g.item = addSelf({
       kind: first.ins.annexed ? 'annexed' : first.r.status, changes: g.list.map((c) => c.n), lines: g.list.map((c) => c.line), acts: uniq(g.list.map((c) => c.nreg).filter(Boolean)),
-      title: one ? `${cap(first.place)}` : `${cap(changesWord(g.list.length))}: ${g.list.length <= SHOW_LIST ? g.list.map((c) => c.place).join('; ') : atLines(g.list.map((c) => c.line))}`,
-      after: one ? ` (${inQuotes(wording(first.ins), 110)})` : '',
-      text: `${g.reason}${candidates.length ? `. Можливо: ${firstOf(candidates.map((x) => inQuotes(x.replace(/^\S+ — /u, ''), 90)), 3)}` : ''}${unseenTail(g.list)}`,
+      title: one ? `${cap(first.place)}` : cap(changesWord(g.list.length)),
+      after: one ? ` (${inQuotes(wording(first.ins), 110)})` : ` (${listed(g.list, (c) => `${c.place} — ${inQuotes(wording(c.ins), 60)}`)})`,
+      text: `${g.reason}${candidates.length ? `. Можливо: ${firstOf(candidates.map((x) => inQuotes(x.replace(/^\S+ — /u, ''), 90)), 3)}` : ''}${first.ins.annexed ? '. Чи посилаються інші норми на те, що він змінює, теж не перевірено' : unseenTail(g.list)}`,
+    });
+  }
+
+  const missed = missedChanges(res.text, rep.instructions || []);
+  for (const [head, text] of [
+    [false, 'сервер таких змін не розбирає («вилучити», «скасувати», «визнати таким, що втратив чинність»), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено'],
+    [true, 'сказано про зміни, але жодної зміни після цього рядка сервер не розпізнав'],
+  ]) {
+    const list = missed.filter((x) => x.head === head);
+    if (!list.length) continue;
+    const [first] = list;
+    addSelf({
+      kind: 'missed', lines: list.map((x) => x.line), all: list, text,
+      title: list.length === 1 ? `${cap(label(first.line) ? `${label(first.line)}, ` : '')}${label(first.line) ? 'рядок' : 'Рядок'} ${first.line}` : `${list.length} ${plural(list.length, 'рядок, схожий', 'рядки, схожі', 'рядків, схожих')} на зміни`,
+      after: ` (${list.length === 1 ? inQuotes(first.text, 110) : listed(list, (x) => `рядок ${x.line} — ${inQuotes(x.text, 60)}`)})`,
     });
   }
 
   // Зміна виконується, але сервер має застереження. Найчастіше — «нумерацію наступних не змінено»: такі разом.
-  const noted = changes.filter((x) => x.r.status === 'ok' && x.r.problems?.length && !touched.has(x.n));
-  const gaps = noted.filter((c) => c.r.problems.every((p) => /^після виключення .+ нумерацію наступних \([^()]*\) не змінено$/u.test(p)));
+  // Лічба абзаців: перед цим абзацом є виключені, а check_amendments з якоїсь причини про це не сказав — теж застереження.
+  const changeNotes = new Map();
+  for (const c of changes) {
+    const extra = [...(c.r.problems || []).map((p) => human(p, c))];
+    const loc = c.r.status === 'ok' && c.r.eId && c.a?.structure ? locate(c.a.structure, c.r.eId) : null;
+    if (loc?.found && loc.countNote && !extra.length) extra.push(human(low(loc.countNote), c));
+    const unknown = unknownNote('change', c.r);
+    if (unknown) extra.push(unknown);
+    changeNotes.set(c.n, extra);
+    if (unknown && c.r.status !== 'ok') addSelf({ kind: 'note', changes: [c.n], lines: [c.line], acts: [c.nreg].filter(Boolean), title: cap(c.where), text: unknown });
+  }
+  const noted = changes.filter((x) => x.r.status === 'ok' && changeNotes.get(x.n).length && !touched.has(x.n));
+  const gaps = noted.filter((c) => c.r.problems?.length && changeNotes.get(c.n).length === c.r.problems.length && c.r.problems.every((p) => /^після виключення .+ нумерацію наступних \([^()]*\) не змінено$/u.test(p)));
   if (gaps.length > 1) {
     addSelf({
       kind: 'note', changes: gaps.map((c) => c.n), lines: gaps.map((c) => c.line), acts: uniq(gaps.map((c) => c.nreg)), title: 'Нумерація після виключення',
@@ -710,16 +844,20 @@ export function projectView(res) {
     });
   }
   for (const c of noted.filter((x) => !touched.has(x.n))) {
-    addSelf({ kind: 'note', changes: [c.n], lines: [c.line], acts: [c.nreg], title: cap(c.where), text: `зміну можна внести, але ${c.r.problems.map((p) => human(p, c)).join('; ')}` });
+    addSelf({ kind: 'note', changes: [c.n], lines: [c.line], acts: [c.nreg], title: cap(c.where), text: `зміну можна внести, але ${changeNotes.get(c.n).join('; ')}` });
   }
 
   // ── Майбутні редакції змінюваних актів ──
   const futureOpen = new Set(); // зміни, для яких майбутню редакцію не звірено чи вона їх зачіпає
-  const compared = (c) => !['unrecognized', 'unsupported', 'not_checked'].includes(c.r.status);
+  const futureSaid = new Set(); // змінювані акти, про майбутні редакції яких уже сказано або з якими порівняно всі зміни
+  // Порівнюють лише знайдений елемент: нерозібрану зміну чи елемент, якого зараз немає, з майбутньою редакцією ніхто не звіряв.
+  const compared = (c) => !['unrecognized', 'unsupported', 'not_checked'].includes(c.r.status) && (c.r.eId || c.r.status === 'ok');
   for (const a of rep.acts.values()) {
     const mine = of(a.nreg).filter(compared);
-    if (!mine.length) continue;
-    for (const f of a.future || []) {
+    const rest = of(a.nreg).filter((c) => !compared(c));
+    if (!a.future || !(mine.length + rest.length)) continue;
+    futureSaid.add(a.nreg);
+    for (const f of a.future) {
       const parts = [];
       const hit = new Set();
       const put = (list, text) => {
@@ -727,13 +865,17 @@ export function projectView(res) {
         list.forEach((c) => hit.add(c.n));
         parts.push(`${text} — ${listed(list, (c) => `${describe(c.steps) || 'зміна'} (${c.place})`)}`);
       };
-      if (f.more) put(mine, `є ще пізніші редакції (${f.more}), яких сервер не порівнював: зміни`);
+      if (f.more) put([...mine, ...rest], `є ще пізніші редакції (${f.more}), яких сервер не порівнював: зміни`);
       else {
+
         put(mine.filter((c) => f.changed.includes(c.r.eId)), 'змінюється');
         put(mine.filter((c) => f.missing.includes(c.r.eId)), 'у ній уже немає');
         const bad = f.error && !f.unparsed.length;
         put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
+        put(rest, 'не порівняно, бо сервер не розібрав зміни або не знайшов елемента');
       }
+      const unknown = unknownNote('future', f);
+      if (unknown) put([...mine, ...rest].filter((c) => !hit.has(c.n)), unknown);
       if (!parts.length) continue;
       hit.forEach((n) => futureOpen.add(n));
       addSelf({
@@ -744,9 +886,35 @@ export function projectView(res) {
     }
   }
 
+  // ── Відносні посилання («абзацом другим цього пункту») ──
+  // check_amendment_effects їх не розбирає. Знайдене — привід перевірити, а не доведена помилка.
+  const relative = new Map(); // n → [{t, h}]
+  for (const e of eff.acts) {
+    if (!e.targets?.length || !e.a?.structure) continue;
+    for (const h of relativeHits(e.a.structure, e.targets)) {
+      const t = targetOf(e.nreg, h.target.eId);
+      if (!t || !byN.has(t.instruction)) continue;
+      if (!relative.has(t.instruction)) relative.set(t.instruction, []);
+      relative.get(t.instruction).push({ t, h });
+    }
+  }
+  for (const [n, hits] of relative) {
+    const c = byN.get(n);
+    const noun = NOUN[c.ins.target?.at(-1)?.type] || NOUN.point;
+    const { kind } = hits[0].t;
+    const say = ({ t, h }) => {
+      const too = alsoChanged(c.nreg, h);
+      return `${kind === 'renumber' ? `на ${describe(pathSteps(t.element).steps, 'acc') || t.element} — ` : ''}${hitPlace(c.nreg, t, h)}: «${inner(excerpt(h, h.ref))}»${too && too.n !== n ? ` (це положення проєкт теж змінює — рядок ${too.line})` : ''}`;
+    };
+    addSelf({
+      kind: 'effects_relative', changes: [n], lines: [c.line], acts: [c.nreg], title: cap(c.where), all: hits.map(({ t, h }) => ({ element: t.element, where: h.where, snippet: h.snippet })),
+      text: `${kind === 'renumber' ? 'на старі номери' : `на ${noun[5] === 'f' ? 'цю' : noun[5] === 'n' ? 'це' : 'цей'} ${noun[2]}`}, схоже, посилається${hits.length > 1 ? ' і сусідній текст:' : ''} ${firstOf(hits.map(say), SHOW_HITS)}. Перевірте, чи буде посилання слушним після ${kind === 'delete' ? 'виключення' : kind === 'renumber' ? 'перенумерації' : 'нової редакції'}`,
+    });
+  }
+
   // ── Посилання, яких сервер не побачив ──
   for (const e of effActs) {
-    if (!e.targets.length || e.complete) continue;
+    if (!e.targets.length || (e.complete && !unknownFields('linked', e.linked).length)) continue;
     const names = describeAll(e.targets.map((t) => pathSteps(t.element).steps));
     const external = e.targets.flatMap((t) => t.hits).filter((h) => !h.self).length;
     const l = e.linked;
@@ -763,6 +931,11 @@ export function projectView(res) {
       if (l.overLimit.length) details.push(`понад межу перегляду — ${l.overLimit.length}, перевірте їх вручну: ${firstOf(l.overLimit.map((d) => actIn(d.nreg, 0, 60)), 3, ', ')}`);
       if (l.errors.length > limited.length) details.push(`не вдалося отримати: ${firstOf(l.errors.filter((x) => !limited.includes(x)).map((x) => actIn(x.nreg, 0, 60)), 3, ', ')}`);
       if (l.notInIndex) details.push(`нових актів, яких сервер ще не знає, — ${l.notInIndex}`);
+      if (date && l.reviewed.length) details.push('ці акти — у поточних редакціях, а не на дату');
+      if (l.inactive) details.push(`нечинних, яких не переглядали, — ${l.inactive}`);
+      const unknown = unknownNote('linked', l);
+      if (unknown) details.push(unknown);
+      if (l.cardUnknown) details.push("кількість зв'язків не звірено з карткою акта");
       if (l.listIncomplete) details.push(`у картці акта таких зв'язків ${l.inCard}, у відкритому переліку — ${l.inLinks}`);
     }
     const ns = of(e.nreg).filter((c) => c.r.status === 'ok' && ['delete_element', 'restate', 'renumber'].includes(c.ins.op) && effectState(c) !== 'none').map((c) => c.n);
@@ -784,6 +957,7 @@ export function projectView(res) {
   // ── 5. Посилання на акти ──
   const refItem = (row) => references.items.find((x) => x.nreg === row.r.doc.nreg && x.lines.includes(row.m.line) && titleKey(x.mention) === titleKey(row.m.raw));
   const found = refs.rows.filter((row) => row.r.state === 'found');
+  const linesOf = (nreg) => uniq(found.filter((row) => row.r.doc.nreg === nreg).map((row) => row.m.line));
   const isIntro = (line) => firstChange !== null && line < firstChange && INTRO.test(srcLines[line - 1] ?? '');
   const refWhere = (lines, mention) => {
     const l = lines.length > 1 ? null : isIntro(lines[0]) ? 'вступ' : label(lines[0]);
@@ -804,8 +978,10 @@ export function projectView(res) {
   const elementRows = new Map();
   const doubtful = []; // елементи, яких сервер не перевірив
   const suspended = [];
+  const recount = []; // знайдені абзаци, перед якими є виключені: за іншою лічбою це інший абзац
   const newOk = [];
-  let elementsOk = 0;
+  let elementsAll = 0;
+  let elementsOk = 0; // знайдено, і жодного застереження до елемента немає
   const openElements = new Set(); // акти, у яких згадано елементи, не охоплені перевіркою змін
   for (const row of found) {
     const { m, r } = row;
@@ -813,6 +989,9 @@ export function projectView(res) {
     const a = refs.acts.get(nreg);
     const say = (element, why) => doubtful.push({ line: m.line, nreg, element, why });
     if (m.elements.length) openElements.add(nreg);
+    elementsAll += m.elements.length + (m.elementsMore || 0) + (m.elementsAnnex ? 1 : 0);
+    const odd = [unknownNote('mention', m), unknownNote('resolved', r)].filter(Boolean).join('; ');
+    if (odd) say(m.elementsRaw || m.raw, odd);
     if (m.elementsUncertain) say(m.elements.map((x) => refWords(x)).join('; '), human(m.elementsUncertain));
     if (m.elementsMore) say(m.elementsRaw || m.raw, `перелік довгий: перевірено перші ${m.elements.length}, ще ${m.elementsMore} — ні`);
     if (m.elementsAnnex) say(m.elementsAnnex, 'додатків у посиланнях сервер не шукає');
@@ -820,8 +999,15 @@ export function projectView(res) {
       const steps = elementSteps(e.ref) || [];
       const twin = asChange(nreg, m.line, steps);
       if (e.found) {
-        elementsOk++;
+        const unknown = unknownNote('element', e);
+        if (unknown) say(refWords(e.ref), unknown);
         if (e.suspended) suspended.push({ line: m.line, nreg, element: refWords(e.ref), note: e.suspended });
+        if (e.countNote) {
+          const own = twin && self.find((x) => x.kind === 'check_element' && x.changes.includes(twin.n));
+          if (own) own.lines = uniq([...own.lines, m.line]);
+          else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote });
+        }
+        if (!unknown && !e.suspended && !e.countNote) elementsOk++;
         continue;
       }
       if (twin && twin.r.status !== 'ok') {
@@ -862,8 +1048,18 @@ export function projectView(res) {
       u.refLines.push(m.line);
     }
   }
+  const ACT_ISSUE = [
+    [/^акт втратив чинність/u, () => ['Акт втратив чинність', 'Послатися на чинний акт або прибрати посилання']],
+    [/^акт не набрав чинності/u, () => ['Акт ще не набрав чинності', 'Звірити, коли він набирає чинності']],
+    [/^дію акта зупинено/u, () => ['Дію акта зупинено', 'Звірити, чи можна на нього спиратися']],
+    [/^назва інша: в базі «([\s\S]+)»$/u, (m) => [`Назва інша. Офіційно: ${inQuotes(m[1], 250)}`, 'Виправити назву']],
+    [/^вид акта /u, (m) => [cap(m.input), 'Виправити вид акта']],
+    [/^реєстрація /u, (m) => [cap(m.input), 'Виправити дату або номер реєстрації']],
+    [/^реквізити /u, (m) => [cap(m.input), 'Виправити дату або номер акта']],
+  ];
   const actRows = new Map(); // акт + зауваження → рядки тексту
   const regMissing = [];
+  const oddIssues = []; // зауваження, якого звіт не знає: не вгадуємо, що виправити
   for (const row of found) {
     const item = refItem(row);
     for (const issue of item?.issues || []) {
@@ -871,6 +1067,10 @@ export function projectView(res) {
       const rec = { nreg: row.r.doc.nreg, issue, mention: row.m.raw, lines: [] };
       if (/^у базі немає відомостей/u.test(issue)) {
         regMissing.push({ ...rec, line: row.m.line });
+        continue;
+      }
+      if (!ACT_ISSUE.some(([re]) => re.test(issue))) {
+        oddIssues.push({ ...rec, line: row.m.line });
         continue;
       }
       const key = `${rec.nreg}|${issue}`;
@@ -885,18 +1085,13 @@ export function projectView(res) {
     const status = { 1: 'акт втратив чинність', 3: 'дію акта зупинено', 6: 'акт не набрав чинності' }[a.summary?.status?.code ?? a.doc.status];
     for (const issue of [...(a.issues || []), ...(status ? [status] : [])]) {
       if (seen.includes(issue) || /^у базі немає відомостей/u.test(issue)) continue;
+      if (!ACT_ISSUE.some(([re]) => re.test(issue))) {
+        if (!oddIssues.some((x) => x.nreg === a.nreg && x.issue === issue)) oddIssues.push({ nreg: a.nreg, issue, mention: a.list[0].act?.raw || a.doc.title, line: a.list[0].line });
+        continue;
+      }
       actRows.set(`${a.nreg}|${issue}`, { nreg: a.nreg, issue, mention: a.list[0].act?.raw || a.doc.title, lines: uniq(a.list.map((ins) => ins.line)) });
     }
   }
-  const ACT_ISSUE = [
-    [/^акт втратив чинність/u, () => ['Акт втратив чинність', 'Послатися на чинний акт або прибрати посилання']],
-    [/^акт не набрав чинності/u, () => ['Акт ще не набрав чинності', 'Звірити, коли він набирає чинності']],
-    [/^дію акта зупинено/u, () => ['Дію акта зупинено', 'Звірити, чи можна на нього спиратися']],
-    [/^назва інша: в базі «([\s\S]+)»$/u, (m) => [`Назва інша. Офіційно: ${inQuotes(m[1], 250)}`, 'Виправити назву']],
-    [/^вид акта /u, (m) => [cap(m.input), 'Виправити вид акта']],
-    [/^реєстрація /u, (m) => [cap(m.input), 'Виправити дату або номер реєстрації']],
-    [/^/u, (m) => [cap(m.input), 'Виправити дату або номер акта']],
-  ];
   const badActs = new Set();
   for (const x of actRows.values()) {
     badActs.add(x.nreg);
@@ -934,15 +1129,18 @@ export function projectView(res) {
   // Цитати.
   let quotesOk = 0;
   const formQuotes = [];
+  const doubtfulQuotes = [];
   refs.quotes.forEach((q, k) => {
     const r = q.result;
     const v = references.quotes[k];
     if (r.status === 'not_checked') return;
-    if (r.status === 'exact' || (r.status === 'forms' && r.short)) {
+    const unknown = unknownNote('quote', r);
+    if (r.status === 'exact' && !unknown) {
       quotesOk++;
       return;
     }
-    if (r.status === 'forms') {
+    // «крім форм слів» ніколи не «збігається»: чи змінено лише відмінок, вирішує людина — навіть для одного-двох слів.
+    if (r.status === 'forms' && !unknown) {
       formQuotes.push({ q, v });
       return;
     }
@@ -950,14 +1148,29 @@ export function projectView(res) {
     const place = at ? `${at.startsWith('а') ? 'В' : 'У'} ${at}` : 'В акті';
     const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? '. Попередню редакцію отримати не вдалося' : '';
     const there = describe(pathSteps(r.where).steps) || r.where;
-    const [wrong, todo] = {
+    const forms = ' (там збігаються не всі форми слів)';
+    const say = {
       diff: () => [`У проєкті: «${inner(r.diff.quote)}». Офіційно: «${inner(r.diff.official)}»`, 'Виправити цитату за офіційним текстом'],
-      elsewhere: () => [`${place} такого тексту немає, він є в іншому місці: ${there}`, 'Виправити номер елемента'],
-      old: () => [`У чинній редакції інакше: такий текст був у редакції від ${fmtDate(r.oldEdition)}${r.changedIn ? `, його змінено ${fmtDate(r.changedIn.date)}` : ''}`, 'Оновити цитату за чинною редакцією'],
+      elsewhere: () => [`${place} такого тексту немає, він є в іншому місці: ${there}${r.exact === false ? forms : ''}`, 'Виправити номер елемента'],
+      old: () => [`У чинній редакції інакше: такий текст був у редакції від ${fmtDate(r.oldEdition)} (шукали в усьому акті${r.oldMatch === 'forms' ? '; збігаються не всі форми слів' : ''})${r.changedIn ? `, його змінено ${fmtDate(r.changedIn.date)}` : ''}`, 'Оновити цитату за чинною редакцією'],
       absent: () => [`${place} такого ${r.short ? 'виразу' : 'тексту'} немає`, 'Звірити цитату з офіційним текстом'],
-    }[r.status]();
+    }[r.status];
+    const [wrong, todo] = unknown || !say ? [unknown || `сервер позначив її «${v.label || r.status}»`, null] : say();
+    // Лічба абзаців непевна: «такого тексту немає» — лише за лічбою сервера, тож помилкою цього не називаємо.
+    const shaky = q.row?.elements?.some((e) => e.found && e.countNote);
+    if (!todo || shaky) {
+      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? '. Але перед цим абзацом є виключені — можливо, рахували й їх, і йдеться про інший абзац' : ''}` });
+      return;
+    }
     addFix({ group: GROUP.reference, lines: [q.line], acts: [v.nreg].filter(Boolean), quotes: [v.quote], where: `${label(q.line) ? `${label(q.line)}, ` : ''}рядок ${q.line}: цитата ${inQuotes(v.quote, 100)}`, wrong: `${wrong}${later}`, todo });
   });
+
+  if (doubtfulQuotes.length) {
+    addSelf({
+      kind: 'quotes', lines: uniq(doubtfulQuotes.map((x) => x.q.line)), acts: uniq(doubtfulQuotes.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, про які сервер не певен',
+      text: listed(doubtfulQuotes, ({ q, v, why }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${noDot(short(why, 360))}`, (x) => x.q.line),
+    });
+  }
 
   // Що перевірити самостійно серед посилань.
   if (doubtful.length) {
@@ -966,6 +1179,21 @@ export function projectView(res) {
       text: listed(doubtful, (x) => `рядок ${x.line} — ${short(x.element, 90)} (${actIn(x.nreg, 0, 60)}): ${noDot(short(x.why, 260))}`), all: doubtful,
     });
   }
+  if (recount.length) {
+    addSelf({
+      kind: 'recount', lines: uniq(recount.map((x) => x.line)), acts: uniq(recount.map((x) => x.nreg)), title: 'Лічба абзаців', all: recount,
+      text: `${listed(recount, (x) => `рядок ${x.line} — ${x.element} (${actIn(x.nreg, 0, 60)}): сервер узяв ${inQuotes(x.text, 90)}`)}. Але перед ${recount.length > 1 ? 'цими абзацами' : 'цим абзацом'} є виключені: якщо рахувати й їх, номер указує на інший абзац. Перевірте, чи це ${recount.length > 1 ? 'ті абзаци' : 'той абзац'}`,
+    });
+  }
+  if (oddIssues.length) {
+    addSelf({
+      kind: 'other', lines: uniq(oddIssues.map((x) => x.line)), acts: uniq(oddIssues.map((x) => x.nreg)), title: 'Зауваження до згаданих актів', all: oddIssues,
+      text: listed(oddIssues, (x) => `рядок ${x.line} — ${actIn(x.nreg, 0, 60)}: ${human(x.issue)}`),
+    });
+  }
+  // Застереження до самого акта, якого звіт не знає.
+  const oddActs = [...[...refs.acts.values()].map((a) => [a.nreg, unknownNote('refAct', a)]), ...[...rep.acts.values()].map((a) => [a.nreg, unknownNote('amendAct', a)])].filter(([, x]) => x);
+  for (const [nreg, text] of oddActs) addSelf({ kind: 'other', acts: [nreg], changes: of(nreg).map((c) => c.n), lines: linesOf(nreg), title: cap(actIn(nreg)), text });
   if (suspended.length) {
     addSelf({
       kind: 'suspended', lines: uniq(suspended.map((x) => x.line)), acts: uniq(suspended.map((x) => x.nreg)), title: 'Дію норми зупинено',
@@ -981,9 +1209,10 @@ export function projectView(res) {
     return !same.length;
   });
   if (unknown.length) {
+    const base = references.indexDate ? `. Перелік документів бази — станом на ${fmtDate(references.indexDate.replace(/-/g, ''))}: новіших актів у ньому ще немає` : '';
     addSelf({
       kind: 'unresolved', lines: uniq(unknown.map(({ m }) => m.line)), title: 'Акти, які сервер не розпізнав',
-      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${r.candidates?.length ? ` (можливо: ${firstOf(r.candidates.map((d) => inQuotes(d.title, 70)), 2)})` : ''}`, (x) => x.m.line),
+      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${r.candidates?.length ? ` (можливо: ${firstOf(r.candidates.map((d) => inQuotes(d.title, 70)), 2)})` : ''}`, (x) => x.m.line) + base,
       all: unknown.map(({ m, r }) => ({ line: m.line, mention: m.raw, reason: r.reason })),
     });
   }
@@ -1004,7 +1233,7 @@ export function projectView(res) {
     }
     addSelf({
       kind: 'alias', lines: uniq(viaOther.map(({ m }) => m.line)), acts: uniq(viaOther.map(({ r }) => r.doc.nreg)), title: 'Скорочені назви актів',
-      text: `${firstOf([...byName.values()].map((x) => `«${x.name}» (${atLines(x.lines)}) — сервер вважає, що це ${isLaw(x.nreg) ? actIn(x.nreg) : `${actIn(x.nreg)} ${inQuotes(titleOf(x.nreg), 70)}`}`))}. Звірте, чи це той акт`,
+      text: `${listed([...byName.values()], (x) => `«${x.name}» (${atLines(x.lines)}) — сервер вважає, що це ${isLaw(x.nreg) ? actIn(x.nreg) : `${actIn(x.nreg)} ${inQuotes(titleOf(x.nreg), 70)}`}`, (x) => x.lines[0])}. Звірте, чи це той акт`,
     });
   }
   if (formQuotes.length) {
@@ -1030,14 +1259,15 @@ export function projectView(res) {
   if (odd.length) {
     addSelf({
       kind: 'status', acts: odd, changes: odd.flatMap((n) => of(n).map((c) => c.n)), lines: uniq(found.filter((x) => odd.includes(x.r.doc.nreg)).map((x) => x.m.line)), title: 'Чинність акта',
-      text: `${firstOf(odd.map((n) => `${actIn(n)} — у базі стан «${statusOf(n).label}»`))}. Звірте, чи діють згадані норми`,
+      text: `${listed(odd, (n) => `${actIn(n)} — у базі стан «${statusOf(n).label}»`, (n) => linesOf(n)[0] ?? of(n)[0]?.line)}. Звірте, чи діють згадані норми`,
     });
   }
-  const futureActs = references.future.filter((f) => !(of(f.nreg).length && !openElements.has(f.nreg)));
+  // Змінюваний акт тут не повторюємо, лише якщо про нього вже сказано вище (а елементів, згаданих поза змінами, немає).
+  const futureActs = references.future.filter((f) => !futureSaid.has(f.nreg) || openElements.has(f.nreg));
   if (futureActs.length) {
     addSelf({
       kind: 'future', acts: futureActs.map((f) => f.nreg), title: 'Майбутні редакції згаданих актів',
-      text: `${firstOf(futureActs.map((f) => `${actIn(f.nreg)} — ${firstOf(f.editions, 3, ', ')}`))}. Чи змінять вони згадані норми, сервер не порівнював`,
+      text: `${listed(futureActs, (f) => `${actIn(f.nreg)} — ${firstOf(f.editions, 3, ', ')}`, (f) => linesOf(f.nreg)[0])}. Чи змінять вони згадані норми, сервер не порівнював`, all: futureActs,
     });
   }
   if (references.euActs.length) {
@@ -1047,19 +1277,18 @@ export function projectView(res) {
       if (!eu.has(key)) eu.set(key, { raw: e.raw, lines: [] });
       eu.get(key).lines.push(e.line);
     }
-    addSelf({ kind: 'eu', lines: uniq(references.euActs.map((e) => e.line)), title: 'Акти ЄС', text: `${firstOf([...eu.values()].map((e) => `${short(e.raw, 80)} (${atLines(e.lines)})`))}. У базі Ради їх немає, тож сервер їх не перевіряє` });
+    addSelf({ kind: 'eu', lines: uniq(references.euActs.map((e) => e.line)), title: 'Акти ЄС', text: `${listed([...eu.values()], (e) => `${short(e.raw, 80)} (${atLines(e.lines)})`, (e) => e.lines[0])}. У базі Ради їх немає, тож сервер їх не перевіряє` });
   }
 
   // ── 6. Порівняльна таблиця ──
+  // Точні розбіжності — рядками у «Виправити». Усе інше про таблицю одного акта — одним пунктом: інакше за нотатками про
+  // таблицю людина не побачить решти. Усі рядки таблиці — у tableLines, подробиці — в all.
   const t = amendments.table;
-  const tableOk = { checked: 0, matched: 0, noColumns: false };
+  const tableOk = { checked: 0, matched: 0, noColumns: false, acts: [] };
   if (t) {
     const blocks = rep.table.blocks.filter((b) => b.nreg);
-    if (!t.blocks.length && !t.unresolved.length) {
-      addSelf({ kind: 'table', title: 'Порівняльна таблиця', text: 'сервер не знайшов у ній назви акта, тож не звіряв. Вставте таблицю з Word разом із рядком, де названо акт' });
-    }
+    const groups = new Map(); // акт → його частини таблиці
     blocks.forEach((b, k) => {
-      const v = t.blocks[k];
       const a = rep.acts.get(b.nreg);
       const why = !a.results ? lostReason(a) : null;
       if (why) {
@@ -1068,64 +1297,110 @@ export function projectView(res) {
         u.tableLines.push(b.line);
         return;
       }
-      if (!b.result) {
-        addSelf({ kind: 'table', acts: [b.nreg], tableLines: [b.line], title: 'Порівняльна таблиця', after: ` (${actIn(b.nreg)})`, text: `не звірено: ${human(v.error || 'текст акта не отримано')}` });
-        return;
+      if (!groups.has(b.nreg)) groups.set(b.nreg, []);
+      groups.get(b.nreg).push({ b, v: t.blocks[k], a });
+    });
+    const column = (x) => ({ left: ' (ліва колонка)', right: ' (права колонка)' }[x.side] || '');
+    const pair = (x) => `У таблиці: «${inner(boldMark(x.fragment.new))}». ${x.against === 'after' ? 'Після змін проєкту' : 'Офіційно'}: «${inner(boldMark(x.fragment.old))}»`;
+    const brief = (x) => `рядок ${x.line}${column(x)} — у таблиці «${inner(boldMark(around(x.fragment.new)))}», ${x.against === 'after' ? 'після змін' : 'офіційно'} «${inner(boldMark(around(x.fragment.old)))}»`;
+    /** Речення про таблицю в цілому: початок без назви акта, частини з невизначеним актом, рядки з кількома колонками. */
+    const whole = { say: [], lines: [] };
+    if (!t.blocks.length && !t.unresolved.length) whole.say.push('сервер не знайшов у ній назви акта, тож не звіряв. Вставте таблицю з Word разом із рядком, де названо акт');
+    if (t.orphans) {
+      const ls = rep.table.orphanParas.map((p) => p.line);
+      whole.lines.push(...ls);
+      whole.say.push(`не звірено абзаци до першої назви акта — ${atLines(ls)}: незрозуміло, якого акта вони стосуються`);
+    }
+    if (t.unresolved.length) {
+      whole.lines.push(...t.unresolved.map((u) => u.line));
+      whole.say.push(`не звірено частини, у яких сервер не визначив акт, — ${t.unresolved.slice(0, SHOW_EXAMPLES).map((u) => `рядок ${u.line} «${inner(short(u.heading, 90))}»: ${human(u.reason)}`).join('; ')}${t.unresolved.length > SHOW_EXAMPLES ? `; ще ${atLines(t.unresolved.slice(SHOW_EXAMPLES).map((u) => u.line))}` : ''}`);
+    }
+    if (t.wide) whole.say.push(`не звірено рядки з кількома колонками (зазвичай це таблиці з додатків) — ${t.wide}`);
+    for (const [nreg, parts] of groups) {
+      const { a } = parts[0];
+      const say = [];
+      const lines = [];
+      const all = [];
+      const rest = [];
+      let checked = 0;
+      let matched = 0;
+      let empty = false;
+      const noColumns = parts.some((x) => x.v.noColumns);
+      for (const { b, v } of parts) {
+        if (v.implicit) {
+          say.push(`назви акта в ній немає — сервер звірив її з єдиним актом, який змінює проєкт (${actIn(nreg)}); перевірте, чи це той акт`);
+          lines.push(b.line);
+        }
+        if (!b.result) {
+          say.push(`не звірено: ${human(v.error || 'текст акта не отримано')}`);
+          lines.push(b.line);
+          continue;
+        }
+        const unknown = [unknownNote('tableBlock', b.result), ...b.result.items.map((x) => unknownNote('tableItem', x))].filter(Boolean);
+        if (unknown.length) {
+          say.push(...uniq(unknown).slice(0, SHOW_EXAMPLES));
+          lines.push(b.line, ...b.result.items.filter((x) => unknownNote('tableItem', x)).map((x) => x.line));
+        }
+        checked += v.checked;
+        matched += v.matched;
+        if (!v.checked) {
+          empty = true;
+          lines.push(b.line);
+        }
+        // Та сама помилка, що в словах зміни: рядок таблиці дописуємо до неї — лише коли іншої розбіжності в абзаці немає.
+        rest.push(...b.result.items.filter((x) => {
+          if (!x.official || v.noColumns) return true;
+          const c = changes.find((y) => y.nreg === nreg && phrases.has(y.n) && [y.ins.words?.old, y.ins.words?.after, y.ins.words?.new].some((w) => w && onlyTheseWords(x.text, w, phrases.get(y.n), x.official)));
+          if (!c) return true;
+          const row = fix.find((f) => f.group === GROUP.words && f.changes.includes(c.n));
+          row.tableLines = uniq([...row.tableLines, x.line]);
+          return false;
+        }));
       }
-      tableOk.checked += v.checked;
-      tableOk.matched += v.matched;
-      tableOk.noColumns ||= v.noColumns;
-      if (v.implicit) addSelf({ kind: 'table', acts: [b.nreg], title: 'Порівняльна таблиця', text: `назви акта в ній немає — сервер звірив її з єдиним актом, який змінює проєкт (${actIn(b.nreg)}). Перевірте, чи це той акт` });
-      // Та сама помилка, що в словах зміни: рядок таблиці дописуємо до неї — лише коли іншої розбіжності в абзаці немає.
-      const rest = b.result.items.filter((x) => {
-        if (!x.official || v.noColumns) return true;
-        const c = changes.find((y) => y.nreg === b.nreg && phrases.has(y.n) && [y.ins.words?.old, y.ins.words?.after, y.ins.words?.new].some((w) => w && onlyTheseWords(x.text, w, phrases.get(y.n), x.official)));
-        if (!c) return true;
-        const row = fix.find((f) => f.group === GROUP.words && f.changes.includes(c.n));
-        row.tableLines = uniq([...row.tableLines, x.line]);
-        return false;
-      });
+      tableOk.checked += checked;
+      tableOk.matched += matched;
+      tableOk.noColumns ||= noColumns;
+      tableOk.acts.push(nreg);
       const unapplied = a.list.some((ins, i) => a.results[i]?.status !== 'ok');
       const differs = rest.filter((x) => x.status === 'differs');
-      if (!v.checked) addSelf({ kind: 'table', acts: [b.nreg], tableLines: [b.line], title: 'Порівняльна таблиця', after: ` (${actIn(b.nreg)})`, text: 'під назвою акта сервер не знайшов жодного положення, тож звіряти не було чого. Вставте таблицю з Word разом із положеннями' });
-      else if (v.noColumns && !differs.length) addSelf({ kind: 'table', acts: [b.nreg], title: 'Порівняльна таблиця', after: ` (${actIn(b.nreg)})`, text: `колонок сервер не розпізнав (схоже, текст скопійовано з PDF), тож звірка приблизна: збігаються ${v.matched} з ${v.checked} абзаців. Для точної звірки вставте таблицю з Word` });
-      const sure = v.noColumns ? [] : differs.filter((x) => x.side !== 'unknown' || !unapplied);
-      const pair = (x) => `У таблиці: «${inner(boldMark(x.fragment.new))}». ${x.against === 'after' ? 'Після змін проєкту' : 'Офіційно'}: «${inner(boldMark(x.fragment.old))}»`;
-      const column = (x) => ({ left: ' (ліва колонка)', right: ' (права колонка)' }[x.side] || '');
+      const sure = noColumns ? [] : differs.filter((x) => x.side !== 'unknown' || !unapplied);
       for (const x of sure.slice(0, SHOW_TABLE)) {
-        addFix({ group: GROUP.table, tableLines: [x.line], acts: [b.nreg], where: `рядок ${x.line} таблиці${column(x)}`, wrong: pair(x), todo: x.against === 'after' ? 'Узгодити таблицю з текстом змін' : 'Виправити таблицю за офіційним текстом' });
+        addFix({ group: GROUP.table, tableLines: [x.line], acts: [nreg], where: `рядок ${x.line} таблиці${column(x)}`, wrong: pair(x), todo: x.against === 'after' ? 'Узгодити таблицю з текстом змін' : 'Виправити таблицю за офіційним текстом' });
       }
       if (sure.length > SHOW_TABLE) {
         const more = sure.slice(SHOW_TABLE);
-        addFix({ group: GROUP.table, tableLines: more.map((x) => x.line), acts: [b.nreg], where: `${atLines(more.map((x) => x.line))} таблиці`, wrong: `Ще ${more.length} ${plural(more.length, 'розбіжність', 'розбіжності', 'розбіжностей')} (${actIn(b.nreg)})`, todo: 'Звірити ці рядки', items: more });
+        addFix({ group: GROUP.table, tableLines: more.map((x) => x.line), acts: [nreg], where: `${atLines(more.map((x) => x.line))} таблиці`, wrong: `Ще ${more.length} ${plural(more.length, 'розбіжність', 'розбіжності', 'розбіжностей')} (${actIn(nreg)})`, todo: 'Звірити ці рядки', items: more });
       }
       const approx = differs.filter((x) => !sure.includes(x));
-      if (approx.length) {
-        addSelf({
-          kind: 'table', acts: [b.nreg], tableLines: approx.map((x) => x.line), title: 'Розбіжності в порівняльній таблиці', after: ` (${actIn(b.nreg)})`, all: approx,
-          text: `${v.noColumns ? 'колонок сервер не розпізнав (схоже, текст скопійовано з PDF), тож звірка приблизна' : 'колонку цих абзаців не визначено, а частину змін сервер не вніс, тож звірка приблизна'}: ${listed(approx, (x) => `рядок ${x.line}${column(x)} — ${low(pair(x))}`)}`,
-        });
-      }
       const absent = rest.filter((x) => x.status === 'not_found');
-      if (absent.length) {
-        addSelf({
-          kind: 'table', acts: [b.nreg], tableLines: absent.map((x) => x.line), title: 'Абзаци таблиці, яких сервер не зіставив', after: ` (${actIn(b.nreg)})`, all: absent,
-          text: `подібних немає ні в офіційному тексті, ні після змін: ${listed(absent, (x) => `рядок ${x.line}${column(x)} — ${inQuotes(x.text, 70)}`)}`,
-        });
-      }
       const waiting = rest.filter((x) => x.status === 'not_applied');
-      if (waiting.length) {
-        addSelf({
-          kind: 'table', acts: [b.nreg], tableLines: waiting.map((x) => x.line), title: 'Нова редакція в таблиці', after: ` (${actIn(b.nreg)}; ${atLines(waiting.map((x) => x.line))} таблиці)`,
-          text: 'стосується змін, яких сервер не зміг внести, тож її не звірено. Звірте разом із цими змінами',
-        });
+      const other = rest.filter((x) => !['differs', 'not_found', 'not_applied'].includes(x.status));
+      if (empty) say.push('під назвою акта сервер не знайшов жодного положення, тож звіряти не було чого. Вставте таблицю з Word разом із положеннями');
+      if (noColumns && checked) say.push(`схоже, скопійована з PDF, тож звірка приблизна: збігаються ${matched} з ${checked} абзаців`);
+      let examples = SHOW_EXAMPLES;
+      const list = (head, xs, show) => {
+        if (!xs.length) return;
+        const shown = show ? xs.slice(0, examples) : [];
+        examples -= shown.length;
+        const where = shown.length === xs.length ? '' : `${atLines(xs.map((x) => x.line))}${shown.length ? ', наприклад: ' : ''}`;
+        say.push(`${head} ${where}${shown.map((x) => show(x)).join('; ')}`);
+        lines.push(...xs.map((x) => x.line));
+        all.push(...xs);
+      };
+      list(noColumns ? 'не збігаються' : 'не збігаються (приблизно: колонку цих абзаців не визначено, а частину змін сервер не вніс)', approx, (x) => brief(x));
+      list(noColumns ? 'не зіставлено' : 'подібних абзаців немає ні в офіційному тексті, ні після змін:', absent, noColumns ? null : (x) => `рядок ${x.line}${column(x)} — «${inner(short(x.text, 70))}»`);
+      list('нову редакцію до змін, яких сервер не вніс, не звірено —', waiting, null);
+      list('не звірено', other, null);
+      if (noColumns && checked) say.push('для точної звірки вставте таблицю з Word');
+      if (groups.size === 1) {
+        say.push(...whole.say.splice(0));
+        lines.push(...whole.lines.splice(0));
       }
-    });
-    if (t.unresolved.length) {
-      addSelf({ kind: 'table', tableLines: t.unresolved.map((u) => u.line), title: 'Частини таблиці без визначеного акта', text: `${listed(t.unresolved, (u) => `рядок ${u.line} — ${inQuotes(u.heading, 90)}: ${human(u.reason)}`)}. Їх не звірено` });
+      if (say.length) addSelf({ kind: 'table', acts: [nreg], tableLines: uniq(lines), title: 'Порівняльна таблиця', after: groups.size > 1 || !a.list.length ? ` (${actIn(nreg)})` : '', text: say.map((x, k) => (k ? cap(x) : x)).join('. '), all });
+      // Таблиця про акт, якого проєкт не змінює: людина має побачити, що це за акт і яка редакція.
+      if (!a.list.length) named.add(nreg);
     }
-    if (t.wide) addSelf({ kind: 'table', title: 'Рядки таблиці з кількома колонками', text: `${t.wide} — сервер таких не звіряє (зазвичай це таблиці з додатків)` });
-    if (t.orphans) addSelf({ kind: 'table', tableLines: rep.table.orphanParas.map((p) => p.line), title: 'Початок таблиці', text: `абзаців до першої назви акта — ${t.orphans}; незрозуміло, якого акта вони стосуються, тож їх не звірено` });
+    if (whole.say.length) addSelf({ kind: 'table', tableLines: uniq(whole.lines), title: 'Порівняльна таблиця', text: whole.say.map((x, k) => (k ? cap(x) : x)).join('. ') });
   }
   for (const f of fix.filter((x) => x.group === GROUP.words && x.tableLines.length)) {
     f.where += ` і ${atLines(f.tableLines)} таблиці`;
@@ -1152,28 +1427,48 @@ export function projectView(res) {
   // Запобіжник: зміна, яка не «без зауважень» і нікуди не потрапила, — до людини.
   const stray = changes.filter((c) => !touched.has(c.n) && !isClean(c));
   if (stray.length) {
-    addSelf({ kind: 'other', changes: stray.map((c) => c.n), lines: stray.map((c) => c.line), acts: uniq(stray.map((c) => c.nreg).filter(Boolean)), title: 'Зміни, у яких сервер не певен', text: `${stray.map((c) => c.where).join('; ')} — перевірте їх самостійно` });
+    addSelf({ kind: 'other', changes: stray.map((c) => c.n), lines: stray.map((c) => c.line), acts: uniq(stray.map((c) => c.nreg).filter(Boolean)), title: 'Зміни, у яких сервер не певен', text: `${listed(stray, (c) => c.where)} — перевірте їх самостійно` });
   }
   const checkedWhat = (c) => {
     const { ins, r } = c;
     const inText = date ? `тексті редакції на ${fmtDate(date)}` : 'чинному тексті';
     const reviewed = effActs.find((e) => e.nreg === c.nreg)?.linked?.reviewed.length ?? 0;
-    const seen = effectState(c) === 'clear' ? `; посилань на нього не знайдено ні в самому акті, ні в ${reviewed} ${plural(reviewed, 'переглянутому акті', 'переглянутих актах', 'переглянутих актах')}` : '';
+    const idle = effActs.find((e) => e.nreg === c.nreg)?.linked?.inactive ?? 0;
+    const others = reviewed
+      ? `, ні в ${reviewed} ${plural(reviewed, 'переглянутому акті', 'переглянутих актах', 'переглянутих актах')}${date ? ` (у ${reviewed === 1 ? 'його поточній редакції' : 'їхніх поточних редакціях'})` : ''}`
+      : "; інших чинних актів, що на нього посилаються, в офіційному переліку зв'язків немає";
+    const seen = effectState(c) === 'clear'
+      ? `; посилань на ${ins.op === 'renumber' ? 'старі номери' : NOUN[ins.target?.at(-1)?.type]?.[5] === 'f' ? 'неї' : 'нього'} з назвою акта й номером не знайдено${reviewed ? ' ні' : ''} в самому акті${others}${idle ? `; нечинних актів (${idle}) не переглядали` : ''}. Записаних інакше («зазначений пункт» тощо) сервер міг не помітити`
+      : '';
     if (ins.op === 'replace_words' || ins.op === 'delete_words' || ins.op === 'insert_after_words') {
       const words = ins.op === 'insert_after_words' ? ins.words.after : ins.words.old;
       const loc = locate(c.a.structure, r.eId);
-      const once = !loc.found || findWords(loc.text, words).length === 1;
-      if (ins.target.at(-1).type === 'sentence') return 'слова є в цьому реченні рівно один раз';
-      return once ? `слова є в ${loc.found ? inText : 'цьому місці'} рівно один раз` : 'слова є рівно один раз, якщо врахувати попередні зміни проєкту';
+      const before = loc.found ? earlier(c, loc.text) : [];
+      if (ins.target.at(-1).type === 'sentence') return `слова є в цьому реченні рівно один раз${before.length ? `, якщо врахувати попередні зміни проєкту (${atLines(before.map((x) => x.line))})` : ''}`;
+      if (!loc.found || findWords(loc.text, words).length === 1) return `слова є в ${loc.found ? inText : 'цьому місці'} рівно один раз${asNow(c)}`;
+      if (before.length) return `слова є рівно один раз, якщо врахувати попередні зміни проєкту (${atLines(before.map((x) => x.line))})`;
+      // Ті самі цифри в номері елемента («3. … 3 дні») чи слова у вкладених підпунктах сервер свідомо не рахує.
+      return /^[\d\s.,-]+$/u.test(words) ? `${inQuotes(words, 40)} є в ${inText} рівно один раз, не рахуючи номера на початку` : `слова є у власному тексті цього елемента рівно один раз, не рахуючи вкладених`;
     }
-    if (ins.op === 'insert_element') return ins.insert.nums.length ? 'такого номера ще немає, нумерація узгоджена' : 'елемент, який доповнюють, є; місце для нового визначено';
+    if (ins.op === 'insert_element') {
+      const shift = changes.filter((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === c.n);
+      const moved = shift.length ? ` (${atLines(shift.map((x) => x.line))})` : '';
+      if (r.info?.type === 'subpara') return `місце для нового абзацу визначено${moved ? `, наступні абзаци проєкт перенумеровує${moved}` : ''}`;
+      if (!ins.insert.nums.length) return 'елемент, який доповнюють, є; місце для нового визначено';
+      // Номер зараз зайнятий, але проєкт сам зсуває наступні елементи або виключає старий.
+      const now = r.info?.parent ? childrenNamed(r.info.parent, r.info.type).map((x) => normalizeNum(x.num)) : [];
+      if (ins.insert.nums.some((x) => now.includes(normalizeNum(x)))) return `такий номер зараз зайнятий, але проєкт сам його звільняє${moved}; нумерація узгоджена`;
+      return 'такого номера ще немає, нумерація узгоджена';
+    }
     if (ins.op === 'renumber') return `нові номери узгоджено з попередньою зміною${seen}`;
-    if (ins.op === 'restate') return `такий елемент у ${inText} є, номер у новій редакції не суперечить${seen}`;
-    return `такий елемент у ${inText} є${seen}`;
+    if (ins.op === 'restate') return `такий елемент у ${inText} є${asNow(c)}, номер у новій редакції не суперечить${seen}`;
+    return `такий елемент у ${inText} є${asNow(c)}${seen}`;
   };
   const clean = changes.filter(isClean);
+  const searched = clean.filter((c) => effectState(c) === 'clear');
   const cleanLines = clean.length > SHOW_CLEAN
-    ? [`${cap(changesWord(clean.length))} (${atLines(clean.map((c) => c.line))}): потрібні елементи й слова в тексті акта є, номери узгоджено.`]
+    ? [`${cap(changesWord(clean.length))} (${atLines(clean.map((c) => c.line))}): потрібні елементи й слова в тексті акта є, номери узгоджено.`,
+        ...(searched.length ? [`Посилань з назвою акта й номером на те, що проєкт виключає, перенумеровує чи викладає наново (${atLines(searched.map((c) => c.line))}), не знайдено в самому акті й переглянутих актах${date ? ' (у їхніх поточних редакціях)' : ''}. Записаних інакше сервер міг не помітити.`] : [])]
     : clean.map((c) => `${cap(c.where)}: ${checkedWhat(c)}.`);
   // Згадані акти.
   const mentioned = [...refs.acts.keys()];
@@ -1188,11 +1483,10 @@ export function projectView(res) {
     else cleanLines.push(`${cleanActs.length === 2 ? 'Обидва згадані акти' : `Усі згадані акти (${cleanActs.length})`} ${many}.`);
   }
   if (newOk.length) cleanLines.push(`Посилання на нові елементи, які додає сам проєкт: ${firstOf(newOk.map((x) => `${x.element} (рядок ${x.line})`))}.`);
-  const otherElements = elementRows.size || doubtful.length || suspended.length;
-  const plainOk = elementsOk - suspended.length;
-  if (plainOk) cleanLines.push(`${otherElements ? 'Інші згадані' : 'Згадані'} статті й пункти в текстах актів є (${plainOk}).`);
+  if (elementsOk) cleanLines.push(`${elementsOk < elementsAll ? 'Інші згадані' : 'Згадані'} статті й пункти в текстах актів є (${elementsOk}).`);
   if (quotesOk) cleanLines.push(`${quotesOk < refs.quotes.length ? 'Інші цитати' : 'Цитати'} збігаються з офіційним текстом (${quotesOk}).`);
-  if (tableOk.matched && !tableOk.noColumns) cleanLines.push(`Порівняльна таблиця: ${tableOk.matched < tableOk.checked ? `інші абзаци (${tableOk.matched})` : `усі абзаци (${tableOk.matched})`} збігаються з текстом акта до і після змін.`);
+  const tableActs = tableOk.acts.filter((n) => !of(n).length).map((n) => actIn(n));
+  if (tableOk.matched && !tableOk.noColumns) cleanLines.push(`Порівняльна таблиця${tableActs.length ? ` (у ній є ${firstOf(tableActs, 3, ', ')}, змін до ${tableActs.length > 1 ? 'цих актів' : 'цього акта'} сервер у проєкті не знайшов)` : ''}: ${tableOk.matched < tableOk.checked ? `інші абзаци (${tableOk.matched})` : `усі абзаци (${tableOk.matched})`} збігаються з текстом акта до і після змін.`);
 
   // ── За якими текстами перевірено ──
   const textRead = (nreg) => Boolean(rep.acts.get(nreg)?.results || refs.acts.get(nreg)?.rows.some((row) => row.elements) || refs.quotes.some((q) => q.act?.nreg === nreg && q.result.status !== 'not_checked'));
@@ -1200,7 +1494,12 @@ export function projectView(res) {
   const inLinked = new Set(effects.acts.flatMap((e) => (e.linked?.reviewed || []).map((x) => x.nreg)));
   for (const a of rep.acts.values()) if (a.list.length) named.add(a.nreg);
   const all = uniq([...[...rep.acts.keys()].filter((n) => named.has(n)), ...[...refs.acts.keys()].filter((n) => named.has(n)), ...named, ...mentioned]).filter((n) => editionOf(n));
-  const sources = all.map((n) => ({ nreg: n, title: titleOf(n), name: sourceName(n), edition: editionOf(n), link: siteLink(n, editionOf(n)), cardOnly: !textRead(n) && !inLinked.has(n), named: named.has(n) }));
+  // З датою: акти, у яких шукали посилання, взято в поточній редакції, а не в редакції на дату, — окремим переліком.
+  const dated = (nreg) => rep.acts.get(nreg)?.edition || refs.acts.get(nreg)?.edition || null;
+  const source = (n, edition, current) => ({ nreg: n, title: titleOf(n), name: sourceName(n), short: cap(actIn(n, 0, 60)), edition, link: siteLink(n, edition), cardOnly: !current && !textRead(n) && !inLinked.has(n), named: named.has(n), current });
+  const quoting = date ? uniq(effects.acts.flatMap((e) => e.targets.flatMap((x) => x.hits.filter((h) => !h.self).map((h) => h.nreg)))) : [];
+  const current = quoting.map((n) => source(n, effects.acts.flatMap((e) => e.linked?.reviewed || []).find((x) => x.nreg === n)?.edition, true)).filter((x) => x.edition && x.edition !== dated(x.nreg));
+  const sources = [...all.filter((n) => !date || dated(n)).map((n) => source(n, editionOf(n), false)), ...current];
 
   // ── Чи завершено перевірку ──
   const linked = effActs.filter((e) => e.targets.length && e.linked).map((e) => e.linked);
@@ -1233,7 +1532,8 @@ export function projectView(res) {
   return {
     date,
     incomplete,
-    counts: { fix: fix.length, self: self.length, clean: clean.length, total, unparsed, mentions: references.mentions, acts: mentioned.length },
+    // missed — рядки, схожі на зміни, яких розбір не показав: total їх не містить, а підсумок для людини рахує.
+    counts: { fix: fix.length, self: self.length, clean: clean.length, total, unparsed, missed: missed.length, mentions: references.mentions, acts: mentioned.length },
     fix,
     self,
     clean: { changes: clean.map((c) => c.n), lines: clean.map((c) => c.line), acts: cleanActs, text: cleanLines },
@@ -1260,10 +1560,11 @@ export function projectText(v) {
   if (nothing) {
     out.push('**Перевірка проєкту: сервер не знайшов у тексті ні змін до актів, ні посилань на акти — перевіряти не було чого**');
   } else {
-    const third = c.total ? `без зауважень — ${changesWord(c.clean)} з ${c.total}` : 'змін до інших актів у тексті не знайдено';
+    const all = c.total + c.missed;
+    const third = all ? `без зауважень — ${changesWord(c.clean)} з ${all}` : 'змін до інших актів у тексті не знайдено';
     out.push(!c.fix && !c.self && !v.incomplete.length ? `**Перевірка проєкту: зауважень у сервера немає; ${third}**` : `**Перевірка проєкту: виправити — ${c.fix}, перевірити самостійно — ${c.self}, ${third}**`);
   }
-  if (c.unparsed > 1) out.push('', `Сервер не розібрав ${changesWord(c.unparsed).replace(/ зміна$/u, ' зміну')} із ${c.total} — їх перевіряє людина.`);
+  if (c.unparsed + c.missed > 1) out.push('', `Сервер не розібрав ${changesWord(c.unparsed + c.missed).replace(/ зміна$/u, ' зміну')} із ${c.total + c.missed} — їх перевіряє людина.`);
   if (v.fix.length) {
     out.push('', '### Виправити', '', '| | Де в проєкті | Що не так | Що зробити |', '|---|---|---|---|');
     for (const f of v.fix) out.push(`| ${f.n} | ${cell(f.where)} | ${cell(noDot(f.wrong))} | ${cell(f.todo)} |`);
@@ -1276,14 +1577,18 @@ export function projectText(v) {
   if (v.sources.length) {
     out.push('', '### За якими текстами перевірено', '');
     if (v.date) out.push(`Редакції, чинні на ${fmtDate(v.date)}.`, '');
-    const must = v.sources.filter((s) => s.named);
-    const rest = v.sources.filter((s) => !s.named);
-    const shown = rest.slice(0, SHOW_ACTS);
-    for (const s of [...must, ...shown]) out.push(`- ${s.name} — редакція від ${fmtDate(s.edition)}${s.cardOnly ? ' (звірено лише назву, реквізити й чинність)' : ''}: ${s.link}`);
-    if (rest.length > shown.length) out.push(`- ще ${rest.length - shown.length} — без зауважень`);
+    const line = (s) => `- ${s.name} — редакція від ${fmtDate(s.edition)}${s.cardOnly ? ' (звірено лише назву, реквізити й чинність)' : ''}: ${s.link}`;
+    const list = v.sources.filter((s) => !s.current);
+    const rest = list.filter((s) => !s.named);
+    out.push(...[...list.filter((s) => s.named), ...rest.slice(0, SHOW_ACTS)].map(line));
+    // Решта — коротко, але кожен акт із датою редакції і посиланням: без них не видно, за яким текстом його перевірено.
+    const more = rest.slice(SHOW_ACTS);
+    if (more.length) out.push(`- ще ${more.length} — без зауважень: ${more.map((s) => `${s.short} (${fmtDate(s.edition)}${s.cardOnly ? ', без тексту' : ''}) ${s.link}`).join('; ')}`);
+    const now = v.sources.filter((s) => s.current);
+    if (now.length) out.push('', 'Поточні редакції актів, у яких сервер шукав посилання (не на вказану дату):', '', ...now.map(line));
   }
   const cov = v.coverage;
-  out.push('', `Отримано текст: ${cov.lines} ${plural(cov.lines, 'рядок', 'рядки', 'рядків')}, від «${inner(cov.first)}» до «${inner(cov.last)}». Якщо це не весь проєкт, решту не перевірено.${c.total && !v.tableGiven ? ' Порівняльної таблиці не передано.' : ''}`);
+  out.push('', `Отримано текст: ${cov.lines} ${plural(cov.lines, 'рядок', 'рядки', 'рядків')}, від «${inner(cov.first)}» до «${inner(cov.last)}». Якщо це не весь проєкт, решту не перевірено.${c.total + c.missed && !v.tableGiven ? ' Порівняльної таблиці не передано.' : ''}`);
   const n = v.notCompared;
   const not = [
     n.paraphrase.length ? `чи правильно переказано норми без лапок (${atLines(n.paraphrase)})` : '',
