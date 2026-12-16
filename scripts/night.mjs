@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { gatePassed } from '../.claude/hooks/guard.mjs';
+import { gatePassed, isProtected } from '../.claude/hooks/guard.mjs';
 import { checkPrivateDir, loadGateConfig } from './gate.mjs';
 import { note } from './lib/factory-log.mjs';
 
@@ -72,6 +72,7 @@ export function pickTasks({ owner, issues, prs, branches, only = null, night = N
     const shared = files.find((f) => busy.has(f));
     const reason = i.author?.login !== owner ? 'задачу створив не власник репозиторію'
       : i.labels.includes(STUCK) ? `мітка «${STUCK}»`
+      : files.some(isProtected) ? `змінює те, що лише разом із власником: ${files.find(isProtected)}`
         : pr ? (pr.state === 'OPEN' ? `уже є відкритий PR ${pr.number}` : `PR ${pr.number} уже закрито — потрібне рішення людини`)
           : tried.length >= night.maxTries ? `не завершено вже ${tried.length} рази`
             : shared && tasks.length < night.maxTasks ? `${shared} уже змінює ${busy.get(shared)}`
@@ -111,11 +112,11 @@ export function reportProblems(r) {
     for (const k of ['rounds', 'blocks']) if (t[k] !== null && !(Number.isInteger(t[k]) && t[k] >= 0)) bad(`${k} має бути числом або null`);
     if (Number.isNaN(time(t.start)) || Number.isNaN(time(t.end))) bad('start і end мають бути датою й часом (ISO)');
     // Зауваження, які вже виправлено, більше ніде не лишаються: без них ретроспективі ні з чого вчитися.
-    if (t.blocks !== null && !Array.isArray(t.findings)) bad('немає findings — усіх зауважень рецензента за всі кола (не було жодного — [])');
-    for (const f of Array.isArray(t.findings) ? t.findings : []) {
-      if (!Object.hasOwn(FINDING_KINDS, f?.kind)) bad(`findings: kind має бути одним із: ${Object.keys(FINDING_KINDS).join(', ')}`);
-      if (!FINDING_LEVELS.includes(f?.level)) bad(`findings: level має бути одним із: ${FINDING_LEVELS.join(', ')}`);
-      if (!String(f?.text || '').trim()) bad('findings: немає text — одного речення, що не так');
+    if (t.blocks !== null && !Array.isArray(t.findings) && !(t.findings === null && String(t.note || '').trim())) bad('немає findings — усіх зауважень рецензента за всі кола (не було жодного — []; не збереглися — null і чому в note)');
+    for (const [n, f] of (Array.isArray(t.findings) ? t.findings : []).entries()) {
+      if (!Object.hasOwn(FINDING_KINDS, f?.kind ?? '')) bad(`findings[${n}]: kind має бути одним із: ${Object.keys(FINDING_KINDS).join(', ')}`);
+      if (!FINDING_LEVELS.includes(f?.level)) bad(`findings[${n}]: level має бути одним із: ${FINDING_LEVELS.join(', ')}`);
+      if (!String(f?.text || '').trim()) bad(`findings[${n}]: немає text — одного речення, що не так`);
     }
     if (t.rounds > 0 && t.gate === 0 && t.blocks === 0 && Array.isArray(t.findings) && !t.findings.length && !String(t.note || '').trim()) bad('були кола виправлень, а що виправляли — не сказано (findings або note)');
     if (t.result === 'pr') {

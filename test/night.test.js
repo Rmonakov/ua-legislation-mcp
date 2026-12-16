@@ -61,6 +61,13 @@ test('вибір: задачі зі спільними файлами коду �
   assert.deepEqual(r.skipped, [{ number: 2, reason: 'src/a.js уже змінює задача 1' }, { number: 4, reason: 'src/c.js уже змінює PR 70' }]);
 });
 
+test('вибір: задачу, що змінює ворота чи правила, сама зміна не бере, хоч яку мітку їй поставили', () => {
+  const issues = [{ ...issue(1, ['можна-вночі']), body: '## Файли\n`scripts/lib/gate-compare.mjs`, `test/gate.test.js`' }, { ...issue(2, ['можна-вночі']), body: '## Файли\n`src/a.js`' }];
+  const r = pick({ issues });
+  assert.deepEqual(r.tasks.map((t) => t.number), [2]);
+  assert.match(r.skipped[0].reason, /лише разом із власником: scripts\/lib\/gate-compare\.mjs/);
+});
+
 test('вибір однієї названої задачі: за тими самими правилами', () => {
   const issues = [issue(3, ['можна-вночі', 'пріоритет-1']), issue(4, ['можна-вночі']), issue(5, ['зі-мною']), issue(6, ['можна-вночі'], 'stranger')];
   assert.deepEqual(pick({ issues, only: 4 }).tasks.map((t) => t.number), [4]);
