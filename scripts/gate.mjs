@@ -36,6 +36,7 @@ import { pathToFileURL } from 'node:url';
 import { LIMITS, compare, effectsCases } from './lib/gate-compare.mjs';
 import { REPO } from './lib/offline.mjs';
 import { LINKED_ACTS } from './eval-effects.mjs';
+import { note } from './lib/factory-log.mjs';
 
 const EXAMPLES = 5;
 /** Від чого залежать відповіді перевірок: якщо це не змінилося, результати на корпусі ті самі. */
@@ -232,7 +233,7 @@ function runWorker({ script, src, args, out }) {
  * Обидві версії коду на всіх справах: паралельно, по кілька процесів. Наслідки змін — щойно завершилася перевірка змін: вона
  * показує, у яких справах є що виключати, перенумеровувати чи викладати наново.
  */
-async function runCorpus({ base, head, list, cases, work, jobs, shards }) {
+async function runCorpus({ base, head, list, cases, work, jobs, shards, onProgress = () => {} }) {
   const sides = [['base', base], ['head', head]];
   const sharded = (kind, file) => sides.flatMap(([side, src]) => Array.from({ length: shards }, (_, i) => ({ side, kind, script: `eval-${kind}.mjs`, src, args: ['--cases', file, '--shard', `${i + 1}/${shards}`] })));
   const result = { base: {}, head: {} };
@@ -242,6 +243,8 @@ async function runCorpus({ base, head, list, cases, work, jobs, shards }) {
     ...sides.map(([side, src]) => ({ side, kind: 'references', script: 'eval-references.mjs', src, args: ['--cases', cases] })),
     ...sides.map(([side, src]) => ({ side, kind: 'search', script: 'eval-search.mjs', src, args: ['--queries', base] })),
   ];
+  const total = queue.length + 2 * shards; // і наслідки змін, які додадуться згодом
+  let done = 0;
   let chosen = [];
   const addEffects = () => {
     chosen = effectsCases(list, result.base, result.head);
@@ -262,6 +265,7 @@ async function runCorpus({ base, head, list, cases, work, jobs, shards }) {
       const t = queue.shift();
       if (!t || failure) return;
       const r = await runWorker({ ...t, out: path.join(work, `${n++}.json`) });
+      onProgress(++done, total);
       const prev = result[t.side][t.kind];
       if (prev && (prev.indexDate !== r.indexDate || prev.linksDate !== r.linksDate)) throw new Unverifiable('перелік документів або набір зв\'язків змінився під час прогону — запустіть ще раз');
       result[t.side][t.kind] = { ...r, cases: [...(prev?.cases || []), ...r.cases] };
@@ -399,6 +403,10 @@ function checkList(cfg) {
   return { amendments, references };
 }
 
+/** Сторінка «Заводик»: початок, поступ і кінець прогону. На результат воріт не впливає. */
+const RUN_ID = `gate-${process.pid}-${Date.now()}`;
+const trace = (event) => note({ id: RUN_ID, ...event });
+
 async function gate(argv, log) {
   const { base: baseRef, full, jobs: maxJobs } = parseArgs(argv);
   const repo = git(process.cwd(), ['rev-parse', '--show-toplevel']);
@@ -426,6 +434,8 @@ async function gate(argv, log) {
   if (removed) info.warnings.push(`у тестах вилучено чи змінено рядків: ${removed}`);
   log(`Ворота: ${info.branch} (${info.head.slice(0, 7)}${info.dirty ? ' + незакомічені зміни' : ''}) проти ${baseRef || 'main'} (${base.slice(0, 7)})`);
   for (const x of info.warnings) log(`Увага: ${x}`);
+  trace({ kind: 'gate-start', branch: info.branch });
+  trace({ kind: 'gate-progress', phase: 'tests' });
   const tests = runTests(repo);
   log(tests.ok ? `Тести: пройдено${Number.isNaN(tests.pass) ? '' : ` ${tests.pass}`}` : `Тести: НЕ пройдено ${Number.isNaN(tests.fail) ? '(npm test завершився з помилкою)' : tests.fail}`);
 
@@ -443,11 +453,12 @@ async function gate(argv, log) {
     const before = cacheState(cacheDir);
     const work = fs.mkdtempSync(path.join(cfg.mainDir, 'run-'));
     const started = Date.now();
+    trace({ kind: 'gate-progress', phase: 'corpus' });
     try {
       const shards = list.amendments.length < 50 ? 1 : 3;
       const jobs = Math.max(Math.min(2, maxJobs), Math.min(maxJobs, 2 * shards + 2, os.availableParallelism?.() ?? os.cpus().length, Math.floor(os.freemem() / 1.2e9)));
       log(`Корпус: ${list.amendments.length} справ зі змінами, ${list.references.length} текстів із посиланнями; процесів ${jobs}…`);
-      const run = await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, list, cases: cfg.cases, work, jobs, shards });
+      const run = await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, list, cases: cfg.cases, work, jobs, shards, onProgress: (done, total) => trace({ kind: 'gate-progress', phase: 'corpus', done, total }) });
       const limits = { ...LIMITS, effects: { ...LIMITS.effects, minHits: cfg.minHits ?? LIMITS.effects.minHits }, search: { ...LIMITS.search, minFound: cfg.minFound ?? LIMITS.search.minFound } };
       result = compare(run.base, run.head, run.list, confirmed, limits);
     } finally {
@@ -508,6 +519,7 @@ async function main() {
     if (details) console.log(saveDetails(details) ? 'Подробиці: gate-reports/last-error.log (поза git)' : 'Подробиці не збережено: немає конфігурації.');
     code = 2;
   }
+  trace({ kind: 'gate-end', code });
   console.log(`Підсумок: ${VERDICT[code]}, код ${code}`);
   process.exitCode = code;
 }

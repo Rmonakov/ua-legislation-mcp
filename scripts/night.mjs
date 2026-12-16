@@ -14,6 +14,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gatePassed } from '../.claude/hooks/guard.mjs';
 import { checkPrivateDir, loadGateConfig } from './gate.mjs';
+import { note } from './lib/factory-log.mjs';
 
 /** Усі числа й назви нічної зміни — тут; навичка бере їх із виводу pick. */
 export const NIGHT = {
@@ -165,6 +166,7 @@ function writeReport(file) {
   if (fs.existsSync(path.join(night, 'active'))) fs.renameSync(path.join(night, 'active'), path.join(night, 'done'));
   else if (fs.existsSync(night)) fs.writeFileSync(path.join(night, 'done'), '');
   if (fs.existsSync(path.join(night, 'done'))) fs.utimesSync(path.join(night, 'done'), new Date(), new Date()); // для запобіжника: зміну завершено
+  note({ kind: 'shift-end', stopped: r.stopped || null, tasks: r.tasks.map(({ number, title, result, pr }) => ({ number, title, result, pr })) });
   console.log(`Звіт записано: ${name}.md. Нічну зміну завершено.`);
   return 0;
 }
@@ -186,13 +188,15 @@ function pick(arg) {
   const changed = new Map(gh('pr', 'list', '--state', 'open', '--limit', '50', '--json', 'number,files').map((p) => [p.number, p.files]));
   for (const p of prs) p.files = changed.get(p.number) || [];
   const branches = run('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads/night/']).split(/\r?\n/).filter(Boolean);
+  const picked = pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night });
   // Лише в окремій робочій копії: в основній теці працює людина, і нічні обмеження їй заважали б.
   const top = git('rev-parse', '--show-toplevel');
   if (path.resolve(top, git('rev-parse', '--git-dir')) !== path.resolve(top, git('rev-parse', '--git-common-dir'))) {
     fs.mkdirSync(path.join(top, path.dirname(ACTIVE)), { recursive: true });
     fs.writeFileSync(path.join(top, ACTIVE), `${new Date().toISOString()}\n`);
+    note({ kind: 'shift-start', scheduled, tasks: picked.tasks.map(({ number, title }) => ({ number, title })), skipped: picked.skipped });
   }
-  console.log(JSON.stringify(pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night }), null, 2));
+  console.log(JSON.stringify(picked, null, 2));
   return 0;
 }
 

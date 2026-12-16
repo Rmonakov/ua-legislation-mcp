@@ -1,0 +1,122 @@
+// Сторінка «Заводик»: журнал подій → стан → сторінка. Лише показує, тож головне — не збрехати й нікому не завадити.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { SILENT_MS, branchOf, buildState, factoryPaths, note, readEvents, taskOf, writeState } from '../scripts/lib/factory-log.mjs';
+
+const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const PAGE = fs.readFileSync(path.join(REPO, 'scripts/lib/factory-page.html'), 'utf8').replace(/\r\n/g, '\n');
+const T0 = Date.parse('2026-12-17T01:30:00Z');
+const at = (min) => new Date(T0 + min * 60000).toISOString();
+const ev = (min, kind, rest = {}) => ({ at: at(min), kind, ...rest });
+const B = 'night/96-zupyneno';
+const START = ev(0, 'shift-start', { scheduled: true, tasks: [{ number: 96, title: 'Зупинена дія' }], skipped: [] });
+const temp = (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zavodyk-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+/** Та сама функція, що й на сторінці. */
+const markLost = vm.runInNewContext(`(${PAGE.match(/function markLost[\s\S]*?\n}\n/)[0]})`);
+
+test('стан: кроки задачі за порядком, ворота з поступом і кодом', () => {
+  const s = buildState([
+    START,
+    ev(1, 'agent-start', { role: 'architect', id: 'a', branch: B }), ev(4, 'agent-end', { role: 'architect', id: 'a', branch: B }),
+    ev(5, 'agent-start', { role: 'implementer', id: 'b', branch: B }), ev(9, 'agent-end', { role: 'implementer', id: 'b', branch: B }),
+    ev(10, 'gate-start', { id: 'g', branch: B }), ev(12, 'gate-progress', { id: 'g', phase: 'corpus', done: 5, total: 16 }),
+  ], [], T0 + 13 * 60000);
+  const [task] = s.shift.tasks;
+  assert.deepEqual(task.steps.map((x) => [x.stage, Boolean(x.end)]), [['plan', true], ['code', true], ['gate', false]]);
+  assert.deepEqual([task.steps[2].done, task.steps[2].total, task.steps[2].phase], [5, 16, 'corpus']);
+  assert.equal(s.shift.end, null);
+
+  const failed = buildState([START, ev(1, 'gate-start', { id: 'g', branch: B }), ev(2, 'gate-end', { id: 'g', code: 2 })], [], T0);
+  assert.deepEqual([failed.shift.tasks[0].steps[0].code, failed.shift.tasks[0].steps[0].ok], [2, false]); // «не змогли перевірити» — не «пройдено»
+});
+
+test('стан: друге коло — окремий крок; підсумок і адреса PR — зі звіту зміни', () => {
+  const gate = (id, min, code) => [ev(min, 'gate-start', { id, branch: B }), ev(min + 1, 'gate-end', { id, code })];
+  const s = buildState([START, ...gate('g1', 1, 1), ...gate('g2', 5, 0), ev(9, 'shift-end', { tasks: [{ number: 96, result: 'pr', pr: 'https://github.com/o/r/pull/1' }] })], [], T0 + 10 * 60000);
+  const [task] = s.shift.tasks;
+  assert.deepEqual(task.steps.map((x) => [x.round, x.code]), [[1, 1], [2, 0]]);
+  assert.deepEqual([task.result, task.pr, s.shift.end], ['pr', 'https://github.com/o/r/pull/1', at(9)]);
+});
+
+test('стан: робота поза зміною не потрапляє в її задачі й не подовжує її', () => {
+  const s = buildState([START, ev(1, 'agent-start', { role: 'architect', id: 'a', branch: B }), ev(60, 'gate-start', { id: 'g', branch: 'moya-hilka' })], [], T0 + 61 * 60000);
+  assert.equal(s.shift.tasks[0].steps.length, 1);
+  assert.deepEqual(s.outside.map((x) => x.branch), ['moya-hilka']);
+  assert.equal(s.shift.last, at(1));
+});
+
+test('сторінка: обірвана зміна не показується як робоча, хоч стану ніхто не переписав', () => {
+  const s = JSON.parse(JSON.stringify(buildState([START, ev(1, 'agent-start', { role: 'architect', id: 'a', branch: B })], [], T0 + 60000)));
+  const soon = markLost(structuredClone(s), T0 + 30 * 60000);
+  assert.deepEqual([soon.shift.lost, soon.working.length], [false, 1]);
+  const late = markLost(structuredClone(s), T0 + 60000 + SILENT_MS + 1000);
+  assert.deepEqual([late.shift.lost, late.working.length, late.shift.tasks[0].steps[0].lost], [true, 0, true]);
+});
+
+test('журнал: обірваний рядок не заважає; назва задачі не стає розміткою сторінки', (t) => {
+  const dir = temp(t);
+  const paths = { dir, nightDir: null };
+  assert.equal(note({ kind: 'shift-start', tasks: [{ number: 1, title: '</script><b>' }] }, { paths, now: T0 }), true);
+  fs.appendFileSync(path.join(dir, 'events.jsonl'), '{"at":"2026-12\n');
+  assert.equal(note({ kind: 'gate-start', id: 'g', branch: 'night/1-x' }, { paths, now: T0 + 1000 }), true);
+  assert.equal(readEvents(dir).length, 2);
+  const js = fs.readFileSync(path.join(dir, 'stan.js'), 'utf8');
+  assert.ok(!js.includes('<'));
+  const sandbox = { window: {} };
+  vm.runInNewContext(js, sandbox);
+  assert.equal(sandbox.window.ZAVODYK.shift.tasks[0].title, '</script><b>');
+  assert.equal(fs.readFileSync(path.join(dir, 'zavodyk.html'), 'utf8').replace(/\r\n/g, '\n'), PAGE);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.endsWith('.tmp')), []);
+  assert.doesNotMatch(PAGE, /innerHTML|insertAdjacentHTML|document\.write/);
+});
+
+test('журнал: давні події прибираються на початку зміни; звіти змін — найновіші першими', (t) => {
+  const dir = temp(t);
+  const nightDir = path.join(dir, 'reports');
+  fs.mkdirSync(nightDir);
+  const report = (name, start) => fs.writeFileSync(path.join(nightDir, name), JSON.stringify({ start, end: start, tasks: [{ number: 5, result: 'pr' }] }));
+  report('2026-12-16.json', at(-900));
+  report('2026-12-16-2.json', at(-800));
+  fs.writeFileSync(path.join(nightDir, '2026-12-15.json'), '{');
+  const paths = { dir: path.join(dir, 'z'), nightDir };
+  note({ kind: 'gate-start', id: 'old', branch: 'b' }, { paths, now: T0 - 20 * 86400000 });
+  note({ kind: 'shift-start', tasks: [] }, { paths, now: T0 });
+  assert.deepEqual(readEvents(paths.dir).map((e) => e.kind), ['shift-start']);
+  assert.deepEqual(writeState(paths, T0).shifts.map((s) => s.start), [at(-800), at(-900)]);
+});
+
+test('журнал нікому не заважає: немає конфігурації чи теки — мовчить', (t) => {
+  const dir = temp(t);
+  assert.equal(factoryPaths({ RADA_GATE_CONFIG: path.join(dir, 'nemaie.json') }), null);
+  assert.equal(note({ kind: 'gate-start' }, { paths: null }), false);
+  const file = path.join(dir, 'file');
+  fs.writeFileSync(file, '');
+  assert.equal(note({ kind: 'gate-start' }, { paths: { dir: file, nightDir: null } }), false);
+});
+
+test('хук: записує лише агентів заводика, з гілкою робочої копії; будь-що інше — мовчки код 0', (t) => {
+  const dir = temp(t);
+  const wt = path.join(dir, 'wt');
+  fs.mkdirSync(path.join(dir, 'repo', 'worktrees', 'wt'), { recursive: true });
+  fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(dir, 'repo', 'worktrees', 'wt')}\n`);
+  fs.writeFileSync(path.join(dir, 'repo', 'worktrees', 'wt', 'HEAD'), `ref: refs/heads/${B}\n`);
+  assert.equal(branchOf(path.join(wt, 'src')), B);
+  assert.deepEqual([taskOf(B), taskOf('main'), taskOf(null)], [96, null, null]);
+
+  const log = path.join(dir, 'log');
+  const hook = (input) => spawnSync(process.execPath, [path.join(REPO, '.claude/hooks/trace.mjs')], { input, encoding: 'utf8', timeout: 60000, env: { ...process.env, RADA_FACTORY_DIR: log } });
+  const call = (hook_event_name, agent_type) => hook(JSON.stringify({ hook_event_name, agent_type, agent_id: 'x', cwd: wt }));
+  for (const r of [call('SubagentStart', 'reviewer'), call('SubagentStop', 'reviewer'), call('SubagentStart', 'Explore'), hook('не json')]) assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', '']);
+  assert.deepEqual(readEvents(log).map((e) => [e.kind, e.role, e.branch]), [['agent-start', 'reviewer', B], ['agent-end', 'reviewer', B]]);
+});
