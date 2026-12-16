@@ -82,12 +82,16 @@ test('сторінка: хто мовчить, той не «працює», х�
   assert.deepEqual([late.shift.lost, late.working.length], [true, 0]);
   const dead = onPage([ev(0, 'gate-start', { id: 'g', branch: 'b' })], 1 + SILENT_MS.gate / 60000);
   assert.deepEqual([dead.working.length, dead.outside[0].lost], [0, true]);
+  // Без гілки (HEAD) — не знаємо, чи це той самий прогін: чужого не закриваємо.
+  const two = onPage([ev(0, 'gate-start', { id: 'g1', branch: 'HEAD' }), ev(1, 'gate-start', { id: 'g2', branch: 'HEAD' }), ev(2, 'gate-end', { id: 'g1', code: 0 })], 3);
+  assert.deepEqual(two.outside.map((x) => [x.id, Boolean(x.cut), x.code]), [['g2', false, null], ['g1', false, 0]]);
   // «За останні 12 годин» — від часу показу, а не запису.
   assert.equal(onPage([ev(0, 'gate-start', { id: 'g', branch: 'b' }), ev(5, 'gate-end', { id: 'g', code: 0 })], 13 * 60).outside.length, 0);
 });
 
 test('стан: обірвану зміну не оживляє ні робота над її гілкою вранці, ні звіт іншої зміни', () => {
   const morning = buildState([START, ...agent('architect', 'a', 1, 3), ...gate('g', 500, 510, 0)], [], T0 + 511 * 60000);
+  assert.equal(morning.outside[0].branch, B); // сторінка скаже: «можливо, продовження зміни»
   assert.deepEqual([morning.shift.lost, morning.shift.last, morning.shift.tasks[0].steps.length, morning.outside.length], [true, at(3), 1, 1]);
   const other = buildState([START, ...agent('architect', 'a', 1, 3), ev(1440, 'shift-end', { id: 'z2', stopped: 'ніч пропущено', tasks: [] })], [], T0 + 1441 * 60000);
   assert.deepEqual([other.shift.end, other.shift.stopped], [null, null]);

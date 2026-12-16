@@ -11,12 +11,15 @@
 // корпусу й цитат тут немає.
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PAGE = fileURLToPath(new URL('./factory-page.html', import.meta.url));
+/** Сторінку змінено — відкрита вкладка перезавантажиться сама, а не читатиме новий стан старим кодом. */
+const PAGE_ID = (() => { try { return createHash('sha256').update(fs.readFileSync(PAGE)).digest('hex').slice(0, 12); } catch { return null; } })();
 const KEEP_DAYS = 14;
 const HOUR = 3600000;
 /**
@@ -115,7 +118,8 @@ export function buildState(events, reports = [], now = Date.now()) {
       const task = going() ? shift.tasks.find((t) => t.number === number) : null;
       const stage = e.kind === 'gate-start' ? 'gate' : STAGE_OF[e.role] || null;
       // Ворота на цій гілці пішли знову — попередній прогін обірвали.
-      const before = stage === 'gate' ? open((x) => x.stage === 'gate' && x.branch === (e.branch || null)) : null;
+      // Без гілки (HEAD) не знаємо, чи це той самий прогін.
+      const before = stage === 'gate' && e.branch && e.branch !== 'HEAD' ? open((x) => x.stage === 'gate' && x.branch === e.branch) : null;
       if (before) cut(before, e.at);
       const step = { id: e.id, stage, role: e.role || null, branch: e.branch || null, task: task ? number : null, start: e.at, end: null, code: null, done: null, total: null };
       step.round = task ? task.steps.filter((s) => s.stage === stage).length + 1 : 1;
@@ -129,7 +133,7 @@ export function buildState(events, reports = [], now = Date.now()) {
       if (s) Object.assign(s, { end: e.at, code: e.code ?? null });
     }
   }
-  return { updated: new Date(now).toISOString(), lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, shift, outside: outside.slice(-20).reverse(), shifts: reports };
+  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, shift, outside: outside.slice(-20).reverse(), shifts: reports };
 }
 
 /** Останні звіти змін — коротко: коли, скільки задач дійшло до PR, чи зупинилася раніше. */
@@ -229,8 +233,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.log('Не вдалося: у конфігурації воріт (~/.ua-legislation-gate.json) немає поля «nightDir» з абсолютним шляхом');
     process.exitCode = 2;
   } else {
-    makeDir(paths.dir);
-    writeState(paths);
-    console.log(path.join(paths.dir, 'zavodyk.html'));
+    try {
+      makeDir(paths.dir);
+      writeState(paths);
+      console.log(path.join(paths.dir, 'zavodyk.html'));
+    } catch (err) {
+      console.log(`Не вдалося: ${err.message}`);
+      process.exitCode = 2;
+    }
   }
 }

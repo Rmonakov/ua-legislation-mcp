@@ -266,7 +266,9 @@ function renderNow(z, now) {
   const { shift } = z;
   const say = $('now');
   const sub = $('sub');
-  const w = z.working.at(-1);
+  const going = shift && !shift.end && !shift.lost;
+  // Зміна триває — кажемо про неї, а не про сусідній чат.
+  const w = z.working.filter((s) => !going || s.task).at(-1);
   const where = w && (w.task ? `задача ${w.task}` : w.branch ? `гілка ${w.branch}` : 'поза гілкою');
   const what = w && (w.stage === 'gate' ? 'ворота' : ROLE[w.role] || w.role);
   say.className = '';
@@ -279,18 +281,18 @@ function renderNow(z, now) {
     say.className = 'bad';
     say.textContent = 'Журналу не прочитано';
     sub.textContent = 'Поруч зі сторінкою немає файлу stan.js, тож що робить заводик — не видно. Створити його: node scripts/lib/factory-log.mjs';
-  } else if (shift && !shift.end && !shift.lost) {
+  } else if (going) {
     say.className = 'work';
     say.textContent = w ? `Працює: ${where} — ${what}` : 'Зміна триває, між кроками';
     sub.textContent = `Зміна почалася о ${clock(shift.start)}, триває ${span(ms(shift.start), now)}. Останній слід — ${span(ms(shift.last), now) === 'щойно' ? 'щойно' : `${span(ms(shift.last), now)} тому`}.`;
   } else if (shift?.lost && now - ms(shift.last) < 24 * 3600000 && !w) {
     say.className = 'bad';
     say.textContent = `Від зміни немає звістки після ${clock(shift.last)}`;
-    sub.textContent = `Схоже, вона обірвалася: звіту немає. Відкрийте чат «Нічна зміна» ліворуч — там видно, на чому вона стала.${w ? '' : ` ${next}`}`;
+    sub.textContent = `Схоже, вона обірвалася: звіту немає. Відкрийте чат «Нічна зміна» ліворуч — там видно, на чому вона стала. ${next}`;
   } else if (w) {
     say.className = 'work';
     say.textContent = `Іде робота разом із вами: ${what}`;
-    sub.textContent = `${where[0].toUpperCase()}${where.slice(1)}, ${span(ms(w.start), now)}. Це не зміна, а звичайний чат. ${next}`;
+    sub.textContent = `${where[0].toUpperCase()}${where.slice(1)}, ${span(ms(w.start), now)}. ${shift?.lost && /^night\//.test(w.branch || '') ? `Можливо, це продовження зміни, від якої не було звістки після ${clock(shift.last)}.` : 'Це не зміна, а звичайний чат.'} ${next}`;
   } else {
     say.textContent = 'Заводик відпочиває';
     sub.textContent = next + last;
@@ -337,7 +339,7 @@ function renderShift(z, now) {
       return el('div', { class: `step ${v.cls}` }, el('b', {}, name, all.length > 1 ? `, коло ${all.length}` : ''), v.text,
         v.cls === 'run' && s.total ? el('div', { class: 'bar' }, el('i', { style: `width:${Math.round((100 * s.done) / s.total)}%` })) : null);
     });
-    const opened = openPr(t.number, github?.issues);
+    const opened = t.result ? null : openPr(t.number, github?.issues); // є підсумок зміни — PR з іншого чату його не прикрашає
     const url = pull(t.pr) || (opened ? `https://github.com/${REPO}/pull/${opened}` : null);
     cells.push(el('div', { class: `step ${url ? 'ok' : t.result ? 'fail' : ''}` }, el('b', {}, 'Підсумок'), url ? el('a', { href: url, target: '_blank', rel: 'noopener' }, `PR ${url.split('/').pop()}`) : t.result ? t.result.replace('-', ' ') : 'ще ні'));
     kids.push(el('div', { class: 'task' }, el('div', {}, el('span', { class: 'num' }, `№${t.number} `), t.title), el('div', { class: 'steps' }, cells)));
@@ -395,11 +397,15 @@ function render() {
 
 /** Стан перечитуємо тегом script: для файлу з диска fetch браузер забороняє. Малюємо, лише коли щось змінилося або минула хвилина. */
 let seen = '';
+let page = null;
 function poll() {
   const s = document.createElement('script');
   s.src = `stan.js?${Date.now()}`;
   s.onload = s.onerror = () => {
     s.remove();
+    const now = window.ZAVODYK?.page;
+    if (page && now && now !== page) { location.reload(); return; }
+    page ||= now;
     const key = `${window.ZAVODYK?.updated}|${Math.floor(Date.now() / 60000)}`;
     if (key !== seen) { seen = key; render(); }
   };

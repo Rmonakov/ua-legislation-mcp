@@ -808,6 +808,14 @@ test('gate: код 2 — немає конфігурації, файлів ко�
   } finally {
     fs.renameSync(`${dicts}-`, dicts);
   }
+  // Копію main не вдалося підготувати (на її місці файл): код 2, і процес завершується, а не висить.
+  const taken = path.join(tmp, 'main2');
+  fs.mkdirSync(taken);
+  fs.writeFileSync(path.join(taken, git('rev-parse', 'main').trim().slice(0, 12)), '');
+  fs.writeFileSync(alt, JSON.stringify({ ...conf, mainDir: taken }));
+  const stuck = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'gate.mjs'), '--full'], { cwd: repo, env: { ...env, RADA_GATE_CONFIG: alt }, encoding: 'utf8', timeout: 60000 });
+  assert.equal(stuck.status, 2, `${stuck.error || ''}${stuck.stdout}`);
+
   assert.match(gate(['--base', 'v9.9.9']).out, /немає версії «v9\.9\.9»[\s\S]*код 2/);
   // Описка в параметрі не має тихо перетворитися на порівняння з main.
   for (const args of [['--base=main'], ['--base'], ['--base', '--full'], ['--ful']]) assert.match(gate(args).out, /незрозумілий параметр[\s\S]*код 2/);
