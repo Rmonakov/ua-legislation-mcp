@@ -1,0 +1,116 @@
+// Нічна зміна (scripts/night.mjs): які задачі брати і чи не назве звіт готовим те, що не пройшло ворота. Без мережі й без GitHub.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NIGHT, pickTasks, reportProblems, reportText } from '../scripts/night.mjs';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const issue = (number, labels, login = 'owner') => ({ number, title: `Задача ${number}`, body: 'текст', author: { login }, labels: labels.map((name) => ({ name })) });
+const pr = (number, headRefName, x = {}) => ({ number, headRefName, state: 'OPEN', body: '', isCrossRepository: false, ...x });
+const pick = (x) => pickTasks({ owner: 'owner', issues: [], prs: [], branches: [], ...x });
+
+test('вибір: лише «можна-вночі», за пріоритетом, потім за номером; не більше, ніж дозволено за ніч', () => {
+  const r = pick({ issues: [issue(9, ['можна-вночі', 'пріоритет-2']), issue(7, ['зі-мною', 'пріоритет-1']), issue(8, ['можна-вночі', 'пріоритет-1']), issue(5, ['можна-вночі']), issue(3, ['пріоритет-1', 'можна-вночі']), issue(4, ['можна-вночі', 'пріоритет-3'])] });
+  assert.deepEqual(r.tasks.map((t) => t.number), [3, 8, 9]);
+  assert.equal(r.tasks.length, NIGHT.maxTasks);
+  assert.equal(r.base, NIGHT.base);
+  assert.equal(r.tasks[0].branchPrefix, 'night/3-');
+});
+
+test('вибір: чужу задачу, «потрібна-людина» і задачу з PR пропущено — і сказано чому', () => {
+  const r = pick({
+    issues: [issue(1, ['можна-вночі'], 'stranger'), issue(2, ['можна-вночі', 'потрібна-людина']), issue(3, ['можна-вночі']), issue(4, ['можна-вночі']), issue(5, ['можна-вночі'])],
+    prs: [pr(30, 'night/3-x'), pr(40, 'інша-гілка', { body: 'Опис.\n\nCloses #4' }), pr(50, 'night/5-x', { state: 'CLOSED' })],
+  });
+  assert.deepEqual(r.tasks, []);
+  assert.deepEqual(r.skipped.map((s) => s.number), [1, 2, 3, 4, 5]);
+  assert.match(r.skipped[0].reason, /не власник/);
+  assert.match(r.skipped[2].reason, /відкритий PR 30/);
+  assert.match(r.skipped[4].reason, /PR 50 уже закрито/);
+});
+
+test('вибір: схожий номер, закритий PR з іншої гілки і PR із форка задачі не знімають', () => {
+  const r = pick({
+    issues: [issue(4, ['можна-вночі'])],
+    prs: [pr(1, 'night/44-x', { body: 'Closes #44' }), pr(2, 'fix', { state: 'CLOSED', body: 'Closes #4' }), pr(3, 'night/4-x', { isCrossRepository: true, body: 'Closes #4' })],
+  });
+  assert.deepEqual(r.tasks.map((t) => t.number), [4]);
+});
+
+test('вибір: перервану задачу беремо ще раз, але не без кінця', () => {
+  const issues = [issue(4, ['можна-вночі'])];
+  assert.deepEqual(pick({ issues, branches: ['night/4-a', 'night/44-b'] }).tasks[0].taken, ['night/4-a']);
+  const r = pick({ issues, branches: ['night/4-a', 'night/4-b'] });
+  assert.deepEqual(r.tasks, []);
+  assert.match(r.skipped[0].reason, /не завершено вже 2/);
+});
+
+test('вибір однієї названої задачі: за тими самими правилами', () => {
+  const issues = [issue(3, ['можна-вночі', 'пріоритет-1']), issue(4, ['можна-вночі']), issue(5, ['зі-мною']), issue(6, ['можна-вночі'], 'stranger')];
+  assert.deepEqual(pick({ issues, only: 4 }).tasks.map((t) => t.number), [4]);
+  for (const only of [5, 6, 99]) {
+    const r = pick({ issues, only });
+    assert.deepEqual(r.tasks, [], String(only));
+    assert.equal(r.skipped[0].number, only);
+  }
+});
+
+const T = { start: '2026-12-17T01:30:00+02:00', end: '2026-12-17T02:15:00+02:00' };
+const done = (x = {}) => ({ number: 4, title: 'Довідка', branch: 'night/4-a', result: 'pr', gate: 0, rounds: 1, blocks: 0, pr: 'https://github.com/o/r/pull/9', ...T, ...x });
+
+test('звіт: «pr» неможливий без пройдених воріт, без рецензента чи без адреси PR', () => {
+  assert.deepEqual(reportProblems({ ...T, tasks: [done()] }), []);
+  for (const gate of [1, 2, null]) assert.match(reportProblems({ ...T, tasks: [done({ gate })] }).join(), /ворота не пройдено/);
+  for (const blocks of [1, null]) assert.match(reportProblems({ ...T, tasks: [done({ blocks })] }).join(), /Блокує/);
+  assert.match(reportProblems({ ...T, tasks: [done({ pr: '' })] }).join(), /адреси PR/);
+  assert.match(reportProblems({ ...T, tasks: [done({ result: 'потрібна-людина', gate: 1 })] }).join(), /чому не завершено/);
+  assert.match(reportProblems({ ...T, tasks: [done({ result: 'готово' })] }).join(), /result має бути/);
+  assert.match(reportProblems({ ...T, tasks: [done({ gate: undefined })] }).join(), /gate має бути/);
+});
+
+test('звіт: до 15 рядків, зрозуміло, що сталося; невиміряний ліміт так і названо', () => {
+  const text = reportText({
+    ...T, skipped: [{ number: 5, reason: 'уже є відкритий PR 30' }], stopped: 'ліміт підписки',
+    tasks: [done(), done({ number: 6, result: 'потрібна-людина', gate: 1, note: 'два\nрядки' }), done({ number: 7, result: 'питання', gate: null, rounds: 0, blocks: null, note: 'Яку форму обрати?' })],
+    usage: { fiveHour: { before: 6, after: 31 } },
+  }, '2026-12-17');
+  assert.ok(text.trim().split('\n').length <= 15, text);
+  assert.match(text, /^# Нічна зміна 17\.12\.2026/);
+  assert.match(text, /Готових PR: 1\. Потрібна людина: 1\. Питань: 1\. Не завершено: 0\. Тривало 45 хв\./);
+  assert.match(text, /Задача 6 «Довідка»: потрібна людина \(ворота не пройдено, кіл виправлень: 1, 45 хв\)\. два рядки/);
+  assert.match(text, /Ліміт підписки: 5 годин 6 % → 31 %, тиждень не виміряно\./);
+  assert.match(reportText({ ...T, tasks: [] }, '2026-12-17'), /Задач, які можна взяти, не було/);
+});
+
+test('report: пише обидва файли в nightDir і не затирає попереднього звіту того самого дня; суперечливі дані — код 1', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-night-'));
+  const cfg = path.join(dir, 'cfg.json');
+  const nightDir = path.join(dir, 'reports');
+  const base = { cases: path.join(dir, 'c.json'), mainDir: path.join(dir, 'm'), reportsDir: path.join(dir, 'r'), minAmendments: 1, minReferences: 1 };
+  fs.writeFileSync(cfg, JSON.stringify({ ...base, nightDir }));
+  const data = path.join(dir, 'night.json');
+  const report = () => spawnSync(process.execPath, [path.join(REPO, 'scripts/night.mjs'), 'report', data], { encoding: 'utf8', env: { ...process.env, RADA_GATE_CONFIG: cfg } });
+  fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done()] }));
+  assert.equal(report().status, 0);
+  assert.equal(report().status, 0);
+  const files = fs.readdirSync(nightDir).sort();
+  assert.equal(files.length, 4, files.join());
+  assert.equal(JSON.parse(fs.readFileSync(path.join(nightDir, files.find((f) => f.endsWith('.json'))), 'utf8')).tasks[0].gate, 0);
+
+  fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done({ gate: 2 })] }));
+  const bad = report();
+  assert.equal(bad.status, 1);
+  assert.match(bad.stdout, /Звіт не записано/);
+  assert.equal(fs.readdirSync(nightDir).length, 4);
+
+  // Немає nightDir — код 2, але сам звіт показано.
+  fs.writeFileSync(cfg, JSON.stringify(base));
+  fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done()] }));
+  const lost = report();
+  assert.equal(lost.status, 2);
+  assert.match(lost.stdout, /Нічна зміна[\s\S]*nightDir/);
+});

@@ -14,6 +14,7 @@
 //   { "cases": "…/список-справ.json",   список справ (формат — scripts/lib/offline.mjs)
 //     "mainDir": "…/private/gate-main", сюди ворота самі кладуть копію коду, з яким порівнюють
 //     "reportsDir": "…/private/gate-reports",
+//     "nightDir": "…/private/night-reports",   звіти нічної зміни (scripts/night.mjs); воротам не потрібне
 //     "minAmendments": 1000, "minReferences": 5000 }   скільки справ має бути в списку; менше — код 2
 //
 // У stdout — лише числа, без цитат, назв і номерів справ (цей вивід іде в опис PR). Приклади — у звіті в reportsDir.
@@ -112,7 +113,7 @@ function codeState(repo) {
 }
 
 /** Звіти й проміжні результати містять уривки справ: якщо тека в репозиторії, вона має бути в .gitignore. */
-function checkPrivateDir(name, dir) {
+export function checkPrivateDir(name, dir) {
   fs.mkdirSync(dir, { recursive: true });
   try {
     git(dir, ['rev-parse', '--show-toplevel']);
