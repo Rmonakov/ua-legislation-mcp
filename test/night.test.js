@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NIGHT, filesOf, missedNight, pickTasks, reportProblems, reportText, taskLimit } from '../scripts/night.mjs';
+import { NIGHT, filesOf, missedNight, pick as startShift, pickTasks, reportProblems, reportText, taskLimit } from '../scripts/night.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const issue = (number, labels, login = 'owner') => ({ number, title: `Задача ${number}`, body: 'текст', author: { login }, labels: labels.map((name) => ({ name })) });
@@ -84,6 +84,14 @@ test('вибір з інтегратором: спільний файл — ві
   assert.deepEqual(go([it(99, 'src/a.js')], [pr(121, 'night/96-x', 'src/a.js')]).tasks[0].after, { number: 96, branch: 'night/96-x' });
   for (const p of [pr(121, 'moya-hilka', 'src/a.js'), pr(121, 'night/96-x', 'src/a.js', { isCrossRepository: true })]) assert.match(go([it(99, 'src/a.js')], [p]).skipped[0].reason, /уже змінює PR 121/);
   assert.match(go([it(99, 'src/a.js', 'src/b.js')], [pr(121, 'night/96-x', 'src/a.js'), pr(122, 'night/97-x', 'src/b.js')]).skipped[0].reason, /уже змінює/);
+  // Той самий файл змінюють і чужий PR, і задача зміни — чекаємо, хоч який із них новіший.
+  for (const prs of [[pr(121, 'moya-hilka', 'src/a.js'), pr(122, 'night/96-x', 'src/a.js')], [pr(121, 'night/96-x', 'src/a.js'), pr(122, 'moya-hilka', 'src/a.js')]]) {
+    assert.match(go([it(99, 'src/a.js')], prs).skipped[0].reason, /уже змінює PR 12[12]/);
+    assert.equal(go([it(99, 'src/a.js')], prs).tasks.length, 0);
+  }
+  // Перша чекає на людину — на неї не спираємося: у збірку не ввійшла б жодна.
+  const waits = { ...it(96, 'src/a.js'), labels: [{ name: 'можна-вночі' }, { name: 'потрібна-людина' }] };
+  assert.deepEqual(go([waits, it(99, 'src/a.js')], [pr(121, 'night/96-x', 'src/a.js')]).tasks, []);
   // PR збірки — ті самі задачі: файли в ньому нічого не займають.
   assert.deepEqual(go([it(99, 'src/a.js')], [pr(130, 'nightly/2026-12-17', 'src/a.js')]).tasks[0].after, undefined);
   // Без інтегратора все, як було.
@@ -91,7 +99,7 @@ test('вибір з інтегратором: спільний файл — ві
   // Готових задач досить — нових не беремо, доки власник не вирішить; названу прямо — беремо.
   const waiting = Array.from({ length: NIGHT.maxWaiting }, (_, n) => pr(200 + n, `night/${50 + n}-x`, `src/w${n}.js`));
   const full = go([it(99, 'src/a.js')], waiting);
-  assert.deepEqual([full.tasks, /6 готових задач чекають/.test(full.stopped)], [[], true]);
+  assert.deepEqual([full.tasks, /6 PR зміни чекають/.test(full.stopped)], [[], true]);
   assert.equal(go([it(99, 'src/a.js')], waiting, { only: 99 }).tasks.length, 1);
   assert.equal(pick({ issues: [it(99, 'src/a.js')], prs: waiting }).tasks.length, 1);
 });
@@ -101,10 +109,39 @@ test('звіт: збірка — з адресою PR; що не ввійшло 
   const build = { branch: 'nightly/2026-12-17', tasks: [{ task: 96, pr: 121 }, { task: 101, pr: 123 }], skip: [{ task: 99, pr: 122, reason: 'разом із №96 стало гірше' }], stopped: null, pr: 'https://github.com/o/r/pull/140' };
   assert.deepEqual(reportProblems(r(build)), []);
   assert.match(reportProblems(r({ ...build, pr: null })).join(), /немає адреси її PR/);
+  // Опублікувати не вдалося — звіт усе одно має бути, і чесний.
+  const unpublished = r({ ...build, pr: null, note: 'GitHub не відповів' });
+  assert.deepEqual(reportProblems(unpublished), []);
+  assert.match(reportText(unpublished, '2026-12-17'), /складено \(задачі 96, 101\), але не опубліковано: GitHub не відповів\. Зливати нічого/);
+  assert.doesNotMatch(reportText(unpublished, '2026-12-17'), /Злий/);
   assert.match(reportProblems(r({ pr: build.pr })).join(), /збірки немає/);
   assert.match(reportText(r(build), '2026-12-17'), /Збірка https:\S+140: задачі 96, 101 перевірено разом — «Злий збірку»\. Не ввійшли: №99 — разом із №96 стало гірше\./);
   assert.doesNotMatch(reportText(r({ branch: null, tasks: [], skip: [], stopped: null, pr: null }), '2026-12-17'), /бірк/); // готова одна задача — складати нічого
   assert.match(reportText(r({ ...build, branch: null, pr: null, stopped: 'кеш змінився' }), '2026-12-17'), /Збірки немає\.[^]*Решту не перевірено: кеш змінився/);
+});
+
+test('початок зміни в окремій копії: позначка, стара збірка прибрана, подія для сторінки', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-pick-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const main = path.join(dir, 'main');
+  const wt = path.join(dir, 'wt');
+  const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.hooksPath=', ...a], { cwd: fs.existsSync(main) ? main : dir, encoding: 'utf8' });
+  g('init', '-q', '-b', 'main', main);
+  g('commit', '-q', '--allow-empty', '-m', 'a');
+  g('worktree', 'add', '-q', '--detach', wt);
+  fs.mkdirSync(path.join(wt, 'private/night'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'private/night/zbirka.json'), '{"branch":"nightly/2026-12-16"}');
+  const gh = (group) => (group === 'repo' ? { owner: { login: 'owner' } } : group === 'issue' ? [issue(4, ['можна-вночі'])] : []);
+  const start = (cwd, cfg = {}) => { const out = []; const events = []; assert.equal(startShift(undefined, { cwd, cfg, gh, journal: (e) => events.push(e), log: (s) => out.push(s) }), 0); return { picked: JSON.parse(out.join('')), events }; };
+  const one = start(wt);
+  assert.deepEqual([one.picked.tasks.map((x) => x.number), one.picked.integrate], [[4], false]);
+  assert.equal(start(wt, { integrator: true }).picked.integrate, true);
+  assert.equal(fs.existsSync(path.join(wt, 'private/night/zbirka.json')), false);
+  assert.equal(fs.readFileSync(path.join(wt, 'private/night/active'), 'utf8').trim().length, 24);
+  assert.deepEqual(one.events.map((e) => [e.kind, e.tasks.map((x) => x.number)]), [['shift-start', [4]]]);
+  // В основній теці працює людина: позначки не ставимо.
+  assert.deepEqual(start(main).events, []);
+  assert.equal(fs.existsSync(path.join(main, 'private')), false);
 });
 
 test('вибір однієї названої задачі: за тими самими правилами', () => {

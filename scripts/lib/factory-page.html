@@ -208,7 +208,7 @@ function markLost(z, now) {
   const shift = z.shift && { ...z.shift, lost: !z.shift.end && (z.shift.lost || now - Date.parse(z.shift.last) > z.silentMs.agent) };
   const working = steps.filter((s) => !s.end && !s.lost && !(shift?.lost && s.task)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
   // Між додаванням двох задач ідуть ворота; вони озиваються самі.
-  const gate = z.outside.find((s) => s.branch === 'nightly-proba' && !s.end);
+  const gate = z.outside.find((s) => /^nightly-proba/.test(s.branch || '') && !s.end);
   const build = z.build && { ...z.build, lost: z.build.state === 'working' && now - Math.max(Date.parse(z.build.at), gate ? Date.parse(gate.last || gate.start) : 0) > z.silentMs.gate };
   return { ...z, shift, build, outside: recent, working };
 }
@@ -266,7 +266,13 @@ const priority = (i) => Number(i.labels.map((l) => l.match(/^пріоритет-
 const sortTasks = (xs) => xs.sort((a, b) => priority(a) - priority(b) || a.number - b.number);
 const row = (i, note) => el('li', {}, el('a', { class: 'num', href: `https://github.com/${REPO}/${i.pr ? 'pull' : 'issues'}/${i.number}`, target: '_blank', rel: 'noopener' }, `№${i.number}`), el('div', {}, i.title, note ? el('div', { class: 'soft small' }, note) : null));
 /** Відкритий PR, який закриває цю задачу. */
-const isBuild = (i) => i.pr && /^Збірка /.test(i.title);
+const isBuild = (i) => i.pr && /^Збірка \d\d\.\d\d: задачі \d/.test(i.title);
+/** Збірка ще з тих самих задач? Відхилили чи відклали хоч одну — зливати її вже не можна. */
+function buildStale(b, issues) {
+  const ready = (n) => openPr(n, issues) && issues.some((i) => !i.pr && i.number === n && !i.labels.includes('потрібна-людина'));
+  return b.closes?.find((n) => !ready(n));
+}
+const inBuild = (i, b, issues) => b && !isBuild(i) && i.closes?.length > 0 && i.closes.every((n) => b.closes?.includes(n)) && !buildStale(b, issues);
 const openPr = (number, issues) => issues?.find((i) => i.pr && !isBuild(i) && i.closes?.includes(number))?.number || null;
 const empty = (text) => el('li', { class: 'soft', style: 'display:block' }, text);
 
@@ -319,7 +325,8 @@ function renderLine(z, now) {
   const known = fresh(github, now);
   const issues = known.note ? null : known.issues; // застарілі числа на лінії не показуємо
   const ready = issues?.filter((i) => !i.pr && i.labels.includes('можна-вночі') && !i.labels.includes('потрібна-людина')).length;
-  const drafts = issues?.filter((i) => i.pr).length;
+  const ours = issues?.find(isBuild);
+  const drafts = issues?.filter((i) => i.pr && !inBuild(i, ours, issues)).length; // збірка — одна пропозиція, а не ще й кожна її задача
   const stuck = issues?.filter((i) => i.labels.includes('потрібна-людина')).length;
   const live = {
     talk: stuck ? [`питань до вас: ${stuck}`, 'wait'] : null,
@@ -335,7 +342,7 @@ function renderLine(z, now) {
   else if (!z.integrator) live.build = ['вимкнено', ''];
   for (const id of ['plan', 'code', 'gate', 'review']) {
     const s = at(id).at(-1);
-    if (s) live[id] = [`${s.task ? `задача ${s.task}` : s.branch === 'nightly-proba' ? 'збірка' : 'поза зміною'}: ${stepView(s, [s], now).text}`, 'on'];
+    if (s) live[id] = [`${s.task ? `задача ${s.task}` : /^nightly-proba/.test(s.branch || '') ? 'збірка' : 'поза зміною'}: ${stepView(s, [s], now).text}`, 'on'];
   }
   $('line').replaceChildren(...STATIONS.map((z2) => el('div', { class: `zone ${z2.zone}` },
     el('h3', {}, z2.title),
@@ -388,8 +395,8 @@ function renderLists(z) {
   // Дані застаріли — «нічого» не кажемо.
   const fill = (id, rows, none) => $(id).replaceChildren(...(note ? [empty(note), ...rows] : rows.length ? rows : [empty(none)]));
   const build = prs.find(isBuild);
-  const inBuild = (i) => build && !isBuild(i) && i.closes?.length > 0 && i.closes.every((n) => build.closes?.includes(n));
-  fill('you', [...prs.sort((a, b) => isBuild(b) - isBuild(a)).map((i) => row(i, isBuild(i) ? `Готові задачі, перевірені разом: «Злий збірку» або «Злий збірку без №…»` : inBuild(i) ? `Уже у збірці №${build.number}: окремо зливати не треба` : `Відкрита пропозиція${i.draft ? ', чернетка' : ''}: «Злий PR №${i.number}» або «Не зливай»`)), ...stuck.map((i) => row(i, 'Питання до вас: /strateg'))], 'Нічого: відкритих пропозицій і питань немає.');
+  const stale = build && buildStale(build, all);
+  fill('you', [...prs.sort((a, b) => isBuild(b) - isBuild(a)).map((i) => row(i, isBuild(i) ? (stale ? `Застаріла: задачу №${stale} відхилено, відкладено або вже злито. Збірку треба скласти знову` : 'Готові задачі, перевірені разом: «Злий збірку» або «Злий збірку без №…»') : inBuild(i, build, all) ? `Входить у збірку №${build.number}` : `Відкрита пропозиція${i.draft ? ', чернетка' : ''}: «Злий PR №${i.number}» або «Не зливай»`)), ...stuck.map((i) => row(i, 'Питання до вас: /strateg'))], 'Нічого: відкритих пропозицій і питань немає.');
   fill('queue', queue.map((i) => row(i, running.has(i.number) ? 'у поточній зміні' : `пріоритет ${priority(i) === 9 ? 'не вказано' : priority(i)}`)), 'Порожня. Нові задачі дає розмова: /strateg');
   fill('together', together.map((i) => row(i)), 'Немає.');
 }

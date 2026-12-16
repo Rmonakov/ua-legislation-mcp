@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assemble, choose, describe, integrate, target } from '../scripts/integrate.mjs';
+import { assemble, choose, describe, integrate, outdated, target } from '../scripts/integrate.mjs';
 
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -89,34 +89,38 @@ test('збірка: ворота не змогли перевірити — не
   assert.equal(none.sha !== null, true, 'одна на тому самому main уже пройшла ворота сама');
 });
 
-test('збірка: задача, що спирається на вийняту, не повертає її потай', async (t) => {
+test('збірка: задача, що спирається на вийняту, не повертає її потай — і не постраждає через чужу', async (t) => {
   const r = makeRepo(t);
   const a = r.task(96, { 'b.txt': 'b96\n' });
   const b = r.task(99, { 'b.txt': 'b96\nb99\n' }, 'night/96-x');
   const both = await assemble({ take: [a, b], git: r.git, check: pass });
   assert.deepEqual(both.tasks.map((x) => x.task), [96, 99]);
-  for (const reason of ['без неї просив власник', 'останній коміт не пройшов воріт']) {
-    const out = await assemble({ take: [b], skip: [{ ...a, reason }], git: r.git, check: pass });
-    assert.deepEqual([out.sha, out.skip.at(-1).reason], [null, 'спирається на №96, якої у збірці немає']);
-  }
-  // Гілку 96 після того змінили: спільний старий коміт — теж залежність.
-  const newer = { ...a, sha: r.commit('night/96-x', { 'q.txt': 'q\n' }) };
-  assert.equal((await assemble({ take: [b], skip: [{ ...newer, reason: 'x' }], git: r.git, check: pass })).sha, null);
+  const without = await assemble({ take: [b], skip: [{ ...a, reason: 'мітка' }], git: r.git, check: pass });
+  assert.deepEqual([without.sha, without.skip.at(-1).reason], [null, 'спирається на №96, якої у збірці немає']);
   // PR 96 власник закрив без злиття — через 99 вона теж не повернеться.
   const closed = await assemble({ take: [b], rejected: [a], git: r.git, check: pass });
   assert.deepEqual([closed.sha, closed.skip.map((x) => x.task)], [null, [99]]);
+  // Гілку 96 після того змінили: спільний старий коміт — теж залежність.
+  const newer = { ...a, sha: r.commit('night/96-x', { 'q.txt': 'q\n' }) };
+  assert.equal((await assemble({ take: [b], skip: [{ ...newer, reason: 'x' }], git: r.git, check: pass })).sha, null);
   // А 96 без 99 — можна: вона ні на що не спирається.
-  assert.deepEqual((await assemble({ take: [a], skip: [{ ...b, reason: 'без неї просив власник' }], git: r.git, check: pass })).tasks.map((x) => x.task), [96]);
+  assert.deepEqual((await assemble({ take: [a], skip: [{ ...b, reason: 'мітка' }], git: r.git, check: pass })).tasks.map((x) => x.task), [96]);
+  // 99 і 101 обидві стоять на 96. 99 вийнято, але 101 на неї не спирається: 96 у збірці є.
+  const c = r.task(101, { 'd.txt': 'd\n' }, 'night/99-x~1');
+  const third = await assemble({ take: [a, c], skip: [{ ...b, reason: 'мітка' }], git: r.git, check: pass });
+  assert.deepEqual(third.tasks.map((x) => x.task), [96, 101]);
 });
 
-test('вибір: лише PR власника з гілок зміни, з пройденими воротами, без питань', () => {
-  const pr = (number, headRefName, x = {}) => ({ number, title: 't', headRefName, headRefOid: `sha${number}`, isCrossRepository: false, author: { login: 'owner' }, ...x });
+test('вибір: лише PR власника з гілок зміни, з пройденими воротами, без питань і без захищеного', () => {
+  const pr = (number, headRefName, x = {}) => ({ number, title: 't', headRefName, headRefOid: `sha${number}`, isCrossRepository: false, author: { login: 'owner' }, files: [{ path: 'src/a.js' }], ...x });
+  const open = (number, ...labels) => ({ number, labels: labels.map((name) => ({ name })) });
   const { take, skip } = choose({
-    owner: 'owner', stuck: [103], without: [104], passed: (sha) => sha !== 'sha5',
-    prs: [pr(9, 'night/109-a'), pr(1, 'night/101-a'), pr(2, 'night/102-a', { isCrossRepository: true }), pr(3, 'night/103-a'), pr(4, 'night/104-a'), pr(5, 'night/105-a'), pr(6, 'moya-hilka'), pr(7, 'night/107-a', { author: { login: 'other' } }), pr(8, 'nightly/2026-12-17')],
+    owner: 'owner', passed: (sha) => sha !== 'sha5', issues: [open(101), open(102), open(103, 'потрібна-людина'), open(105), open(106), open(107), open(109, 'можна-вночі')],
+    prs: [pr(9, 'night/109-a'), pr(1, 'night/101-a'), pr(2, 'night/102-a', { isCrossRepository: true }), pr(3, 'night/103-a'), pr(4, 'night/104-a'), pr(5, 'night/105-a'), pr(6, 'moya-hilka'), pr(7, 'night/107-a', { author: { login: 'other' } }), pr(8, 'nightly/2026-12-17'),
+      pr(10, 'night/106-a', { files: [{ path: 'src/a.js' }, { path: 'CHANGELOG.md' }] })],
   });
   assert.deepEqual(take.map((x) => x.task), [101, 109]);
-  assert.deepEqual(skip.map((x) => [x.task, x.reason]), [[103, 'мітка «потрібна-людина»'], [104, 'без неї просив власник'], [105, 'останній коміт не пройшов воріт']]);
+  assert.deepEqual(skip.map((x) => [x.task, x.reason]), [[103, 'мітка «потрібна-людина»'], [104, 'задачу вже закрито'], [105, 'останній коміт не пройшов воріт'], [106, 'змінює те, що лише разом із власником (CHANGELOG.md): зливати окремо']]);
 });
 
 test('куди класти: продовження — у той самий PR, інше — у нову гілку, а стару закрити', () => {
@@ -137,7 +141,7 @@ test('опис збірки: що ввійшло, що ні й чому, як п
   assert.deepEqual([...body.matchAll(/^Closes #(\d+)$/gm)].map((m) => m[1]), ['96', '101']);
 });
 
-test('усе разом: від GitHub до команд; робоча копія повертається, де була; на GitHub нічого не надіслано', async (t) => {
+test('усе разом: від GitHub до команд; відхилене зникає і зі старої збірки; на GitHub нічого не надіслано', async (t) => {
   const r = makeRepo(t);
   const { git } = r;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-int-'));
@@ -159,35 +163,74 @@ test('усе разом: від GitHub до команд; робоча копі�
   git(['branch', '-q', '-D', 'night/107-x', 'night/108-x']);
   const wt = path.join(tmp, 'wt');
   git(['worktree', 'add', '-q', '--detach', wt, 'main']);
+  // Після обриву лишилася чужа робоча копія на пробній гілці — нова збірка від того не залежить.
+  git(['worktree', 'add', '-q', '-b', 'nightly-proba-1-old', path.join(tmp, 'old'), 'main']);
   for (const x of [...take, onClosed]) fs.appendFileSync(runs, `${JSON.stringify({ head: x.sha, dirty: false, baseRef: null, code: 0 })}\n`);
-  const row = (x) => ({ number: x.pr, title: x.title, headRefName: `night/${x.task}-x`, headRefOid: x.sha, isCrossRepository: false, author: { login: 'owner' } });
-  let open = [...take, onClosed].map(row);
-  const gh = (group, action, ...a) => (group === 'repo' ? { owner: { login: 'owner' } } : group === 'issue' ? [] : a.includes('closed') ? [{ ...row(closed), mergedAt: null }] : open);
-  const run = async (...argv) => {
-    const out = [];
-    const before = fs.readFileSync(runs, 'utf8').trim().split('\n').length;
-    const code = await integrate(argv, { cwd: wt, cfg: { integrator: true, reportsDir }, log: (s) => out.push(String(s)), gh });
-    assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: wt, encoding: 'utf8' }), '');
-    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wt, encoding: 'utf8' }).trim(), git(['rev-parse', 'main']));
-    return { code, text: out.join('\n'), gates: fs.readFileSync(runs, 'utf8').trim().split('\n').length - before, saved: JSON.parse(fs.readFileSync(path.join(wt, 'private/night/zbirka.json'), 'utf8')) };
+  const row = (x) => ({ number: x.pr, title: x.title, headRefName: `night/${x.task}-x`, headRefOid: x.sha, isCrossRepository: false, author: { login: 'owner' }, files: [] });
+  let prs = [...take, onClosed].map(row);
+  const labels = {};
+  const events = [];
+  const hubDown = { on: false };
+  const gh = (group, action, ...a) => {
+    if (hubDown.on) throw new Error('GitHub не відповів');
+    return group === 'repo' ? { owner: { login: 'owner' } }
+      : group === 'issue' ? [96, 99, 101, 108].map((number) => ({ number, labels: (labels[number] || []).map((name) => ({ name })) }))
+        : a.includes('closed') ? [{ ...row(closed), mergedAt: null }] : prs;
   };
-  const one = await run();
+  const count = () => fs.readFileSync(runs, 'utf8').trim().split('\n').length;
+  const call = async (...argv) => {
+    const out = [];
+    const before = count();
+    const code = await integrate(argv, { fetch: !events.length, cwd: wt, cfg: { integrator: true, reportsDir }, log: (s) => out.push(String(s)), gh, journal: (e) => events.push(e) });
+    return { code, text: out.join('\n'), gates: count() - before };
+  };
+  const saved = () => JSON.parse(fs.readFileSync(path.join(wt, 'private/night/zbirka.json'), 'utf8'));
+  const one = { ...await call(), saved: saved() };
   assert.equal(one.code, 0, one.text);
   assert.deepEqual([one.saved.tasks.map((x) => x.task), one.saved.skip.map((x) => x.task), one.gates], [[96, 99], [101, 108], 2]);
   assert.match(one.saved.skip[0].reason, /разом із №96, №99 стало гірше: нових «НЕМАЄ»: 2/);
   assert.match(one.saved.skip[1].reason, /спирається на №107/);
   assert.match(one.text, new RegExp(`git push -u origin ${one.saved.branch}\\ngh pr create --draft --base main --head ${one.saved.branch} --title "Збірка `));
-  assert.ok(!git(['ls-remote', 'origin']).includes('nightly'), 'публікує сесія, а не скрипт');
-  // Те саме вдруге: та сама гілка, воріт не проганяємо (крім тих, що не пройшли).
-  const build = { number: 140, title: one.saved.title, headRefName: one.saved.branch, headRefOid: git(['rev-parse', one.saved.branch]), isCrossRepository: false, author: { login: 'owner' } };
-  open = [...open, build];
-  const two = await run();
-  assert.deepEqual([two.saved.branch, two.gates], [one.saved.branch, 1]);
-  assert.match(two.text, new RegExp(`gh pr edit ${one.saved.branch} `));
-  // «Злий збірку без №99»: нова гілка, стару закрити; 101 тепер складається.
-  const three = await run('--without', '99');
-  assert.deepEqual([three.saved.tasks.map((x) => x.task), three.saved.branch !== one.saved.branch], [[96, 101], true]);
-  assert.match(three.text, new RegExp(`gh pr close ${one.saved.branch}$`));
+  assert.ok(!fs.existsSync(path.join(hub, 'refs/heads/nightly')), 'публікує сесія, а не скрипт');
+  assert.deepEqual([events.at(0).state, events.at(-1).state], ['working', 'ready']);
+  // Робоча копія там, де була; пробних гілок, крім зайнятої, немає.
+  const inWt = (...a) => execFileSync('git', a, { cwd: wt, encoding: 'utf8' }).trim();
+  assert.deepEqual([inWt('status', '--porcelain'), inWt('rev-parse', 'HEAD')], ['', git(['rev-parse', 'main'])]);
+  assert.equal(git(['for-each-ref', '--format=%(refname:short)', 'refs/heads/nightly-proba-*']), 'nightly-proba-1-old');
+
+  // Збірку опубліковано — її можна зливати.
+  const build = { number: 140, title: one.saved.title, headRefName: one.saved.branch, headRefOid: git(['rev-parse', one.saved.branch]), isCrossRepository: false, author: { login: 'owner' }, files: [] };
+  prs = [...take.map(row), build];
+  assert.equal((await call('--check')).code, 0);
+
+  // «Злий збірку без №99»: мітка на задачі діє і цього разу, і надалі. Стару збірку зливати не можна, її закриваємо першою; 101 тепер складається.
+  labels[99] = ['потрібна-людина'];
+  const three = await call();
+  assert.deepEqual([saved().tasks.map((x) => x.task), saved().branch !== one.saved.branch], [[96, 101], true]);
+  assert.match(three.text, new RegExp(`по одній команді:\\ngh pr close ${one.saved.branch}\\ngit push`));
+
+  // Лишилася одна готова: нової збірки немає, а стару все одно треба закрити.
+  labels[101] = ['потрібна-людина'];
+  const no = await call('--check');
+  assert.deepEqual([no.code, /відхилено, відкладено/.test(no.text)], [1, true]);
+  const four = await call();
+  assert.deepEqual([four.code, saved().branch, saved().closed], [0, null, [140]]);
+  assert.match(four.text, new RegExp(`gh pr close ${one.saved.branch}$`));
+
+  // GitHub не відповів: звіт зміни дізнається про це, а сторінка не показуватиме, що збірка йде.
+  hubDown.on = true;
+  await assert.rejects(call(), /не відповів/);
+  assert.deepEqual([saved().branch, saved().stopped, events.at(-1).state], [null, 'GitHub не відповів', 'failed']);
+});
+
+test('застаріла збірка: змінилася хоч одна задача — зливати не можна; main пішов уперед — теж', async (t) => {
+  const r = makeRepo(t);
+  const take = [r.task(96, { 'b.txt': 'b96\n' }), r.task(99, { 'c.txt': 'c\n' })];
+  const { sha } = await assemble({ take, git: r.git, check: pass });
+  const build = { headRefOid: sha };
+  assert.equal(outdated({ build, take, git: r.git }), null);
+  assert.match(outdated({ build, take: [take[0]], git: r.git }), /відхилено/);
+  assert.match(outdated({ build, take: [take[0], { ...take[1], sha: r.commit('night/99-x', { 'c.txt': 'c2\n' }) }], git: r.git }), /змінено після перевірки/);
 });
 
 test('вимкнений інтегратор нічого не робить', (t) => {
