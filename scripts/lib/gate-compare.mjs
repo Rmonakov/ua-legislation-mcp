@@ -138,17 +138,21 @@ const saidUnchecked = (c, nreg) => c.acts.some((y) => y.nreg === nreg && y.state
 
 /**
  * Змінювані елементи, про які гілка мовчить: main їх перевіряв, а в гілці їх немає ні серед перевірених, ні серед названих
- * неперевіреними. «Мовчить» гірше за «не перевірено»: людина прочитає це як «наслідків немає».
+ * неперевіреними. «Мовчить» гірше за «не перевірено»: людина прочитає це як «наслідків немає». Нова неперевірена зміна
+ * пояснює елементи однієї зміни того самого рядка (n); та, яку називав і main, не пояснює нічого.
  */
 function silentTargets(a, b) {
   const has = (xs, x) => xs.some((y) => y.nreg === x.nreg && y.eId === x.eId && y.kind === x.kind);
   const replaced = group(b.targets.filter((x) => !has(a.targets, x)), byLine); // у тому самому рядку тепер інший елемент
-  return a.targets.filter((x) => !has(b.targets, x) && !replaced.get(x.line)?.pop() && !b.unverified.some((u) => u.line === x.line) && !saidUnchecked(b, x.nreg));
+  const gone = a.targets.filter((x) => !has(b.targets, x) && !replaced.get(x.line)?.pop() && !saidUnchecked(b, x.nreg));
+  const said = group(extra(a.unverified, b.unverified, byLine), byLine);
+  return [...group(gone, (x) => [x.line, x.n ?? x.eId].join('|')).values()].flatMap((xs) => (said.get(xs[0].line)?.pop() ? [] : xs));
 }
 
 /** Зміни, які main називав неперевіреними, а гілка не називає — хоч і не застосувала. */
 function unnamedChanges(a, b) {
-  return extra(b.unverified, a.unverified, byLine).filter((x) => !b.applied.includes(x.line) && !saidUnchecked(b, x.nreg));
+  const applied = group(extra(a.applied, b.applied, (line) => line), (line) => line); // застосовані лише в гілці
+  return extra(b.unverified, a.unverified, byLine).filter((x) => !saidUnchecked(b, x.nreg) && !applied.get(x.line)?.pop());
 }
 
 /**

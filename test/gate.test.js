@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { effectsItems } from '../scripts/eval-effects.mjs';
 import { buildSets } from '../scripts/eval-search.mjs';
 import { LIMITS as REAL_LIMITS, compare as realCompare, confirmKey, effectsCases } from '../scripts/lib/gate-compare.mjs';
 import { readCases } from '../scripts/lib/offline.mjs';
@@ -337,6 +338,16 @@ test('ворота, наслідки: про змінюваний елемент
   const un = (line) => ({ line, nreg: '1-20', element: `стаття ${line}`, status: 'check_element' });
   assert.equal(compare(effects(two), effects({ unverified: [un(2)] }), LIST).code, 0); // сказано, що не перевірено
   assert.equal(compare(effects(two), effects({ ...two, targets: [two.targets[0], target(2, { eId: 'art_2a' })] }), LIST).code, 0); // той самий рядок, інший елемент
+  // У рядку вже була інша неперевірена зміна: вона нічого не каже про елемент, який зник.
+  assert.equal(compare(effects({ ...two, unverified: [un(2)] }), effects({ unverified: [un(2)] }), LIST).lists.silent.length, 1);
+  assert.equal(compare(effects({ ...two, unverified: [un(2)] }), effects({ unverified: [un(2), un(2)] }), LIST).code, 0); // а нова — каже
+  // Одна нова неперевірена зміна пояснює зникнення одного елемента, а не двох.
+  const pair = { targets: [target(1, { hits: 1 }), target(2), target(2, { eId: 'art_2b' })], hits: [hit(1)] };
+  assert.equal(compare(effects(pair), effects({ unverified: [un(2)] }), LIST).lists.silent.length, 1);
+  // Одна перенумерація — кілька елементів: її названо неперевіреною, тож пояснено всі.
+  const moved = { targets: [target(1, { hits: 1 }), ...range(3, (i) => target(2, { n: 5, kind: 'renumber', eId: `art_2_${i}` }))], hits: [hit(1)] };
+  assert.equal(compare(effects(moved), effects({ unverified: [un(2)] }), LIST).code, 0);
+  assert.equal(compare(effects(moved), effects(), LIST).lists.silent.length, 3);
   const act2 = { ...effect().acts[0], nreg: '5-20' };
   const other = (acts) => effects({ targets: [two.targets[0], target(2, { nreg: '5-20' })], acts: [effect().acts[0], ...acts] });
   assert.equal(compare(other([act2]), effects({ acts: [effect().acts[0], { ...act2, state: 'not_checked', reviewed: reviewed(20) }] }), LIST).code, 0); // сказано, що акт не перевірено цілком
@@ -349,6 +360,34 @@ test('ворота, наслідки: про змінюваний елемент
   const named = (n, x = {}) => effects({ unverified: range(n, un), ...x });
   atLimit(LIMITS.effects.unnamed, (n) => [named(40), named(40 - n)], /неперевірених змін, яких більше не названо/);
   assert.equal(compare(named(40), named(0, { applied: range(40, (i) => i) }), LIST).code, 0); // сервер тепер застосував ці зміни
+  assert.equal(compare(named(40, { applied: range(40, (i) => i) }), named(0, { applied: range(40, (i) => i) }), LIST).code, 1); // ті самі рядки main теж застосовував: це інші зміни
+});
+
+test('eval-effects: жодне поле відповіді сервера не губиться дорогою до порівняння', () => {
+  const linked = (x = {}) => ({ eligible: 4, reviewed: [{ nreg: '2-20', edition: '20260101' }], overLimit: [{ nreg: '3-20' }], errors: [], ...x });
+  const t = (x = {}) => ({ kind: 'delete', element: 'стаття 5', eId: 'art_5', newLabel: null, instruction: 3, line: 7, hits: [], ...x });
+  const h = { self: false, nreg: '2-20', edition: '20260101', where: 'пункт 3', snippet: 'відповідно до статті 5' };
+  const a = (x = {}) => ({ nreg: '1-20', edition: '20260101', notChecked: null, complete: false, linked: linked(), targets: [], ...x });
+  const items = (acts, x = {}, applied = []) => effectsItems({ acts, unverified: [], annexed: 0, ...x }, applied);
+
+  const r = items([a({ targets: [t({ hits: [h] }), t({ eId: 'art_6' })] })], { annexed: 2, unverified: [{ line: 9, nreg: '1-20', element: 'стаття 9', status: 'check_element', problem: 'x' }] }, [7, 8]);
+  assert.deepEqual(r.targets.map((x) => [x.line, x.n, x.eId, x.edition, x.hits, x.none]), [[7, 3, 'art_5', '20260101', 1, false], [7, 3, 'art_6', '20260101', 0, false]]);
+  assert.deepEqual(r.hits.map((x) => [x.line, x.eId, x.source, x.edition, x.where, x.quote]), [[7, 'art_5', '2-20', '20260101', 'пункт 3', 'відповідно до статті 5']]);
+  assert.deepEqual([r.unverified, r.annexed, r.applied], [[{ line: 9, nreg: '1-20', element: 'стаття 9', status: 'check_element' }], 2, [7, 8]]);
+  assert.deepEqual(r.acts, [{ nreg: '1-20', edition: '20260101', state: 'checked', problem: '', eligible: 4, reviewed: ['2-20@20260101'], overLimit: 1, offline: 0, failed: 0 }]);
+
+  // «Посилань немає» — лише коли переглянуто всі акти повного переліку і нічого не знайдено.
+  assert.deepEqual(items([a({ complete: true, targets: [t(), t({ hits: [h] })] })]).targets.map((x) => x.none), [true, false]);
+  // Бракує кешу — не збій коду; збій — не брак кешу.
+  const errors = [{ message: 'тексту немає в кеші' }, { message: 'x is not a function' }];
+  assert.deepEqual(items([a({ linked: linked({ errors }) })]).acts.map((x) => [x.state, x.offline, x.failed, x.problem]), [['checked', 1, 1, 'x is not a function']]);
+  const state = (notChecked) => items([a({ notChecked, linked: null })]).acts[0].state;
+  assert.deepEqual(['error: тексту немає в кеші', 'error: x is not a function', 'акт нечинний'].map(state), ['offline', 'failed', 'not_checked']);
+
+  // Змін окремим документом названо менше — видно.
+  const more = effects({ annexed: 3 });
+  assert.deepEqual(compare(more, effects({ annexed: 1 }), LIST).lists.unnamed.map((x) => [x.before, x.after]), [['змін окремим документом: 3', '1']]);
+  assert.equal(compare(more, effects({ annexed: 3 }), LIST).lists.unnamed.length, 0);
 });
 
 test('ворота, наслідки: менше переглянутих актів, збій, брак кешу', () => {
@@ -574,7 +613,7 @@ test('gate: той самий код — 0; корпус не запускаєт
   assert.match(full.out, /НЕМАЄ: 1 → 1/);
   assert.match(full.out, /посилань знайдено: 1 → 1/);
   assert.match(full.out, /потрібний акт перший: [1-9]\d* → /);
-  assert.match(full.out, /наслідки змін перевірено частково: на всіх справах, де є .* \(1\), але пов'язаних актів — до 3 .*; пошук — на \d+ запитах/);
+  assert.match(full.out, /наслідки змін перевірено частково: на всіх справах, де розпізнано .* \(1\), але пов'язаних актів — до 3 .*; пошук — на \d+ запитах/);
   assert.match(full.out, /Підсумок: ПРОЙДЕНО, код 0/);
 });
 

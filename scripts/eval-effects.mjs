@@ -41,7 +41,7 @@ export function effectsItems(view, applied = []) {
       failed: (l?.errors || []).filter((e) => failed(e.message)).length,
     });
     for (const t of a.targets) {
-      const target = { line: t.line, nreg: a.nreg, kind: t.kind, eId: t.eId, newLabel: t.newLabel, element: short(t.element, 160) };
+      const target = { line: t.line, n: t.instruction, nreg: a.nreg, kind: t.kind, eId: t.eId, newLabel: t.newLabel, element: short(t.element, 160) };
       // none — «посилань не знайдено» як висновок: переглянуто всі акти повного переліку.
       targets.push({ ...target, edition: a.edition, hits: t.hits.length, none: !t.hits.length && a.complete });
       for (const h of t.hits) hits.push({ ...target, self: h.self, source: h.nreg, edition: h.edition, where: h.where, quote: short(h.snippet, 300), hash: textHash(h.snippet) });

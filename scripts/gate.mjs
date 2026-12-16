@@ -463,7 +463,7 @@ async function gate(argv, log) {
     const { effects } = result.numbers;
     const reviewed = effects["пов'язаних актів переглянуто"][1];
     log(`  охоплення (решті бракує текстів у кеші): зміни ${covered(result.numbers.amendments, 'інструкцій')}, посилання ${covered(result.numbers.references, 'статей і пунктів')}, пов'язані акти в наслідках змін ${Math.round((100 * reviewed) / (reviewed + effects['бракує кешу'][1] || 1))} %`);
-    log(`  наслідки змін перевірено частково: на всіх справах, де є виключення, перенумерація чи нова редакція (${effects.справ[1]}), але пов'язаних актів — до ${LINKED_ACTS} на змінюваний акт (людині сервер переглядає більше); пошук — на ${result.numbers.search.запитів[1]} запитах`);
+    log(`  наслідки змін перевірено частково: на всіх справах, де розпізнано виключення, перенумерацію чи нову редакцію (${effects.справ[1]}), але пов'язаних актів — до ${LINKED_ACTS} на змінюваний акт (людині сервер переглядає більше); пошук — на ${result.numbers.search.запитів[1]} запитах`);
     const n = (k) => result.lists[k].length;
     if (confirmed.length) log(`  записів у confirmed.json (відповіді, підтверджені людиною): ${confirmed.length}`);
     if (n('warnings')) log(`  зникли застереження при «так»: ${n('warnings')}`);
