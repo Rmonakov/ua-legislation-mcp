@@ -2,13 +2,16 @@
 // .docx збираємо в тесті з вигаданого тексту.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { docxToText, parseDocumentXml, blocksText, readZipEntry } from '../src/docx.js';
 import { CacheOnlyClient, compareStatuses, leftColumnDiffs, parseExpected, statusGroup } from '../scripts/eval-amendments.mjs';
 import { loadConfig } from '../src/config.js';
+import { IndexStore } from '../src/index-store.js';
 import { RadaClient } from '../src/rada-client.js';
 import { startFakeRada } from './fake-rada.js';
 
@@ -199,4 +202,42 @@ test('CacheOnlyClient не робить жодного запиту: заста�
   assert.equal(await client.getDicts(), null); // довідників у кеші немає — без запиту
   assert.equal(fake.requests.length, before);
   assert.ok(client.misses.length >= 2);
+});
+
+test('--json: статус кожної інструкції і кожного посилання одним JSON; чого немає в кеші — offline, збій однієї справи не зупиняє решту', async () => {
+  const vars = { RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: fs.mkdtempSync(path.join(tmp, 'j-')) };
+  const online = new RadaClient(loadConfig(vars));
+  await new IndexStore(online, online.cfg).ensure();
+  await online.getDicts();
+  await online.getCard('1315-18');
+  await online.getText('1315-18', '20250828');
+  const before = fake.requests.length;
+  const dir = fs.mkdtempSync(path.join(tmp, 'cases-'));
+  const law = 'Закону України від 05.06.2014 № 1315-VII «Про стандартизацію»';
+  fs.writeFileSync(path.join(dir, 'a.txt'), `У ${law.replace('Закону', 'Законі')}:\n1) частину другу статті 23 викласти в такій редакції:\n«2. Друга частина тестової статті зі змінами.».\n`);
+  fs.writeFileSync(path.join(dir, 'r.txt'), `Згідно з частиною другою статті 23, статтею 999 ${law} і статтею 1 Конституції України.\n`);
+  fs.writeFileSync(path.join(dir, 'list.json'), JSON.stringify({
+    amendments: [{ id: 'one', date: '20251001', changes: ['a.txt'] }, { id: 'lost', date: '20251001', changes: ['немає.txt'] }],
+    references: [{ id: 'two', date: '20251001', file: 'r.txt' }],
+  }));
+  const run = (script, ...args) => {
+    const r = spawnSync(process.execPath, [fileURLToPath(new URL(`../scripts/${script}`, import.meta.url)), '--json', ...args], { encoding: 'utf8', env: { ...process.env, ...vars } });
+    return { code: r.status, err: r.stderr, json: r.status === 0 ? JSON.parse(r.stdout) : null };
+  };
+  const a = run('eval-amendments.mjs', '--cases', path.join(dir, 'list.json')).json;
+  assert.equal(a.tool, 'check_amendments');
+  assert.deepEqual(a.cases.map((c) => c.id), ['one', 'lost']);
+  const [it] = a.cases[0].items;
+  assert.deepEqual([a.cases[0].items.length, it.status, it.nreg, it.op, it.edition], [1, 'ok', '1315-18', 'restate', '20250828']);
+  assert.match(it.hash, /^[0-9a-f]{12}$/);
+  assert.match(a.cases[1].error, /ENOENT/);
+
+  const r = run('eval-references.mjs', '--cases', path.join(dir, 'list.json')).json;
+  assert.deepEqual(r.cases[0].items.map((x) => [x.nreg, x.state]), [['1315-18', 'found'], ['1315-18', 'missing'], ['254к/96-вр', 'offline']]);
+
+  assert.equal(run('eval-references.mjs').code, 1); // без списку справ
+  const noIndex = spawnSync(process.execPath, [fileURLToPath(new URL('../scripts/eval-amendments.mjs', import.meta.url)), '--json', '--cases', path.join(dir, 'list.json')], { encoding: 'utf8', env: { ...process.env, RADA_CACHE_DIR: path.join(tmp, 'порожньо') } });
+  assert.equal(noIndex.status, 2);
+  assert.match(noIndex.stderr, /Немає локального переліку документів/);
+  assert.equal(fake.requests.length, before);
 });

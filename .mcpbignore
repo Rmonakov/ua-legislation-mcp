@@ -14,3 +14,4 @@
 /NEXT.md
 /Dockerfile
 /.dockerignore
+/.claude/

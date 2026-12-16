@@ -8,7 +8,13 @@
 //   node scripts/eval-amendments.mjs <зміни.txt|.docx|.rtf> [--table <таблиця.docx|.rtf|.txt>] [<зміни2> [--table …]] … [--date РРРРММДД] [--report]
 //   --table  — порівняльна таблиця до попереднього файлу змін (.docx і .rtf читаються «як із Word»: клітинки через табуляцію);
 //   --date   — перевіряти в редакції на дату (як параметр date у check_amendments);
-//   --report — надрукувати ще й повний звіт інструмента (як його бачить користувач).
+//   --report — надрукувати ще й повний звіт інструмента (як його бачить користувач);
+//   --src    — код сервера з іншої теки (напр. копія main), типово — ця робоча копія.
+//
+// Для програм (ворота, scripts/gate.mjs):
+//   node scripts/eval-amendments.mjs --json --cases <список.json> [--src <тека>] [--shard 1/3]
+// друкує в stdout один JSON: статус кожної інструкції в кожній справі. Формат списку — у scripts/lib/offline.mjs.
+// У результаті є уривки текстів справ, тож зберігайте його поза репозиторієм.
 //
 // Очікувані статуси — файл <файл змін без розширення>.expected.txt поруч із прикладом (тримайте поза репозиторієм).
 // Формат: один рядок — одна інструкція, у порядку тексту змін; рядки з # і порожні — пропускаються.
@@ -29,14 +35,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadConfig } from '../src/config.js';
-import { docxToText } from '../src/docx.js';
-import { rtfToText } from '../src/rtf.js';
-import { IndexStore } from '../src/index-store.js';
 import { RadaClient, RadaError } from '../src/rada-client.js';
 import { STATUS_LABEL, normalizeForMatch } from '../src/amendments.js';
 import { COLUMN_OLD } from '../src/compare-table.js';
-import { checkAmendments, reportText, reportView } from '../src/check-amendments.js';
+import { actFailure, cacheOnly, openForCases, openOffline, option, readCases, readInput, shorten as short, textHash } from './lib/offline.mjs';
 
 const ERRORS = ['no_element', 'no_words', 'many_words', 'numbering'];
 const GROUP_WORD = { так: 'ok', перевірити: 'check_element', помилка: 'error', вручну: 'manual' };
@@ -45,7 +47,7 @@ const ALL_CODES = Object.keys(STATUS_LABEL);
 
 /** Група статусу: ok | check_element | error | manual | offline (не перевірено — немає в кеші чи інша помилка доступу). */
 export function statusGroup(status) {
-  if (status === 'offline' || status === 'not_checked') return 'offline';
+  if (status === 'offline' || status === 'failed' || status === 'not_checked') return 'offline';
   if (ERRORS.includes(status)) return 'error';
   if (status === 'unrecognized' || status === 'unsupported') return 'manual';
   return status;
@@ -117,79 +119,94 @@ export function leftColumnDiffs(tableView) {
 // ─── Клієнт без мережі ────────────────────────────────────────────────────
 
 /** RadaClient, що не робить жодного запиту: картки — з кешу без строку, тексти й довідники — лише з кешу. */
-export class CacheOnlyClient extends RadaClient {
-  constructor(cfg) {
-    super({ ...cfg, cardTtlMs: Infinity });
-    this.misses = [];
-  }
+export const CacheOnlyClient = cacheOnly(RadaClient, RadaError);
 
-  async _fetch(pathname) {
-    let p = pathname;
-    try {
-      p = decodeURIComponent(pathname);
-    } catch {
-      /* як є */
-    }
-    this.misses.push(p);
-    throw new RadaError('offline', 'немає в кеші (скрипт не звертається до порталу)');
-  }
+/**
+ * Статус кожної інструкції; «немає в кеші» (offline) і збій коду (failed) відокремлено від «не розпізнано».
+ * Відбитки: hash — текст елемента до зміни, change — слова й новий зміст з інструкції, result — текст після зміни.
+ */
+export function instructionItems(rep) {
+  return rep.results.map(({ ins, r, nreg }) => {
+    const a = nreg ? rep.acts.get(nreg) : null;
+    const failure = a && !a.results ? actFailure(a) : null;
+    return {
+      n: ins.n,
+      line: ins.line,
+      raw: ins.raw,
+      op: ins.op || null,
+      nreg: nreg || null,
+      edition: a?.edition || null,
+      status: failure || r.status,
+      problems: r.problems || [],
+      warn: Boolean(r.problems?.length),
+      element: r.ref || r.path || ins.targetRef || '',
+      eId: r.eId || null,
+      hash: textHash(r.oldText),
+      change: textHash(JSON.stringify([ins.words, ins.contentRaw, ins.newType, ins.newNums, ins.renumber].map((v) => v ?? null))),
+      result: textHash(r.newText),
+    };
+  });
+}
 
-  async _getConditional(pathname, file) {
-    let body;
+// ─── Для програм ──────────────────────────────────────────────────────────
+
+/** Справи зі списку → {tool, indexDate, cases: [{id, items, table} | {id, error}]}. Збій на одній справі не зупиняє решту. */
+export async function evaluateCases(cases, { mod, client, index, dicts }) {
+  const { checkAmendments, reportView } = await mod('check-amendments.js');
+  const out = [];
+  for (const c of cases) {
     try {
-      body = fs.readFileSync(file);
-    } catch {
-      return this._fetch(pathname);
+      const text = c.changes.map((f) => readInput(f).text).join('\n');
+      const table = c.tables?.length ? c.tables.map((f) => readInput(f).text).join('\n') : null;
+      const rep = await checkAmendments({ text, table, date: c.date || null, client, index, dicts, budgetMs: Infinity });
+      const blocks = reportView(rep).table?.blocks || [];
+      const sum = (f) => blocks.reduce((s, b) => s + (f(b) || 0), 0);
+      out.push({
+        id: c.id,
+        items: instructionItems(rep).map(({ problems, raw, n, ...x }) => ({ ...x, raw: short(raw, 220), problem: short(problems[0], 200) })),
+        table: { checked: sum((b) => b.checked), matched: sum((b) => b.matched) },
+      });
+    } catch (err) {
+      out.push({ id: c.id, error: String(err?.message || err) });
     }
-    let contentType = null;
-    try {
-      contentType = JSON.parse(fs.readFileSync(`${file}.meta.json`, 'utf8')).contentType || null;
-    } catch {
-      /* немає */
-    }
-    return { body, contentType, fromCache: true, notModified: true };
   }
+  return { tool: 'check_amendments', indexDate: index.loadedFrom || null, cases: out };
 }
 
 // ─── Запуск ───────────────────────────────────────────────────────────────
-
-function readInput(file) {
-  const buf = fs.readFileSync(file);
-  if (/\.docx$/i.test(file)) {
-    const r = docxToText(buf);
-    const notes = r.numbered ? [`у ${path.basename(file)} ${r.numbered} абзаців з автоматичною нумерацією — номери («1)», «2.») не відтворено`] : [];
-    return { text: r.text, notes };
-  }
-  if (/\.rtf$/i.test(file)) return { text: rtfToText(buf).text, notes: [] };
-  if (/\.(txt|md)$/i.test(file)) return { text: buf.toString('utf8').replace(/^﻿/, ''), notes: [] };
-  throw new Error(`${path.basename(file)}: підтримуються лише .txt, .docx і .rtf`);
-}
 
 function parseArgs(argv) {
   const examples = [];
   let date = null;
   let report = false;
+  let src;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--table') {
       if (!examples.length || !argv[i + 1]) throw new Error('--table іде після файлу змін і потребує назви файлу таблиці');
       examples[examples.length - 1].table = argv[++i];
     } else if (a === '--date') date = argv[++i];
+    else if (a === '--src') src = path.resolve(argv[++i] || '.');
     else if (a === '--report') report = true;
     else if (a === '--help' || a === '-h') return null;
     else examples.push({ changes: a, table: null });
   }
   if (date && !/^\d{8}$/.test(date)) throw new Error('--date — у форматі РРРРММДД');
-  return { examples, date, report };
+  return { examples, date, report, src };
 }
 
 const pct = (a, b) => (b ? `${Math.round((100 * a) / b)}%` : '—');
-const short = (s, n = 110) => {
-  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
-  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
-};
+
+async function mainJson(argv) {
+  const list = option(argv, '--cases');
+  if (!list) throw new Error('--json потребує --cases <список.json> (формат — у scripts/lib/offline.mjs)');
+  const src = option(argv, '--src');
+  const result = await evaluateCases(readCases(list, 'amendments', option(argv, '--shard')), await openForCases(src));
+  await new Promise((done) => process.stdout.write(JSON.stringify(result), done));
+}
 
 async function main() {
+  if (process.argv.includes('--json')) return mainJson(process.argv.slice(2));
   let args;
   try {
     args = parseArgs(process.argv.slice(2));
@@ -198,19 +215,12 @@ async function main() {
     process.exit(2);
   }
   if (!args || !args.examples.length) {
-    console.error('Використання: node scripts/eval-amendments.mjs <зміни.txt|.docx|.rtf> [--table <таблиця.docx|.rtf>] … [--date РРРРММДД] [--report]');
+    console.error('Використання: node scripts/eval-amendments.mjs <зміни.txt|.docx|.rtf> [--table <таблиця.docx|.rtf>] … [--date РРРРММДД] [--report] [--src <тека>]');
     console.error('Формат файлу очікуваних статусів (<зміни>.expected.txt) — у шапці скрипта.');
     process.exit(2);
   }
-  const cfg = loadConfig();
-  const client = new CacheOnlyClient(cfg);
-  const index = new IndexStore(null, client.cfg);
-  if (!fs.existsSync(index.file)) {
-    console.error(`Немає локального переліку документів (${index.file}). Спершу запустіть сервер і виконайте пошук (search_acts).`);
-    process.exit(2);
-  }
-  index._load();
-  const dicts = await client.getDicts();
+  const { mod, client, index, dicts } = await openOffline(args.src);
+  const { checkAmendments, reportText, reportView } = await mod('check-amendments.js');
 
   const total = { ins: 0, recognized: 0, offline: 0, compared: 0, same: 0, paras: 0, matched: 0, diffs: 0, left: 0, wantDiffs: 0, foundDiffs: 0 };
   for (const ex of args.examples) {
@@ -235,12 +245,7 @@ async function main() {
     const view = reportView(rep);
     if (args.report) console.log(`\n${reportText(view)}\n`);
 
-    // Статус кожної інструкції; «немає в кеші» відокремлюємо від «не розпізнано».
-    const items = rep.results.map(({ ins, r, nreg }) => {
-      const a = nreg ? rep.acts.get(nreg) : null;
-      const offline = a && (a.error || a.skipped) && !a.results;
-      return { n: ins.n, line: ins.line, raw: ins.raw, nreg, status: offline ? 'offline' : r.status, problems: r.problems || [], element: r.ref || r.path || ins.targetRef || '' };
-    });
+    const items = instructionItems(rep);
     const by = (g) => items.filter((x) => statusGroup(x.status) === g).length;
     const offline = by('offline');
     const recognized = items.length - by('manual') - offline;
@@ -334,7 +339,7 @@ async function main() {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch((err) => {
-    console.error(err?.stack || err);
-    process.exit(1);
+    console.error(err?.kind === 'no_index' ? err.message : err?.stack || err);
+    process.exit(err?.kind === 'no_index' ? 2 : 1);
   });
 }
