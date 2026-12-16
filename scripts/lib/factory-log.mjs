@@ -39,8 +39,8 @@ function readJson(file) {
 export function factoryPaths(env = process.env) {
   if (env.RADA_FACTORY_DIR) return { dir: env.RADA_FACTORY_DIR, nightDir: env.RADA_FACTORY_REPORTS || null };
   try {
-    const { nightDir } = readJson(env.RADA_GATE_CONFIG || path.join(os.homedir(), '.ua-legislation-gate.json'));
-    return typeof nightDir === 'string' && path.isAbsolute(nightDir) ? { dir: path.join(path.dirname(nightDir), 'zavodyk'), nightDir } : null;
+    const { nightDir, integrator } = readJson(env.RADA_GATE_CONFIG || path.join(os.homedir(), '.ua-legislation-gate.json'));
+    return typeof nightDir === 'string' && path.isAbsolute(nightDir) ? { dir: path.join(path.dirname(nightDir), 'zavodyk'), nightDir, integrator: integrator === true } : null;
   } catch {
     return null;
   }
@@ -187,7 +187,7 @@ function replaceFile(file, text) {
 }
 
 /** Перерахувати стан і покласти його поруч зі сторінкою. */
-export function writeState({ dir, nightDir }, now = Date.now()) {
+export function writeState({ dir, nightDir, integrator = false }, now = Date.now()) {
   // Спершу сторінка, потім стан: за ним відкрита вкладка перезавантажується — і має отримати вже нову.
   const page = fs.readFileSync(PAGE, 'utf8');
   const copy = path.join(dir, 'zavodyk.html');
@@ -197,7 +197,7 @@ export function writeState({ dir, nightDir }, now = Date.now()) {
   // Поки писали, інший процес міг додати подію — тоді ще раз, щоб не лишити старішого стану.
   for (let tries = 3; tries > 0; tries -= 1) {
     const before = size();
-    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null };
+    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null, integrator };
     // «<» екрануємо: назва задачі не має закрити тег сторінки.
     replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
     if (size() === before) break;

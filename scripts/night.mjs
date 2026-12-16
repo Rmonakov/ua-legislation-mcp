@@ -176,7 +176,7 @@ export function reportText(r, date) {
     const what = t.result === 'pr' ? `чернетка ${t.pr}` : t.result.replace('-', ' ');
     out.push(`- Задача ${t.number}${t.title ? ` «${line(t.title, 90)}»` : ''}: ${what} (${facts}).${t.note ? ` ${line(t.note)}` : ''}`);
   }
-  if (r.build) out.push(buildLine(r.build));
+  if (r.build && (r.build.branch || r.build.skip?.length || r.build.stopped)) out.push(buildLine(r.build));
   if (!r.tasks.length && !r.stopped) out.push('- Задач, які можна взяти, не було.');
   if (r.skipped?.length) out.push(`Пропущено: ${r.skipped.map((s) => `${s.number} — ${line(s.reason, 80)}`).join('; ')}.`);
   if (r.stopped) out.push(`Зупинено раніше: ${line(r.stopped)}`);
@@ -256,7 +256,7 @@ function pick(arg) {
   if (separate) {
     fs.mkdirSync(path.join(top, path.dirname(ACTIVE)), { recursive: true });
     fs.writeFileSync(path.join(top, ACTIVE), `${id}\n`);
-    fs.rmSync(path.join(path.dirname(path.join(repo, ACTIVE)), 'zbirka.json'), { force: true }); // збірка минулої зміни до цього звіту не належить
+    fs.rmSync(path.join(top, path.dirname(ACTIVE), 'zbirka.json'), { force: true }); // збірка минулої зміни до цього звіту не належить
   }
   const picked = pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night, integrator });
   if (separate) note({ kind: 'shift-start', id, scheduled, tasks: picked.tasks.map(({ number, title }) => ({ number, title })) });

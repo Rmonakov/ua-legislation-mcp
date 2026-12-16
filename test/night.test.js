@@ -103,6 +103,7 @@ test('звіт: збірка — з адресою PR; що не ввійшло 
   assert.match(reportProblems(r({ ...build, pr: null })).join(), /немає адреси її PR/);
   assert.match(reportProblems(r({ pr: build.pr })).join(), /збірки немає/);
   assert.match(reportText(r(build), '2026-12-17'), /Збірка https:\S+140: задачі 96, 101 перевірено разом — «Злий збірку»\. Не ввійшли: №99 — разом із №96 стало гірше\./);
+  assert.doesNotMatch(reportText(r({ branch: null, tasks: [], skip: [], stopped: null, pr: null }), '2026-12-17'), /бірк/); // готова одна задача — складати нічого
   assert.match(reportText(r({ ...build, branch: null, pr: null, stopped: 'кеш змінився' }), '2026-12-17'), /Збірки немає\.[^]*Решту не перевірено: кеш змінився/);
 });
 
