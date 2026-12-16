@@ -404,6 +404,27 @@ test('gate: закомічене погіршення порівнюється �
   }
 });
 
+test('gate: не вдалося прибрати тимчасову теку (Windows тримає файл) — результат воріт не губиться', () => {
+  const busy = path.join(tmp, 'зайнято.cjs');
+  const stuck = path.join(tmp, 'main', 'run-old');
+  fs.writeFileSync(busy, "const fs = require('node:fs'); const rm = fs.rmSync;\nfs.rmSync = (p, o) => { if (/run-[^\\\\/]*$/.test(String(p))) throw Object.assign(new Error('EPERM, Permission denied'), { code: 'EPERM' }); return rm(p, o); };\n");
+  fs.mkdirSync(stuck, { recursive: true });
+  fs.utimesSync(stuck, new Date('2020-01-01'), new Date('2020-01-01'));
+  try {
+    const held = { NODE_OPTIONS: `--require "${busy.replace(/\\/g, '/')}"` };
+    const r = gate(['--full'], held);
+    assert.match(r.out, /можна застосувати: 1 → 1/);
+    assert.match(r.out, /тимчасову теку .*не вдалося прибрати/);
+    assert.match(r.out, /залишок давнього прогону .*не вдалося прибрати/);
+    assert.equal(r.code, 0, r.out);
+    // Збій прибирання не робить із «гірше» чи «не перевірено» — «пройдено».
+    degraded(FALSE_OK, () => assert.equal(gate(['--full'], held).code, 1));
+    assert.equal(gate(['--full'], { ...held, RADA_CACHE_DIR: path.join(tmp, 'порожній-кеш') }).code, 2);
+  } finally {
+    for (const n of fs.readdirSync(path.join(tmp, 'main'))) if (n.startsWith('run-')) fs.rmSync(path.join(tmp, 'main', n), { recursive: true, force: true });
+  }
+});
+
 test('gate: попереджає, коли гілка змінює самі ворота чи команду тестів; прибирає залишки перерваних прогонів', () => {
   const pkg = path.join(repo, 'package.json');
   const was = fs.readFileSync(pkg, 'utf8');
