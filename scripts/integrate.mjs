@@ -43,9 +43,10 @@ export function choose({ owner, prs, stuck = [], without = [], passed }) {
 
 /**
  * Скласти задачі по одній. check(sha, разом) → { code, reasons } — ворота; git(args, opts) → текст або помилка.
+ * rejected — PR зміни, які власник закрив без злиття: самі вони не ввійдуть, але й те, що на них спирається, — теж.
  * Повертає { sha, tasks, skip, stopped }: sha — останній перевірений стан; stopped — чому далі не перевірено.
  */
-export async function assemble({ take, skip = [], git, check, progress = () => {} }) {
+export async function assemble({ take, skip = [], rejected = [], git, check, progress = () => {} }) {
   const main = git(['rev-parse', '--verify', `${MAIN}^{commit}`]);
   const out = [...skip];
   const tasks = [];
@@ -56,7 +57,7 @@ export async function assemble({ take, skip = [], git, check, progress = () => {
     progress({ now: t.task, tasks: tasks.map((x) => x.task) });
     if (stopped) { out.push({ ...t, reason: 'не перевірено: ворота не змогли відповісти' }); continue; }
     // Гілка спирається на давнішу задачу (у них спільні коміти, яких немає в main) — без тієї її не взяти: вийняте повернулося б із нею.
-    const needs = out.find((x) => x.sha && x.pr < t.pr && !inside(git(['merge-base', x.sha, t.sha]), main));
+    const needs = [...out, ...rejected].find((x) => x.sha && x.pr < t.pr && !inside(git(['merge-base', x.sha, t.sha]), main));
     if (needs) { out.push({ ...t, reason: `спирається на №${needs.task}, якої у збірці немає` }); continue; }
     if (inside(t.sha, main)) { out.push({ ...t, reason: 'уже в main' }); continue; }
     let tree;
@@ -88,10 +89,10 @@ export async function assemble({ take, skip = [], git, check, progress = () => {
 }
 
 /** Куди класти: стара збірка — початок нової — та сама гілка й той самий PR; інакше нова гілка, а старі PR закрити. */
-export function target({ builds, sha, date, inside }) {
+export function target({ builds, sha, date, inside, taken = [] }) {
   const last = [...builds].sort((a, b) => b.number - a.number)[0];
   if (last && inside(last.headRefOid, sha)) return { branch: last.headRefName, pr: last.number, close: builds.filter((b) => b !== last) };
-  const used = new Set(builds.map((b) => b.headRefName));
+  const used = new Set([...builds.map((b) => b.headRefName), ...taken]); // і гілки закритих збірок: на GitHub вони лишаються
   let branch = `nightly/${date}`;
   for (let n = 2; used.has(branch); n += 1) branch = `nightly/${date}-${n}`;
   return { branch, pr: null, close: builds };
@@ -132,29 +133,36 @@ async function runGate({ git, repo, sha, jobs, cfg, log }) {
   const once = () => new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(repo, 'scripts', 'gate.mjs'), ...(jobs ? ['--jobs', jobs] : [])], { cwd: repo, stdio: ['ignore', 'pipe', 'inherit'] });
     let text = '';
-    child.stdout.on('data', (d) => { text += d; process.stdout.write(d); });
+    child.stdout.on('data', (d) => { text += d; });
     child.on('error', reject);
-    child.on('close', (code) => resolve({ code, reasons: [...text.matchAll(/^(?:Гірше|Не перевірено): (.+)$/gm)].map((m) => m[1].trim()) }));
+    child.on('close', (code) => { log(text.trim().split('\n').pop() || `ворота: код ${code}`); resolve({ code, reasons: [...text.matchAll(/^(?:Гірше|Не перевірено): (.+)$/gm)].map((m) => m[1].trim()) }); });
   });
   const first = await once();
   return [0, 1].includes(first.code) ? first : once();
 }
 
-async function main(argv) {
+/** Уся робота. gh(...) → розібрана відповідь GitHub; повертає код виходу. */
+export async function integrate(argv, { cwd = process.cwd(), cfg = loadGateConfig(), log = console.log, gh: ask = null } = {}) {
   const args = parseArgs(argv);
-  const log = (s) => console.log(s);
-  const cfg = loadGateConfig();
   if (cfg.integrator !== true) { log('Інтегратора вимкнено: вмикає його власник.'); return 0; }
-  const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+  const repo = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8' }).trim();
   const git = (a, { env } = {}) => execFileSync('git', a, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...env } }).trim();
   if (path.resolve(repo, git(['rev-parse', '--git-dir'])) === path.resolve(repo, git(['rev-parse', '--git-common-dir']))) throw new Error('збірку робимо лише в окремій робочій копії: в основній теці може бути чиясь робота');
   if (git(['status', '--porcelain'])) throw new Error('у робочій копії є незакомічені зміни');
   git(['fetch', '-q', '--prune', 'origin']);
-  const gh = (...a) => JSON.parse(execFileSync('gh', a, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }));
+  const gh = ask || ((...a) => JSON.parse(execFileSync('gh', a, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 })));
   const owner = gh('repo', 'view', '--json', 'owner').owner.login;
   const prs = gh('pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,title,headRefName,headRefOid,isCrossRepository,author');
   const stuck = gh('issue', 'list', '--state', 'open', '--label', STUCK, '--limit', '200', '--json', 'number').map((i) => i.number);
   const { take, skip } = choose({ owner, prs, stuck, without: args.without, passed: (sha) => gatePassed(cfg.reportsDir, sha) });
+
+  // Закриті без злиття: їхніх гілок на GitHub може вже не бути, а самі коміти GitHub зберігає.
+  const rejected = gh('pr', 'list', '--state', 'closed', '--limit', '200', '--json', 'number,headRefName,headRefOid,isCrossRepository,mergedAt')
+    .filter((p) => !p.mergedAt && !p.isCrossRepository && taskOf(p.headRefName))
+    .map((p) => ({ task: taskOf(p.headRefName), pr: p.number, sha: p.headRefOid }));
+  for (const p of take.length < 2 ? [] : rejected) {
+    try { git(['cat-file', '-e', `${p.sha}^{commit}`]); } catch { git(['fetch', '-q', 'origin', `refs/pull/${p.pr}/head`]); }
+  }
 
   const back = git(['rev-parse', '--abbrev-ref', 'HEAD']) === 'HEAD' ? ['--detach', git(['rev-parse', 'HEAD'])] : [git(['rev-parse', '--abbrev-ref', 'HEAD'])];
   const tell = (x) => note({ kind: 'build', ...x });
@@ -164,7 +172,7 @@ async function main(argv) {
     log(`Складаю задачі: ${take.map((t) => t.task).join(', ')}`);
     try {
       r = await assemble({
-        take, skip, git,
+        take, skip, rejected, git,
         check: (sha, tasks) => { log(`Разом: ${tasks.join(', ')}`); return runGate({ git, repo, sha, jobs: args.jobs, cfg, log }); },
         progress: (x) => tell({ state: 'working', ...x }),
       });
@@ -189,7 +197,8 @@ async function main(argv) {
   const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
   const builds = prs.filter((p) => BUILD.test(p.headRefName) && !p.isCrossRepository && p.author?.login === owner);
   const inside = (a, b) => { try { git(['merge-base', '--is-ancestor', a, b]); return true; } catch { return false; } };
-  const to = target({ builds, sha: r.sha, date, inside });
+  const taken = git(['for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin/nightly']).split('\n').filter(Boolean);
+  const to = target({ builds, sha: r.sha, date, inside, taken });
   git(['branch', '-f', to.branch, r.sha]);
   const { title, body } = describe({ ...r, date });
   fs.writeFileSync(path.join(repo, OUT, 'zbirka.md'), body);
@@ -204,7 +213,7 @@ async function main(argv) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
-    process.exitCode = await main(process.argv.slice(2));
+    process.exitCode = await integrate(process.argv.slice(2));
   } catch (err) {
     console.log(`Не вдалося: ${String(err?.stderr || err?.message || err).trim()}`);
     process.exitCode = 2;
