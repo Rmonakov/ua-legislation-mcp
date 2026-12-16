@@ -143,7 +143,11 @@ test('HTTP: нова методика діє з наступного підкл�
   const child = spawn(process.execPath, [CLI, '--http', '--port', String(port)], { env: env({ RADA_GUIDES_DIR: dir }), stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`HTTP server did not start: ${stderr}`)), 10000);
+    // На завантаженому комп'ютері запуск триває довго; покинутий процес не дав би файлу тестів завершитися.
+    const t = setTimeout(() => {
+      child.kill();
+      reject(new Error(`HTTP server did not start: ${stderr}`));
+    }, 60000);
     child.stderr.on('data', (d) => {
       stderr += d;
       if (stderr.includes('Стан:')) {

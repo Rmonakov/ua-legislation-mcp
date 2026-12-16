@@ -1074,9 +1074,10 @@ test('дуже довгий текст не зупиняє сервер: 200 т�
   };
   for (const [name, text] of Object.entries(texts)) {
     const { instructions } = parseInstructions(text);
-    const started = Date.now();
+    // Час процесора, а не годинник: на завантаженому комп'ютері він майже не росте.
+    const started = process.cpuUsage();
     const found = missedChanges(text, instructions);
-    const ms = Date.now() - started;
+    const ms = Math.round(process.cpuUsage(started).user / 1000);
     if (process.env.SHOW_MS) console.log(`${name}: ${ms} мс, ${found.length}${found.some((x) => x.rest) ? ', не до кінця' : ''}`);
     assert.ok(ms < 6000, `${name}: ${ms} мс`); // на вільному комп'ютері — до 1,5 с
   }
