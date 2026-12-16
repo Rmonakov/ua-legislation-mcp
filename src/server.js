@@ -14,7 +14,7 @@ import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
 import { statsOf } from './usage-stats.js';
-import { normalizeForSearch } from './index-store.js';
+import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
 import { LinksStore, RELATION_FILTERS, RELATION_NAMES, groupRelations, parseCardLinks, relationsOf, withCardCounts } from './links.js';
 
@@ -98,6 +98,14 @@ function json(obj) {
 // Запит, що починається видом затвердженого документа: «Положення про Міністерство …», «Порядок ведення …».
 const APPROVED_DOC_QUERY = /^(положення|порядок|правила|статут|інструкція|регламент|методика|методичні\s+рекомендації)\s+(?:про\s+)?(.+)$/iu;
 
+/** Як зрозуміли скорочення запиту («ПКУ» — «Податковий кодекс України»): людина має бачити, що саме шукали. */
+function abbreviationNote({ expanded, asIsOnly }) {
+  if (!expanded?.length) return [];
+  const list = expanded.map((e) => `«${e.from}» — «${e.to}»`).join('; ');
+  const asIs = asIsOnly ? ', але за повною назвою нічого не знайдено; нижче — назви, де скорочення стоїть як є' : '';
+  return [`Скорочення розкрито: ${list}${asIs}. Якщо йдеться про інше, напишіть повну назву.`];
+}
+
 /** Порожній результат search_acts: що саме перевірено і чому це ще не означає, що акта немає. */
 function notFoundText(query, r, inForceOnly) {
   const asOf = r.asOf instanceof Date && !Number.isNaN(r.asOf.getTime())
@@ -108,6 +116,7 @@ function notFoundText(query, r, inForceOnly) {
   const note = [asOf, 'без архівних копій давніх редакцій'].filter(Boolean).join('; ');
   const lines = [
     `За запитом «${query}» у назвах актів нічого не знайдено.`,
+    ...abbreviationNote(r),
     `Що перевірено: ${what} ${count} ${inForceOnly ? 'чинних ' : ''}документів бази «Законодавство України» (${note}).`,
   ];
   if (r.words?.length) {
@@ -282,8 +291,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       return { mode: 'index', ...index.searchEx(query, { limit, inForceOnly, partial }), asOf: index.loadedFrom };
     }
     // Індекс ще завантажується — офіційний пошук порталу за назвою.
-    const r = await client.findByName(query);
-    return { mode: 'find', state, found: r };
+    const { query: full, expanded } = expandAbbreviations(query);
+    const r = await client.findByName(full);
+    return { mode: 'find', state, found: r, expanded };
   }
 
   /**
@@ -326,6 +336,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       title: 'Пошук нормативно-правових актів',
       description:
         'Шукає акти в базі «Законодавство України» за словами назви (і в інших формах слова: «стратегія» знайде «Про Стратегію …»), номером (1315-VII, 1178-2022-п), датою прийняття (05.06.2014) або роком. ' +
+        'Розуміє звичні скорочення (ПКУ, ЦКУ, КУпАП, «ЗУ про …», «Регламент КМУ») і пише, як їх розкрито. ' +
         'Шукає лише в назвах, не в тексті: порожній результат не означає, що акта немає. ' +
         'Повертає код документа nreg, статус, реквізити й дату поточної редакції. nreg потрібен для решти інструментів. ' +
         'Перший пошук завантажує офіційний перелік документів (~50 МБ) і може тривати до хвилини.',
@@ -346,6 +357,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           if (r.partial) {
             return ok([
               `Акта, у назві якого є всі слова запиту «${query}» (як є чи в іншій формі${r.formWords.length < r.words.length ? `; в інших формах — лише перші ${r.formWords.length} слів` : ''}), не знайдено.`,
+              ...abbreviationNote(r),
               `Найближчі за частиною слів (${r.docs.length}) — перевірте, чи це потрібний акт:`,
               ...r.docs.map((d) => `${docLine(d, dicts)}\n  немає в назві: ${r.missing.get(d.nreg).map((w) => `«${w}»`).join(', ')}`),
               '',
@@ -353,9 +365,10 @@ export function createMcpServer({ client, index, links = null, compat = false, o
               ...extra,
             ].join('\n'));
           }
-          return ok([`Знайдено (${r.docs.length}):`, ...r.docs.map((d) => docLine(d, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.', ...extra].join('\n'));
+          return ok([`Знайдено (${r.docs.length}):`, ...abbreviationNote(r), ...r.docs.map((d) => docLine(d, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.', ...extra].join('\n'));
         }
-        const note = r.state === 'building' ? 'Локальний перелік документів ще завантажується; результат з офіційного пошуку порталу.' : 'Локальний перелік документів недоступний; результат з офіційного пошуку порталу.';
+        const why = r.state === 'building' ? 'Локальний перелік документів ще завантажується; результат з офіційного пошуку порталу.' : 'Локальний перелік документів недоступний; результат з офіційного пошуку порталу.';
+        const note = [why, ...abbreviationNote(r)].join('\n');
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
         if (r.found.candidates.length) return ok([note, 'Можливі збіги:', ...r.found.candidates.map((c) => `${c.nreg} — ${c.title}`)].join('\n'));
         return ok(`${note}\nНічого не знайдено. Спробуйте ще раз за хвилину — тоді спрацює повний пошук.`);
