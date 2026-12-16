@@ -14,6 +14,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gatePassed } from '../.claude/hooks/guard.mjs';
 import { checkPrivateDir, loadGateConfig } from './gate.mjs';
+import { note } from './lib/factory-log.mjs';
 
 /** Усі числа й назви нічної зміни — тут; навичка бере їх із виводу pick. */
 export const NIGHT = {
@@ -162,9 +163,12 @@ function writeReport(file) {
   fs.writeFileSync(path.join(nightDir, `${name}.json`), `${JSON.stringify({ date, ...r }, null, 2)}\n`, { flag: 'wx' });
   fs.writeFileSync(path.join(nightDir, `${name}.md`), text, { flag: 'wx' });
   const night = path.join(git('rev-parse', '--show-toplevel'), path.dirname(ACTIVE));
+  let id = null; // позначки немає — ця зміна й не починалася (ніч пропущено): чужої не закриваємо
+  try { id = fs.readFileSync(path.join(night, 'active'), 'utf8').trim(); } catch { /* див. вище */ }
   if (fs.existsSync(path.join(night, 'active'))) fs.renameSync(path.join(night, 'active'), path.join(night, 'done'));
   else if (fs.existsSync(night)) fs.writeFileSync(path.join(night, 'done'), '');
   if (fs.existsSync(path.join(night, 'done'))) fs.utimesSync(path.join(night, 'done'), new Date(), new Date()); // для запобіжника: зміну завершено
+  if (id) note({ kind: 'shift-end', id, stopped: r.stopped || null, tasks: r.tasks.map(({ number, title, result, pr }) => ({ number, title, result, pr })) });
   console.log(`Звіт записано: ${name}.md. Нічну зміну завершено.`);
   return 0;
 }
@@ -188,11 +192,15 @@ function pick(arg) {
   const branches = run('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads/night/']).split(/\r?\n/).filter(Boolean);
   // Лише в окремій робочій копії: в основній теці працює людина, і нічні обмеження їй заважали б.
   const top = git('rev-parse', '--show-toplevel');
-  if (path.resolve(top, git('rev-parse', '--git-dir')) !== path.resolve(top, git('rev-parse', '--git-common-dir'))) {
+  const id = new Date().toISOString(); // за ним сторінка «Заводик» упізнає, яку саме зміну завершено
+  const separate = path.resolve(top, git('rev-parse', '--git-dir')) !== path.resolve(top, git('rev-parse', '--git-common-dir'));
+  if (separate) {
     fs.mkdirSync(path.join(top, path.dirname(ACTIVE)), { recursive: true });
-    fs.writeFileSync(path.join(top, ACTIVE), `${new Date().toISOString()}\n`);
+    fs.writeFileSync(path.join(top, ACTIVE), `${id}\n`);
   }
-  console.log(JSON.stringify(pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night }), null, 2));
+  const picked = pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night });
+  if (separate) note({ kind: 'shift-start', id, scheduled, tasks: picked.tasks.map(({ number, title }) => ({ number, title })) });
+  console.log(JSON.stringify(picked, null, 2));
   return 0;
 }
 

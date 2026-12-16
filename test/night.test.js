@@ -130,7 +130,7 @@ test('report: пише обидва файли в nightDir і не затира�
   git('init', '-q', '-b', 'main');
   git('commit', '-q', '--allow-empty', '-m', 'a');
   git('branch', 'night/4-a');
-  fs.writeFileSync(active, '');
+  fs.writeFileSync(active, '2026-12-17T01:30:00.000Z\n');
   const report = () => spawnSync(process.execPath, [path.join(REPO, 'scripts/night.mjs'), 'report', data], { cwd: wt, encoding: 'utf8', env: { ...process.env, RADA_GATE_CONFIG: cfg } });
   fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done({ gate: 2 })] }));
   const bad = report();
@@ -146,6 +146,9 @@ test('report: пише обидва файли в nightDir і не затира�
   assert.equal(report().status, 0);
   assert.ok(!fs.existsSync(active), 'зміну завершено');
   assert.equal(report().status, 0);
+  // Сторінці «Заводик» — кінець саме цієї зміни, один раз: у другому звіті позначки вже немає.
+  const events = fs.readFileSync(path.join(dir, 'zavodyk', 'events.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(events.map((e) => [e.kind, e.id, e.tasks[0].result]), [['shift-end', '2026-12-17T01:30:00.000Z', 'pr']]);
   const files = fs.readdirSync(nightDir).sort();
   assert.equal(files.length, 4, files.join());
   assert.equal(JSON.parse(fs.readFileSync(path.join(nightDir, files.find((f) => f.endsWith('.json'))), 'utf8')).tasks[0].gate, 0);
