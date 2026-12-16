@@ -603,12 +603,14 @@ export function projectView(res) {
 
   // ── Наслідки: чи переглянуто посилання на елемент, який змінюють ──
   const unverified = new Set(effects.unverified.filter((u) => u.status !== 'ok').map((u) => u.instruction)); // про застосовані каже «effects_unseen»
+  const shifting = new Set(effects.unverified.filter((u) => u.status === 'ok').map((u) => u.instruction)); // зокрема вставки, після яких номери наступних зсуваються
   const effActs = effects.acts.filter((e) => of(e.nreg).length);
   const rawTargets = new Map(eff.acts.flatMap((e) => (e.targets || []).map((t) => [`${e.nreg}|${t.eId}`, t])));
   const targetOf = (nreg, eId) => effActs.find((e) => e.nreg === nreg)?.targets.find((t) => t.eId === eId) || null;
   /** 'none' — на таке не посилаються; 'clear' — переглянуто все, посилань не знайдено; 'hits'; 'partial'; 'unseen' — не шукали. */
   const effectState = (c) => {
     const { ins, r } = c;
+    if (ins.op === 'insert_element' && shifting.has(c.n)) return 'unseen';
     if (!['delete_element', 'restate', 'renumber', 'replace_elements'].includes(ins.op)) return 'none';
     if (ins.op !== 'renumber' && ins.op !== 'replace_elements' && NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return 'none';
     const act = effActs.find((e) => e.nreg === c.nreg);
@@ -973,7 +975,16 @@ export function projectView(res) {
       text: `${head}${details.length ? ` (${details.join('; ')})` : ''}. Висновку «ніхто не посилається» робити не можна`,
     });
   }
-  const unseen = changes.filter((c) => c.r.status === 'ok' && effectState(c) === 'unseen');
+  const allUnseen = changes.filter((c) => c.r.status === 'ok' && effectState(c) === 'unseen');
+  const moved = allUnseen.filter((c) => c.ins.op === 'insert_element');
+  if (moved.length) {
+    addSelf({
+      kind: 'effects_unseen', changes: moved.map((c) => c.n), lines: moved.map((c) => c.line), acts: uniq(moved.map((c) => c.nreg)),
+      title: 'Посилання після вставки', after: ` (${listed(moved, (c) => c.where)})`,
+      text: 'номери наступних абзаців чи частин зсуваються. Чи посилаються на них інші норми, для таких змін сервер не перевіряє',
+    });
+  }
+  const unseen = allUnseen.filter((c) => c.ins.op !== 'insert_element');
   if (unseen.length) {
     addSelf({
       kind: 'effects_unseen', changes: unseen.map((c) => c.n), lines: unseen.map((c) => c.line), acts: uniq(unseen.map((c) => c.nreg)),

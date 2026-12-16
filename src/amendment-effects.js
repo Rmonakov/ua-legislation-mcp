@@ -152,9 +152,9 @@ export function collectTargets(a, unsearched = () => {}) {
     if (!r || r.status !== 'ok') return;
     if (ins.op === 'delete_element' || ins.op === 'restate') {
       const last = ins.target?.[ins.target.length - 1];
-      // Назва, речення, вступна частина — на них не посилаються як на елемент.
-      if (/__heading$/.test(r.eId || '') || ['sentence', 'heading', 'title', 'preamble', 'operative', 'parts'].includes(last?.type)) return;
-      if (!r.eId) return unsearched(ins, 'посилань на цей елемент сервер не шукає');
+      // Назва, речення, вступна частина — на них не посилаються як на елемент; постановляючу частину цілою не шукаємо.
+      if (/__heading$/.test(r.eId || '') || NOT_REFERENCED.has(last?.type)) return;
+      if (!r.eId || ['operative', 'parts'].includes(last?.type)) return unsearched(ins, 'посилань на цей елемент сервер не шукає');
       add({ kind: ins.op === 'delete_element' ? 'delete' : 'restate', eId: r.eId, path: r.path || r.ref, n: ins.n, line: ins.line, hits: [] });
       return;
     }
@@ -170,7 +170,7 @@ export function collectTargets(a, unsearched = () => {}) {
     if (ins.op === 'replace_elements') return unsearched(ins, 'посилань на замінені елементи сервер не шукає');
     // Новий елемент посередині, а «… вважати відповідно …» немає: наступні дістають інші номери.
     const mid = ins.op === 'insert_element' && (r.info?.mid || (r.info?.type === 'subpara' && r.info.pos < r.info.total));
-    if (mid && !a.list.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) unsearched(ins, 'номери наступних елементів зсуваються, а посилань на них сервер не шукає');
+    if (mid && !a.list.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) unsearched(ins, `номери наступних ${{ subpara: 'абзаців', para: 'частин' }[r.info.type] || 'елементів'} у ньому зсуваються, а посилань на них сервер не шукає`);
   });
   return [...byEid.values()].sort((x, y) => KIND_ORDER[x.kind] - KIND_ORDER[y.kind] || x.n - y.n);
 }
