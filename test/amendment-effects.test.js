@@ -328,3 +328,188 @@ test('наслідки змін у статті без назви: посила�
   assert.equal(hits.length, 1);
   assert.equal(hits[0].where, 'стаття 3 → частина 1');
 });
+
+// ─── Зміни, які сервер не застосував: їхніх наслідків не перевірено, і це сказано з переліком (правило 8) ───
+
+const ORDER_HEAD = 'ЗМІНИ, що вносяться до Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001';
+const UNVERIFIED = /Наслідків цих змін не перевірено/;
+const ACT_LINE = 'Змінюваний акт: 9001-2023-п — Про затвердження Порядку ведення реєстру зразків (чинний), редакція від 05.06.2025: https://zakon.rada.gov.ua/laws/show/9001-2023-п/ed20250605';
+/** Блок про неперевірене: рядок-заголовок і рядки «•» одразу під ним. */
+function unverifiedBlock(text) {
+  const lines = text.split('\n');
+  const at = lines.findIndex((l) => UNVERIFIED.test(l));
+  if (at < 0) return [];
+  let end = at + 1;
+  while (end < lines.length && lines[end].startsWith('•')) end++;
+  return lines.slice(at, end);
+}
+
+test('наслідки змін: два виключення, одне — «перевірте лічбу абзаців»: його названо в переліку неперевіреного з номером рядка', async () => {
+  const key = '9001-2023-п@20250605';
+  const keep = TEXTS[key];
+  TEXTS[key] = keep.replace('7. Відомості реєстру відкриті.', [
+    '7. Відомості реєстру:',
+    'відкриті;',
+    '{Абзац третій пункту 7 виключено на підставі Постанови КМ № 9006 від 01.01.2026}',
+    'оновлюються щодня.',
+  ].join('\n'));
+  try {
+    const v = effectsView(await run({ text: [ORDER_HEAD, '1. Пункт 5 виключити.', '2. Абзац третій пункту 7 виключити.'].join('\n') }));
+    assert.deepEqual(v.acts[0].targets.map((t) => t.element), ['Порядок ведення реєстру зразків → пункт 5']);
+    const block = unverifiedBlock(effectsText(v));
+    assert.equal(block.length, 2, effectsText(v));
+    assert.match(block[0], /\(сервер їх не застосував; чому — дивіться check_amendments\): 1\. Посилання на ці елементи звірте вручну:$/);
+    // Шапка акта з редакцією й посиланням уже є нижче, з його цілями, — у блоці її не повторюємо.
+    assert.equal(effectsText(v).split(ACT_LINE).length - 1, 1, effectsText(v));
+    assert.equal(block[1], '• зміна № 2, рядок 3 (9001-2023-п) — абзац 3 пункту 7: перевірте лічбу абзаців');
+    assert.doesNotMatch(block.join('\n'), /рядок 2/);
+    assert.equal(v.unverified.length, 1);
+    const { problem, ...rest } = v.unverified[0];
+    assert.deepEqual(rest, { instruction: 2, line: 3, nreg: '9001-2023-п', element: 'абзац 3 пункту 7', status: 'check_element', label: 'перевірте лічбу абзаців' });
+    assert.match(problem, /виключені абзаци/);
+    // У переліку — лише те, що розбір упізнав як інструкцію змін, тому загальне застереження в кінці лишається.
+    assert.match(effectsText(v), /Враховано лише зміни, які сервер зміг застосувати/);
+  } finally {
+    TEXTS[key] = keep;
+  }
+});
+
+test('наслідки змін: усе застосовано — рядка про неперевірене немає', async () => {
+  const v = effectsView(await run());
+  assert.deepEqual(v.unverified, []);
+  assert.doesNotMatch(effectsText(v), UNVERIFIED);
+});
+
+test('наслідки змін: жодної зміни не застосовано — перелік неперевіреного, а не «посилань для перевірки немає»', async () => {
+  const v = effectsView(await run({ text: [ORDER_HEAD, '1. Пункт 55 виключити.', '2. У зв\'язку з цим пункти 56–57 вважати відповідно пунктами 55–56.'].join('\n') }));
+  assert.equal(v.targets, 0);
+  const t = effectsText(v);
+  assert.doesNotMatch(t, /посилань для перевірки немає/);
+  const block = unverifiedBlock(t);
+  assert.equal(block.length, 3, t);
+  assert.match(block[0], /: 2\. Посилання/);
+  assert.match(block[1], /^• зміна № 1, рядок 2 \(9001-2023-п\) — пункт 55: немає такого елемента/);
+  assert.match(block[2], /^• зміна № 2, рядок 3 \(9001-2023-п\) — «.*пункти 56–57 вважати відповідно пунктами 55–56»: /);
+  assert.match(t, /Зміни, які сервер не застосував .* тут не враховано/);
+  // Про акт — один раз, з датою редакції й офіційним посиланням на неї.
+  assert.equal(t.split(ACT_LINE).length - 1, 1, t);
+});
+
+test('наслідки змін: два акти, в одному нічого не застосовано — його редакція й посилання теж є, кожна шапка один раз', async () => {
+  const v = effectsView(await run({ text: [
+    '1. У Порядку ведення реєстру зразків, затвердженому постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001:',
+    '1) пункт 5 виключити.',
+    '2. У постанові Кабінету Міністрів України від 2 лютого 2025 р. № 9003 «Про затвердження форми заяви про внесення зразка»:',
+    '1) пункт 55 виключити;',
+    '2) пункт 56 виключити.',
+  ].join('\n') }));
+  assert.deepEqual(v.unverified.map((u) => u.nreg), ['9003-2025-п', '9003-2025-п']);
+  const t = effectsText(v);
+  assert.equal(t.split(ACT_LINE).length - 1, 1, t);
+  assert.equal(t.split('Змінюваний акт: 9003-2025-п — Про затвердження форми заяви про внесення зразка (чинний), редакція від 02.02.2026: https://zakon.rada.gov.ua/laws/show/9003-2025-п/ed20260202').length - 1, 1, t);
+});
+
+test('наслідки змін: незастосована заміна елементів («пункти 5 і 8 замінити пунктом 5 …») — у переліку неперевіреного', async () => {
+  for (const [change, status] of [
+    ['Пункти 5 і 8 замінити пунктом 5 такого змісту: «5. Новий текст.»', 'unrecognized'],
+    ['Пункти 55 і 56 замінити пунктом 55 такого змісту: «55. Новий текст.»', 'no_element'],
+    ['Пункти 5 і 6 замінити пунктом 7 такого змісту: «7. Новий текст.»', 'numbering'],
+  ]) {
+    const v = effectsView(await run({ text: `${ORDER_HEAD}\n1. ${change}` }));
+    assert.deepEqual(v.unverified.map((u) => u.status), [status], change);
+    const t = effectsText(v);
+    assert.doesNotMatch(t, /посилань для перевірки немає/, change);
+    assert.match(unverifiedBlock(t)[1], /^• зміна № 1, рядок 2 \(9001-2023-п\) — пункт 55?; пункт \d+: /, change);
+  }
+});
+
+test('наслідки змін: нерозпізнане дієслово («вилучити», «визнати таким, що втратив чинність») — у переліку; зміни слів і доповнення — ні', async () => {
+  const changes = [
+    'пункт 5 визнати таким, що втратив чинність',
+    'пункт 5 вилучити',
+    'до пункту 5 внести зміни, виклавши його в такій редакції: «5. Новий текст.»',
+    'пункти 1–3 переставити місцями',
+    'пункт 4 доповнити абзацом, а пункт 5 вилучити',
+    'пункт 4 доповнити абзацом, а пункт 5 втрачає чинність',
+  ];
+  const items = (list) => [ORDER_HEAD, ...list.map((c, k) => `${k + 1}) ${c};`)].join('\n');
+  const v = effectsView(await run({ text: items(changes) }));
+  assert.deepEqual(v.unverified.map((u) => [u.line, u.element]), changes.map((c, k) => [k + 2, `«${c}»`]));
+  assert.doesNotMatch(effectsText(v), /посилань для перевірки немає/);
+
+  const safe = effectsView(await run({ text: items([
+    'пункт 4 доповнити якимось абзацом',
+    'у тексті Порядку слова «тестовий орган» замінити словами «уповноважений орган»',
+    'у тексті Порядку слово «безоплатно» виключити',
+  ]) }));
+  assert.equal(safe.instructions, 3);
+  assert.deepEqual(safe.unverified, []);
+  assert.match(effectsText(safe), /посилань для перевірки немає/);
+});
+
+test('наслідки змін: щось не перевірено з іншої причини — «посилань для перевірки немає» не пишемо', async () => {
+  const annexed = effectsText(effectsView(await run({ text: 'Внести до Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001, зміни, що додаються.' })));
+  assert.match(annexed, /Змін, викладених окремим документом/);
+  assert.doesNotMatch(annexed, /посилань для перевірки немає/);
+  const failed = effectsText(effectsView(await run({ client: stubClient({ failText: '9001-2023-п' }) })));
+  assert.match(failed, /його наслідки не перевірено/);
+  assert.doesNotMatch(failed, /посилань для перевірки немає/);
+});
+
+test('наслідки змін: акт не визначено чи інструкцію не розібрано — у переліку з причиною; виключення слів — ні', async () => {
+  const unknown = effectsView(await run({ text: 'ЗМІНИ, що вносяться до Порядку видачі вигаданих карток, затвердженого постановою Кабінету Міністрів України від 7 травня 2023 р. № 9999\n1. Пункт 5 виключити.' }));
+  assert.equal(unknown.unverified[0]?.nreg, null);
+  const block = unverifiedBlock(effectsText(unknown));
+  assert.equal(block.length, 2, effectsText(unknown));
+  assert.match(block[1], /^• зміна № 1, рядок 2 — пункт 5: не розпізнано — акт не визначено: /);
+  // Акт не визначено — редакції й посилання не вигадуємо.
+  assert.doesNotMatch(effectsText(unknown), /редакція від|zakon\.rada\.gov\.ua/);
+
+  // Виключення слів нумерації не змінює: на слова не посилаються як на елемент.
+  const words = effectsView(await run({ text: `${ORDER_HEAD}\n1. У тексті Порядку слово «безоплатно» виключити.` }));
+  assert.equal(words.instructions, 1);
+  assert.deepEqual(words.unverified, []);
+  assert.doesNotMatch(effectsText(words), UNVERIFIED);
+});
+
+test('наслідки змін: інструкцію не розібрано — показуємо, якщо вона може стосуватися елемента; слова в лапках не рахуємо', () => {
+  const view = (raw, extra = {}) => effectsView({
+    date: null, acts: [], stopReason: null, limits: { perAct: 15, total: 30 },
+    rep: { results: [{ ins: { n: 1, line: 7, raw, op: null, ...extra }, r: { status: 'unrecognized', problems: ['вид зміни не розпізнано'] }, nreg: '9001-2023-п' }] },
+  }).unverified.length;
+  for (const raw of [
+    'Пункт 5 разом із приміткою виключити',
+    'Додаток 2 викласти в такій редакції: «Додаток 2 …',
+    'Пункти 6, 7 вважати пунктом 5',
+    // Після слів названо й елемент — у сумніві показуємо.
+    'У пункті 4 слово «безоплатно» та абзац другий виключити',
+    'У пункті 4 слово «безоплатно» виключити, а пункт 5 виключити',
+    'У пункті 4 слово «безоплатно» замінити словом «щодня», пункт 5 втрачає чинність',
+    'Пункт 5 втрачає чинність, у пункті 4 слово «безоплатно» виключити',
+    // Незнайоме дієслово — може стосуватися елемента.
+    'Пункт 5 переставити',
+    'У пункті 4 слово «безоплатно» вилучити',
+    'Пункт 4 доповнити словами «щодня», виклавши його в новій редакції',
+    'Пункт 5 скасувати, пункт 6 доповнити абзацом',
+  ]) assert.equal(view(raw), 1, raw);
+  for (const raw of [
+    'У пункті 4 слово «безоплатно» виключити',
+    'У пункті 4 цифри «10» і знак «;» виключити',
+    'У пункті 4 слова «пункт 5 виключити» замінити словами «абзац «а» викласти»',
+    'Пункт 5 доповнити словами «які виключити неможливо…',
+    'Доповнити пункт 5 після абзацу першого новими абзацами',
+    'Після пункту 5 доповнити пунктами 5-1, 5-2',
+  ]) assert.equal(view(raw), 0, raw);
+  // Зміни окремим документом мають власний рядок, а на речення, назву, вступну частину не посилаються як на елемент.
+  assert.equal(view('Порядок викласти в редакції, що додається', { annexed: true }), 0);
+  for (const type of ['sentence', 'heading', 'title', 'preamble']) assert.equal(view('…', { op: 'restate', target: [{ type, num: '1' }] }), 0, type);
+  for (const type of ['operative', 'parts']) assert.equal(view('…', { op: 'restate', target: [{ type, num: '' }] }), 1, type);
+});
+
+test('наслідки змін: текст акта не отримано — сказано про акт загалом, без повтору кожної його зміни', async () => {
+  const v = effectsView(await run({ client: stubClient({ failText: '9001-2023-п' }) }));
+  assert.deepEqual(v.unverified, []);
+  const t = effectsText(v);
+  assert.match(t, /Змінюваний акт 9001-2023-п — .*його наслідки не перевірено/);
+  assert.doesNotMatch(t, UNVERIFIED);
+});
