@@ -24,6 +24,7 @@
       "PowerShell(node scripts/eval-*)"
     ],
     "ask": [
+      "Edit(**/docs/PRODUCT.md)",
       "Bash(gh release *)",
       "Bash(npm version *)",
       "Bash(git push --force*)",
