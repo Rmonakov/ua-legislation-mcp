@@ -575,7 +575,7 @@ before(async () => {
     amendments: [{ id: SECRET, date: '20251001', changes: [`${SECRET}/зміни.txt`], tables: [] }],
     references: [{ id: SECRET, date: '20251001', file: `${SECRET}/висновок.txt` }],
   }));
-  fs.writeFileSync(path.join(tmp, 'gate.json'), JSON.stringify({ cases: path.join(tmp, 'cases.json'), mainDir: path.join(tmp, 'main'), reportsDir: path.join(tmp, 'reports'), minAmendments: 1, minReferences: 1, minHits: 1, minFound: 1 }));
+  fs.writeFileSync(path.join(tmp, 'gate.json'), JSON.stringify({ cases: path.join(tmp, 'cases.json'), mainDir: path.join(tmp, 'main'), reportsDir: path.join(tmp, 'reports'), minAmendments: 1, minReferences: 1, minHits: 1, minFound: 1, nightDir: path.join(tmp, 'nights') }));
   env = { ...process.env, ...vars, RADA_GATE_CONFIG: path.join(tmp, 'gate.json') };
   delete env.NODE_TEST_CONTEXT;
   delete env.npm_execpath;
@@ -607,6 +607,14 @@ test('gate: той самий код — 0; корпус не запускаєт
   for (const bad of [['--jobs'], ['--jobs', '0'], ['--jobs', '9'], ['--jobs', 'x']]) assert.equal(gate(bad).code, 2, bad.join(' '));
   const full = gate(['--full', '--jobs', '1']);
   assert.equal(full.code, 0, full.out);
+  // Сторінка «Заводик»: початок, поступ до кінця і код — і жодної назви справи.
+  const trail = fs.readFileSync(path.join(tmp, 'zavodyk', 'events.jsonl'), 'utf8');
+  const events = trail.trim().split('\n').map((l) => JSON.parse(l));
+  const mine = events.filter((e) => e.id === events.at(-1).id);
+  assert.deepEqual([mine[0].kind, mine[0].branch, mine.at(-1).kind, mine.at(-1).code], ['gate-start', 'night/1-proba', 'gate-end', 0]);
+  const progress = mine.filter((e) => e.done);
+  assert.ok(progress.length > 1 && progress.at(-1).done === progress.at(-1).total, JSON.stringify(progress.at(-1)));
+  assert.ok(!trail.includes(SECRET));
   assert.match(full.out, /можна застосувати: 1 → 1/);
   assert.match(full.out, /помилки: 1 → 1/);
   assert.match(full.out, /є: 1 → 1/);

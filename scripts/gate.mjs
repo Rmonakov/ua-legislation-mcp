@@ -458,7 +458,10 @@ async function gate(argv, log) {
       const shards = list.amendments.length < 50 ? 1 : 3;
       const jobs = Math.max(Math.min(2, maxJobs), Math.min(maxJobs, 2 * shards + 2, os.availableParallelism?.() ?? os.cpus().length, Math.floor(os.freemem() / 1.2e9)));
       log(`Корпус: ${list.amendments.length} справ зі змінами, ${list.references.length} текстів із посиланнями; процесів ${jobs}…`);
-      const run = await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, list, cases: cfg.cases, work, jobs, shards, onProgress: (done, total) => trace({ kind: 'gate-progress', phase: 'corpus', done, total }) });
+      // Найдовша частина прогону триває кілька хвилин: щохвилинний слід показує, що ворота живі.
+      let progress = {};
+      const beat = setInterval(() => trace({ kind: 'gate-progress', phase: 'corpus', ...progress }), 60000);
+      const run = await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, list, cases: cfg.cases, work, jobs, shards, onProgress: (done, total) => trace({ kind: 'gate-progress', phase: 'corpus', ...(progress = { done, total }) }) }).finally(() => clearInterval(beat));
       const limits = { ...LIMITS, effects: { ...LIMITS.effects, minHits: cfg.minHits ?? LIMITS.effects.minHits }, search: { ...LIMITS.search, minFound: cfg.minFound ?? LIMITS.search.minFound } };
       result = compare(run.base, run.head, run.list, confirmed, limits);
     } finally {

@@ -1,7 +1,7 @@
 // Сторінка «Заводик»: журнал подій → стан → сторінка. Лише показує, тож головне — не збрехати й нікому не завадити.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,14 +15,21 @@ const T0 = Date.parse('2026-12-17T01:30:00Z');
 const at = (min) => new Date(T0 + min * 60000).toISOString();
 const ev = (min, kind, rest = {}) => ({ at: at(min), kind, ...rest });
 const B = 'night/96-zupyneno';
-const START = ev(0, 'shift-start', { scheduled: true, tasks: [{ number: 96, title: 'Зупинена дія' }], skipped: [] });
+const START = ev(0, 'shift-start', { id: 'z1', scheduled: true, tasks: [{ number: 96, title: 'Зупинена дія' }], skipped: [] });
 const temp = (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zavodyk-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
-/** Та сама функція, що й на сторінці. */
-const markLost = vm.runInNewContext(`(${PAGE.match(/function markLost[\s\S]*?\n}\n/)[0]})`);
+/** Ті самі функції, що й на сторінці. */
+const fromPage = (name) => vm.runInNewContext(`(${PAGE.match(new RegExp(`function ${name}\\([\\s\\S]*?\\n}\\n`))[0]})`, { GITHUB_EVERY: 5 * 60000, day: () => '17.12', clock: () => '07:00' });
+const markLost = fromPage('markLost');
+const stepView = fromPage('stepView');
+const fresh = fromPage('fresh');
+/** Стан таким, яким його читає сторінка. */
+const onPage = (events, min) => markLost(JSON.parse(JSON.stringify(buildState(events, [], T0 + min * 60000))), T0 + min * 60000);
+const agent = (role, id, from, to) => [ev(from, 'agent-start', { role, id, branch: B }), ...(to ? [ev(to, 'agent-end', { role, id, branch: B })] : [])];
+const gate = (id, from, to, code) => [ev(from, 'gate-start', { id, branch: B }), ...(to ? [ev(to, 'gate-end', { id, code })] : [])];
 
 test('стан: кроки задачі за порядком, ворота з поступом і кодом', () => {
   const s = buildState([
@@ -35,14 +42,10 @@ test('стан: кроки задачі за порядком, ворота з �
   assert.deepEqual(task.steps.map((x) => [x.stage, Boolean(x.end)]), [['plan', true], ['code', true], ['gate', false]]);
   assert.deepEqual([task.steps[2].done, task.steps[2].total, task.steps[2].phase], [5, 16, 'corpus']);
   assert.equal(s.shift.end, null);
-
-  const failed = buildState([START, ev(1, 'gate-start', { id: 'g', branch: B }), ev(2, 'gate-end', { id: 'g', code: 2 })], [], T0);
-  assert.deepEqual([failed.shift.tasks[0].steps[0].code, failed.shift.tasks[0].steps[0].ok], [2, false]); // «не змогли перевірити» — не «пройдено»
 });
 
 test('стан: друге коло — окремий крок; підсумок і адреса PR — зі звіту зміни', () => {
-  const gate = (id, min, code) => [ev(min, 'gate-start', { id, branch: B }), ev(min + 1, 'gate-end', { id, code })];
-  const s = buildState([START, ...gate('g1', 1, 1), ...gate('g2', 5, 0), ev(9, 'shift-end', { tasks: [{ number: 96, result: 'pr', pr: 'https://github.com/o/r/pull/1' }] })], [], T0 + 10 * 60000);
+  const s = buildState([START, ...gate('g1', 1, 2, 1), ...gate('g2', 5, 6, 0), ev(9, 'shift-end', { id: 'z1', tasks: [{ number: 96, result: 'pr', pr: 'https://github.com/o/r/pull/1' }] })], [], T0 + 10 * 60000);
   const [task] = s.shift.tasks;
   assert.deepEqual(task.steps.map((x) => [x.round, x.code]), [[1, 1], [2, 0]]);
   assert.deepEqual([task.result, task.pr, s.shift.end], ['pr', 'https://github.com/o/r/pull/1', at(9)]);
@@ -55,12 +58,49 @@ test('стан: робота поза зміною не потрапляє в ї
   assert.equal(s.shift.last, at(1));
 });
 
-test('сторінка: обірвана зміна не показується як робоча, хоч стану ніхто не переписав', () => {
-  const s = JSON.parse(JSON.stringify(buildState([START, ev(1, 'agent-start', { role: 'architect', id: 'a', branch: B })], [], T0 + 60000)));
-  const soon = markLost(structuredClone(s), T0 + 30 * 60000);
-  assert.deepEqual([soon.shift.lost, soon.working.length], [false, 1]);
-  const late = markLost(structuredClone(s), T0 + 60000 + SILENT_MS + 1000);
-  assert.deepEqual([late.shift.lost, late.working.length, late.shift.tasks[0].steps[0].lost], [true, 0, true]);
+test('сторінка: зелене — лише пройдені ворота, після яких код не змінювали', () => {
+  const last = (events, min = 60) => { const { steps } = onPage([START, ...events], min).shift.tasks[0]; return steps.map((x) => ({ ...stepView(x, steps, T0 + min * 60000) })); };
+  assert.deepEqual(last(gate('g', 1, 11, 0))[0], { cls: 'ok', text: 'пройдено, 10 хв' });
+  assert.equal(last(gate('g', 1, 11, 1))[0].cls, 'fail');
+  assert.match(last(gate('g', 1, 11, 2))[0].text, /не змогли перевірити/); // код 2 — це не «пройдено»
+  assert.match(last(gate('g', 1, 11, undefined))[0].text, /не змогли перевірити/);
+  // Рецензент закінчив — чи є «Блокує», журнал не знає.
+  assert.deepEqual(last(agent('reviewer', 'r', 1, 5))[0], { cls: 'past', text: 'закінчив, 4 хв' });
+  // Після пройдених воріт код переписують: нового коду вони не бачили.
+  assert.match(last([...gate('g', 1, 11, 0), ...agent('reviewer', 'r', 12, 15), ...agent('implementer', 'i', 16)])[0].text, /треба ще раз/);
+  // Ворота вбито, зміна здала звіт: кінця немає — не зелене.
+  const cut = last([...gate('g', 1), ev(30, 'shift-end', { id: 'z1', tasks: [{ number: 96, result: 'не-завершено' }] })]);
+  assert.deepEqual(cut[0], { cls: 'fail', text: 'обірвано, не завершено' });
+  // Ворота пішли знову — попередній прогін обірвано, а не «працює» поруч.
+  assert.deepEqual(last([...gate('g1', 1), ...gate('g2', 5, 15, 0)]).map((x) => x.cls), ['fail', 'ok']);
+});
+
+test('сторінка: хто мовчить, той не «працює», хоч стану ніхто не переписав', () => {
+  const events = [START, ...agent('architect', 'a', 1)];
+  assert.deepEqual([onPage(events, 30).shift.lost, onPage(events, 30).working.length], [false, 1]);
+  const late = onPage(events, 2 + SILENT_MS.agent / 60000);
+  assert.deepEqual([late.shift.lost, late.working.length], [true, 0]);
+  const dead = onPage([ev(0, 'gate-start', { id: 'g', branch: 'b' })], 1 + SILENT_MS.gate / 60000);
+  assert.deepEqual([dead.working.length, dead.outside[0].lost], [0, true]);
+  // «За останні 12 годин» — від часу показу, а не запису.
+  assert.equal(onPage([ev(0, 'gate-start', { id: 'g', branch: 'b' }), ev(5, 'gate-end', { id: 'g', code: 0 })], 13 * 60).outside.length, 0);
+});
+
+test('стан: обірвану зміну не оживляє ні робота над її гілкою вранці, ні звіт іншої зміни', () => {
+  const morning = buildState([START, ...agent('architect', 'a', 1, 3), ...gate('g', 500, 510, 0)], [], T0 + 511 * 60000);
+  assert.deepEqual([morning.shift.lost, morning.shift.last, morning.shift.tasks[0].steps.length, morning.outside.length], [true, at(3), 1, 1]);
+  const other = buildState([START, ...agent('architect', 'a', 1, 3), ev(1440, 'shift-end', { id: 'z2', stopped: 'ніч пропущено', tasks: [] })], [], T0 + 1441 * 60000);
+  assert.deepEqual([other.shift.end, other.shift.stopped], [null, null]);
+});
+
+test('сторінка: GitHub не відповів або дані старі — «нічого не чекає» не кажемо', () => {
+  const g = { at: T0, issues: [], failed: false };
+  assert.equal(fresh(g, T0 + 60000).note, null);
+  assert.match(fresh({ ...g, failed: true }, T0 + 60000).note, /не відповідає.*дані за/);
+  assert.match(fresh(g, T0 + 3600000).note, /не відповідає.*дані за/);
+  assert.equal(fresh({ failed: true }, T0).issues, null);
+  assert.match(fresh(null, T0).note, /Питаю/);
+  assert.match(PAGE, /note \? \[empty\(note\), \.\.\.rows\]/);
 });
 
 test('журнал: обірваний рядок не заважає; назва задачі не стає розміткою сторінки', (t) => {
@@ -102,6 +142,16 @@ test('журнал нікому не заважає: немає конфігур
   const file = path.join(dir, 'file');
   fs.writeFileSync(file, '');
   assert.equal(note({ kind: 'gate-start' }, { paths: { dir: file, nightDir: null } }), false);
+});
+
+test('журнал не пише в теку, яку git побачив би: репозиторій публічний', (t) => {
+  const dir = temp(t);
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  const log = path.join(dir, 'zavodyk');
+  assert.equal(note({ kind: 'gate-start', id: 'g' }, { paths: { dir: log, nightDir: null } }), false);
+  assert.ok(!fs.existsSync(log));
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'zavodyk/\n');
+  assert.equal(note({ kind: 'gate-start', id: 'g' }, { paths: { dir: log, nightDir: null } }), true);
 });
 
 test('хук: записує лише агентів заводика, з гілкою робочої копії; будь-що інше — мовчки код 0', (t) => {

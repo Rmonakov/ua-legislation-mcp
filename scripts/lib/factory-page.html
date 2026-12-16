@@ -63,7 +63,8 @@
   .steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
   .step { border-radius: 6px; padding: 6px 9px; font-size: .85rem; line-height: 1.35; border: 1px solid var(--line); color: var(--soft); }
   .step b { display: block; color: inherit; font-weight: 600; }
-  .step.done { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+  .step.past { color: var(--ink); background: var(--bg); }
+  .step.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
   .step.run { background: var(--work-bg); color: var(--work); border-color: var(--work); }
   .step.fail { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
   .bar { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--work) 22%, transparent); margin-top: 5px; overflow: hidden; }
@@ -172,7 +173,7 @@ const STATIONS = [
 const STAGES = [
   ['1', 'Ворота, черга задач, агенти, запобіжник, зміна за розкладом, захист main', 'ok', 'працює'],
   ['2а', 'Рамка продукту, журнал рішень, стратег', 'ok', 'працює'],
-  ['2б', 'Планувальник, перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'після 5 чистих змін, з них 2 нічні'],
+  ['2б', 'Планувальник, перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'після 5 чистих змін, з них 2 нічні; 60 % узятих задач — до PR'],
   ['3а', 'Гілка nightly й інтегратор: готові задачі перевіряються разом', '', 'після 2б'],
   ['3б', 'Два виконавці одночасно', '', 'лише якщо бракуватиме часу, а не ліміту'],
   ['4', 'Щотижнева ретроспектива', '', 'після 3а'],
@@ -195,48 +196,71 @@ const span = (a, b) => { const m = Math.max(0, Math.round((b - a) / 60000)); ret
 const lasts = (a, b) => (b - a < 60000 ? 'до хвилини' : span(a, b));
 const pull = (url) => (/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url || '') ? url : null);
 
-/** Давно мовчить — не «працює», а «обірвалося». working — кроки, які справді йдуть зараз. */
+/** Давно мовчить — не «працює», а «немає звістки». working — кроки, які справді йдуть зараз. */
 function markLost(z, now) {
-  const steps = [...(z.shift?.tasks || []).flatMap((t) => t.steps), ...z.outside];
-  for (const s of steps) s.lost = !s.end && now - Date.parse(s.last || s.start) > z.silentMs;
-  z.working = steps.filter((s) => !s.end && !s.lost).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
-  if (z.shift) z.shift.lost = !z.shift.end && now - Date.parse(z.shift.last) > z.silentMs;
-  return z;
+  const recent = z.outside.filter((s) => now - Date.parse(s.end || s.last || s.start) < 12 * 3600000);
+  const steps = [...(z.shift?.tasks || []).flatMap((t) => t.steps), ...recent];
+  for (const s of steps) s.lost = !s.end && now - Date.parse(s.last || s.start) > (s.stage === 'gate' ? z.silentMs.gate : z.silentMs.agent);
+  const shift = z.shift && { ...z.shift, lost: !z.shift.end && (z.shift.lost || now - Date.parse(z.shift.last) > z.silentMs.agent) };
+  const working = steps.filter((s) => !s.end && !s.lost && !(shift?.lost && s.task)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+  return { ...z, shift, outside: recent, working };
 }
 
-let github = null; // { at, issues } або { error }
+/**
+ * Як показати крок: { cls, text }. Зелене (ok) — лише пройдені ворота, після яких код не змінювали. Агент закінчив — це «past»:
+ * що він сказав, журнал не знає. steps — усі кроки цієї задачі за порядком.
+ */
+function stepView(s, steps, now) {
+  const took = (end) => { const m = Math.max(0, Math.round((end - Date.parse(s.start)) / 60000)); return m < 1 ? 'до хвилини' : m < 60 ? `${m} хв` : `${Math.floor(m / 60)} год ${m % 60} хв`; };
+  if (s.lost) return { cls: 'fail', text: 'немає звістки' };
+  if (!s.end) {
+    const what = s.stage !== 'gate' ? 'працює' : s.phase !== 'corpus' ? 'тести' : s.total ? `прогін: ${Math.round((100 * s.done) / s.total)} %` : 'прогін';
+    return { cls: 'run', text: `${what}, ${took(now)}` };
+  }
+  const t = took(Date.parse(s.end));
+  if (s.cut) return { cls: 'fail', text: 'обірвано, не завершено' };
+  if (s.stage !== 'gate') return { cls: 'past', text: `закінчив, ${t}` };
+  if (s.code === 1) return { cls: 'fail', text: `не пройдено, ${t}` };
+  if (s.code !== 0) return { cls: 'fail', text: `не змогли перевірити, ${t}` };
+  const changed = steps.slice(steps.indexOf(s) + 1).some((x) => x.stage === 'code');
+  return changed ? { cls: 'past', text: 'код змінено, треба ще раз' } : { cls: 'ok', text: `пройдено, ${t}` };
+}
+
+/** Дані GitHub, яким можна вірити: { issues, note }. note — чому «нічого» казати не можна: даних немає або вони застарілі. */
+function fresh(g, now) {
+  if (!g?.issues) return { issues: null, note: g?.failed ? 'GitHub не відповідає — не знаю.' : 'Питаю GitHub…' };
+  if (!g.failed && now - g.at < 3 * GITHUB_EVERY) return { issues: g.issues, note: null };
+  return { issues: g.issues, note: `GitHub не відповідає. Нижче — дані за ${day(g.at)}, ${clock(g.at)}, могло змінитися.` };
+}
+
+let github = null; // { at, issues, failed }
+let asked = 0;
 function loadGithub() {
-  try {
-    const kept = JSON.parse(localStorage.getItem('zavodyk-github'));
-    if (kept) github = kept;
-    if (kept && Date.now() - kept.at < GITHUB_EVERY) return;
-  } catch { /* сховище недоступне — просто питаємо GitHub */ }
+  if (!github) {
+    try { github = JSON.parse(localStorage.getItem('zavodyk-github')); } catch { /* сховище недоступне — просто питаємо GitHub */ }
+  }
+  if (Date.now() - Math.max(asked, github?.at || 0) < GITHUB_EVERY) return;
+  asked = Date.now();
   fetch(`https://api.github.com/repos/${REPO}/issues?state=open&per_page=100`)
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
     .then((list) => {
-      const issues = list.filter((i) => i.user?.login === OWNER).map((i) => ({ number: i.number, title: i.title, pr: Boolean(i.pull_request), draft: Boolean(i.draft), labels: i.labels.map((l) => l.name) }));
-      github = { at: Date.now(), issues };
+      const issues = list.filter((i) => i.user?.login === OWNER).map((i) => ({
+        number: i.number, title: i.title, pr: Boolean(i.pull_request), draft: Boolean(i.draft), labels: i.labels.map((l) => l.name),
+        closes: i.pull_request ? [...String(i.body || '').matchAll(/\bcloses\s+#(\d+)\b/gi)].map((m) => Number(m[1])) : [],
+      }));
+      github = { at: Date.now(), issues, failed: false };
       try { localStorage.setItem('zavodyk-github', JSON.stringify(github)); } catch { /* не критично */ }
       render();
     })
-    .catch(() => { github = { ...(github || { issues: null }), error: true }; render(); });
+    .catch(() => { github = { ...github, failed: true }; render(); });
 }
 
 const priority = (i) => Number(i.labels.map((l) => l.match(/^пріоритет-(\d)$/)?.[1]).find(Boolean) || 9);
 const sortTasks = (xs) => xs.sort((a, b) => priority(a) - priority(b) || a.number - b.number);
 const row = (i, note) => el('li', {}, el('a', { class: 'num', href: `https://github.com/${REPO}/${i.pr ? 'pull' : 'issues'}/${i.number}`, target: '_blank', rel: 'noopener' }, `№${i.number}`), el('div', {}, i.title, note ? el('div', { class: 'soft small' }, note) : null));
+/** Відкритий PR, який закриває цю задачу. */
+const openPr = (number, issues) => issues?.find((i) => i.pr && i.closes?.includes(number))?.number || null;
 const empty = (text) => el('li', { class: 'soft', style: 'display:block' }, text);
-
-function stepText(s, now) {
-  if (s.lost) return 'обірвалося';
-  if (!s.end) {
-    const phase = s.stage === 'gate' ? (s.phase === 'corpus' ? (s.total ? `справи: ${Math.round((100 * s.done) / s.total)} %` : 'справи') : 'тести') : 'працює';
-    return `${phase}, ${span(ms(s.start), now)}`;
-  }
-  const t = lasts(ms(s.start), ms(s.end));
-  if (s.stage === 'gate') return s.code === 0 ? `пройдено, ${t}` : s.code === 1 ? `не пройдено, ${t}` : s.code === 2 ? `не змогли перевірити, ${t}` : t;
-  return t;
-}
 
 function renderNow(z, now) {
   const { shift } = z;
@@ -249,29 +273,35 @@ function renderNow(z, now) {
   const [h, m] = NIGHT;
   const t = new Date(now);
   const soon = t.getHours() < h || (t.getHours() === h && t.getMinutes() < m);
-  const next = `Наступна зміна — ${soon ? 'цієї ночі, скоро' : 'вночі'}, о ${h}:${m}, якщо комп'ютер не спить і Claude Desktop відкрито.`;
-  if (shift && !shift.end && !shift.lost) {
+  const next = `Наступна зміна — ${soon ? 'цієї ночі, скоро' : 'вночі'}, о ${h}:${m}, якщо розклад увімкнено, комп'ютер не спить і Claude Desktop відкрито.`;
+  const last = z.lastEvent ? ` Останній запис у журналі — ${day(z.lastEvent)}, ${clock(z.lastEvent)}.` : '';
+  if (!window.ZAVODYK) {
+    say.className = 'bad';
+    say.textContent = 'Журналу не прочитано';
+    sub.textContent = 'Поруч зі сторінкою немає файлу stan.js, тож що робить заводик — не видно. Створити його: node scripts/lib/factory-log.mjs';
+  } else if (shift && !shift.end && !shift.lost) {
     say.className = 'work';
     say.textContent = w ? `Працює: ${where} — ${what}` : 'Зміна триває, між кроками';
     sub.textContent = `Зміна почалася о ${clock(shift.start)}, триває ${span(ms(shift.start), now)}. Останній слід — ${span(ms(shift.last), now) === 'щойно' ? 'щойно' : `${span(ms(shift.last), now)} тому`}.`;
-  } else if (shift?.lost) {
+  } else if (shift?.lost && now - ms(shift.last) < 24 * 3600000 && !w) {
     say.className = 'bad';
-    say.textContent = `Зміна обірвалася після ${clock(shift.last)}`;
-    sub.textContent = 'Звіту немає. Відкрийте чат «Нічна зміна» ліворуч: там видно, на чому вона стала.';
+    say.textContent = `Від зміни немає звістки після ${clock(shift.last)}`;
+    sub.textContent = `Схоже, вона обірвалася: звіту немає. Відкрийте чат «Нічна зміна» ліворуч — там видно, на чому вона стала.${w ? '' : ` ${next}`}`;
   } else if (w) {
     say.className = 'work';
     say.textContent = `Іде робота разом із вами: ${what}`;
     sub.textContent = `${where[0].toUpperCase()}${where.slice(1)}, ${span(ms(w.start), now)}. Це не зміна, а звичайний чат. ${next}`;
   } else {
     say.textContent = 'Заводик відпочиває';
-    sub.textContent = next;
+    sub.textContent = next + last;
   }
 }
 
 function renderLine(z, now) {
   const active = z.shift && !z.shift.end && !z.shift.lost;
   const at = (id) => z.working.filter((s) => s.stage === id);
-  const issues = github?.issues;
+  const known = fresh(github, now);
+  const issues = known.note ? null : known.issues; // застарілі числа на лінії не показуємо
   const ready = issues?.filter((i) => !i.pr && i.labels.includes('можна-вночі') && !i.labels.includes('потрібна-людина')).length;
   const drafts = issues?.filter((i) => i.pr).length;
   const stuck = issues?.filter((i) => i.labels.includes('потрібна-людина')).length;
@@ -279,11 +309,11 @@ function renderLine(z, now) {
     talk: stuck ? [`питань до вас: ${stuck}`, 'wait'] : null,
     queue: ready === undefined ? null : [ready ? `у черзі: ${ready}` : 'черга порожня', ready ? '' : 'wait'],
     merge: drafts ? [`чекає на вас: ${drafts}`, 'wait'] : drafts === 0 ? ['нічого не чекає', ''] : null,
-    pr: active ? [`готово: ${z.shift.tasks.filter((t) => t.pr).length}`, ''] : null,
+    pr: active && issues ? [`у цій зміні: ${z.shift.tasks.filter((t) => openPr(t.number, issues)).length}`, ''] : null,
   };
   for (const id of ['plan', 'code', 'gate', 'review']) {
     const s = at(id).at(-1);
-    if (s) live[id] = [`${s.task ? `задача ${s.task}` : 'поза зміною'}: ${stepText(s, now)}`, 'on'];
+    if (s) live[id] = [`${s.task ? `задача ${s.task}` : 'поза зміною'}: ${stepView(s, [s], now).text}`, 'on'];
   }
   $('line').replaceChildren(...STATIONS.map((z2) => el('div', { class: `zone ${z2.zone}` },
     el('h3', {}, z2.title),
@@ -303,36 +333,37 @@ function renderShift(z, now) {
       const all = t.steps.filter((s) => s.stage === id);
       const s = all.at(-1);
       if (!s) return el('div', { class: 'step' }, el('b', {}, name), shift.end || shift.lost ? '—' : 'ще ні');
-      const cls = s.lost || (s.end && id === 'gate' && s.code) ? 'fail' : s.end ? 'done' : 'run';
-      return el('div', { class: `step ${cls}` }, el('b', {}, name, all.length > 1 ? `, коло ${all.length}` : ''), stepText(s, now),
-        cls === 'run' && s.total ? el('div', { class: 'bar' }, el('i', { style: `width:${Math.round((100 * s.done) / s.total)}%` })) : null);
+      const v = shift.lost && !s.end ? { cls: 'fail', text: 'немає звістки' } : stepView(s, t.steps, now);
+      return el('div', { class: `step ${v.cls}` }, el('b', {}, name, all.length > 1 ? `, коло ${all.length}` : ''), v.text,
+        v.cls === 'run' && s.total ? el('div', { class: 'bar' }, el('i', { style: `width:${Math.round((100 * s.done) / s.total)}%` })) : null);
     });
-    const url = pull(t.pr);
-    cells.push(el('div', { class: `step ${url ? 'done' : t.result ? 'fail' : ''}` }, el('b', {}, 'Підсумок'), url ? el('a', { href: url, target: '_blank', rel: 'noopener' }, `PR ${url.split('/').pop()}`) : t.result ? t.result.replace('-', ' ') : 'ще ні'));
+    const opened = openPr(t.number, github?.issues);
+    const url = pull(t.pr) || (opened ? `https://github.com/${REPO}/pull/${opened}` : null);
+    cells.push(el('div', { class: `step ${url ? 'ok' : t.result ? 'fail' : ''}` }, el('b', {}, 'Підсумок'), url ? el('a', { href: url, target: '_blank', rel: 'noopener' }, `PR ${url.split('/').pop()}`) : t.result ? t.result.replace('-', ' ') : 'ще ні'));
     kids.push(el('div', { class: 'task' }, el('div', {}, el('span', { class: 'num' }, `№${t.number} `), t.title), el('div', { class: 'steps' }, cells)));
   }
-  if (!shift) kids.push(el('p', { class: 'soft' }, 'Ще не було жодної зміни з цим журналом. Кроки задач з’являться тут, щойно почнеться наступна.'));
+  if (!shift) kids.push(el('p', { class: 'soft' }, !window.ZAVODYK ? 'Журналу не прочитано.' : 'Ще не було жодної зміни з цим журналом. Кроки задач з’являться тут, щойно почнеться наступна.'));
   else if (!shift.tasks.length) kids.push(el('p', { class: 'soft' }, 'Задач, які можна взяти, не було.'));
   if (shift?.stopped) kids.push(el('p', { class: 'small' }, `Зупинено раніше: ${shift.stopped}`));
   if (z.outside.length) {
     kids.push(el('details', { style: 'margin-top:14px' }, el('summary', { class: 'soft' }, `Поза зміною, за останні 12 годин: ${z.outside.length}`),
-      el('ul', { class: 'small', style: 'margin-top:8px' }, z.outside.map((s) => el('li', {}, `${clock(s.start)} — ${s.stage === 'gate' ? 'ворота' : ROLE[s.role] || s.role}${s.branch ? `, ${s.branch}` : ''}: ${stepText(s, now)}`)))));
+      el('ul', { class: 'small', style: 'margin-top:8px' }, z.outside.map((s) => el('li', {}, `${clock(s.start)} — ${s.stage === 'gate' ? 'ворота' : ROLE[s.role] || s.role}${s.branch ? `, ${s.branch}` : ''}: ${stepView(s, [s], now).text}`)))));
   }
   box.replaceChildren(...kids);
 }
 
 function renderLists(z) {
   const running = new Set(z.shift && !z.shift.end && !z.shift.lost ? z.shift.tasks.map((t) => t.number) : []);
-  const note = github?.error ? 'GitHub зараз не відповідає.' : 'Питаю GitHub…';
-  const all = github?.issues;
+  const { issues: all, note } = fresh(github, Date.now());
   if (!all) { for (const id of ['you', 'queue', 'together']) $(id).replaceChildren(empty(note)); return; }
   const has = (i, l) => i.labels.includes(l);
   const prs = all.filter((i) => i.pr);
   const stuck = sortTasks(all.filter((i) => !i.pr && has(i, 'потрібна-людина')));
   const queue = sortTasks(all.filter((i) => !i.pr && has(i, 'можна-вночі') && !has(i, 'потрібна-людина')));
   const together = sortTasks(all.filter((i) => !i.pr && has(i, 'зі-мною')));
-  const fill = (id, rows, none) => $(id).replaceChildren(...(rows.length ? rows : [empty(none)]));
-  fill('you', [...prs.map((i) => row(i, `Готова пропозиція${i.draft ? ', чернетка' : ''}: «Злий PR №${i.number}» або «Не зливай»`)), ...stuck.map((i) => row(i, 'Питання до вас: /strateg'))], 'Нічого. Усе зроблене прийнято, питань немає.');
+  // Дані застаріли — «нічого» не кажемо.
+  const fill = (id, rows, none) => $(id).replaceChildren(...(note ? [empty(note), ...rows] : rows.length ? rows : [empty(none)]));
+  fill('you', [...prs.map((i) => row(i, `Відкрита пропозиція${i.draft ? ', чернетка' : ''}: «Злий PR №${i.number}» або «Не зливай»`)), ...stuck.map((i) => row(i, 'Питання до вас: /strateg'))], 'Нічого: відкритих пропозицій і питань немає.');
   fill('queue', queue.map((i) => row(i, running.has(i.number) ? 'у поточній зміні' : `пріоритет ${priority(i) === 9 ? 'не вказано' : priority(i)}`)), 'Порожня. Нові задачі дає розмова: /strateg');
   fill('together', together.map((i) => row(i)), 'Немає.');
 }
@@ -354,7 +385,7 @@ $('built').replaceChildren(...STAGES.map(([n, what, cls, state]) => el('tr', {},
 
 function render() {
   const now = Date.now();
-  const z = markLost(window.ZAVODYK || { shift: null, outside: [], shifts: [], silentMs: 0 }, now);
+  const z = markLost(window.ZAVODYK || { shift: null, outside: [], shifts: [], silentMs: {} }, now);
   renderNow(z, now);
   renderLine(z, now);
   renderShift(z, now);

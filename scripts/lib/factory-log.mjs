@@ -7,8 +7,10 @@
 // Головне правило: журнал лише показує. Не вдалося записати — мовчимо: ні ворота, ні зміна, ні чужа сесія через нього не падають.
 // Створити чи оновити сторінку вручну: node scripts/lib/factory-log.mjs — покаже, де вона лежить.
 //
-// У журналі — лише номери й назви задач, назви гілок, ролі, числа й час. Назв справ корпусу, цитат і шляхів тут немає.
+// У журналі — номери й назви задач, назви гілок, ролі, числа, час і причина, з якої зміна зупинилася, її словами зі звіту. Назв справ
+// корпусу й цитат тут немає.
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,10 +20,10 @@ const PAGE = fileURLToPath(new URL('./factory-page.html', import.meta.url));
 const KEEP_DAYS = 14;
 const HOUR = 3600000;
 /**
- * Крок без жодного сліду довше за це — обірвався (комп'ютер заснув, сесію закрито). Рахує це сама сторінка (markLost): після обриву нових
- * подій немає, тож і стану ніхто не перепише.
+ * Скільки можна мовчати, перш ніж сторінка скаже «немає звістки» (комп'ютер заснув, сесію закрито). Рахує це вона сама (markLost): після
+ * обриву нових подій немає, тож і стану ніхто не перепише. Ворота озиваються щохвилини, крім тестів на початку; агент — лише двічі.
  */
-export const SILENT_MS = 2 * HOUR;
+export const SILENT_MS = { gate: HOUR / 3, agent: 2 * HOUR };
 
 /** Агенти, роботу яких показуємо, і етап задачі, якому вони відповідають. */
 export const STAGE_OF = { architect: 'plan', implementer: 'code', reviewer: 'review' };
@@ -78,8 +80,8 @@ export function readEvents(dir) {
 }
 
 /**
- * Стан заводика з подій: поточна або остання зміна, крок кожної задачі, ворота, робота поза зміною.
- * Крок — { stage: plan|code|gate|review, start, end, ok, role, round }: ok — true, false або null (не відомо).
+ * Стан заводика з подій: остання зміна з кроками кожної задачі й робота поза зміною.
+ * Крок — { stage: plan|code|gate|review, start, end, code, cut, role, round }: code — код воріт; cut — кінця не записано, закрито згодом.
  */
 export function buildState(events, reports = [], now = Date.now()) {
   const sorted = events.map((e, i) => ({ ...e, i, t: Date.parse(e.at) })).sort((a, b) => a.t - b.t || a.i - b.i);
@@ -87,25 +89,35 @@ export function buildState(events, reports = [], now = Date.now()) {
   const outside = [];
   const steps = [];
   const open = (match) => steps.findLast((s) => !s.end && match(s));
+  const cut = (s, at) => Object.assign(s, { end: at, cut: true });
   // Слід зміни — лише її власні події: чужа робота поруч не має «оживляти» зміну, яка обірвалася.
   const own = (e) => shift.tasks.some((t) => t.number === taskOf(e.branch) || t.steps.some((s) => s.id === e.id));
+  const going = () => shift && !shift.end && !shift.lost;
   for (const e of sorted) {
-    if (shift && !shift.end && own(e)) shift.last = e.at;
+    if (going() && own(e)) {
+      // Так само й робота над її гілкою наступного дня: це вже не зміна.
+      if (e.t - Date.parse(shift.last) > SILENT_MS.agent) shift.lost = true;
+      else shift.last = e.at;
+    }
     if (e.kind === 'shift-start') {
-      shift = { start: e.at, last: e.at, end: null, scheduled: Boolean(e.scheduled), stopped: null, tasks: (e.tasks || []).map((t) => ({ number: t.number, title: t.title || '', result: null, pr: null, steps: [] })), skipped: e.skipped || [] };
-    } else if (e.kind === 'shift-end' && shift && !shift.end) {
-      shift.end = e.at;
-      shift.stopped = e.stopped || null;
+      shift = { id: e.id || null, start: e.at, last: e.at, end: null, lost: false, scheduled: Boolean(e.scheduled), stopped: null, tasks: (e.tasks || []).map((t) => ({ number: t.number, title: t.title || '', result: null, pr: null, steps: [] })) };
+    } else if (e.kind === 'shift-end' && shift && !shift.end && (e.id || null) === shift.id) {
+      Object.assign(shift, { end: e.at, last: e.at, lost: false, stopped: e.stopped || null });
       for (const r of e.tasks || []) {
         let t = shift.tasks.find((x) => x.number === r.number);
         if (!t) shift.tasks.push((t = { number: r.number, title: r.title || '', steps: [] }));
         Object.assign(t, { result: r.result, pr: r.pr || null });
       }
+      // Зміна скінчилася — її кроки теж. Кінця не записано — чим скінчилося, не знаємо.
+      for (const t of shift.tasks) for (const s of t.steps) if (!s.end) cut(s, e.at);
     } else if (e.kind === 'agent-start' || e.kind === 'gate-start') {
       const number = taskOf(e.branch);
-      const task = shift && !shift.end ? shift.tasks.find((t) => t.number === number) : null;
+      const task = going() ? shift.tasks.find((t) => t.number === number) : null;
       const stage = e.kind === 'gate-start' ? 'gate' : STAGE_OF[e.role] || null;
-      const step = { id: e.id, stage, role: e.role || null, branch: e.branch || null, task: number, start: e.at, end: null, ok: null, done: null, total: null };
+      // Ворота на цій гілці пішли знову — попередній прогін обірвали.
+      const before = stage === 'gate' ? open((x) => x.stage === 'gate' && x.branch === (e.branch || null)) : null;
+      if (before) cut(before, e.at);
+      const step = { id: e.id, stage, role: e.role || null, branch: e.branch || null, task: task ? number : null, start: e.at, end: null, code: null, done: null, total: null };
       step.round = task ? task.steps.filter((s) => s.stage === stage).length + 1 : 1;
       steps.push(step);
       (task ? task.steps : outside).push(step);
@@ -114,18 +126,10 @@ export function buildState(events, reports = [], now = Date.now()) {
       if (s) Object.assign(s, { phase: e.phase, done: e.done ?? null, total: e.total ?? null, last: e.at });
     } else if (e.kind === 'agent-end' || e.kind === 'gate-end') {
       const s = open((x) => x.id === e.id);
-      if (s) Object.assign(s, { end: e.at, ok: e.kind === 'gate-end' ? e.code === 0 : null, code: e.code ?? null });
+      if (s) Object.assign(s, { end: e.at, code: e.code ?? null });
     }
   }
-  // Зміна скінчилася — її агенти й ворота теж, навіть якщо про кінець якогось не записано.
-  if (shift?.end) for (const t of shift.tasks) for (const s of t.steps) s.end ||= shift.end;
-  return {
-    updated: new Date(now).toISOString(),
-    silentMs: SILENT_MS,
-    shift,
-    outside: outside.filter((s) => now - Date.parse(s.end || s.last || s.start) < 12 * HOUR).slice(-8).reverse(),
-    shifts: reports,
-  };
+  return { updated: new Date(now).toISOString(), lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, shift, outside: outside.slice(-20).reverse(), shifts: reports };
 }
 
 /** Останні звіти змін — коротко: коли, скільки задач дійшло до PR, чи зупинилася раніше. */
@@ -164,9 +168,16 @@ function replaceFile(file, text) {
 
 /** Перерахувати стан і покласти його поруч зі сторінкою. */
 export function writeState({ dir, nightDir }, now = Date.now()) {
-  const state = buildState(readEvents(dir), readReports(nightDir), now);
-  // «<» екрануємо: назва задачі не має закрити тег сторінки.
-  replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
+  const size = () => { try { return fs.statSync(path.join(dir, 'events.jsonl')).size; } catch { return 0; } };
+  let state;
+  // Поки писали, інший процес міг додати подію — тоді ще раз, щоб не лишити старішого стану.
+  for (let tries = 3; tries > 0; tries -= 1) {
+    const before = size();
+    state = buildState(readEvents(dir), readReports(nightDir), now);
+    // «<» екрануємо: назва задачі не має закрити тег сторінки.
+    replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
+    if (size() === before) break;
+  }
   const page = fs.readFileSync(PAGE, 'utf8');
   const copy = path.join(dir, 'zavodyk.html');
   if (!fs.existsSync(copy) || fs.readFileSync(copy, 'utf8') !== page) replaceFile(copy, page);
@@ -180,11 +191,29 @@ function trim(dir, now) {
   if (fresh.length < all.length) replaceFile(path.join(dir, 'events.jsonl'), fresh.map((e) => `${JSON.stringify(e)}\n`).join(''));
 }
 
+/** Створити теку журналу — лише поза git або там, де git її не бачить: репозиторій публічний. */
+function makeDir(dir) {
+  if (fs.existsSync(dir)) return;
+  fs.mkdirSync(dir, { recursive: true });
+  const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+  try {
+    git('rev-parse', '--show-toplevel');
+  } catch {
+    return; // не в репозиторії
+  }
+  try {
+    git('check-ignore', '-q', path.join(dir, 'events.jsonl'));
+  } catch {
+    fs.rmdirSync(dir);
+    throw new Error('тека журналу заводика лежить у репозиторії, але не в .gitignore');
+  }
+}
+
 /** Записати подію й оновити сторінку. Ніколи не кидає помилки; повертає, чи вдалося. */
 export function note(event, { paths = factoryPaths(), now = Date.now() } = {}) {
   if (!paths) return false;
   try {
-    fs.mkdirSync(paths.dir, { recursive: true });
+    makeDir(paths.dir);
     if (event.kind === 'shift-start') trim(paths.dir, now);
     fs.appendFileSync(path.join(paths.dir, 'events.jsonl'), `${JSON.stringify({ at: new Date(now).toISOString(), ...event })}\n`);
     writeState(paths, now);
@@ -200,7 +229,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     console.log('Не вдалося: у конфігурації воріт (~/.ua-legislation-gate.json) немає поля «nightDir» з абсолютним шляхом');
     process.exitCode = 2;
   } else {
-    fs.mkdirSync(paths.dir, { recursive: true });
+    makeDir(paths.dir);
     writeState(paths);
     console.log(path.join(paths.dir, 'zavodyk.html'));
   }
