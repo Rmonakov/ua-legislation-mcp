@@ -373,6 +373,10 @@ after(async () => {
 test('gate: той самий код — 0; корпус не запускається або (--full) дає ті самі числа', () => {
   const quick = gate();
   assert.equal(quick.code, 0, quick.out);
+  // Результат для запобіжника: який коміт, чи були незакомічені зміни, з чим порівняно, код.
+  const last = JSON.parse(fs.readFileSync(path.join(tmp, 'reports', 'results.jsonl'), 'utf8').trim().split('\n').at(-1));
+  assert.match(last.head, /^[0-9a-f]{40}$/);
+  assert.deepEqual([last.code, last.baseRef, typeof last.dirty], [0, null, 'boolean']);
   assert.match(quick.out, /Корпус: не запускався: код сервера .* той самий/);
   const full = gate(['--full']);
   assert.equal(full.code, 0, full.out);

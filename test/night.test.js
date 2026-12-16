@@ -1,7 +1,7 @@
 // Нічна зміна (scripts/night.mjs): які задачі брати і чи не назве звіт готовим те, що не пройшло ворота. Без мережі й без GitHub.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -93,19 +93,26 @@ test('report: пише обидва файли в nightDir і не затира�
   const base = { cases: path.join(dir, 'c.json'), mainDir: path.join(dir, 'm'), reportsDir: path.join(dir, 'r'), minAmendments: 1, minReferences: 1 };
   fs.writeFileSync(cfg, JSON.stringify({ ...base, nightDir }));
   const data = path.join(dir, 'night.json');
-  const report = () => spawnSync(process.execPath, [path.join(REPO, 'scripts/night.mjs'), 'report', data], { encoding: 'utf8', env: { ...process.env, RADA_GATE_CONFIG: cfg } });
-  fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done()] }));
-  assert.equal(report().status, 0);
-  assert.equal(report().status, 0);
-  const files = fs.readdirSync(nightDir).sort();
-  assert.equal(files.length, 4, files.join());
-  assert.equal(JSON.parse(fs.readFileSync(path.join(nightDir, files.find((f) => f.endsWith('.json'))), 'utf8')).tasks[0].gate, 0);
-
+  // У своєму репозиторії: report прибирає позначку нічної зміни, а ці тести вночі йдуть у справжній робочій копії зміни.
+  const wt = path.join(dir, 'wt');
+  const active = path.join(wt, 'private', 'night', 'active');
+  fs.mkdirSync(path.dirname(active), { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: wt });
+  fs.writeFileSync(active, '');
+  const report = () => spawnSync(process.execPath, [path.join(REPO, 'scripts/night.mjs'), 'report', data], { cwd: wt, encoding: 'utf8', env: { ...process.env, RADA_GATE_CONFIG: cfg } });
   fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done({ gate: 2 })] }));
   const bad = report();
   assert.equal(bad.status, 1);
   assert.match(bad.stdout, /Звіт не записано/);
-  assert.equal(fs.readdirSync(nightDir).length, 4);
+  assert.ok(fs.existsSync(active), 'зміна ще триває');
+
+  fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done()] }));
+  assert.equal(report().status, 0);
+  assert.ok(!fs.existsSync(active), 'зміну завершено');
+  assert.equal(report().status, 0);
+  const files = fs.readdirSync(nightDir).sort();
+  assert.equal(files.length, 4, files.join());
+  assert.equal(JSON.parse(fs.readFileSync(path.join(nightDir, files.find((f) => f.endsWith('.json'))), 'utf8')).tasks[0].gate, 0);
 
   // Немає nightDir — код 2, але сам звіт показано.
   fs.writeFileSync(cfg, JSON.stringify(base));

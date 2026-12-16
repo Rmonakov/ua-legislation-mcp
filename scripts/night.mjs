@@ -21,6 +21,8 @@ export const NIGHT = {
   maxTries: 2, // стільки незавершених гілок — і задачу більше не беремо
   stopAtPercent: 80, // ліміт підписки (5 годин або тиждень), після якого нової задачі не починаємо
 };
+/** Позначка «нічна зміна триває» в окремій робочій копії: за нею запобіжник (.claude/hooks/guard.mjs) вмикає нічні обмеження. */
+const ACTIVE = path.join('private', 'night', 'active');
 const READY = 'можна-вночі';
 const STUCK = 'потрібна-людина';
 const RESULTS = ['pr', STUCK, 'питання', 'не-завершено'];
@@ -101,6 +103,8 @@ export function reportText(r, date) {
 
 const localDate = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
+const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
 function writeReport(file) {
   const r = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   const problems = reportProblems(r);
@@ -118,7 +122,8 @@ function writeReport(file) {
   for (let n = 2; fs.existsSync(path.join(nightDir, `${name}.json`)) || fs.existsSync(path.join(nightDir, `${name}.md`)); n += 1) name = `${date}-${n}`;
   fs.writeFileSync(path.join(nightDir, `${name}.json`), `${JSON.stringify({ date, ...r }, null, 2)}\n`, { flag: 'wx' });
   fs.writeFileSync(path.join(nightDir, `${name}.md`), text, { flag: 'wx' });
-  console.log(`Звіт записано: ${name}.md`);
+  fs.rmSync(path.join(git('rev-parse', '--show-toplevel'), ACTIVE), { force: true });
+  console.log(`Звіт записано: ${name}.md. Нічну зміну завершено.`);
   return 0;
 }
 
@@ -130,6 +135,12 @@ function pick(arg) {
   const issues = gh('issue', 'list', '--state', 'open', '--label', READY, '--limit', '200', '--json', 'number,title,body,labels,author');
   const prs = gh('pr', 'list', '--state', 'all', '--limit', '1000', '--json', 'number,state,headRefName,body,isCrossRepository');
   const branches = run('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads/night/']).split(/\r?\n/).filter(Boolean);
+  // Лише в окремій робочій копії: в основній теці працює людина, і нічні обмеження їй заважали б.
+  const top = git('rev-parse', '--show-toplevel');
+  if (path.resolve(top, git('rev-parse', '--git-dir')) !== path.resolve(top, git('rev-parse', '--git-common-dir'))) {
+    fs.mkdirSync(path.join(top, path.dirname(ACTIVE)), { recursive: true });
+    fs.writeFileSync(path.join(top, ACTIVE), `${new Date().toISOString()}\n`);
+  }
   console.log(JSON.stringify(pickTasks({ owner: owner.login, issues, prs, branches, only: arg ? Number(arg) : null }), null, 2));
   return 0;
 }

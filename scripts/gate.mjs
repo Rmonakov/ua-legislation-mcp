@@ -15,6 +15,7 @@
 //     "mainDir": "…/private/gate-main", сюди ворота самі кладуть копію коду, з яким порівнюють
 //     "reportsDir": "…/private/gate-reports",
 //     "nightDir": "…/private/night-reports",   звіти нічної зміни (scripts/night.mjs); воротам не потрібне
+//     "leakPatterns": "…/leak-patterns.txt",   шаблони службових відомостей (.claude/hooks/guard.mjs); воротам не потрібне
 //     "minAmendments": 1000, "minReferences": 5000 }   скільки справ має бути в списку; менше — код 2
 //
 // У stdout — лише числа, без цитат, назв і номерів справ (цей вивід іде в опис PR). Приклади — у звіті в reportsDir.
@@ -397,6 +398,8 @@ async function gate(argv, log) {
   for (const x of reasons.worse) log(`Гірше: ${x}`);
   for (const x of reasons.unverifiable) log(`Не перевірено: ${x}`);
   const report = writeReport(cfg, { ...info, tests, result, corpusNote, reasons, code });
+  // Для запобіжника (.claude/hooks/guard.mjs): уночі на GitHub іде лише коміт, який пройшов ворота.
+  fs.appendFileSync(path.join(cfg.reportsDir, 'results.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), head: info.head, dirty: info.dirty, base, baseRef: baseRef || null, code })}\n`);
   log(`Звіт: gate-reports/${report} (поза git)`);
   return code;
 }

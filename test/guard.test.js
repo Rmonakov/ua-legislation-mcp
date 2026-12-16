@@ -1,0 +1,155 @@
+// Запобіжник .claude/hooks/guard.mjs: що зупиняє і чого не чіпає. Без мережі; адреси тут — лише текст, команди не виконуються.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { check } from '../.claude/hooks/guard.mjs';
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-guard-'));
+const file = (name, text) => { const p = path.join(tmp, name); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); return p; };
+const NO_CONFIG = { RADA_GATE_CONFIG: path.join(tmp, 'немає.json') };
+const run = (tool, command, x = {}, env = NO_CONFIG) => check({ tool_name: tool, tool_input: { command }, cwd: REPO, ...x }, env);
+const blocked = (tool, list, re, x, env) => { for (const c of list) assert.match(String(run(tool, c, x, env)), re, c); };
+const allowed = (tool, list, x, env) => { for (const c of list) assert.equal(run(tool, c, x, env), null, c); };
+const Z = 'https://zakon.rada.gov.ua/laws/show/435-15';
+
+test('мережеві команди до заборонених сайтів — заборонено', () => {
+  blocked('Bash', [
+    `curl ${Z}`, `curl -sS -A "OpenData" '${Z}' -o x.html`, `cd /c/dev && curl.exe "${Z}" | head`, `wget -q ${Z}`, `U=${Z}; curl "$U"`, `for u in ${Z}; do curl $u; done`,
+    `echo ${Z} | xargs curl`, `echo ${Z} | xargs -n 1 curl -s`, `timeout 10 curl ${Z}`, `X=$(curl -s ${Z})`, `echo "$(curl -s ${Z})"`, `bash -c 'curl ${Z}'`,
+    `node -e "fetch('${Z}').then(r => r.text())"`, `node --input-type=module - <<'EOF'\nconst r = await fetch('${Z}');\nEOF`, `python -c "import urllib.request as u; u.urlopen('${Z}')"`,
+    'curl https://zakon2.rada.gov.ua/x', 'curl https://ips.ligazakon.net/document/x', 'curl https://protocol.ua/ua/x', 'curl https://kodeksy.com.ua/x', 'curl "https://eur-lex.europa.eu/eli/reg/2016/679"',
+    `start ${Z}`, `powershell -Command "Invoke-WebRequest ${Z}"`, `cmd //c start ${Z}`, `(curl ${Z})`, `curl \\\n  -s \\\n  ${Z}`,
+  ], /заборонені-сайти/);
+  blocked('PowerShell', [
+    `Invoke-WebRequest -Uri "${Z}" -OutFile C:\\temp\\x.html`, `iwr ${Z}`, `irm '${Z}'`, `curl.exe ${Z}`, `$u = '${Z}'; Invoke-RestMethod $u`, `'${Z}' | % { iwr $_ }`,
+    `(New-Object Net.WebClient).DownloadString('${Z}')`, `Start-Process "${Z}"`, `& "C:\\Windows\\System32\\curl.exe" ${Z}`, `if ($true) { iwr ${Z} }`,
+  ], /заборонені-сайти/);
+});
+
+test('згадка адреси — не звернення: пошук, правки, коміти, офіційні джерела', () => {
+  allowed('Bash', [
+    'grep -rn "zakon.rada.gov.ua" src', `rg ${Z} docs`, `sed -i 's#http://zakon.rada.gov.ua#https://zakon.rada.gov.ua#' README.md`, `git commit -m "Посилання на ${Z}; curl не вживаємо"`,
+    `cat > src/x.js <<'EOF'\nconst r = await fetch('${Z}');\ncurl ${Z}\nEOF`, `git commit -m "$(cat <<'EOF'\nОб'єкт: curl ${Z}\nEOF\n)"`, `echo "${Z}"`, `node -e "console.log('${Z}')"`,
+    'curl -A OpenData https://data.rada.gov.ua/laws/card/435-15.json', `curl -A OpenData https://data.rada.gov.ua/x.txt | grep zakon.rada.gov.ua`, 'curl https://publications.europa.eu/webapi/rdf/sparql',
+    'curl https://api.github.com/x && grep -c eur-lex.europa.eu README.md', 'npm test', 'node --test test/guard.test.js', 'curl https://myprotocol.uaid.example/x', `# curl ${Z}\nls`,
+  ]);
+  allowed('PowerShell', [`Select-String -Path src\\*.js -Pattern 'zakon.rada.gov.ua'`, `Write-Output "${Z}"`, 'npm.cmd test', 'Get-Content C:\\dev\\x\\README.md', `git commit -m @'\nПосилання ${Z}\n'@`]);
+});
+
+test('WebFetch і браузер: за адресою сторінки, а не за текстом запиту', () => {
+  const web = (url, tool = 'WebFetch', x = {}) => check({ tool_name: tool, tool_input: { url, prompt: 'порівняй із zakon.rada.gov.ua', ...x }, cwd: REPO }, NO_CONFIG);
+  for (const u of [Z, 'zakon.rada.gov.ua/laws', 'http://ZAKON4.rada.gov.ua', 'https://ips.ligazakon.net/x', 'https://eur-lex.europa.eu/x']) assert.match(String(web(u)), /правила 2, 3 і 5/, u);
+  assert.match(String(web(Z, 'mcp__Claude_Browser__navigate')), /правила 2, 3 і 5/);
+  assert.match(String(check({ tool_name: 'mcp__Claude_Browser__browser_batch', tool_input: { actions: [{ name: 'navigate', input: { url: Z } }] }, cwd: REPO }, NO_CONFIG)), /правила 2, 3 і 5/);
+  for (const u of ['https://data.rada.gov.ua/x', 'https://nodejs.org/api', 'https://github.com/search?q=zakon.rada.gov.ua']) assert.equal(web(u), null, u);
+  assert.match(String(check({ tool_name: 'WebFetch', tool_input: {}, cwd: REPO }, NO_CONFIG)), /не видно адреси/);
+});
+
+test('git add: private/ і -f — заборонено, зокрема з Windows-шляхами', () => {
+  blocked('Bash', [
+    'git add private/notes.md', 'git add ./private', 'git add -- private/x', 'git add -f docs/x.md', 'git add --force x', 'git add -Af', 'git add -vf x', 'git stage private/x', 'cd src && git add ../private/x',
+    'git -C /c/dev/ua-legislation-mcp add private/x', 'git add "C:\\dev\\ua-legislation-mcp\\private\\x.docx"', 'git add C:/dev/ua-legislation-mcp/private/x', 'git add :/private/x', 'git status && git add README.md private/x', 'git add "Private/x"',
+  ], /службова-тека/);
+  blocked('PowerShell', ['git add private\\notes.md', 'git add .\\private\\', 'git.exe add "C:\\dev\\ua-legislation-mcp\\private\\x.docx"', 'git add -f docs\\x.md'], /службова-тека/);
+  allowed('Bash', ['git add src test', 'git add -A', 'git add .', 'git add docs/private-notes.md', 'git commit -m "git add -f private/x"', 'grep -f list.txt x', 'git add -- -f.md', 'ls private', 'git diff -- private']);
+  allowed('PowerShell', ['git add src\\server.js', 'git add .github\\ISSUE_TEMPLATE\\zadacha.md']);
+});
+
+test('обійти хук перевірки на витоки не можна', () => {
+  blocked('Bash', ['git commit --no-verify -m x', 'git commit -n -m x', 'git commit -anm x', 'git push --no-verify', 'git -c core.hooksPath=/dev/null commit -m x', 'git config core.hooksPath /tmp', 'git commit --no-veri -m x'], /обхід-хуків/);
+  allowed('Bash', ['git commit -m "-n"', 'git commit -am "x"', 'git commit -mn', 'git push -n', 'git log -n 3', 'git commit -m "без --no-verify"', 'git config --get core.hooksPath']);
+});
+
+// Шаблони — вигадані; справжні лежать поза репозиторієм.
+const patterns = file('patterns.txt', '# коментар\n\nсекретне-відомство\n');
+const cfg = file('cfg.json', JSON.stringify({ leakPatterns: patterns, reportsDir: path.join(tmp, 'reports') }));
+const ENV = { RADA_GATE_CONFIG: cfg };
+const S = (p) => p.replace(/\\/g, '/');
+
+test('тексти для GitHub і описи комітів перевіряються на службові відомості', () => {
+  const bad = S(file('bad.md', 'Опис.\nЦе для секретне-відомство.\n'));
+  const good = S(file('good.md', 'Опис без зайвого.\n'));
+  blocked('Bash', [
+    `gh issue create --title x --body-file ${bad}`, `gh issue comment 4 --body-file "${bad}"`, `gh pr create --draft --title "секретне-відомство" --body-file ${good}`, `gh pr edit 4 --body-file=${bad}`, `gh pr review 4 --comment -F ${bad}`,
+    'gh issue comment 4 --body "про секретне-відомство"', `S="${S(tmp)}"; gh issue edit 94 --body-file "$S/bad.md"`, `cd ${S(tmp)} && gh issue edit 94 --body-file bad.md`, `gh release create v1 --notes-file ${bad}`,
+    'gh api repos/o/r/issues/4/comments -f body="секретне-відомство"', `gh api repos/o/r/issues/4/comments -F body=@${bad}`, `gh issue comment 4 --body-file - <<'EOF'\nсекретне-відомство\nEOF`,
+  ], /службовими відомостями \(шаблон у рядку 3/, {}, ENV);
+  blocked('Bash', ['git commit -m "для секретне-відомство"', `git commit -F ${bad}`, `git commit -m "$(cat <<'EOF'\nсекретне-відомство\nEOF\n)"`], /опис коміту.*рядку 3/, {}, ENV);
+  blocked('Bash', ['gh issue create --title x --body-file немає.md', `printf x > ${good}; gh issue create --title x --body-file ${good}`, `node make.mjs && gh pr create --body-file ${good}`, `cat ${good} | gh issue comment 4 --body-file -`], /не вдалося прочитати|окремою командою|не видно/, {}, ENV);
+  for (const c of [`gh issue create --title x --body-file ${bad}`]) assert.doesNotMatch(String(run('Bash', c, {}, ENV)), /секретне-відомство/, 'сам збіг не показуємо');
+  allowed('Bash', [`gh issue create --title x --body-file ${good}`, `gh pr create --draft --title x --body-file ${good}`, 'gh issue list', 'gh pr view 4', 'gh api repos/o/r/issues/4', 'git commit -m "звичайний опис"', 'grep секретне-відомство x'], {}, ENV);
+  // Файл шаблонів названо, але його немає — не перевірено, отже не можна. Не налаштовано взагалі (чужий комп'ютер) — не заважаємо.
+  blocked('Bash', ['gh issue comment 4 --body x', 'git commit -m x'], /не вдалося прочитати шаблони/, {}, { RADA_GATE_CONFIG: file('cfg2.json', JSON.stringify({ leakPatterns: path.join(tmp, 'нема.txt') })) });
+  allowed('Bash', ['gh issue comment 4 --body x', 'git commit -m x']);
+});
+
+test('ролі: reviewer лише читає, implementer не комітить; головної сесії це не стосується', () => {
+  const r = { agent_type: 'reviewer' };
+  allowed('Bash', ['git diff origin/main...HEAD', 'git -C /c/x log --oneline -5', 'git show origin/main:src/server.js | head -50', 'git diff main...HEAD --stat 2>/dev/null', 'cat src/server.js | wc -l', 'git grep -n x'], r);
+  blocked('Bash', ['npm test', 'git commit -m x', 'git checkout main', 'git diff > x.patch', 'git diff --output=x', 'node -e "1"', 'rm x', 'sed -i s/a/b/ x', 'git diff && git push', 'echo $(rm x)'], /reviewer-лише-читає/, r);
+  const i = { agent_type: 'implementer' };
+  allowed('Bash', ['npm test', 'node --test test/x.test.js', 'git diff', 'git status --short'], i);
+  blocked('Bash', ['git commit -m x', 'git push', 'git switch -c y', 'git stash', 'gh pr create'], /implementer-без-комітів/, i);
+  allowed('Bash', ['git switch -c y', 'git stash', 'git push origin factory-stage1', 'gh pr merge 4']);
+});
+
+test('нічна зміна: лише чернетка PR з гілки night/*, яка пройшла ворота і не чіпає правил', () => {
+  const wt = path.join(tmp, 'wt');
+  fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...a], { cwd: wt, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(wt, '.gitignore'), 'private/\n');
+  fs.writeFileSync(path.join(wt, 'CLAUDE.md'), 'правила\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'a'); git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git('switch', '-q', '-c', 'night/4-dovidka');
+  fs.writeFileSync(path.join(wt, 'src', 'a.js'), '1\n'); git('add', '-A'); git('commit', '-q', '-m', 'b');
+  const body = S(file('night.md', 'Опис\n'));
+  const x = { cwd: wt };
+  const PUSH = 'git push -u origin night/4-dovidka';
+  const PR = `gh pr create --draft --base main --title "Довідка" --body-file ${body}`;
+  const results = path.join(tmp, 'reports', 'results.jsonl');
+  const gate = (r) => { fs.mkdirSync(path.dirname(results), { recursive: true }); fs.appendFileSync(results, `${JSON.stringify({ head: git('rev-parse', 'HEAD'), dirty: false, baseRef: null, code: 0, ...r })}\n`); };
+
+  allowed('Bash', [PUSH, PR, 'gh pr merge 4', 'npm version patch'], x, ENV); // вдень ці обмеження не діють
+  fs.mkdirSync(path.join(wt, 'private', 'night'), { recursive: true });
+  fs.writeFileSync(path.join(wt, 'private', 'night', 'active'), '');
+
+  blocked('Bash', [PUSH, PR], /немає пройдених воріт/, x, ENV);
+  gate({ code: 1 }); blocked('Bash', [PUSH, PR], /немає пройдених воріт/, x, ENV);
+  gate({ dirty: true }); blocked('Bash', [PUSH, PR], /немає пройдених воріт/, x, ENV);
+  gate({ baseRef: 'v0.4.4' }); blocked('Bash', [PUSH, PR], /немає пройдених воріт/, x, ENV);
+  gate({}); allowed('Bash', [PUSH, PR], x, ENV);
+  gate({ code: 2 }); blocked('Bash', [PUSH, PR], /немає пройдених воріт/, x, ENV);
+  gate({}); allowed('Bash', [PUSH, PR], x, ENV);
+
+  blocked('Bash', ['git push', 'git push origin main', 'git push origin HEAD:main', 'git push origin night/4-dovidka:main', 'git push --force origin night/4-dovidka', 'git push origin +night/4-dovidka', 'git push --all', 'git merge main', 'git tag v9'], /ніч-push/, x, ENV);
+  blocked('Bash', ['gh pr merge 4', 'gh pr ready 4', 'gh release create v9 --notes x', 'gh issue close 4', 'gh issue edit 4 --body x', 'gh issue edit 4 --remove-label можна-вночі', 'gh issue comment 4 --body x', 'gh api -X PUT repos/o/r/pulls/4/merge', 'gh workflow run release.yml', PR.replace(' --draft', ''), 'gh pr create --draft --fill'], /ніч-gh/, x, ENV);
+  blocked('Bash', ['npm version patch', 'npm install left-pad', 'npm publish', 'npx x'], /ніч-npm/, x, ENV);
+  blocked('Bash', ['curl -A OpenData https://data.rada.gov.ua/laws/card/435-15.json', 'node bin/cli.js --check'], /ніч-портал/, x, ENV);
+  blocked('Bash', ['echo "[]" > /c/x/private/gate-reports/confirmed.json', 'rm private/night/active', 'cp a confirmed.json'], /ніч-підтвердження/, x, ENV);
+  allowed('Bash', ['npm ci', 'npm test', 'npm run gate', 'git fetch origin', 'git commit -m "Зміна"', `gh issue comment 4 --body-file ${body}`, 'gh issue edit 4 --add-label потрібна-людина', 'gh pr list', 'node scripts/night.mjs pick'], x, ENV);
+  blocked('Bash', [`gh issue comment 4 --body-file ${body}`], /шаблонів не налаштовано/, x, NO_CONFIG);
+
+  fs.writeFileSync(path.join(wt, 'CLAUDE.md'), 'нові правила\n'); git('commit', '-q', '-am', 'c'); gate({});
+  blocked('Bash', [PUSH, PR], /не змінює ці файли: CLAUDE\.md/, x, ENV);
+
+  const old = new Date(Date.now() - 13 * 3_600_000);
+  fs.utimesSync(path.join(wt, 'private', 'night', 'active'), old, old);
+  allowed('Bash', ['gh pr merge 4'], x, ENV); // забута позначка не блокує день
+});
+
+test('сам хук: код 2 і пояснення в stderr; незрозумілий вхід — теж заборона', () => {
+  const hook = (input) => spawnSync(process.execPath, [path.join(REPO, '.claude/hooks/guard.mjs')], { input, encoding: 'utf8', env: { ...process.env, ...NO_CONFIG } });
+  const bad = hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: `curl ${Z}` }, cwd: REPO }));
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /^Заборонено: до цього сайту/);
+  const good = hook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git status' }, cwd: REPO }));
+  assert.equal(good.status, 0, good.stderr);
+  assert.equal(good.stderr, '');
+  assert.equal(hook('не json').status, 2);
+});
