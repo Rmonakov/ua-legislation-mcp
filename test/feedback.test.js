@@ -139,6 +139,9 @@ test('statsOf: лише лічильники, без тексту; помилк�
   assert.deepEqual(ef, { in: 4, out: 0, targets: 4, hits: 3, selfHits: 2, notChecked: 1, stopped: 1 });
   const cp = statsOf('check_project', { text: 'абв', table: 'гд' }, { content: [{ type: 'text', text: 'звіт' }], structuredContent: { counts: { fix: 5, self: 2, clean: 1, total: 6, unparsed: 1, mentions: 3 }, incomplete: ['не все'], tableGiven: true } });
   assert.deepEqual(cp, { in: 5, out: 4, instructions: 6, fix: 5, self: 2, clean: 1, unrecognized: 1, mentions: 3, retry: 1, table: 1 });
+  // Зміни, яких розбір не показав, — теж «не розібрано».
+  const missed = statsOf('check_project', { text: 'а' }, { content: [], structuredContent: { counts: { total: 6, unparsed: 1, missed: 2 } } });
+  assert.deepEqual([missed.instructions, missed.unrecognized], [8, 3]);
   const mt = statsOf('make_comparison_table', { text: 'аб' }, { content: [], structuredContent: { total: 7, applied: 5, notMade: [{}], unplaced: [{}, {}], blocks: [] } });
   assert.deepEqual(mt, { in: 2, out: 0, instructions: 7, applied: 5, notMade: 1, unplaced: 2 });
 

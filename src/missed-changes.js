@@ -5,6 +5,13 @@
 
 import { ordinalValue } from './structure.js';
 
+/**
+ * Скільки знаків дозволено переглянути на один текст (з повторами). Проєктам корпусу вистачає 0,2 млн; межа — близько секунди
+ * роботи: один довгий текст не має зупиняти спільний сервер. Решту не переглядаємо і кажемо, з якого рядка.
+ */
+const WORK_LIMIT = 5_000_000;
+let spent = 0; // перегляд синхронний: лічильник — лише для поточного виклику missedChanges
+
 const word = (s, flags = 'giu') => new RegExp(`(?<![\\p{L}'’ʼ])(?:${s})(?![\\p{L}])`, flags);
 
 const FORCE_LOST = 'втра(?:тив|тила|тило|тили|чає|чають|тить|тять)\\s+чинність';
@@ -15,7 +22,7 @@ const VERBS = {
   stop: word('зупинити|призупинити|припинити|поновити|відновити'),
   loses: word('(?:втрача(?:є|ють)|втрат(?:ить|ять))\\s+чинність'),
   deemed: word('(?:визна|вважа)(?:є|ю)ться'),
-  change: word('внести'),
+  change: word('внести|затвердити'),
 };
 /** Дієслова змін усередині блоку «такі зміни:» — коли розбір не показав підпункту зовсім. */
 const IN_BLOCK = word(
@@ -45,6 +52,7 @@ const blank = (s, re) => s.replace(re, (m) => ' '.repeat(m.length));
  * між ними. «Порядку, за яким орган може відмовити, … визнати» — «може» тут про «відмовити».
  */
 function ruled(prefix) {
+  spent += prefix.length;
   const s = blank(prefix, APPROVED);
   for (const m of s.matchAll(MODAL)) {
     const from = s.lastIndexOf(',', m.index) + 1;
@@ -52,6 +60,7 @@ function ruled(prefix) {
     const end = m.index + m[0].length;
     if (!last && RELATIVE.test(s.slice(from))) continue;
     const between = s.slice(end);
+    spent += between.length;
     // «осіб, які мають право на зразки» без коми в кінці — «мають» без дієслова; «має право скасувати» — з ним.
     const inf = [...between.matchAll(INFINITIVE)].at(-1);
     if (inf) {
@@ -73,12 +82,13 @@ const NUMBERED = /(?:№|(?<!\p{L})N)\s*\d|(?<!\p{L})від\s+\d{1,2}[\s.]/u;
 
 /** Чи названо в уривку елемент акта з номером («пункт 9», «частину другу», «друге речення») або сам акт. */
 function hasTarget(s) {
+  spent += s.length;
   if (WORDS.test(s) || ACT.test(s) || /^\s*№\s*\d/u.test(s)) return true;
   for (const m of s.matchAll(ELEMENT)) {
     const next = s.slice(m.index + m[0].length).trimStart();
     if (!next) return true; // «вилучити пункт» — номер на наступному рядку
-    const after = next.split(/[\s,;.]+/u)[0].replace(/[«»"]/g, '');
-    const before = s.slice(0, m.index).trimEnd().split(/\s+/u).at(-1);
+    const after = next.slice(0, 80).split(/[\s,;.]+/u)[0].replace(/[«»"]/g, '');
+    const before = s.slice(Math.max(0, m.index - 80), m.index).trimEnd().split(/\s+/u).at(-1);
     if (/^\d/.test(after) || /^[IVXLCІХ]+$/u.test(after) || /^[«"„“]?\p{L}[»"”]?(?:\s|[,.;)]|$)/u.test(next) && !/^[увзйіаоя]\s/iu.test(next)) return true;
     if ((after && ordinalValue(after)) || (before && ordinalValue(before)) || /^додат/iu.test(m[0])) return true;
   }
@@ -87,6 +97,8 @@ function hasTarget(s) {
 
 /** «Ця постанова», «пункт 5 цього Порядку» — сам проєкт. */
 const OWN = new RegExp(`(?:(?<!\\p{L})${ELEMENT_WORD}[^,;.№]{0,60}?\\s)?(?<!\\p{L})ц(?:ей|я|е|і|ю|ього|ієї|им|ією|ими|их|ьому|ій)\\s+${ACT_WORD}`, 'giu');
+/** «Ця постанова набирає чинності …, одночасно втрачає чинність …» — після іншого дієслова підмет уже може бути інший. */
+const FINITE = /(?<!\p{L})\p{L}+(?:є|ють|ять|ать|уть|ить|їть)(?:ся)?(?!\p{L})/iu;
 /** Сам проєкт — підмет: «Ця постанова втрачає чинність …», «Пункт 5 цієї постанови, крім …, втрачає чинність …». */
 const OWN_FIRST = new RegExp(`(?:^|,\\s*що|,\\s*а)\\s*(?:(?:пункти?|підпункти?|абзаци?|статт[яі]|частин[аи]|розділи?|додат(?:ок|ки))\\s[^,;.№]{0,60}?ц(?:ього|ієї)|ц(?:ей|я|е))\\s+${ACT_WORD}[^;]*$`, 'iu');
 
@@ -97,7 +109,7 @@ const OWN_FIRST = new RegExp(`(?:^|,\\s*що|,\\s*а)\\s*(?:(?:пункти?|п�
 function aims(before, after) {
   const b = blank(before, OWN);
   if (NUMBERED.test(b)) return true; // «Ця постанова набирає чинності …, а постанова … № 5 втрачає чинність»
-  if (OWN_FIRST.test(before)) return false; // решта — винятки, дата чи умова: «… з дня набрання чинності Законом … № 5»
+  if (OWN_FIRST.test(before) && !FINITE.test(before)) return false; // решта — винятки, дата чи умова: «… з дня набрання чинності Законом … № 5»
   if (hasTarget(b)) return true;
   const a = blank(after, OWN);
   if (hasTarget(a) || NUMBERED.test(a)) return true;
@@ -113,27 +125,39 @@ const QUOTES = '«»"„“”‟';
  * закриваємо далекою чужою: інакше решта проєкту стала б «цитатою», і про зміни в ній ніхто б не сказав.
  */
 function maskQuotes(text) {
-  const out = text.split('');
   const stack = [];
+  const ranges = [];
+  let row = 0;
+  let blankRow = true; // від початку рядка — лише пробіли: лапка, що тут відкривається, починає нову редакцію
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
-    if (!QUOTES.includes(c)) continue;
+    if (c === '\n') {
+      row++;
+      blankRow = true;
+      continue;
+    }
+    if (!QUOTES.includes(c)) {
+      if (blankRow && c.trim()) blankRow = false;
+      continue;
+    }
     const prev = text[i - 1];
     const next = text[i + 1];
     const opens = c === '«' || c === '„' || c === '‟' || ((c === '“' || c === '"') && (prev == null || /[\s(«„“"]/u.test(prev)) && next != null && /[\p{L}\d«„“"(]/u.test(next));
-    if (opens) {
-      stack.push(i);
-      continue;
+    if (opens) stack.push({ at: i, row, block: blankRow });
+    else if (stack.length) {
+      const o = stack.pop();
+      if (row - o.row <= 3 || o.block) ranges.push([o.at + 1, i]);
     }
-    if (!stack.length) continue;
-    const from = stack.pop();
-    const inside = text.slice(from + 1, i);
-    const breaks = inside.split('\n').length - 1;
-    const block = !text.slice(text.lastIndexOf('\n', from - 1) + 1, from).trim(); // нова редакція — з нового рядка
-    if (breaks > 3 && !block) continue;
-    for (let k = from + 1; k < i; k++) if (text[k] !== '\n') out[k] = ' ';
+    blankRow = false;
   }
-  return out.join('');
+  let out = '';
+  let done = 0;
+  for (const [a, b] of ranges.sort((x, y) => x[0] - y[0])) {
+    if (b <= done) continue; // лапки в лапках
+    out += text.slice(done, Math.max(a, done)) + text.slice(Math.max(a, done), b).replace(/[^\n]/g, ' ');
+    done = b;
+  }
+  return out + text.slice(done);
 }
 
 /** Літери й цифри без решти знаків і місце кожної в рядку. */
@@ -149,11 +173,6 @@ function keyOf(s) {
   return { k, at };
 }
 
-/**
- * Скільки порівнянь літер дозволено на один текст (~0,2 с). Далі рядок вважаємо не показаним: людина побачить його двічі,
- * зате довгий рядок із тисячами змін не зупинить спільний сервер.
- */
-const COMPARE_BUDGET = 40_000_000;
 /** Найдовший спільний уривок a і b: [початок у b, кінець у b). */
 function common(a0, b0) {
   const [a, b] = [a0, b0].map((x) => x.slice(0, 3000));
@@ -173,7 +192,8 @@ function common(a0, b0) {
 
 // ─── Заголовки блоків ──────────────────────────────────────────────────────────────────────────────────────────────
 
-const ANNEX_HEAD = /^\s*(?:ЗМІН[ИА]|Змін[иа]),?\s+що\s+вно(?:ся|си)ться(?!\p{L})/u;
+/** Заголовок додатка: «ЗМІНИ, що вносяться до …», «ЗМІНИ до Порядку …», «З М І Н И», «Зміни» окремим рядком. «Зміни до … набирають чинності» — речення. */
+const ANNEX_HEAD = /^\s*(?:З\s?М\s?І\s?Н\s?[ИА](?!\s?\p{L})|З\s?М\s?І\s?Н\s?[ИА]\s+(?:до|що|щодо|в|у)(?!\p{L})|Змін[иа](?:\s*$|,?\s+що\s+вно(?:ся|си)ться(?!\p{L})|\s+(?:до|щодо)(?!\p{L})(?!.*(?:набира|застосову|ді(?:є|ють)(?!\p{L})))))/u;
 const BLOCK_HEAD = /^\s*(?:у|в)\s[\s\S]*:\s*$/iu;
 /** Рівень позначки: «І.» — 0, «1.» — 1, «1)» — 2, «а)» — 3; без позначки — null. */
 const levelOf = (text) => {
@@ -204,55 +224,50 @@ function headKind(part) {
 /**
  * @param {string} text — проєкт, як його передано
  * @param {Array} instructions — результат parseInstructions: про те, що він показав нерозібраним, удруге не кажемо
- * @returns {Array<{line, text, head: boolean}>} head — «Внести … такі зміни:», після якого не розібрано жодної зміни
+ * @returns {Array<{line, text, head: boolean, annex?: boolean, rest?: true}>} head — «Внести … такі зміни:», у блоці якого не
+ *   розібрано жодної зміни; annex — зміни «додаються», а додатка в тексті немає; rest — з цього рядка текст не переглянуто: вичерпано WORK_LIMIT
  */
 export function missedChanges(text, instructions) {
+  spent = 0;
   const src = String(text ?? '').replace(/\r\n?/g, '\n');
-  const lines = src.split('\n');
-  const masked = maskQuotes(src).split('\n');
-  // Абзац, розірваний на рядки (PDF): продовження — з малої літери, а попередній рядок нічим не закінчено.
-  const paras = [];
-  masked.forEach((l, i) => {
-    if (!l.trim()) return;
-    const last = paras.at(-1);
-    if (last && last.to === i && /^\s*\p{Ll}/u.test(l) && !MARK.test(l) && !/[.;:!?»"”)]\s*$/u.test(last.text)) {
-      last.text += ` ${l.trim()}`;
-      last.raw += ` ${lines[i].trim()}`;
-      last.to = i + 1;
-    } else paras.push({ line: i + 1, to: i + 1, text: l, raw: lines[i] });
-  });
+  const paras = paragraphs(src);
   const spans = instructions.map((x) => ({ from: x.line, to: x.line + String(x.raw ?? '').split('\n').length - 1, shown: !x.op, key: x.op ? '' : keyOf(maskQuotes(String(x.raw))).k }));
-  const touches = (p) => spans.some((x) => x.from <= p.to && x.to >= p.line);
+  // Скільки рядків до n (включно) розбір показав: так видно, чи зачіпає він абзац, без перегляду всіх змін.
+  const seen = new Uint32Array(src.split('\n').length + 2);
+  for (const x of spans) for (let n = x.from; n <= x.to && n < seen.length; n++) seen[n] = 1;
+  for (let n = 1; n < seen.length; n++) seen[n] += seen[n - 1];
+  const touches = (from, to) => seen[Math.min(to, seen.length - 1)] > seen[from - 1];
+
+  const out = [];
+  let end = paras.length; // абзац, на якому вичерпано межу роботи
+  const enough = (i) => spent > WORK_LIMIT && (end = Math.min(end, i)) === i;
 
   // Заголовки блоків і їхні межі: до наступного заголовка того самого чи вищого рівня.
-  paras.forEach((p, i) => {
+  for (const p of paras) {
+    if (enough(p.i)) break;
     const body = p.text.replace(MARK, '');
     p.head = ANNEX_HEAD.test(p.text) ? 'annexed' : headKind(body);
     p.level = p.head === 'annexed' ? -1 : levelOf(p.text);
     p.num = Number(p.text.match(/^\s*(\d+)/u)?.[1] ?? 0);
     p.opens = Boolean(p.head) || (BLOCK_HEAD.test(body) && ACT.test(body));
-    p.i = i;
-  });
-  const annexed = paras.find((p) => p.head === 'annexed');
+  }
+  const annexed = paras.findLast((p) => p.head === 'annexed');
   for (const p of paras) {
-    if (!p.head) continue;
-    p.end = paras.length;
-    if (p.head === 'annex') continue; // самі зміни — окремим документом нижче
-    for (const q of paras.slice(p.i + 1)) {
-      if (p.head === 'annexed' ? q.head !== 'annexed' : !closes(p, q)) continue;
-      p.end = q.i;
-      break;
-    }
+    if (!p.head || enough(p.i)) continue;
+    p.end = p.i + 1;
+    if (p.head === 'annex') continue; // самі зміни — окремим документом
+    while (p.end < paras.length && (p.head === 'annexed' ? paras[p.end].head !== 'annexed' : !closes(p, paras[p.end]))) p.end++;
+    spent += 10 * (p.end - p.i);
   }
 
-  const out = [];
-  let budget = COMPARE_BUDGET;
   const firstOpen = paras.findIndex((p) => p.opens);
   for (const p of paras) {
+    if (enough(p.i)) break;
     // Довжину зберігаємо: за місцем у цьому рядку беремо слова з тексту людини.
     const body = blank(blank(p.text, MARK), /\([^()]*\)/g);
     let start = 0;
     p.found = false;
+    let mine = null;
     // Крапка після «р.», «ст.», «м.» речення не закінчує: «від 5 травня 2020 р. N 5».
     for (const part of body.split(/(;|(?<!(?<!\p{L})\p{L}{1,3})\.(?=\s+\p{Lu}))/u)) {
       const at = start;
@@ -261,45 +276,86 @@ export function missedChanges(text, instructions) {
       if (!hits.length) continue;
       // Що розбір уже показав нерозібраним: один його запис — одна зміна; решта змін у тих самих словах — пропущені.
       const pk = keyOf(part);
-      for (const x of spans) {
-        if (!x.shown || x.used || x.from > p.to || x.to < p.line || !x.key) continue;
-        if (budget <= 0 || hits.every((h) => h.shown)) break;
-        budget -= Math.min(x.key.length, 3000) * Math.min(pk.k.length, 3000);
+      mine ??= spans.filter((x) => x.shown && x.key && x.from <= p.to && x.to >= p.line);
+      for (const x of mine) {
+        if (x.used) continue;
+        if (spent > WORK_LIMIT || hits.every((h) => h.shown)) break;
+        spent += (Math.min(x.key.length, 3000) * pk.k.length) / 4;
         const [a, b] = common(x.key, pk.k);
         if (b - a < Math.min(12, x.key.length, pk.k.length)) continue;
         const hit = hits.find((h) => !h.shown && h.at >= pk.at[a] && h.at <= pk.at[b - 1]);
-        if (hit) hit.shown = x.used = true; // один запис розбору — одна зміна
+        if (hit) hit.shown = x.used = true;
       }
       hits.forEach((h, k) => {
         if (h.shown) return;
         const from = k ? hits[k - 1].end : 0;
         const words = p.raw.slice(at + from, at + Math.min(part.length, h.end + AROUND)).replace(MARK, '').replace(/^[\s,]+/u, '').replace(/\s+/g, ' ').trim();
         out.push({ line: p.line, text: hits.length === 1 && !body.slice(0, at).trim() ? p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim() : words, head: false });
-        p.found = true;
       });
-      p.found ||= hits.some((h) => h.shown);
+      p.found = true;
     }
     // Підпункт блоку, якого розбір не показав зовсім: «1) перенести пункт 5 до розділу II;».
-    if (!p.found && !p.head && firstOpen >= 0 && p.i > firstOpen && !touches(p) && !/:\s*$/u.test(body)) {
+    if (!p.found && !p.head && firstOpen >= 0 && p.i > firstOpen && !touches(p.line, p.to) && !/:\s*$/u.test(body)) {
       if (IN_BLOCK_FIRST.test(body) && hasTarget(body) && [...body.matchAll(IN_BLOCK)].some((m) => !ruled(body.slice(Math.max(0, m.index - AROUND), m.index)))) {
         out.push({ line: p.line, text: p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim(), head: false });
         p.found = true;
       }
     }
   }
+  const count = (is) => paras.reduce((sum, p) => (sum.push(sum.at(-1) + (is(p) ? 1 : 0)), sum), [0]);
+  const found = count((p) => p.found);
+  const heads = count((p) => p.head);
+  // Про «зміни, що додаються» розбір уже сказав, що їх не розібрано, — це ті самі зміни.
+  const annexSaid = paras.some((q) => q.head === 'annex' && touches(q.line, q.to));
   for (const p of paras) {
-    if (!p.head) continue;
+    if (!p.head || !(p.end <= end)) continue; // межі блоку за непереглянутим текстом не визначено
     if (p.head === 'annex' && annexed && annexed.i > p.i) continue;
-    const inside = paras.slice(p.i, p.end);
-    const to = inside.at(-1).to;
-    if (inside.some((q) => q.found) || spans.some((x) => x.from >= p.line && x.from <= to)) continue;
-    // Про «зміни, що додаються» розбір уже сказав, що їх не розібрано, — це ті самі зміни.
-    if (p.head === 'annexed' && spans.some((x) => x.shown && paras.some((q) => q.head === 'annex' && x.from === q.line))) continue;
-    // Вкладений порожній блок уже назве себе сам.
-    if (inside.slice(1).some((q) => q.head)) continue;
-    out.push({ line: p.line, text: p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim(), head: true });
+    if (found[p.end] > found[p.i] || touches(p.line, paras[p.end - 1].to)) continue;
+    if (p.head === 'annexed' && annexSaid) continue;
+    if (heads[p.end] > heads[p.i + 1]) continue; // вкладений порожній блок уже назве себе сам
+    out.push({ line: p.line, text: p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim(), head: true, annex: p.head === 'annex' });
   }
+  if (end < paras.length) out.push({ line: paras[end].line, text: '', head: false, rest: true });
   return out.sort((a, b) => a.line - b.line);
+}
+
+/** Довший абзац переглядаємо частинами: час на речення росте швидше за його довжину. */
+const PIECE = 3000;
+/** Абзаци: [{i, line, to, text — без слів у лапках, raw — як у людини}]; довжина text і raw однакова. */
+function paragraphs(src) {
+  const lines = src.split('\n');
+  const whole = [];
+  let open = false; // попередній рядок нічим не закінчено
+  maskQuotes(src).split('\n').forEach((l, i) => {
+    if (!l.trim()) return;
+    const raw = lines[i].trim();
+    const at = lines[i].length - lines[i].trimStart().length;
+    const last = whole.at(-1);
+    // Абзац, розірваний на рядки (PDF): продовження — з малої літери, а попередній рядок нічим не закінчено.
+    if (last && open && last.to === i && /^\s*\p{Ll}/u.test(l) && !MARK.test(l)) {
+      last.text.push(l.slice(at, at + raw.length));
+      last.raw.push(raw);
+      last.to = i + 1;
+    } else whole.push({ line: i + 1, to: i + 1, text: [l], raw: [lines[i]] });
+    open = !/[.;:!?»"”)]$/u.test(l.trimEnd().slice(-1));
+  });
+  const out = [];
+  for (const p of whole) {
+    const text = p.text.join(' ');
+    const raw = p.raw.join(' ');
+    for (let at = 0; at < text.length; ) {
+      let to = Math.min(at + PIECE, text.length);
+      if (to < text.length) {
+        // Ріжемо там, де закінчується речення чи підпункт; немає — між словами.
+        const w = text.slice(at, to);
+        const stop = Math.max(w.lastIndexOf(';'), w.lastIndexOf('. '));
+        to = at + (stop > 0 ? stop + 1 : w.lastIndexOf(' ') > 0 ? w.lastIndexOf(' ') : PIECE);
+      }
+      out.push({ i: out.length, line: p.line, to: p.to, text: text.slice(at, to), raw: raw.slice(at, to) });
+      at = to;
+    }
+  }
+  return out;
 }
 
 /** Скільки знаків речення до і після дієслова переглядаємо: текст без крапок буває на сотні тисяч знаків. */

@@ -33,12 +33,13 @@ const BY_TOOL = {
   },
   check_project(v) {
     const c = v.counts || {};
+    // missed — зміни, яких розбір не показав: для журналу вони теж «не розібрано».
     return {
-      instructions: c.total ?? 0,
+      instructions: (c.total ?? 0) + (c.missed ?? 0),
       fix: c.fix ?? 0,
       self: c.self ?? 0,
       clean: c.clean ?? 0,
-      unrecognized: c.unparsed ?? 0,
+      unrecognized: (c.unparsed ?? 0) + (c.missed ?? 0),
       mentions: c.mentions ?? 0,
       // Перевірку не завершено: сервер просить повторити виклик.
       retry: v.incomplete?.length ? 1 : 0,

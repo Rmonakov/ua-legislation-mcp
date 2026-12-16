@@ -832,12 +832,16 @@ export function projectView(res) {
     });
   }
 
-  const missed = missedChanges(res.text, rep.instructions || []);
-  for (const [head, text] of [
-    [false, 'сервер таких змін не розбирає («вилучити», «скасувати», «перенести», «визнати таким, що втратив чинність»), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено'],
-    [true, 'сказано про зміни, але жодної зміни після цього рядка сервер не розпізнав'],
+  const looked = missedChanges(res.text, rep.instructions || []);
+  const missed = looked.filter((x) => !x.rest);
+  const rest = looked.find((x) => x.rest);
+  if (rest) addSelf({ kind: 'missed', lines: [rest.line], title: `Текст від рядка ${rest.line}`, text: 'він задовгий, тож змін на кшталт «вилучити», «скасувати», «визнати таким, що втратив чинність» сервер тут не шукав. Перевірте його частинами' });
+  for (const [is, text] of [
+    [(x) => !x.head, 'сервер таких змін не розбирає («вилучити», «скасувати», «визнати таким, що втратив чинність» тощо), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено'],
+    [(x) => x.head && !x.annex, 'сказано про зміни, але жодної з них сервер не розпізнав'],
+    [(x) => x.annex, 'зміни додаються окремим документом, а серед переданого тексту сервер його не побачив, тож їх не перевірено'],
   ]) {
-    const list = missed.filter((x) => x.head === head);
+    const list = missed.filter(is);
     if (!list.length) continue;
     const [first] = list;
     addSelf({
@@ -1507,8 +1511,9 @@ export function projectView(res) {
   const cleanActs = mentioned.filter((n) => refs.acts.get(n).summary && !refs.acts.get(n).error && !refs.acts.get(n).noEditionAtDate && IN_FORCE.has(statusOf(n).code) && !badActs.has(n) && !doubtedActs.has(n) && !regMissing.some((x) => x.nreg === n));
   if (cleanActs.length) {
     // З датою: назву, реквізити й стан база дає на сьогодні, а не на цю дату.
-    const one = `чинний${date ? ' сьогодні' : ''}, назва й реквізити правильні`;
-    const many = `чинні${date ? ' сьогодні' : ''}, назви й реквізити правильні`;
+    // «Наведені»: проєкт міг назвати акт лише за номером або лише за назвою — решти сервер не звіряв.
+    const one = `чинний${date ? ' сьогодні' : ''}, наведені назва й реквізити правильні`;
+    const many = `чинні${date ? ' сьогодні' : ''}, наведені назви й реквізити правильні`;
     const others = cleanActs.length < mentioned.length || refs.rows.some((row) => row.r.state !== 'found') || references.euActs.length;
     if (others) cleanLines.push(`${firstOf(cleanActs.map((n) => cap(actIn(n, 0, 70))))} — ${cleanActs.length === 1 ? one.replace('чинний', { m: 'чинний', f: 'чинна', n: 'чинне', p: 'чинні' }[kindForms(cleanActs[0])[4]]) : many}.`);
     else if (cleanActs.length === 1) cleanLines.push(`Згаданий акт ${one}.`);
