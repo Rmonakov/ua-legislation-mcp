@@ -8,6 +8,7 @@ import { changedFragment, diffLines, locate, parseStructure, topLevelSummary, un
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
+import { checkProject, projectText, projectView } from './check-project.js';
 import { makeComparisonTable, tableReportText, tableReportView } from './make-table.js';
 import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amendments.js';
 import { extractArticle, findInText, outline, page } from './text.js';
@@ -30,7 +31,7 @@ export const SERVER_INSTRUCTIONS = `Офіційна база «Законода
 7. Надрядкові номери в тексті бази злиті («Стаття 141.» = стаття 14¹). Номер елемента для цитати бери з рядка «Елемент:».
 8. Сервер робить не більше одного запиту до порталу на кілька секунд — не запитуй зайвого; повторні звернення беруться з кешу.
 9. check_references перевіряє реквізити, назви, статус, чи існують згадані статті й пункти, а також цитати норм у лапках — передавай йому весь текст, а не акти по одному. Сам не пиши, що все перевірено; що сервер позначив «не перевірено» — так і подай; просить повторити виклик — повтори з тим самим текстом. Нерозпізнані згадки перевір окремо (search_acts, get_act_card).
-10. Текст змін до актів («слова … замінити словами …», «викласти в такій редакції», «доповнити пунктом …», «виключити», «вважати відповідно …») передай у check_amendments. «Перевірте, чи це той елемент» — покажи людині обидва тексти, рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
+10. Проєкт акта перевіряй check_project: увесь текст і порівняльна таблиця, якщо є; звіт подай без змін. Для подробиць — окремі перевірки: зміни до актів — check_amendments. «Перевірте, чи це той елемент» — покажи людині обидва тексти, рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
 11. Якщо зміни виключають, перенумеровують чи викладають наново елементи акта, виклич ще check_amendment_effects з тим самим текстом: сервер покаже, де на них посилаються. Якщо переглянуто не все, не кажи людині, що посилань немає.
 12. Порівняльна таблиця до проєкту змін — make_comparison_table; текст змін до власного проєкту з нової редакції елемента — draft_amendments (інструкцій змін сам не складай). Таблицю й текст змін подай людині без змін; що позначено «Не складено автоматично» чи «НЕ СКЛАДЕНО», людина доповнює сама — не дописуй цього з пам'яті чи з тексту змін.
 13. Чим акт змінювався, що він змінює, що прийнято на його виконання, на виконання чого він прийнятий, що його скасувало — get_act_links (офіційний набір links.csv), а не з тексту акта чи пам'яті.
@@ -654,6 +655,68 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           }
         }
         return ok([`Перевірено актів: ${acts.length}; змінилось: ${changed}.`, '', ...out].join('\n'));
+      } catch (err) {
+        return fail(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'check_project',
+    {
+      title: 'Перевірка проєкту акта одним викликом',
+      description:
+        'Почни з цього інструмента, коли людина просить перевірити проєкт акта. Один виклик перевіряє посилання на акти, цитати норм, інструкції змін, ' +
+        'посилання інших норм на те, що проєкт виключає чи перенумеровує, і порівняльну таблицю (table), якщо вона є. ' +
+        'Відповідь — один звіт: підсумок першим рядком, далі «Виправити» (де в проєкті, що не так, що зробити), «Перевірити самостійно» (чого сервер не зміг), ' +
+        '«Без зауважень» і «За якими текстами перевірено» (редакції з посиланнями). Звіт подай людині без змін: не скорочуй «Перевірити самостійно», ' +
+        'не дописуй власних оцінок у «Виправити» і не називай перевіреним того, чого сервер не перевірив. Він є і в полі reportText даних; там само — повні відповіді окремих перевірок. ' +
+        'Змісту змін інструмент не оцінює і нової порівняльної таблиці не складає (make_comparison_table). Подробиці одного пункту — check_amendments, check_references, check_amendment_effects. ' +
+        'Один виклик перевіряє стільки актів, скільки встигає (~40 с); якщо перший рядок каже, що перевірку не завершено, виклич інструмент ще раз з тим самим текстом (перевірене береться з кешу).',
+      inputSchema: {
+        text: z.string().min(1).describe('Увесь текст проєкту акта: вступна частина, зміни й додатки (разом із таблицею — до 200 000 символів)'),
+        table: z
+          .string()
+          .optional()
+          .describe('Порівняльна таблиця, вставлена з Word як текст: клітинки через табуляцію, рядки таблиці — з нового рядка; рядок із назвою акта («Порядок …, затверджений постановою … від … № …») — перед його положеннями'),
+        date: z.string().optional().describe('Дата набрання чинності проєктом (ДД.ММ.РРРР або РРРРММДД): перевіряти в редакціях, чинних на цю дату. Без неї — поточні редакції'),
+      },
+      annotations: { title: 'Перевірка проєкту', ...READ_ONLY },
+    },
+    async ({ text, table, date }, extra) => {
+      try {
+        const started = Date.now();
+        const size = text.length + (table?.length || 0);
+        if (size > CHECK_MAX_CHARS) {
+          return ok(`Проєкт і таблиця задовгі: ${size} символів (найбільше ${CHECK_MAX_CHARS}). Передайте їх частинами — наприклад, по актах, до яких вносяться зміни.`);
+        }
+        let ymd = null;
+        try {
+          ymd = date ? normalizeEdition(date) : null;
+        } catch {
+          ymd = null;
+        }
+        if (date && !ymd) return ok(`Не вдалося прочитати дату «${date}». Вкажіть її як ДД.ММ.РРРР або РРРРММДД.`);
+        const [state, linksState] = await Promise.all([index.ensure(), linkStore.ensure({ waitMs: 20000 }).catch(() => 'failed')]);
+        if (state !== 'ready') {
+          return ok(
+            state === 'building'
+              ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього акти не можна визначити однозначно — повторіть виклик трохи згодом.'
+              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього проєкт перевірити не можна.`,
+          );
+        }
+        const dicts = await client.getDicts();
+        const token = extra?._meta?.progressToken;
+        const onProgress = (done, total, message) => {
+          if (token === undefined || !extra?.sendNotification) return;
+          extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
+        };
+        // Очікування переліків — у тому самому ліміті часу, що й перевірка.
+        const budgetMs = (client.cfg?.checkBudgetMs ?? 40000) - (Date.now() - started);
+        const view = projectView(await checkProject({ text, table: table || null, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs, onProgress }));
+        const report = projectText(view);
+        // reportText першим: деякі асистенти бачать лише дані відповіді й читають їх від початку.
+        return { content: [{ type: 'text', text: report }], structuredContent: { reportText: report, ...view } };
       } catch (err) {
         return fail(err);
       }

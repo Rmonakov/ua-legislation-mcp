@@ -137,6 +137,8 @@ test('statsOf: лише лічильники, без тексту; помилк�
 
   const ef = statsOf('check_amendment_effects', { text: 'абвг' }, { content: [], structuredContent: { targets: 4, hits: 3, selfHits: 2, notChecked: 1, stopReason: 'limit', acts: [] } });
   assert.deepEqual(ef, { in: 4, out: 0, targets: 4, hits: 3, selfHits: 2, notChecked: 1, stopped: 1 });
+  const cp = statsOf('check_project', { text: 'абв', table: 'гд' }, { content: [{ type: 'text', text: 'звіт' }], structuredContent: { counts: { fix: 5, self: 2, clean: 1, total: 6, unparsed: 1, mentions: 3 }, incomplete: ['не все'], tableGiven: true } });
+  assert.deepEqual(cp, { in: 5, out: 4, instructions: 6, fix: 5, self: 2, clean: 1, unrecognized: 1, mentions: 3, retry: 1, table: 1 });
   const mt = statsOf('make_comparison_table', { text: 'аб' }, { content: [], structuredContent: { total: 7, applied: 5, notMade: [{}], unplaced: [{}, {}], blocks: [] } });
   assert.deepEqual(mt, { in: 2, out: 0, instructions: 7, applied: 5, notMade: 1, unplaced: 2 });
 
@@ -210,6 +212,15 @@ test('buildReport: ключі, сесії, повтори, що знаходят
   const shown = buildReport({ entries: evil, feedback: [{ time: at(11), key: 'k3', scenario: 'other', useful: 'yes', fixes: ['none'], comment: 'a\u001b[31mb' }], now: new Date('2026-12-12T12:00:00Z') });
   assert.ok(!/\p{Cc}/u.test(shown.replace(/\n/g, '')), 'керівних символів немає');
   assert.doesNotMatch(shown, /^Ключів з роботою: 99/m);
+});
+
+test('buildReport: check_project — скільки змін перевірено, що знайдено і чи просив повторити', () => {
+  const call = (min, stats) => JSON.stringify({ time: `2026-12-10T09:${min}:00.000Z`, key: 'k1', method: 'tools/call', tool: 'check_project', ms: 20000, status: 200, result: 'ok', stats });
+  const stats = { in: 2000, out: 3000, instructions: 10, fix: 4, self: 3, clean: 5, unrecognized: 2, mentions: 6, retry: 1, table: 1 };
+  const entries = parseAccessLog([call('10', stats), call('12', { ...stats, retry: 0 })].join('\n'));
+  const rep = buildReport({ entries, feedback: [], days: 7, now: new Date('2026-12-12T12:00:00Z') });
+  assert.match(rep, /check_project: викликів 2 \(з таблицею 2\); змін 20: без зауважень 10 \(50%\), не розібрано 4 \(20%\); «виправити» 8, «перевірити самостійно» 6; не встигли перевірити все \(просив повторити\) 1/);
+  assert.match(rep, /з тим самим обсягом тексту 1 \(check_project 1\)/);
 });
 
 test('buildReport: тривалість сесії — від початку першого виклику до кінця останнього (час у журналі — кінець виклику)', () => {

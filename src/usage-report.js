@@ -9,7 +9,7 @@ const SESSION_GAP_MS = 30 * 60_000;
 // Повтор перевірки тим самим ключем протягом 15 хв: той самий обсяг тексту — найімовірніше повтор (сервер просив
 // повторити чи людина не дочекалася), інший — перевірка виправленого тексту.
 const REPEAT_MS = 15 * 60_000;
-const CHECK_TOOLS = new Set(['check_references', 'check_amendments', 'check_amendment_effects', 'make_comparison_table', 'draft_amendments']);
+const CHECK_TOOLS = new Set(['check_project', 'check_references', 'check_amendments', 'check_amendment_effects', 'make_comparison_table', 'draft_amendments']);
 
 /** Рядки журналу (stdout сервера, `docker logs`, з префіксами `docker compose logs` чи без) → записи, впорядковані за часом. */
 export function parseAccessLog(text) {
@@ -91,6 +91,17 @@ function repeatsOf(calls) {
 function checksSection(calls) {
   const out = [];
   const of = (tool) => calls.filter((c) => c.tool === tool && c.result === 'ok' && c.stats);
+  const p = of('check_project');
+  if (p.length) {
+    const total = sum(p, (c) => c.stats.instructions);
+    const clean = sum(p, (c) => c.stats.clean);
+    const unrec = sum(p, (c) => c.stats.unrecognized);
+    out.push(
+      `  check_project: викликів ${p.length} (з таблицею ${sum(p, (c) => c.stats.table)}); змін ${total}: без зауважень ${clean} (${pct(clean, total)}), ` +
+        `не розібрано ${unrec} (${pct(unrec, total)}); «виправити» ${sum(p, (c) => c.stats.fix)}, «перевірити самостійно» ${sum(p, (c) => c.stats.self)}; ` +
+        `не встигли перевірити все (просив повторити) ${p.filter((c) => c.stats.retry > 0).length}`,
+    );
+  }
   const r = of('check_references');
   if (r.length) {
     out.push(

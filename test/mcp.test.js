@@ -47,7 +47,7 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.ok(png.length <= 10 * 1024, 'до 10 КБ — щоб той самий файл приймав ChatGPT');
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
-    assert.deepEqual(names, ['check_act_editions', 'check_amendment_effects', 'check_amendments', 'check_references', 'draft_amendments', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
+    assert.deepEqual(names, ['check_act_editions', 'check_amendment_effects', 'check_amendments', 'check_project', 'check_references', 'draft_amendments', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
     // Інструкції сервера деякі асистенти бачать лише частково — нагадування про методику й фінальну перевірку є і в описах інструментів, з яких починають.
     for (const name of ['get_act_card', 'get_act_text']) {
@@ -241,6 +241,23 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(eft, /Висновку «інших посилань немає» зробити не можна/);
     assert.doesNotMatch(eft, /в усіх актах/);
     assert.equal(ef.structuredContent.acts[0].complete, false);
+
+    // check_project: ті самі перевірки одним викликом — підсумок першим; у даних — готовий текст і повні відповіді окремих перевірок.
+    const cp = await client.callTool({ name: 'check_project', arguments: { text: amendText } });
+    const cpt = text(cp);
+    assert.notEqual(cp.isError, true);
+    assert.match(cpt, /^\*\*Перевірка проєкту: виправити — 1, перевірити самостійно — 3, без зауважень — 1 зміна з 4\*\*\n/);
+    assert.match(cpt, /\| 1 \| підпункт 3, рядок 5 \(стаття 99 — виключити слова\) \| Статті 99 в чинному Законі немає: /);
+    assert.match(cpt, /### Перевірити самостійно — сервер цього не зміг[\s\S]*Підпункт 4, рядок 6[\s\S]*Висновку «ніхто не посилається» робити не можна/);
+    assert.equal(cp.structuredContent.reportText, cpt);
+    assert.deepEqual(cp.structuredContent.amendments, ca.structuredContent);
+    assert.deepEqual(cp.structuredContent.effects, ef.structuredContent);
+    assert.equal(cp.structuredContent.counts.total, 4);
+    assert.match(text(await client.callTool({ name: 'check_project', arguments: { text: amendText, date: 'вчора' } })), /Не вдалося прочитати дату «вчора»/);
+    assert.match(text(await client.callTool({ name: 'check_project', arguments: { text: 'а'.repeat(150_000), table: 'б'.repeat(60_000) } })), /задовгі: 210000 символів/);
+    // Опис: що подати людині без змін і що робити, коли перевірку не завершено.
+    assert.match(desc('check_project'), /подай людині без змін/);
+    assert.match(desc('check_project'), /виклич інструмент ще раз з тим самим текстом/);
 
     // make_comparison_table: порівняльна таблиця з офіційного тексту й тих самих змін; незастосоване — не вигадано.
     const mt = await client.callTool({ name: 'make_comparison_table', arguments: { text: amendText } });

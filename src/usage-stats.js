@@ -31,6 +31,20 @@ const BY_TOOL = {
       table: v.table ? 1 : 0,
     };
   },
+  check_project(v) {
+    const c = v.counts || {};
+    return {
+      instructions: c.total ?? 0,
+      fix: c.fix ?? 0,
+      self: c.self ?? 0,
+      clean: c.clean ?? 0,
+      unrecognized: c.unparsed ?? 0,
+      mentions: c.mentions ?? 0,
+      // Перевірку не завершено: сервер просить повторити виклик.
+      retry: v.incomplete?.length ? 1 : 0,
+      table: v.tableGiven ? 1 : 0,
+    };
+  },
   check_amendment_effects(v) {
     return {
       targets: v.targets ?? 0,

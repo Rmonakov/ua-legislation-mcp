@@ -32,13 +32,15 @@ const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0]
  * @param {object} p — як у checkAmendments, а також:
  * @param {object|null} p.links — LinksStore (уже завантажений) або null, якщо набір зв'язків недоступний
  * @param {string|null} p.linksState — 'ready' | 'building' | 'failed'
+ * @param {object|null} [p.rep] — готовий результат checkAmendments на тому самому тексті (check_project): щоб не розбирати вдруге
+ * @param {boolean|null} [p.mayOverrun] — як у checkReferences
  */
 export async function checkAmendmentEffects({
-  text, date = null, client, index, links = null, linksState = 'ready', dicts = null, budgetMs = 40000,
+  text, date = null, client, index, links = null, linksState = 'ready', dicts = null, budgetMs = 40000, rep: ready = null, mayOverrun = null,
   perActLimit = PER_ACT_LIMIT, totalLimit = TOTAL_LIMIT, onProgress = () => {}, now = () => Date.now(),
 }) {
   const started = now();
-  const rep = await checkAmendments({ text, date, client, index, dicts, budgetMs, now, onProgress });
+  const rep = ready || await checkAmendments({ text, date, client, index, dicts, budgetMs, now, onProgress });
   const codes = index.codes();
   const acts = [];
   for (const a of rep.acts.values()) {
@@ -98,7 +100,7 @@ export async function checkAmendmentEffects({
         l.stopped++;
         continue;
       }
-      if (!inCache && (overBudget() || (fetched > 0 && wouldOverrun(need)))) {
+      if (!inCache && (mayOverrun === null ? overBudget() || (fetched > 0 && wouldOverrun(need)) : (fetched > 0 || !mayOverrun) && wouldOverrun(need))) {
         l.skipped++;
         continue;
       }
