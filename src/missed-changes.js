@@ -12,7 +12,7 @@ const LOST = new RegExp(`${FORCE_LOST}|(?<!\\p{L})(?:нечинн|недійсн
 const VERBS = {
   declare: word('визнати|вважати'),
   remove: word('вилучити|скасувати|відмінити|анулювати'),
-  stop: word('зупинити|припинити|поновити|відновити'),
+  stop: word('зупинити|призупинити|припинити|поновити|відновити'),
   loses: word('(?:втрача(?:є|ють)|втрат(?:ить|ять))\\s+чинність'),
   deemed: word('(?:визна|вважа)(?:є|ю)ться'),
   change: word('внести'),
@@ -87,37 +87,22 @@ function hasTarget(s) {
 
 /** «Ця постанова», «пункт 5 цього Порядку» — сам проєкт. */
 const OWN = new RegExp(`(?:(?<!\\p{L})${ELEMENT_WORD}[^,;.№]{0,60}?\\s)?(?<!\\p{L})ц(?:ей|я|е|і|ю|ього|ієї|им|ією|ими|их|ьому|ій)\\s+${ACT_WORD}`, 'giu');
-/** Уривок, що лише уточнює: «видані за наказом № 5», «відповідно до …», «крім пункту 5», «у разі …». */
-const SIDE = /^(?:(?:у|в|за)\s+(?:разі|умови)|крім|окрім|за\s+винятком|відповідно|згідно|на\s+підставі|після|якщо|\p{L}{2,}(?:ан|ен|єн|ят)(?:ий|а|е|і|ого|ої|их|ому|ій|им|ою|ими|у)(?!\p{L}))/iu;
-/** «Установити, що пункт 3 … втрачає чинність»: після «що» — саме рішення, а не уточнення. */
-const DECIDED = /(?<!\p{L})(?:[ув]становити|визначити|постановити)\s*,?\s*що(?!\p{L})/giu;
-const ACT_FIRST = /^(?:(?:з|із|від)\s+\d[^,]*?року\s+)?(?:(?:а|та|і|також)\s+)?(?:постанов[аи]|розпорядження|накази?|укази?|закони?|кодекс|поряд(?:ок|ки)|положення|правила|інструкці[яї]|регламенти?|перелік|методик[аи]|статут|акти)(?!\p{L})/iu;
-const DATE_FIRST = /^[\s,]*(?:(?:з|із|від|до)\s+\d[^,]*?(?:року|р\.)\s*,?\s*)?/iu;
-const NAMES_FIRST = new RegExp(`^(?:(?:такі|деякі|усі|всі|також|раніше|\\p{L}+(?:ий|а|е|і|ї|у|ю))\\s+){0,3}(?:${ACT_WORD}|акт(?:и|ів|а)?|${ELEMENT_WORD})(?!\\p{L})`, 'iu');
-const CONDITION = /(?<!\p{L})(?:разі|умови|якщо|коли|дня|дати|моменту|після|відповідно|згідно|підставі|набрання|набуття)(?!\p{L})/iu;
+/** Сам проєкт — підмет: «Ця постанова втрачає чинність …», «Пункт 5 цієї постанови, крім …, втрачає чинність …». */
+const OWN_FIRST = new RegExp(`(?:^|,\\s*що|,\\s*а)\\s*(?:(?:пункти?|підпункти?|абзаци?|статт[яі]|частин[аи]|розділи?|додат(?:ок|ки))\\s[^,;.№]{0,60}?ц(?:ього|ієї)|ц(?:ей|я|е))\\s+${ACT_WORD}[^;]*$`, 'iu');
 
 /**
- * Чи йдеться саме про акт або його елемент, а не про дозвіл, сертифікат чи рішення, де акт лише згадано: «Дозвіл, виданий
- * відповідно до пункту 5, втрачає чинність». before — текст до дієслова, after — після.
+ * Чи йдеться про акт або його елемент, а не про дозвіл чи сертифікат: у реченні, крім самого проєкту, є ціль. «Дозвіл,
+ * виданий за наказом № 5, втрачає чинність» — зайвий рядок для людини; пропущена зміна була б гірша.
  */
 function aims(before, after) {
-  const b = blank(blank(before, OWN), DECIDED);
-  const segs = b.split(',');
-  if (/(?:№|(?<!\p{L})N)\s*\d[^,]*$/u.test(segs.at(-1))) return true; // «… № 9102 втрачає чинність»
-  let at = 0;
-  for (const seg of segs) {
-    const t = seg.trim();
-    const rest = b.slice(at).trim();
-    at += seg.length + 1;
-    if (!t || SIDE.test(t) || RELATIVE.test(t)) continue;
-    if (hasTarget(t) || ACT_FIRST.test(t) || (ACT.test(rest) && new RegExp(`(?<!\\p{L})${ACT_WORD}`, 'iu').test(t) && !/(?<!\p{L})рішенн/iu.test(t))) return true;
-  }
-  const a = blank(after, OWN).replace(DATE_FIRST, '');
-  if (NAMES_FIRST.test(a)) return true;
-  const first = a.split(',')[0];
-  if (NUMBERED.test(first) && !CONDITION.test(first.slice(0, first.search(NUMBERED)))) return true;
+  const b = blank(before, OWN);
+  if (NUMBERED.test(b)) return true; // «Ця постанова набирає чинності …, а постанова … № 5 втрачає чинність»
+  if (OWN_FIRST.test(before)) return false; // решта — винятки, дата чи умова: «… з дня набрання чинності Законом … № 5»
+  if (hasTarget(b)) return true;
+  const a = blank(after, OWN);
+  if (hasTarget(a) || NUMBERED.test(a)) return true;
   // «З дня набрання чинності цим Законом втрачають чинність:» — самі акти нижче, списком.
-  return /^\s*:\s*$/u.test(after) && /^\s*(?:$|(?:з|із|від|після|одночасно|водночас|у\s+зв)(?!\p{L}))/iu.test(before);
+  return /^\s*:\s*$/u.test(after);
 }
 
 const MARK = /^\s*(?:(?:\d+(?:[-.]\d+)*[⁰¹²³⁴⁵⁶⁷⁸⁹]*[.)]|[IVXІХ]+\.|[а-щьюяєіїґ]\))\s*|[–—-]\s+)+/u;
@@ -164,6 +149,11 @@ function keyOf(s) {
   return { k, at };
 }
 
+/**
+ * Скільки порівнянь літер дозволено на один текст (~0,2 с). Далі рядок вважаємо не показаним: людина побачить його двічі,
+ * зате довгий рядок із тисячами змін не зупинить спільний сервер.
+ */
+const COMPARE_BUDGET = 40_000_000;
 /** Найдовший спільний уривок a і b: [початок у b, кінець у b). */
 function common(a0, b0) {
   const [a, b] = [a0, b0].map((x) => x.slice(0, 3000));
@@ -256,6 +246,7 @@ export function missedChanges(text, instructions) {
   }
 
   const out = [];
+  let budget = COMPARE_BUDGET;
   const firstOpen = paras.findIndex((p) => p.opens);
   for (const p of paras) {
     // Довжину зберігаємо: за місцем у цьому рядку беремо слова з тексту людини.
@@ -271,11 +262,13 @@ export function missedChanges(text, instructions) {
       // Що розбір уже показав нерозібраним: один його запис — одна зміна; решта змін у тих самих словах — пропущені.
       const pk = keyOf(part);
       for (const x of spans) {
-        if (!x.shown || x.from > p.to || x.to < p.line || !x.key) continue;
+        if (!x.shown || x.used || x.from > p.to || x.to < p.line || !x.key) continue;
+        if (budget <= 0 || hits.every((h) => h.shown)) break;
+        budget -= Math.min(x.key.length, 3000) * Math.min(pk.k.length, 3000);
         const [a, b] = common(x.key, pk.k);
         if (b - a < Math.min(12, x.key.length, pk.k.length)) continue;
         const hit = hits.find((h) => !h.shown && h.at >= pk.at[a] && h.at <= pk.at[b - 1]);
-        if (hit) hit.shown = true;
+        if (hit) hit.shown = x.used = true; // один запис розбору — одна зміна
       }
       hits.forEach((h, k) => {
         if (h.shown) return;
@@ -288,8 +281,7 @@ export function missedChanges(text, instructions) {
     }
     // Підпункт блоку, якого розбір не показав зовсім: «1) перенести пункт 5 до розділу II;».
     if (!p.found && !p.head && firstOpen >= 0 && p.i > firstOpen && !touches(p) && !/:\s*$/u.test(body)) {
-      const verb = [...body.matchAll(IN_BLOCK)].find((m) => !ruled(body.slice(0, m.index)));
-      if (verb && IN_BLOCK_FIRST.test(body) && hasTarget(body)) {
+      if (IN_BLOCK_FIRST.test(body) && hasTarget(body) && [...body.matchAll(IN_BLOCK)].some((m) => !ruled(body.slice(Math.max(0, m.index - AROUND), m.index)))) {
         out.push({ line: p.line, text: p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim(), head: false });
         p.found = true;
       }

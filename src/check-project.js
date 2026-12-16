@@ -1590,10 +1590,10 @@ export function projectText(v) {
   if (v.incomplete.length) out.push(`Перевірку не завершено: ${v.incomplete.join('; ')}.`, '');
   const nothing = !c.total && !c.mentions && !c.fix && !c.self;
   if (nothing) {
-    out.push('**Перевірка проєкту: сервер не знайшов у тексті ні змін до актів, ні посилань на акти — перевіряти не було чого**');
+    out.push('**Перевірка проєкту: сервер не впізнав у тексті ні змін до актів, ні посилань на акти — перевіряти не було чого**');
   } else {
     const all = c.total + c.missed;
-    const third = all ? `без зауважень — ${changesWord(c.clean)} з ${all}` : 'змін до інших актів у тексті не знайдено';
+    const third = all ? `без зауважень — ${changesWord(c.clean)} з ${all}` : 'змін до інших актів сервер не впізнав';
     out.push(!c.fix && !c.self && !v.incomplete.length ? `**Перевірка проєкту: зауважень у сервера немає; ${third}**` : `**Перевірка проєкту: виправити — ${c.fix}, перевірити самостійно — ${c.self}, ${third}**`);
   }
   if (c.unparsed + c.missed > 1) out.push('', `Сервер не розібрав ${changesWord(c.unparsed + c.missed).replace(/ зміна$/u, ' зміну')} із ${c.total + c.missed} — їх перевіряє людина.`);
@@ -1627,6 +1627,8 @@ export function projectText(v) {
     n.selfRefs ? `посилання на сам проєкт («цього Закону» тощо) — ${n.selfRefs}` : '', n.drafts ? `згадки інших проєктів актів — ${n.drafts}` : '',
   ].filter(Boolean);
   if (not.length) out.push('', `Сервер також не звіряв: ${not.join('; ')}.`);
+  // Вичерпного переліку форм немає, тож «N з N» — лише про впізнані зміни (правило 8 CLAUDE.md).
+  out.push('', `Зміни сервер упізнає за звичними словами («замінити», «доповнити», «викласти», «виключити», «втратив чинність»); записану інакше міг не помітити.${c.total + c.missed ? ` Звірте їх кількість із проєктом: тут ${c.total + c.missed}.` : ''}`);
   out.push('', 'Зміст змін і правильність формулювань сервер не оцінює: це рішення людини.');
   const ask = [v.fix.length ? `«покажи докладно пункт ${Math.min(3, v.fix.length)}»` : '', c.total ? '«склади порівняльну таблицю»' : '', nothing ? '' : '«підготуй зауваження для висновку»'].filter(Boolean);
   if (ask.length) out.push('', `*Можна попросити: ${ask.join(', ')}.*`);
