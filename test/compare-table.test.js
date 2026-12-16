@@ -130,6 +130,59 @@ test('check_amendments з таблицею: розділ «Порівняльн�
   assert.match(t, /рядок таблиці 2 \(«Зміст відповідного положення проєкту акта»\): не збігається з текстом після застосування змін з проєкту\./);
 });
 
+test('parseTable: рядок підпису «посада | Ім\'я ПРІЗВИЩЕ» — один абзац без колонки', () => {
+  const { blocks } = parseTable([
+    HEAD_TABLE,
+    'Міністр\tІм’я ПРІЗВИЩЕ',
+    'Перший заступник Міністра\t\t\tІм\'я ВИГАДАНЕНКО-ПРІЗВИЩЕ',
+    '\tГолова\tІм\'я ПРІЗВИЩЕ', // перед посадою — порожня клітинка
+    '| Директор | Ім\'я ПРІЗВИЩЕ |',
+    'В.о. директора\tІм\'я ПРІЗВИЩЕ',
+  ].join('\n'));
+  assert.deepEqual(blocks[0].paras.map((p) => [p.line, p.side, p.text]), [
+    [2, 'unknown', 'Міністр Ім’я ПРІЗВИЩЕ'],
+    [3, 'unknown', 'Перший заступник Міністра Ім\'я ВИГАДАНЕНКО-ПРІЗВИЩЕ'],
+    [4, 'unknown', 'Голова Ім\'я ПРІЗВИЩЕ'],
+    [5, 'unknown', 'Директор Ім\'я ПРІЗВИЩЕ'],
+    [6, 'unknown', 'В.о. директора Ім\'я ПРІЗВИЩЕ'],
+  ]);
+});
+
+test('check_amendments: рядок підпису в таблиці — не розбіжність, а «не вдалося зіставити»', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-tbl-'));
+  const index = new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251(DOC_TXT));
+  const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+  const card = EXTRA_ACTS['376-2001-п'].card;
+  const client = { peekCard: () => card, hasText: () => true, getCard: async () => card, getText: async () => ({ text: TEXT_376 }) };
+  const rs = applyAll(DOC, parseInstructions(INSTR).instructions);
+  const p3 = el('пункт 3 порядку');
+  const p3after = rs.draft.textOf(locate(DOC, 'пункт 3 порядку').node);
+  const table = [HEAD_TABLE, `${p3}\t${p3after}`, 'Міністр\tІм\'я ПРІЗВИЩЕ'].join('\n');
+  const t = reportText(reportView(await checkAmendments({ text: INSTR, table, client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } })));
+  assert.match(t, /Абзаців звірено: 3; збігаються: 2; розбіжностей: 0; не вдалося зіставити: 1\./);
+  // Підпис не зникає мовчки: людина бачить, що його не зіставлено.
+  assert.match(t, /Не вдалося зіставити \(колонку не визначено, .*підписи.*\): р\. 3 «Міністр Ім'я ПРІЗВИЩЕ»/);
+  assert.doesNotMatch(t, /подібного абзацу немає/);
+});
+
+test('короткі рядки з двох клітинок, схожі на підпис, і далі звіряються за колонками', () => {
+  const rows = [
+    ['Розділ І', 'Розділ ІІ'],
+    ['Директор центру', 'Керівник ЦЕНТР'],
+    ['Директор центру', 'Керівник УСТАНОВА'], // праворуч — посада, а не ім'я
+    ['Голова Реєстру', 'Реєстр ВИГАДКА'], // праворуч — слово з лівої клітинки, а не ім'я
+    ['Голова комісії', 'Голова вигаданої комісії'],
+  ];
+  const [block] = parseTable([HEAD_TABLE, ...rows.map((r) => r.join('\t'))].join('\n')).blocks;
+  const expected = rows.flatMap(([l, r], k) => [[k + 2, 'left', l], [k + 2, 'right', r]]);
+  assert.deepEqual(block.paras.map((p) => [p.line, p.side, p.text]), expected);
+  const att = DOC.attachments[0];
+  const rs = applyAll(DOC, []);
+  const r = compareBlock(block, rs.draft.textOf(att, new Map()), rs.draft.textOf(att));
+  assert.deepEqual(r.items.map((x) => [x.line, x.side, x.text]), expected, 'кожна розбіжність лишається, з колонкою');
+});
+
 test('таблиця з «|» між клітинками; рядок-роздільник «|---|---|» пропускається', () => {
   const t = parseTable([
     HEAD_TABLE,
