@@ -20,6 +20,7 @@ import { writeFactoryPage } from './lib/factory-log.mjs';
 export const RETRO = {
   days: 7,
   maxProposals: 5,
+  maxLength: { title: 90, what: 220 }, // довше обрізалося б у звіті на півслові
   repeatedIn: 2, // у стількох різних задачах те саме зауваження — уже не випадок
   clean: { shifts: 5, nights: 2, share: 60 }, // умови планувальника: docs/decisions/2026-12-16-zavodyk.md
 };
@@ -107,7 +108,11 @@ export function proposalProblems(list, d) {
   for (const s of d.shifts.stopped) known.add(`${s.shift}/`);
   list.forEach((p, n) => {
     const bad = (s) => out.push(`пропозиція ${n + 1}: ${s}`);
-    for (const k of ['title', 'what']) if (!String(p?.[k] || '').trim()) bad(`немає поля ${k}`);
+    for (const [k, max] of Object.entries(RETRO.maxLength)) {
+      const size = String(p?.[k] || '').trim().length;
+      if (!size) bad(`немає поля ${k}`);
+      else if (size > max) bad(`${k} — ${size} знаків, а можна до ${max}: скажіть коротше`);
+    }
     if (!KINDS.includes(p?.kind)) bad(`kind має бути одним із: ${KINDS.join(', ')}`);
     if (!Array.isArray(p?.files) || !p.files.length || p.files.some((f) => typeof f !== 'string' || !/^[\w.][\w./-]*$/.test(f) || f.includes('..'))) bad('files — які файли змінювати, шляхи від кореня репозиторію');
     if (p?.metric !== null && !(p?.metric in FINDING_KINDS)) bad(`metric — вид зауваження, якого має поменшати, або null: ${Object.keys(FINDING_KINDS).join(', ')}`);
@@ -134,7 +139,7 @@ export function proposalProblems(list, d) {
 /** Хто робитиме: усе, чим заводик судить сам себе, — лише разом із власником. */
 export const whoDoes = (p) => (p.kind === 'поріг' || p.kind === 'інструкція' || p.files.some((f) => isProtected(f)) ? 'зі-мною' : 'можна-вночі');
 
-const line = (s, max = 220) => { const x = String(s || '').replace(/\s+/g, ' ').trim(); return x.length > max ? `${x.slice(0, max - 1)}…` : x; };
+const line = (s, max) => { const x = String(s || '').replace(/\s+/g, ' ').trim(); return x.length > max ? `${x.slice(0, max - 1)}…` : x; };
 const ua = (iso) => iso.slice(0, 10).split('-').reverse().join('.');
 
 /** Звіт для власника: до 15 рядків. */
@@ -153,7 +158,7 @@ export function reportText(list, d, date) {
   if (!list.length) out.push(worthAsking(d) ? 'Пропозицій немає: доказів замало.' : recorded.of && !recorded.tasks ? 'Пропозицій немає: ще немає з чого вчитися.' : 'Пропозицій немає: нічого не повторилося.');
   list.forEach((p, n) => {
     const proof = p.evidence.map((e) => (e.issue ? `вада №${e.issue}` : e.pr ? `відхилений PR №${e.pr}` : e.task ? `№${e.task}` : `зміна ${e.shift}`));
-    out.push(`${n + 1}. ${line(p.title, 90)}. ${line(p.what)} Доказ: ${[...new Set(proof)].join(', ')}. ${whoDoes(p) === 'зі-мною' ? 'Робити разом із вами.' : 'Заводик зробить сам.'}`);
+    out.push(`${n + 1}. ${line(p.title, RETRO.maxLength.title)}. ${line(p.what, RETRO.maxLength.what)} Доказ: ${[...new Set(proof)].join(', ')}. ${whoDoes(p) === 'зі-мною' ? 'Робити разом із вами.' : 'Заводик зробить сам.'}`);
   });
   if (list.length) out.push('', 'Обговорити й погодити — новий чат: /strateg');
   return `${out.join('\n')}\n`;

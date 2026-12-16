@@ -72,6 +72,7 @@ test('докази: лише те, що є в даних; одного випа�
   assert.match(said(good({ files: ['../../x'] })), /files/);
   assert.match(said(good({ metric: 'якість' })), /metric/);
   assert.match(said(good({ what: ' ' })), /немає поля what/);
+  assert.match(said(good({ what: 'довго '.repeat(40) })), /скажіть коротше/);
   assert.match(proposalProblems(Array(RETRO.maxProposals + 1).fill(good()), d).join(), /не більше 5/);
   assert.deepEqual(proposalProblems([], d), []);
   assert.equal(proposalProblems({}, d).length, 1);
