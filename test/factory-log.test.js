@@ -129,7 +129,36 @@ test('сторінка: GitHub не відповів або дані старі 
   assert.match(fresh(g, T0 + 3600000).note, /не відповідає.*дані за/);
   assert.equal(fresh({ failed: true }, T0).issues, null);
   assert.match(fresh(null, T0).note, /Питаю/);
-  assert.match(PAGE, /note \? \[empty\(note\), \.\.\.rows\]/);
+  assert.match(PAGE, /known\.note \? 'Не знаю: GitHub не відповідає\.' : none/);
+});
+
+test('дошка: кожна задача — один рядок і на своєму місці', () => {
+  const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
+  const part = (from, to) => script.slice(script.indexOf(from), script.indexOf(to));
+  const { linesOf } = vm.runInNewContext(`${part('const REPO', 'let github')}${part('const priority', 'function renderNow(')}${part('/** Що вже пройшла', 'const stood')}({ linesOf })`, { document: {} });
+  const issue = (number, ...labels) => ({ number, pr: false, labels, title: `Задача ${number}`, closes: [] });
+  const pr = (number, closes, title = 'т') => ({ number, pr: true, labels: [], title, closes });
+  const shape = (rows) => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.map((r) => [r.box, r.at])]))));
+  const two = { ...START, tasks: [{ number: 96, title: 'а' }, { number: 101, title: 'б' }] };
+  const z = onPage([two, ...agent('architect', 'a', 1, 3), ...agent('implementer', 'i', 4)], 10);
+  const night = (n, ...x) => issue(n, 'можна-вночі', ...x);
+  // Узята, але ще не почата — у черзі; та, що йде, — на своїй зупинці, з тим, що вже пройшла.
+  const rows = linesOf(z, [night(96), night(101), night(99), night(103, 'потрібна-людина'), issue(105, 'зі-мною'), pr(121, [])], T0 + 10 * 60000);
+  assert.deepEqual(shape(rows), { work: [['№96', 'code']], you: [['PR 121', 'you'], ['№103', 'queue']], queue: [['№101', 'queue'], ['№99', 'queue']] });
+  assert.deepEqual([rows.work[0].marks.plan.text, rows.work[0].marks.code.cls], ['закінчив, 2 хв', 'run-now']);
+  // PR уже є — задача чекає на власника, а не працює; номер на ящику — задачі, у відповіді — PR.
+  const ready = linesOf(z, [night(96), night(101), pr(123, [96])], T0 + 10 * 60000);
+  assert.deepEqual(shape(ready), { work: [], you: [['№96', 'you']], queue: [['№101', 'queue']] });
+  assert.match(ready.you[0].say, /Злий PR №123/);
+  // Збірка — одна пропозиція замість своїх задач; застаріла «злий» не радить.
+  const b = pr(130, [96, 99], 'Збірка 17.12: задачі 96, 99');
+  const all = [b, pr(123, [96]), pr(124, [99]), night(96), night(99)];
+  const idle = { ...z, shift: null, working: [] };
+  assert.deepEqual(shape(linesOf(idle, all, T0)), { work: [], you: [['Збірка', 'you']], queue: [] });
+  assert.doesNotMatch(linesOf(idle, all.filter((i) => i.number !== 124), T0).you[0].say, /Злий/);
+  // Зміна обірвалася — «немає звістки», а не «працює». GitHub мовчить — лише те, що знає журнал.
+  const lost = linesOf(onPage([two, ...agent('implementer', 'i', 4)], 200), null, T0 + 200 * 60000);
+  assert.deepEqual([lost.work[0].tone, lost.work[0].marks.code.text, lost.you.length], ['bad', 'немає звістки', 0]);
 });
 
 test('журнал: обірваний рядок не заважає; назва задачі не стає розміткою сторінки', (t) => {

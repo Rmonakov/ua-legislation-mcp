@@ -7,232 +7,135 @@
 <!-- Сторінку копіює поруч зі станом scripts/lib/factory-log.mjs. Відкривається подвійним клацанням, без сервера:
      stan.js — що відбувається на цьому комп'ютері; задачі й PR — з відкритого GitHub. Чужий текст вставляємо лише через textContent. -->
 <style>
-  /* Світиться лише там, де справді йде робота. Світла тема — день, темна — ніч. */
+  /* Один рядок — одна задача; ліворуч початок, праворуч «злий». Колір означає лише стан: синє працює, жовте чекає на вас,
+     зелене пройшло ворота, червоне — біда. Решта нейтральна. Відступи — кратні 4. */
   :root {
     color-scheme: light dark;
-    --bg: light-dark(#ffffff, #0d1433); --ink: light-dark(#14204f, #e6ebff); --soft: light-dark(#4d5a8c, #a9b5e6); --line: light-dark(#cfd7f5, #2b3870);
-    --tint: light-dark(#e8edff, #172149); --link: light-dark(#1f3fc4, #a9bcff);
-    --sky: light-dark(#ffb08f, #121a42); --sky-low: light-dark(#ffe0bd, #34509c); --far: light-dark(#f59a86, #22357a); --near: light-dark(#d97a78, #1a2960); --disc: light-dark(#fff3cf, #f4efd8);
-    --beam: light-dark(#2846c7, #3350cf); --beam-d: light-dark(#1b3196, #1d3290); --beam-l: light-dark(#6a86f5, #6a86f5); --road: light-dark(#14204f, #080d24);
-    --bay: light-dark(#cfd9fc, #1d2a60); --bay-ink: light-dark(#14204f, #e6ebff); --bay-soft: light-dark(#41508a, #aebaf0);
-    --lit: #ffe08a; --lit-ink: #2b2308; --lit-soft: #5f4e14;
-    --you: #ffd23f; --you-ink: #221b03; --call: light-dark(#b32d0a, #ffab94);
-    --coral: #ff7350; --coral-d: #d44e2c; --coral-l: #ffa388; --steel: #8797d6; --steel-d: #5566ad; --steel-l: #c3cdf6; --kraft: #e3a55b; --kraft-d: #b97c36;
-    --ok: light-dark(#12703c, #7fe0a6); --ok-bg: light-dark(#d5f3e0, #143d2c); --bad: light-dark(#b01e18, #ffada6); --bad-bg: light-dark(#ffdfdb, #51201f);
-    --din: "Bahnschrift", "DIN Alternate", "Roboto Condensed", "Segoe UI", system-ui, sans-serif;
+    --page: light-dark(#f9f9f9, #0b0b0b); --card: light-dark(#ffffff, #191919); --ink: light-dark(#191919, #efefef); --soft: light-dark(#5f5f5f, #a6a6a6);
+    --hair: light-dark(#e7e7e7, #303030); --track: light-dark(#e7e7e7, #303030); --roll: light-dark(#c9c9c9, #4a4a4a); --box: light-dark(#666666, #6b6b6b);
+    --work: #2370cd; --work-ink: light-dark(#1b64be, #84b9f3); --work-track: light-dark(#b6d5f8, #0f4a96); --work-roll: light-dark(#6aabf1, #338ced);
+    --you: #fbb315; --you-ink: light-dark(#7a5200, #fbc650); --you-track: light-dark(#fde3a7, #5c430c);
+    --ok: light-dark(#006c10, #53c556); --bad: light-dark(#b92a2b, #f28b8b); --bad-fill: #c53233;
   }
   * { box-sizing: border-box; min-width: 0; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.5 var(--din); overflow-x: clip; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1440px; margin: 0 auto; padding: 32px clamp(16px, 3vw, 40px) 64px; }
   h1, h2, h3, p, ul, ol { margin: 0; }
   ul, ol { padding: 0; list-style: none; }
-  h2 { font-size: 1.7rem; font-weight: 700; line-height: 1.1; margin-bottom: 18px; }
-  a { color: var(--link); text-underline-offset: 3px; }
-  a:focus-visible, summary:focus-visible { outline: 3px solid var(--coral); outline-offset: 2px; border-radius: 3px; }
+  a { color: inherit; text-decoration-color: var(--roll); text-underline-offset: 3px; }
+  a:hover { text-decoration-color: currentColor; }
+  a:focus-visible, summary:focus-visible { outline: 2px solid var(--work); outline-offset: 3px; border-radius: 4px; }
   .soft { color: var(--soft); }
-  .small { font-size: .9rem; }
-  .in { max-width: 1240px; margin-inline: auto; }
-  .band { padding: clamp(28px, 4vw, 52px) max(4vw, 16px); }
-  .band.tint { background: var(--tint); }
+  .small { font-size: .875rem; }
 
-  /* Картина: небо, будинок у розрізі, вулиця */
-  #scene { position: relative; background: linear-gradient(var(--sky), var(--sky-low) 420px); padding: clamp(18px, 2.4vw, 30px) max(4vw, 16px) 0; overflow: hidden; isolation: isolate; }
-  #far { position: absolute; inset: auto 0 34px; width: 100%; height: min(560px, 80%); z-index: -1; }
-  #disc { position: absolute; z-index: -1; right: max(5vw, 20px); top: 26px; width: clamp(64px, 9vw, 112px); }
-  .sky { padding-right: clamp(76px, 12vw, 150px); min-height: clamp(96px, 11vw, 138px); }
-  #scene h1 { font-size: 1rem; font-weight: 600; }
-  #now { font-size: clamp(2rem, 4.4vw, 3.25rem); font-weight: 700; line-height: 1.05; text-wrap: balance; margin: 4px 0 8px; }
-  #sub { max-width: 80ch; text-wrap: pretty; }
+  header { margin-bottom: 24px; }
+  h1 { font-size: .875rem; font-weight: 600; color: var(--soft); }
+  #now { font-size: clamp(1.6rem, 3vw, 2.1rem); font-weight: 650; line-height: 1.2; margin: 4px 0; text-wrap: balance; }
   #now.bad { color: var(--bad); }
-  #roof { display: block; width: 100%; height: 74px; margin-top: 22px; overflow: visible; }
-  .bay .zz { font-size: 15px; fill: var(--bay-soft); }
-  .busy .zz { display: none; }
-  .pane { fill: var(--bay); transition: fill .6s; }
-  .busy .pane { fill: var(--lit); }
-  .puff { opacity: 0; fill: var(--disc); }
-  .busy .puff { animation: puff 4.2s linear infinite; }
-  .busy .puff:nth-of-type(2) { animation-delay: 1.4s; }
-  .busy .puff:nth-of-type(3) { animation-delay: 2.8s; }
-  .floor { background: var(--beam-d); padding: 0 10px 10px; }
-  .floor > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 18px; margin: 0 -10px 10px; padding: 6px 14px; background: var(--beam); border-top: 3px solid var(--beam-l); color: #fff; }
-  .floor h3 { font-size: 1.15rem; font-weight: 700; line-height: 1.3; }
-  .floor header p { font-size: .875rem; line-height: 1.35; color: #dfe6ff; }
-  .bays { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 8px; }
-  .bay { position: relative; display: grid; grid-template-columns: 124px minmax(0, 1fr); align-items: end; background: var(--bay); color: var(--bay-ink); overflow: hidden; transition: background-color .6s, color .6s; }
-  .bay b { display: block; font-size: 1.1rem; font-weight: 700; line-height: 1.15; }
-  .bay .live { display: block; margin-top: 2px; font-size: .9rem; line-height: 1.25; color: var(--bay-soft); }
-  .bay .say { padding: 10px 10px 12px 6px; align-self: center; }
-  .bay.wait .live { color: var(--call); font-weight: 700; }
-  .bay.on { background: var(--lit); color: var(--lit-ink); }
-  .bay.on .live { color: var(--lit-soft); font-weight: 700; }
-  .bay svg { display: block; width: 100%; max-width: 132px; height: 92px; margin-inline: auto; }
-  .bay.future { background: none; box-shadow: inset 0 0 0 2px var(--beam-l); color: #dfe6ff; }
-  .bay.future .live { color: #c6d1fb; }
-  .hall .bay { grid-template-columns: minmax(0, 1fr); align-items: stretch; grid-template-rows: 1fr auto auto; }
-  .hall .say { align-self: start; padding: 10px 10px 4px; min-height: 66px; }
-  .hall .belt { height: 13px; background: #14204f; overflow: hidden; }
-  .belt i { display: block; width: calc(100% + 24px); height: 100%; background: repeating-linear-gradient(90deg, #3b4c94 0 4px, transparent 4px 24px); }
-  .on .belt i { animation: belt .9s linear infinite; }
-  .crates { position: absolute; left: 0; right: 0; bottom: 13px; display: flex; justify-content: center; align-items: end; flex-wrap: wrap-reverse; gap: 3px; pointer-events: none; }
-  .crate { min-width: 42px; padding: 5px 6px 4px; background: var(--kraft); border-bottom: 5px solid var(--kraft-d); box-shadow: inset 0 3px 0 #f3c283; color: #2b1a04; font-size: .95rem; font-weight: 700; line-height: 1.2; text-align: center; white-space: nowrap; }
-  .crate.us { background: var(--steel-l); border-color: var(--steel-d); box-shadow: none; }
-  .crate.new { animation: arrive .7s ease-out; }
-  #road { height: 34px; margin: 0 calc(-1 * max(4vw, 16px)); background: var(--road); }
+  #sub { color: var(--soft); max-width: 78ch; }
 
-  .coral { fill: var(--coral); } .coral-d { fill: var(--coral-d); } .coral-l { fill: var(--coral-l); }
-  .steel { fill: var(--steel); } .steel-d { fill: var(--steel-d); } .steel-l { fill: var(--steel-l); }
-  .paper { fill: #fff; } .dark { fill: #14204f; } .yellow { fill: #ffc21f; } .skin { fill: #f3b691; } .blue { fill: #2846c7; } .kraft { fill: var(--kraft); } .kraft-d { fill: var(--kraft-d); }
-  .glass { fill: #d9f1ff; fill-opacity: .75; }
-  .ln { fill: none; stroke: #fff; stroke-width: 2; } .ink { fill: none; stroke: #8d9bd6; stroke-width: 3; } .ring { fill: none; stroke: #14204f; stroke-width: 5; } .loop { fill: none; stroke: var(--coral); stroke-width: 7; }
-  .bay text { font: 700 11px var(--din); fill: #2b1a04; text-anchor: middle; }
-  .move { transform-box: fill-box; transform-origin: center; }
-  .on .press { animation: press 1.1s ease-in infinite; }
-  .on .scan { animation: scan 1.8s ease-in-out infinite alternate; }
-  .on .sway { animation: sway 2.4s ease-in-out infinite alternate; }
-  .on .draw { animation: draw 1.6s ease-in-out infinite alternate; }
-  .on .hoist { animation: hoist 2.6s ease-in-out infinite alternate; }
-  .arm { transform-origin: 48px 62px; transform: rotate(-58deg); transition: transform .8s; }
-  .wait .arm { transform: none; }
-  @keyframes belt { to { transform: translateX(-24px); } }
-  @keyframes puff { 0% { opacity: 0; transform: translate(0, 0) scale(.5); } 20% { opacity: .9; } 100% { opacity: 0; transform: translate(46px, -40px) scale(1.5); } }
-  @keyframes press { 60% { transform: translateY(0); } 80% { transform: translateY(13px); } 100% { transform: translateY(0); } }
-  @keyframes scan { to { transform: translateY(34px); } }
-  @keyframes sway { from { transform: translateX(-9px); } to { transform: translateX(11px); } }
-  @keyframes draw { from { transform: translate(-26px, 4px); } to { transform: translate(4px, 12px); } }
-  @keyframes hoist { from { transform: translateY(-8px); } to { transform: translateY(12px); } }
-  @keyframes arrive { from { opacity: 0; transform: translateX(-70px); } }
+  /* Дошка */
+  #board { --n: 6; background: var(--card); border: 1px solid var(--hair); border-radius: 12px; padding: 0 24px 20px; }
+  .stops { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); }
+  #head { padding: 20px 0 16px; border-bottom: 1px solid var(--hair); text-align: center; }
+  #head b { display: block; font-size: .95rem; font-weight: 650; line-height: 1.3; }
+  #head span { display: block; font-size: .8125rem; line-height: 1.35; color: var(--soft); padding: 0 6px; }
+  .group { font-size: .875rem; font-weight: 650; margin: 20px 0 0; display: flex; align-items: center; gap: 8px; }
+  .group::before { content: ""; width: 10px; height: 10px; border-radius: 3px; background: var(--box); }
+  .group.work::before { background: var(--work); }
+  .group.you::before { background: var(--you); }
+  .group.bad::before { background: var(--bad-fill); }
+  .row { padding: 8px 0 12px; }
+  .row + .row { border-top: 1px solid var(--hair); }
+  .name { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; line-height: 1.4; }
+  .name .say { color: var(--you-ink); font-weight: 600; }
+  .run { position: relative; height: 46px; }
+  .belt { position: absolute; inset: auto 0 0; height: 12px; border-radius: 6px; background: var(--track); overflow: hidden; }
+  .belt i { position: absolute; inset: 0 auto 0 0; transition: width .9s ease-in-out; }
+  .belt s { position: absolute; inset: 0 -24px 0 0; background: repeating-linear-gradient(90deg, var(--roll) 0 2px, transparent 2px 24px); }
+  .work .belt i { background: var(--work-track); } .you .belt i { background: var(--you-track); }
+  .work .belt s { background: repeating-linear-gradient(90deg, var(--work-roll) 0 2px, transparent 2px 24px); animation: run 1.2s linear infinite; }
+  .still .belt s { animation: none; }
+  .box { position: absolute; bottom: 12px; translate: -50% 0; min-width: 56px; padding: 5px 10px; border-radius: 4px 4px 2px 2px; background: var(--box); color: #fff; font-weight: 650; font-size: .95rem; line-height: 1.35; text-align: center; white-space: nowrap; transition: left .9s ease-in-out; }
+  .work .box { background: var(--work); } .you .box { background: var(--you); color: #191919; } .bad .box { background: var(--bad-fill); }
+  .marks { text-align: center; font-size: .8125rem; line-height: 1.35; color: var(--soft); padding-top: 5px; }
+  .marks .ok { color: var(--ok); font-weight: 600; } .marks .fail { color: var(--bad); font-weight: 600; } .marks .run-now { color: var(--work-ink); font-weight: 650; } .marks .ask { color: var(--you-ink); font-weight: 650; }
+  .state { display: none; }
+  .none { padding: 10px 0 4px; color: var(--soft); }
 
-  /* Задачі зміни */
-  .task { display: grid; grid-template-columns: minmax(230px, 1.1fr) 3fr; gap: 12px 28px; padding: 18px 0; border-top: 2px solid var(--line); align-items: center; }
-  .task:first-child { border-top: 0; padding-top: 0; }
-  .task .num { display: block; font-size: 1.7rem; line-height: 1.1; }
-  .steps { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
-  .step { padding: 10px 12px; font-size: .925rem; line-height: 1.3; background: var(--tint); color: var(--soft); }
-  .step b { display: block; font-weight: 700; font-size: 1rem; }
-  .step.past { color: var(--ink); background: var(--line); }
-  .step.ok { background: var(--ok-bg); color: var(--ok); }
-  .step.run { background: var(--lit); color: var(--lit-ink); }
-  .step.fail { background: var(--bad-bg); color: var(--bad); }
-  .step.ok a { color: inherit; }
-  .bar { height: 6px; background: #c99a1e66; margin-top: 7px; }
-  .bar i { display: block; height: 100%; background: var(--coral-d); }
-
-  .cols { display: grid; grid-template-columns: 1.15fr 1fr 1fr; }
-  .cols > div { padding: clamp(24px, 3vw, 40px) clamp(18px, 2.4vw, 34px); background: var(--tint); }
-  .cols > div:last-child { background: var(--bg); box-shadow: inset 0 -2px 0 var(--line), inset 0 2px 0 var(--line); }
-  .cols > .mine { background: var(--you); color: var(--you-ink); padding-left: max(4vw, 16px, calc(50vw - 620px)); }
-  .mine a, .mine .soft { color: inherit; }
-  .list li { padding: 11px 0; display: grid; grid-template-columns: 3.4rem minmax(0, 1fr); gap: 10px; line-height: 1.35; }
-  .num { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
-
+  /* Усе інше згорнуте: потрібне не щодня */
+  details { border-bottom: 1px solid var(--hair); }
+  #more { margin-top: 24px; }
+  summary { cursor: pointer; padding: 14px 0; font-weight: 600; }
+  summary .soft { font-weight: 400; }
+  details > div { padding: 0 0 20px; }
   .scroll { overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; }
-  th, td { text-align: left; vertical-align: top; padding: 11px 20px 11px 0; border-top: 1px solid var(--line); }
-  thead th { border-top: 0; padding-top: 0; font-size: .9rem; font-weight: 600; color: var(--soft); }
+  table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+  th, td { text-align: left; vertical-align: top; padding: 9px 20px 9px 0; border-top: 1px solid var(--hair); }
+  thead th { border-top: 0; padding-top: 0; font-size: .8125rem; font-weight: 600; color: var(--soft); }
   td { font-variant-numeric: tabular-nums; }
   td.tight { white-space: nowrap; }
-  td.say { font-weight: 700; font-size: 1.05rem; }
-  .tag { display: inline-block; padding: 2px 9px; font-size: .9rem; margin: 0 4px 4px 0; background: var(--tint); color: var(--soft); }
-  .tint .tag { background: var(--bg); }
-  .tag.ok, .tint .tag.ok { background: var(--ok-bg); color: var(--ok); }
-  .tag.bad, .tint .tag.bad { background: var(--bad-bg); color: var(--bad); }
+  td.say { font-weight: 600; }
+  .tag { display: inline-block; margin-right: 12px; white-space: nowrap; }
+  .tag.ok { color: var(--ok); } .tag.bad { color: var(--bad); }
+  .plain li { padding: 4px 0; }
 
-  @media (max-width: 1080px) {
-    .floor:not(.hall) .bay { grid-template-columns: minmax(0, 1fr); align-content: start; }
-    .floor:not(.hall) .say { padding: 4px 10px 12px; }
-    .bay .say { align-self: start; }
-    .task { grid-template-columns: minmax(0, 1fr); }
-    .cols { grid-template-columns: 1fr 1fr; }
-    .cols > .mine { grid-column: 1 / -1; }
-    .cols > div { padding-inline: max(4vw, 16px); }
-    .bay b { font-size: 1rem; } .hall .say { padding-inline: 7px; min-height: 84px; } .hall .live { font-size: .85rem; }
+  @keyframes run { to { transform: translateX(24px); } }
+  @media (max-width: 620px) {
+    main { padding-top: 20px; } #board { padding: 0 14px 16px; }
+    #head, .marks { display: none; }
+    .state { display: block; padding-top: 6px; font-size: .875rem; } .work .state { color: var(--work-ink); font-weight: 600; }
+    td.tight { white-space: normal; } th, td { padding-right: 12px; }
   }
-  @media (max-width: 640px) {
-    .bays { grid-template-columns: repeat(2, minmax(0, 1fr)); } .hall .say { min-height: 62px; }
-    .cols, .steps { grid-template-columns: minmax(0, 1fr); } .step { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; } .bar { flex-basis: 100%; }
-    table { font-size: .9rem; } th, td { padding-right: 12px; } td.tight { white-space: normal; }
-  }
-  @media (prefers-reduced-motion: reduce) { *, .busy .puff { animation: none !important; transition: none !important; } .busy .puff { opacity: .7; } }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 </style>
 </head>
 <body>
-<section id="scene" aria-labelledby="h-name">
-  <svg id="disc" viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="48" fill="var(--disc)"/><g fill="light-dark(transparent, #d6d2ad)"><circle cx="34" cy="36" r="9"/><circle cx="64" cy="58" r="13"/><circle cx="40" cy="72" r="6"/></g></svg>
-  <svg id="far" viewBox="0 0 1400 560" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
-    <path fill="var(--far)" d="M0 560V250q120-70 260-30t250-40 260 20 250-60 380 70v350z"/>
-    <path fill="var(--near)" d="M0 560V370q150-80 330-30t350-20 330-30 390 30v240z"/>
-  </svg>
-  <div class="in">
-    <div class="sky">
-    <h1 id="h-name">Заводик ua-legislation-mcp</h1>
+<main>
+  <header>
+    <h1>Заводик ua-legislation-mcp</h1>
     <p id="now" role="status">Читаю журнал…</p>
     <p id="sub"></p>
-    </div>
-    <svg id="roof" viewBox="0 0 1240 74" preserveAspectRatio="none" aria-hidden="true">
-      <circle class="puff move" cx="1092" cy="-14" r="12"/><circle class="puff move" cx="1096" cy="-16" r="14"/><circle class="puff move" cx="1088" cy="-14" r="11"/>
-      <path fill="var(--coral)" d="M1076-8h30v82h-30z"/><path fill="var(--coral-d)" d="M1094-8h12v82h-12z"/><path fill="#fff" d="M1076 2h30v8h-30zM1076 20h30v8h-30z"/>
-      <g id="teeth"></g>
-    </svg>
-    <div id="line"></div>
-  </div>
-  <div id="road"></div>
-</section>
+  </header>
 
-<section class="band" aria-labelledby="h-shift"><div class="in">
-  <h2 id="h-shift">Поточна зміна</h2>
-  <div id="shift"></div>
-</div></section>
+  <section id="board" aria-label="Конвеєр: кожен рядок — задача">
+    <ol id="head" class="stops"></ol>
+    <div id="lines"></div>
+  </section>
 
-<section class="cols" aria-label="Черга і що чекає на вас">
-  <div class="mine"><h2>Чекає на вас</h2><ul id="you" class="list"></ul></div>
-  <div><h2>Черга на зміну</h2><ul id="queue" class="list"></ul></div>
-  <div><h2>Робимо разом, коли скажете</h2><ul id="together" class="list"></ul></div>
-</section>
-
-<section class="band" aria-labelledby="h-talk"><div class="in">
-  <h2 id="h-talk">Як ним керувати</h2>
-  <div class="scroll"><table>
-    <thead><tr><th scope="col">Що ви хочете</th><th scope="col">Куди йти</th><th scope="col">Що написати</th></tr></thead>
-    <tbody>
-      <tr><td>Обговорити ідею чи пріоритети, відповісти на питання</td><td>новий чат</td><td class="say">/strateg і ваша думка</td></tr>
-      <tr><td>Прочитати, що зроблено</td><td>чат «Нічна зміна» у списку ліворуч</td><td class="soft">лише прочитати</td></tr>
-      <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий збірку / Злий збірку без №… / Злий PR №…</td></tr>
-      <tr><td>Зробити щось конкретне зараз</td><td>новий чат</td><td class="say">Візьми задачу …</td></tr>
-      <tr><td>Запустити зміну вдень</td><td>новий чат</td><td class="say">/nichna-zmina</td></tr>
-      <tr><td>Подивитися, чого заводик навчився</td><td>новий чат</td><td class="say">/retro</td></tr>
-      <tr><td>Зупинити</td><td>чат зміни, що йде</td><td class="soft">кнопка зупинки; щоб не запускалася вночі — вимкнути «Нічна зміна» в розділі Scheduled</td></tr>
-    </tbody>
-  </table></div>
-</div></section>
-
-<section class="band tint" aria-labelledby="h-past"><div class="in">
-  <h2 id="h-past">Останні зміни</h2>
-  <div id="past" class="scroll"></div>
-</div></section>
-
-<section class="band" aria-labelledby="h-built"><div class="in">
-  <h2 id="h-built">Що побудовано, а що попереду</h2>
-  <div class="scroll"><table>
-    <thead><tr><th scope="col">Етап</th><th scope="col">Що дає</th><th scope="col">Стан</th></tr></thead>
-    <tbody id="built"></tbody>
-  </table></div>
-</div></section>
-
-<!-- Малюнки машин: 120 × 84, стоять на підлозі. Сторінка їх клонує; рухається лише те, що працює. -->
-<template id="art">
-  <svg data-art="talk" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="steel-d" d="M36 62h46v5H36zM42 67h5v17h-5zM71 67h5v17h-5z"/><path class="coral" d="M6 84V61a15 15 0 0 1 30 0v23z"/><path class="coral-d" d="M26 48a15 15 0 0 1 10 13v23H26z"/><circle class="skin" cx="21" cy="36" r="10"/><path class="dark" d="M10 35a11 11 0 0 1 22-1q-8-1-12-6-3 6-10 7z"/><rect class="steel" x="84" y="50" width="28" height="34" rx="8"/><path class="steel-d" d="M102 50h2a8 8 0 0 1 8 8v26h-10z"/><rect class="steel-l" x="85" y="27" width="26" height="20" rx="6"/><path class="dark" d="M97 20h2v7h-2z"/><circle class="yellow" cx="98" cy="18" r="3.5"/><circle class="dark" cx="93" cy="37" r="2.8"/><circle class="dark" cx="103" cy="37" r="2.8"/><path class="paper" d="M46 6h28a7 7 0 0 1 7 7v11a7 7 0 0 1-7 7H58l-11 9 2-9h-3a7 7 0 0 1-7-7V13a7 7 0 0 1 7-7z"/><circle class="blue" cx="51" cy="19" r="2.8"/><circle class="blue" cx="60" cy="19" r="2.8"/><circle class="blue" cx="69" cy="19" r="2.8"/></svg>
-  <svg data-art="decision" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="steel-d" d="M10 74h100v10H10z"/><path class="steel" d="M10 70h100v5H10z"/><path class="paper" d="M20 70V16h38l12 12v42z"/><path class="steel-l" d="M58 16l12 12H58z"/><path class="ink" d="M28 34h26M28 43h34M28 52h20"/><path class="coral" d="M82 20a9 9 0 0 1 18 0c0 9-4 10-4 19h10v9H76v-9h10c0-9-4-10-4-19z"/><path class="coral-d" d="M92 11a9 9 0 0 1 8 9c0 9-4 10-4 19h10v9H94z"/><path class="dark" d="M74 48h34v8H74z"/><path class="coral-d" d="M76 66h30v4H76z"/></svg>
-  <svg data-art="planner" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="steel-d" d="M16 84c3-34 12-52 26-58 11-5 24-5 35 1 15 8 23 29 27 57z"/><path class="steel" d="M16 84c3-34 12-52 26-58 8-4 18-5 26-2-14 10-20 32-20 60z"/><path class="ln" d="M62 24c-6 18-8 38-6 60M78 28c8 16 10 36 10 56" opacity=".5"/></svg>
-  <svg data-art="queue" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="steel-d" d="M6 6h5v78H6zM109 6h5v78h-5z"/><path class="steel" d="M6 40h108v5H6zM6 77h108v5H6z"/></svg>
-  <svg data-art="plan" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="steel-d" d="M50 84l8-34h8l10 34h-7l-7-24-6 24z"/><path class="blue" d="M18 16l72-8 6 46-72 8z"/><path fill="#1b3196" d="M24 58l72-8v4l-72 8z"/><path class="ln" d="M29 25l22-2 2 15-22 2zM62 20l20-2M63 28l20-2M34 49l48-5"/><g class="move draw"><path class="yellow" d="M78 36l24-24 6 6-24 24-8 2z"/><path class="dark" d="M76 44l2-8 6 6z"/></g></svg>
-  <svg data-art="code" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="coral" d="M18 84V14a7 7 0 0 1 7-7h70a7 7 0 0 1 7 7v70H88V24H32v60z"/><path class="coral-d" d="M88 24h14v60H88z"/><path class="coral-l" d="M25 7h70a7 7 0 0 1 7 7H18a7 7 0 0 1 7-7z"/><g class="move press"><path class="steel-l" d="M53 22h14v13H53z"/><path class="steel-d" d="M42 35h36v10H42z"/></g><circle class="yellow" cx="95" cy="16" r="3.5"/></svg>
-  <svg data-art="gate" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="steel" d="M12 84V32A24 24 0 0 1 36 8h48a24 24 0 0 1 24 24v52H92V36a12 12 0 0 0-12-12H40a12 12 0 0 0-12 12v48z"/><path class="steel-d" d="M84 8a24 24 0 0 1 24 24v52H92V36a12 12 0 0 0-12-12z"/><circle class="dark" cx="60" cy="16" r="6.5"/><circle class="yellow" cx="60" cy="16" r="4"/><g class="move scan"><path class="coral" d="M28 36h64v4H28z"/></g></svg>
-  <svg data-art="review" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><rect class="steel" x="8" y="48" width="30" height="36" rx="8"/><path class="steel-d" d="M28 48h2a8 8 0 0 1 8 8v28H28z"/><rect class="steel-l" x="8" y="22" width="29" height="22" rx="7"/><circle class="dark" cx="18" cy="33" r="3"/><circle class="dark" cx="29" cy="33" r="3"/><path class="dark" d="M21 14h2v8h-2z"/><circle class="coral" cx="22" cy="12" r="3.5"/><g class="move sway"><path class="dark" d="M58 56l-18 14 5 6 18-14z"/><circle class="glass" cx="76" cy="40" r="22"/><circle class="ring" cx="76" cy="40" r="22"/><path class="ln" d="M64 36a13 13 0 0 1 9-9"/></g><text class="zz" x="42" y="18">z z</text></svg>
-  <svg data-art="pr" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="steel-d" d="M14 14h7v70h-7zM99 14h7v70h-7z"/><path class="steel" d="M14 8h92v9H14z"/><circle class="yellow" cx="60" cy="24" r="17"/><circle class="steel-l" cx="60" cy="24" r="7"/><path class="paper" d="M74 30h26v22H74z"/><path class="ink" d="M79 37h16M79 44h10"/><path class="dark" d="M83 17h3v13h-3z"/></svg>
-  <svg data-art="build" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="yellow" d="M6 8h108v9H6z"/><path fill="#c98f0a" d="M14 17h8v67h-8zM98 17h8v67h-8z"/><g class="move hoist"><path class="dark" d="M59 12h3v16h-3z"/><path class="dark" d="M46 28h29v3H46z"/><path class="kraft" d="M44 31h33v19H44z"/><path class="kraft-d" d="M44 46h33v4H44z"/></g></svg>
-  <svg data-art="merge" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="blue" d="M8 84V34h34v50z"/><path fill="#1b3196" d="M32 34h10v50H32z"/><path class="coral" d="M4 28h42v8H4z"/><path class="glass" d="M13 42h19v18H13z"/><circle class="skin" cx="22" cy="54" r="6"/><path class="dark" d="M15 53a7 7 0 0 1 14 0q-7-3-14 0z"/><path class="steel-d" d="M44 56h9v28h-9z"/><g class="arm"><path class="paper" d="M46 58h70v8H46z"/><path class="coral" d="M58 58h12v8H58zM82 58h12v8H82zM106 58h10v8h-10z"/></g></svg>
-  <svg data-art="release" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="coral" d="M6 24h66v46H6z"/><path class="coral-d" d="M6 60h66v10H6z"/><path class="coral-l" d="M6 24h66v4H6z"/><path class="blue" d="M75 38h20l15 17v15H75z"/><path class="glass" d="M82 44h11l9 11H82z"/><path class="dark" d="M6 70h104v4H6z"/><circle class="dark" cx="26" cy="74" r="10"/><circle class="dark" cx="90" cy="74" r="10"/><circle class="steel-l" cx="26" cy="74" r="4"/><circle class="steel-l" cx="90" cy="74" r="4"/></svg>
-  <svg data-art="retro" viewBox="0 0 120 84" preserveAspectRatio="xMidYMax meet" aria-hidden="true"><path class="loop" d="M84 66a32 32 0 1 1 8-26"/><path class="coral" d="M78 40h28L92 58z"/><path class="yellow" d="M60 24a17 17 0 0 1 10 31v7H50v-7a17 17 0 0 1 10-31z"/><path class="steel-d" d="M51 64h18v4H51zM53 70h14v4H53z"/></svg>
-</template>
+  <section id="more" aria-label="Докладніше">
+    <details>
+      <summary>Що написати заводику</summary>
+      <div class="scroll"><table>
+        <thead><tr><th scope="col">Що ви хочете</th><th scope="col">Куди йти</th><th scope="col">Що написати</th></tr></thead>
+        <tbody>
+          <tr><td>Обговорити ідею чи пріоритети, відповісти на питання</td><td>новий чат</td><td class="say">/strateg і ваша думка</td></tr>
+          <tr><td>Прочитати, що зроблено</td><td>чат «Нічна зміна» у списку ліворуч</td><td class="soft">лише прочитати</td></tr>
+          <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий збірку / Злий збірку без №… / Злий PR №…</td></tr>
+          <tr><td>Зробити щось конкретне зараз</td><td>новий чат</td><td class="say">Візьми задачу …</td></tr>
+          <tr><td>Запустити зміну вдень</td><td>новий чат</td><td class="say">/nichna-zmina</td></tr>
+          <tr><td>Подивитися, чого заводик навчився</td><td>новий чат</td><td class="say">/retro</td></tr>
+          <tr><td>Зупинити</td><td>чат зміни, що йде</td><td class="soft">кнопка зупинки; щоб не запускалася вночі — вимкнути «Нічна зміна» в розділі Scheduled</td></tr>
+        </tbody>
+      </table></div>
+    </details>
+    <details>
+      <summary>Робимо разом, коли скажете <span id="together-n" class="soft"></span></summary>
+      <div><ul id="together" class="plain"></ul></div>
+    </details>
+    <details>
+      <summary>Останні зміни</summary>
+      <div id="past" class="scroll"></div>
+    </details>
+    <details>
+      <summary>Що побудовано, а що попереду</summary>
+      <div class="scroll"><table>
+        <thead><tr><th scope="col">Етап</th><th scope="col">Що дає</th><th scope="col">Стан</th></tr></thead>
+        <tbody id="built"></tbody>
+      </table></div>
+    </details>
+  </section>
+</main>
 
 <script>
 'use strict';
@@ -249,7 +152,6 @@ const STAGES = [
   ['2б', 'Планувальник, перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'після 5 чистих змін, з них 2 нічні; 60 % узятих задач — до PR'],
   ['3б', 'Два виконавці одночасно', '', 'лише якщо бракуватиме часу, а не ліміту'],
 ];
-const STEP_NAMES = [['plan', 'План'], ['code', 'Тест і код'], ['gate', 'Ворота'], ['review', 'Рецензент']];
 const ROLE = { architect: 'план', implementer: 'код', reviewer: 'рецензент', 'rules-reviewer': 'перевірка правил' };
 
 const $ = (id) => document.getElementById(id);
@@ -332,7 +234,6 @@ function loadGithub() {
 
 const priority = (i) => Number(i.labels.map((l) => l.match(/^пріоритет-(\d)$/)?.[1]).find(Boolean) || 9);
 const sortTasks = (xs) => xs.sort((a, b) => priority(a) - priority(b) || a.number - b.number);
-const row = (i, note) => el('li', {}, el('a', { class: 'num', href: `https://github.com/${REPO}/${i.pr ? 'pull' : 'issues'}/${i.number}`, target: '_blank', rel: 'noopener' }, `№${i.number}`), el('div', {}, i.title, note ? el('div', { class: 'soft small' }, note) : null));
 /** Відкритий PR, який закриває цю задачу. */
 const isBuild = (i) => i.pr && /^Збірка \d\d\.\d\d: задачі \d/.test(i.title);
 /** Збірка ще з тих самих задач? Відхилили чи відклали хоч одну — зливати її вже не можна. */
@@ -342,12 +243,9 @@ function buildStale(b, issues) {
 }
 const inBuild = (i, b, issues) => b && !isBuild(i) && i.closes?.length > 0 && i.closes.every((n) => b.closes?.includes(n)) && !buildStale(b, issues);
 const openPr = (number, issues) => issues?.find((i) => i.pr && !isBuild(i) && i.closes?.includes(number))?.number || null;
-const empty = (text) => el('li', { class: 'soft', style: 'display:block' }, text);
-
 function renderNow(z, now) {
   const { shift } = z;
   const say = $('now');
-  say.className = '';
   const sub = $('sub');
   const going = shift && !shift.end && !shift.lost;
   const build = z.build?.state === 'working' && !z.build.lost ? z.build : null;
@@ -356,6 +254,7 @@ function renderNow(z, now) {
   const w = z.working.filter((s) => !going || s.task).at(-1);
   const where = w && (w.task ? `задача ${w.task}` : w.branch ? `гілка ${w.branch}` : 'поза гілкою');
   const what = w && (w.stage === 'gate' ? 'ворота' : ROLE[w.role] || w.role);
+  say.className = '';
   const [h, m] = NIGHT;
   const t = new Date(now);
   const soon = t.getHours() < h || (t.getHours() === h && t.getMinutes() < m);
@@ -366,11 +265,9 @@ function renderNow(z, now) {
     say.textContent = 'Журналу не прочитано';
     sub.textContent = 'Поруч зі сторінкою немає файлу stan.js, тож що робить заводик — не видно. Створити його: node scripts/lib/factory-log.mjs';
   } else if (going) {
-    say.className = 'work';
     say.textContent = build ? `Працює: збірка — ${adding}` : w ? `Працює: ${where} — ${what}` : 'Зміна триває, між кроками';
     sub.textContent = `Зміна почалася о ${clock(shift.start)}, триває ${span(ms(shift.start), now)}. Останній слід — ${span(ms(shift.last), now) === 'щойно' ? 'щойно' : `${span(ms(shift.last), now)} тому`}.`;
   } else if (build) {
-    say.className = 'work';
     say.textContent = `Іде збірка: ${adding}`;
     sub.textContent = 'Готові задачі складаються по одній, після кожної — ворота. Це не зміна: нових задач зараз не беруть.';
   } else if (shift?.lost && now - ms(shift.last) < 24 * 3600000 && !w) {
@@ -378,7 +275,6 @@ function renderNow(z, now) {
     say.textContent = `Від зміни немає звістки після ${clock(shift.last)}`;
     sub.textContent = `Схоже, вона обірвалася: звіту немає. Відкрийте чат «Нічна зміна» ліворуч — там видно, на чому вона стала. ${next}`;
   } else if (w) {
-    say.className = 'work';
     say.textContent = `Іде робота разом із вами: ${what}`;
     sub.textContent = `${where[0].toUpperCase()}${where.slice(1)}, ${span(ms(w.start), now)}. ${shift?.lost && /^night\//.test(w.branch || '') ? `Можливо, це продовження зміни, від якої не було звістки після ${clock(shift.last)}.` : 'Це не зміна, а звичайний чат.'} ${next}`;
   } else {
@@ -387,175 +283,108 @@ function renderNow(z, now) {
   }
 }
 
-/** Поверхи будинку. future — ще не збудовано. */
-const FLOORS = [
-  { title: 'Ви зі стратегом', note: 'Тут народжується робота: розмова, ваше «так», задача.', items: [
-    { id: 'talk', name: 'Розмова', who: 'ви і стратег' },
-    { id: 'decision', name: 'Рішення', who: 'ваше «так» — у журнал рішень' },
-    { id: 'planner', name: 'Планувальник', who: 'попереду: сам ділитиме рішення на задачі', future: true },
-    { id: 'queue', name: 'Черга', who: 'задачі на GitHub' },
-  ] },
-  { title: 'Зміна — без вас', hall: true, note: 'Не пройшло ворота чи рецензента — назад до коду, не більше двох кіл. Далі або є питання — задача чекає на вас.', items: [
-    { id: 'plan', name: 'План', who: 'агент architect' },
-    { id: 'code', name: 'Тест і код', who: 'агент implementer' },
-    { id: 'gate', name: 'Ворота', who: 'скрипт: чи не стало гірше' },
-    { id: 'review', name: 'Рецензент', who: 'агент reviewer, незалежно' },
-    { id: 'pr', name: 'Чернетка PR', who: 'main не змінено' },
-    { id: 'build', name: 'Збірка', who: 'готове — разом' },
-  ] },
-  { title: 'Знову ви', note: 'Без вашого слова звідси нічого не виїде.', items: [
-    { id: 'merge', name: 'Ваше «злий»', who: 'лише ви' },
-    { id: 'release', name: 'Реліз', who: 'лише ви' },
-    { id: 'retro', name: 'Ретроспектива', who: 'уроки повертаються стратегові' },
-  ] },
+/** Зупинки конвеєра. Збірка — лише коли інтегратора ввімкнено або вона справді була. */
+const STOPS = [
+  ['queue', 'Черга', 'чекає зміни'],
+  ['plan', 'План', 'як робити'],
+  ['code', 'Тест і код', 'агент пише'],
+  ['gate', 'Ворота', 'чи не стало гірше'],
+  ['review', 'Рецензент', 'незалежна перевірка'],
+  ['build', 'Збірка', 'готове — разом'],
+  ['you', 'Ваше «злий»', 'рішення за вами'],
 ];
-/** Вузол SVG; числа й підписи — лише текстом. */
-function draw(tag, props, text = '') {
-  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  for (const [k, v] of Object.entries(props)) n.setAttribute(k, v);
-  n.textContent = text;
-  return n;
-}
-/** Полиця з ящиками: скільки задач у черзі, стільки й стоїть (до шести). */
-function stock(svg, list) {
-  for (const old of svg.querySelectorAll('.box')) old.remove();
-  list.slice(0, 6).forEach((n, i) => {
-    const [x, y] = [13 + (i % 3) * 32, i < 3 ? 59 : 22];
-    const box = draw('g', { class: 'box' });
-    box.append(draw('path', { class: 'kraft', d: `M${x} ${y}h29v17H${x}z` }), draw('path', { class: 'kraft-d', d: `M${x} ${y + 14}h29v4H${x}z` }), draw('text', { x: x + 14.5, y: y + 11.5 }, n));
-    svg.append(box);
-  });
-}
 
-/** Де зараз ящик задачі: останній її крок; закінчену зміна вже підсумувала. */
-function placeOf(t) {
-  if (pull(t.pr)) return 'pr';
-  if (t.result) return 'talk';
-  return t.steps.at(-1)?.stage || 'queue';
-}
-
-let bays = null; // вузли будинку: створюємо раз, далі міняємо лише текст, клас і ящики — щоб рух не починався щоразу спочатку
-let stood = new Map(); // де ящик стояв минулого разу: новий на цьому місці приїжджає
-function buildHouse() {
-  for (let x = 0; x < 1240; x += 124) {
-    $('teeth').append(draw('path', { fill: 'var(--beam)', d: `M${x} 74V58l92-34v50z` }), draw('path', { fill: 'var(--beam-d)', d: `M${x + 92} 24l32 34v16h-32z` }), draw('path', { class: 'pane', d: `M${x + 98} 40l20 21v9h-20z` }));
-  }
-  bays = new Map();
-  $('line').replaceChildren(...FLOORS.map((f) => {
-    const cells = f.items.map((s) => {
-      const art = $('art').content.querySelector(`[data-art="${s.id}"]`).cloneNode(true);
-      const crates = el('div', { class: 'crates' });
-      const live = el('span', { class: 'live' }, s.who);
-      const say = el('div', { class: 'say' }, el('b', {}, s.name), live);
-      const node = el('li', { class: 'bay', title: `${s.name}: ${s.who}` }, ...(f.hall ? [say, art, el('div', { class: 'belt' }, el('i')), crates] : [art, say]));
-      bays.set(s.id, { s, node, live, crates, art });
-      return node;
-    });
-    return el('div', { class: `floor${f.hall ? ' hall' : ''}` }, el('header', {}, el('h3', {}, f.title), el('p', {}, f.note)), el('ol', { class: 'bays', style: `--n:${f.items.length}` }, cells));
-  }));
-}
-
-function renderLine(z, now) {
-  if (!bays) buildHouse();
-  const active = z.shift && !z.shift.end && !z.shift.lost;
-  const at = (id) => z.working.filter((s) => s.stage === id);
-  const known = fresh(github, now);
-  const issues = known.note ? null : known.issues; // застарілі числа на лінії не показуємо
-  const running = new Set(active ? z.shift.tasks.map((t) => t.number) : []);
-  const ready = issues && sortTasks(issues.filter((i) => !i.pr && i.labels.includes('можна-вночі') && !i.labels.includes('потрібна-людина') && !running.has(i.number)));
-  const ours = issues?.find(isBuild);
-  const drafts = issues?.filter((i) => i.pr && !inBuild(i, ours, issues)); // збірка — одна пропозиція, а не ще й кожна її задача
-  const stuck = issues?.filter((i) => i.labels.includes('потрібна-людина')).length;
-  const live = {
-    talk: stuck ? [`питань до вас: ${stuck}`, 'wait'] : null,
-    queue: !ready ? null : [ready.length ? `чекають зміни: ${ready.length}` : 'порожня — /strateg', ready.length ? '' : 'wait'],
-    merge: drafts?.length ? [`чекає на вас: ${drafts.length}`, 'wait'] : drafts ? ['нічого не чекає', ''] : null,
-    pr: active && issues ? [`у цій зміні: ${z.shift.tasks.filter((t) => openPr(t.number, issues)).length}`, ''] : null,
-    retro: z.retro ? [`${z.retro.proposals.length ? `пропозицій ${z.retro.proposals.length}` : 'пропозицій немає'}, ${ua(z.retro.date)}`, ''] : ['ще не проводилася: /retro', ''],
-  };
-  const { build } = z;
-  if (build?.state === 'working' && !build.lost) live.build = [`додаю №${build.now}${build.tasks.length ? ` до ${build.tasks.map((n) => `№${n}`).join(', ')}` : ''}`, 'on'];
-  else if (build?.lost) live.build = ['немає звістки', ''];
-  else if (build?.state === 'ready') live.build = [`${day(build.at)}: ${build.tasks.map((n) => `№${n}`).join(', ')}`, ''];
-  else if (build?.state === 'failed') live.build = [`${day(build.at)}: не перевірено`, ''];
-  else if (!z.integrator) live.build = ['вимкнено', ''];
-  const crates = new Map();
-  const put = (id, label, cls = '') => crates.set(id, [...(crates.get(id) || []), { label, cls }]);
+/** Що вже пройшла задача: для кожної зупинки — останній її крок. */
+function marksOf(t, now) {
+  const marks = {};
   for (const id of ['plan', 'code', 'gate', 'review']) {
-    const s = at(id).at(-1);
-    if (!s) continue;
-    const trial = /^nightly-proba/.test(s.branch || '');
-    live[id] = [`${s.task ? '' : trial ? 'збірка: ' : 'з вами: '}${stepView(s, [s], now).text}`, 'on'];
-    if (!s.task && !trial) put(id, 'разом', 'us');
+    const all = t.steps.filter((s) => s.stage === id);
+    if (!all.length) continue;
+    const v = stepView(all.at(-1), t.steps, now);
+    marks[id] = { cls: v.cls === 'run' ? 'run-now' : v.cls, text: `${v.cls === 'ok' ? '✓ ' : v.cls === 'fail' ? '✕ ' : ''}${v.text}${all.length > 1 ? `, коло ${all.length}` : ''}` };
   }
-  if (active) for (const t of z.shift.tasks) put(placeOf(t), `№${t.number}`);
-  if (build?.state === 'working' && !build.lost) for (const n of [...build.tasks, build.now]) put('build', `№${n}`);
-
-  const stands = new Map();
-  for (const [id, b] of bays) {
-    const [text, cls] = live[id] || [b.s.who, ''];
-    if (b.live.textContent !== text) b.live.textContent = text;
-    b.node.className = `bay ${b.s.future ? 'future' : cls}`;
-    const list = crates.get(id) || [];
-    const key = list.map((c) => c.label).join();
-    if (b.key !== key) {
-      b.key = key;
-      b.crates.replaceChildren(...list.slice(0, 4).map((c) => el('span', { class: `crate ${c.cls}${stood.size && stood.get(c.label) !== id ? ' new' : ''}` }, c.label)));
-    }
-    for (const c of list) stands.set(c.label, id);
-  }
-  stood = stands;
-  const waiting = (ready || []).map((i) => i.number).join();
-  if (bays.get('queue').shelf !== waiting) { bays.get('queue').shelf = waiting; stock(bays.get('queue').art, (ready || []).map((i) => i.number)); }
-  $('scene').classList.toggle('busy', [...bays.values()].some((b) => b.node.classList.contains('on')));
+  return marks;
 }
 
-function renderShift(z, now) {
-  const { shift } = z;
-  const box = $('shift');
-  $('h-shift').textContent = !shift ? 'Поточна зміна' : shift.end || shift.lost ? `Остання зміна — ${day(shift.start)}, з ${clock(shift.start)}${shift.end ? ` до ${clock(shift.end)}` : ''}` : 'Поточна зміна';
-  const kids = [];
-  for (const t of shift?.tasks || []) {
-    const cells = STEP_NAMES.map(([id, name]) => {
-      const all = t.steps.filter((s) => s.stage === id);
-      const s = all.at(-1);
-      if (!s) return el('div', { class: 'step' }, el('b', {}, name), shift.end || shift.lost ? '—' : 'ще ні');
-      const v = shift.lost && !s.end ? { cls: 'fail', text: 'немає звістки' } : stepView(s, t.steps, now);
-      return el('div', { class: `step ${v.cls}` }, el('b', {}, name, all.length > 1 ? `, коло ${all.length}` : ''), v.text,
-        v.cls === 'run' && s.total ? el('div', { class: 'bar' }, el('i', { style: `width:${Math.round((100 * s.done) / s.total)}%` })) : null);
-    });
-    const opened = t.result ? null : openPr(t.number, github?.issues); // є підсумок зміни — PR з іншого чату його не прикрашає
-    const own = pull(t.pr);
-    const url = own || (opened ? `https://github.com/${REPO}/pull/${opened}` : null);
-    cells.push(el('div', { class: `step ${own ? 'ok' : url ? 'past' : t.result ? 'fail' : ''}` }, el('b', {}, 'Підсумок'), url ? el('a', { href: url, target: '_blank', rel: 'noopener' }, `PR ${url.split('/').pop()}`) : t.result ? t.result.replace('-', ' ') : 'ще ні'));
-    kids.push(el('div', { class: 'task' }, el('div', {}, el('span', { class: 'num' }, `№${t.number}`), t.title), el('div', { class: 'steps' }, cells)));
+/**
+ * Рядки дошки: { work, you, queue }. Рядок — { key, box, title, url, at, marks, say, tone }.
+ * Кожна задача — один раз: є відкритий PR — чекає на власника, є кроки — у роботі, інакше — в черзі.
+ */
+function linesOf(z, issues, now) {
+  const out = { work: [], you: [], queue: [] };
+  const link = (i) => `https://github.com/${REPO}/${i.pr ? 'pull' : 'issues'}/${i.number}`;
+  const { shift, build } = z;
+  const active = shift && !shift.end && !shift.lost;
+  const history = new Map((shift?.tasks || []).map((t) => [t.number, t]));
+  const seen = new Set();
+  const fresher = !shift || now - ms(shift.last) < 24 * 3600000;
+  for (const t of fresher ? shift?.tasks || [] : []) {
+    if (openPr(t.number, issues) || t.result || (shift.end && !active)) continue;
+    const at = t.steps.at(-1)?.stage;
+    const issue = { number: t.number };
+    seen.add(t.number);
+    const row = { key: t.number, box: `№${t.number}`, title: t.title, url: link(issue), at: at || 'queue', marks: marksOf(t, now) };
+    if (shift.lost) out.work.push({ ...row, tone: 'bad', marks: { ...row.marks, [row.at]: { cls: 'fail', text: 'немає звістки' } } });
+    else if (at) out.work.push({ ...row, tone: t.steps.at(-1).lost ? 'bad' : t.steps.at(-1).end ? 'work still' : 'work' }); // між кроками стрічка стоїть
+    else out.queue.push({ ...row, marks: { queue: { cls: '', text: 'у цій зміні' } } });
   }
-  if (!shift) kids.push(el('p', { class: 'soft' }, !window.ZAVODYK ? 'Журналу не прочитано.' : 'Ще не було жодної зміни з цим журналом. Кроки задач з’являться тут, щойно почнеться наступна.'));
-  else if (!shift.tasks.length) kids.push(el('p', { class: 'soft' }, 'Задач, які можна взяти, не було.'));
-  if (shift?.stopped) kids.push(el('p', { class: 'small' }, `Зупинено раніше: ${shift.stopped}`));
-  if (z.outside.length) {
-    kids.push(el('details', { style: 'margin-top:14px' }, el('summary', { class: 'soft' }, `Поза зміною, за останні 12 годин: ${z.outside.length}`),
-      el('ul', { class: 'small', style: 'margin-top:8px' }, z.outside.map((s) => el('li', {}, `${clock(s.start)} — ${s.stage === 'gate' ? 'ворота' : ROLE[s.role] || s.role}${s.branch ? `, ${s.branch}` : ''}: ${stepView(s, [s], now).text}`)))));
+  for (const s of z.working.filter((x) => !x.task && x.stage && !/^nightly-proba/.test(x.branch || ''))) {
+    out.work.push({ key: `поруч-${s.stage}`, box: 'разом', title: `Робота з вами в іншому чаті${s.branch ? `: гілка ${s.branch}` : ''}`, at: s.stage, tone: 'work', marks: { [s.stage]: { cls: 'run-now', text: stepView(s, [s], now).text } } });
   }
-  box.replaceChildren(...kids);
+  if (build?.state === 'working') {
+    const gate = z.working.find((s) => /^nightly-proba/.test(s.branch || ''));
+    out.work.push({ key: 'збірка', box: 'Збірка', title: `Готові задачі разом: ${[...build.tasks, build.now].map((n) => `№${n}`).join(', ')}`, at: 'build', tone: build.lost ? 'bad' : 'work',
+      marks: { build: build.lost ? { cls: 'fail', text: 'немає звістки' } : { cls: 'run-now', text: gate ? stepView(gate, [gate], now).text : `додаю №${build.now}` } } });
+  }
+  if (!issues) return out;
+  const ours = issues.find(isBuild);
+  const stale = ours && buildStale(ours, issues);
+  for (const i of issues.filter((x) => x.pr && !inBuild(x, ours, issues)).sort((a, b) => isBuild(b) - isBuild(a) || a.number - b.number)) {
+    const number = i.closes.length === 1 ? i.closes[0] : null;
+    const row = { key: `pr-${i.number}`, box: isBuild(i) ? 'Збірка' : number ? `№${number}` : `PR ${i.number}`, title: i.title, url: link(i), at: 'you', tone: 'you', marks: number && history.has(number) ? marksOf(history.get(number), now) : {} };
+    out.you.push(isBuild(i) ? { ...row, say: stale ? `Застаріла: №${stale} відхилено, відкладено або вже злито` : '«Злий збірку» або «Злий збірку без №…»' } : { ...row, say: `«Злий PR №${i.number}» або «Не зливай»` });
+  }
+  const open = (label) => sortTasks(issues.filter((i) => !i.pr && i.labels.includes(label) && !seen.has(i.number) && !openPr(i.number, issues)));
+  for (const i of open('потрібна-людина')) out.you.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: history.get(i.number)?.steps.at(-1)?.stage || 'queue', tone: 'you', marks: { ...(history.has(i.number) ? marksOf(history.get(i.number), now) : {}) }, say: 'Є питання до вас: /strateg' });
+  for (const i of open('можна-вночі').filter((x) => !x.labels.includes('потрібна-людина'))) out.queue.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: 'queue', marks: {} });
+  return out;
 }
 
-function renderLists(z) {
-  const running = new Set(z.shift && !z.shift.end && !z.shift.lost ? z.shift.tasks.map((t) => t.number) : []);
-  const { issues: all, note } = fresh(github, Date.now());
-  if (!all) { for (const id of ['you', 'queue', 'together']) $(id).replaceChildren(empty(note)); return; }
-  const has = (i, l) => i.labels.includes(l);
-  const prs = all.filter((i) => i.pr);
-  const stuck = sortTasks(all.filter((i) => !i.pr && has(i, 'потрібна-людина')));
-  const queue = sortTasks(all.filter((i) => !i.pr && has(i, 'можна-вночі') && !has(i, 'потрібна-людина')));
-  const together = sortTasks(all.filter((i) => !i.pr && has(i, 'зі-мною')));
-  // Дані застаріли — «нічого» не кажемо.
-  const fill = (id, rows, none) => $(id).replaceChildren(...(note ? [empty(note), ...rows] : rows.length ? rows : [empty(none)]));
-  const build = prs.find(isBuild);
-  const stale = build && buildStale(build, all);
-  fill('you', [...prs.sort((a, b) => isBuild(b) - isBuild(a)).map((i) => row(i, isBuild(i) ? (stale ? `Застаріла: задачу №${stale} відхилено, відкладено або вже злито. Збірку треба скласти знову` : 'Готові задачі, перевірені разом: «Злий збірку» або «Злий збірку без №…»') : inBuild(i, build, all) ? `Входить у збірку №${build.number}` : `Відкрита пропозиція${i.draft ? ', чернетка' : ''}: «Злий PR №${i.number}» або «Не зливай»`)), ...stuck.map((i) => row(i, 'Питання до вас: /strateg'))], 'Нічого: відкритих пропозицій і питань немає.');
-  fill('queue', queue.map((i) => row(i, running.has(i.number) ? 'у поточній зміні' : `пріоритет ${priority(i) === 9 ? 'не вказано' : priority(i)}`)), 'Порожня. Нові задачі дає розмова: /strateg');
-  fill('together', together.map((i) => row(i)), 'Немає.');
+const stood = new Map(); // де ящик був минулого разу: звідти він і поїде
+function renderBoard(z, now) {
+  const known = fresh(github, now);
+  const stops = STOPS.filter(([id]) => id !== 'build' || z.integrator || z.build);
+  const place = (id) => (100 * (Math.max(0, stops.findIndex(([x]) => x === id)) + 0.5)) / stops.length;
+  $('board').style.setProperty('--n', stops.length);
+  $('head').replaceChildren(...stops.map(([, name, what]) => el('li', {}, el('b', {}, name), el('span', {}, what))));
+  const rows = linesOf(z, known.issues, now);
+  const moves = [];
+  const row = (r) => {
+    const to = `${place(r.at)}%`;
+    const box = el('span', { class: 'box' }, r.box);
+    const gone = el('i');
+    const from = stood.get(r.key) || to;
+    const edge = (x) => `clamp(36px, ${x}, calc(100% - 36px))`; // на вузькому екрані ящик не виступає за стрічку
+    for (const [n, k, at] of [[box, 'left', edge], [gone, 'width', (x) => x]]) { n.style[k] = at(from); if (from !== to) moves.push(() => { n.style[k] = at(to); }); }
+    stood.set(r.key, to);
+    const here = r.marks[r.at];
+    return el('li', { class: `row ${r.tone || ''}` },
+      el('p', { class: 'name' }, r.url ? el('a', { href: r.url, target: '_blank', rel: 'noopener' }, r.title) : el('span', {}, r.title), r.say ? el('span', { class: 'say' }, r.say) : null),
+      el('div', { class: 'run' }, el('div', { class: 'belt' }, gone, el('s')), box),
+      stops.some(([id]) => r.marks[id]) && el('ol', { class: 'marks stops' }, stops.map(([id]) => el('li', { class: r.marks[id]?.cls || '' }, r.marks[id]?.text || ''))),
+      el('p', { class: 'state soft' }, `${stops.find(([id]) => id === r.at)?.[1] || ''}${here ? `: ${here.text}` : ''}`));
+  };
+  const lost = z.shift?.lost && rows.work.some((r) => r.tone === 'bad');
+  const group = (name, cls, list, none) => [el('h2', { class: `group ${cls}` }, name), list.length ? el('ul', {}, list.map(row)) : el('p', { class: 'none' }, known.note ? 'Не знаю: GitHub не відповідає.' : none)]; // застаріле чи невідоме — це не «нічого»
+  $('lines').replaceChildren(
+    ...(rows.work.length ? group(lost ? 'Зв’язок втрачено' : 'Працює зараз', lost ? 'bad' : 'work', rows.work) : []),
+    ...(known.note ? [el('p', { class: 'none' }, known.note)] : []),
+    ...(known.issues ? [...group('Чекає на вас', 'you', rows.you, 'Нічого: відкритих пропозицій і питань немає.'), ...group('У черзі', '', rows.queue, 'Порожня. Нові задачі дає розмова: /strateg')] : []),
+  );
+  if (moves.length) { void $('lines').offsetWidth; for (const m of moves) m(); }
+  const together = known.issues && sortTasks(known.issues.filter((i) => !i.pr && i.labels.includes('зі-мною')));
+  $('together-n').textContent = together ? String(together.length) : '';
+  $('together').replaceChildren(...(together || []).map((i) => el('li', {}, el('a', { href: `https://github.com/${REPO}/issues/${i.number}`, target: '_blank', rel: 'noopener' }, `№${i.number} ${i.title}`))));
 }
 
 function renderPast(z) {
@@ -577,9 +406,7 @@ function render() {
   const now = Date.now();
   const z = markLost(window.ZAVODYK || { shift: null, outside: [], shifts: [], silentMs: {} }, now);
   renderNow(z, now);
-  renderLine(z, now);
-  renderShift(z, now);
-  renderLists(z);
+  renderBoard(z, now);
   renderPast(z);
 }
 
