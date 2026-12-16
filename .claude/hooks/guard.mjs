@@ -15,6 +15,11 @@ import { pathToFileURL } from 'node:url';
 // ─── Розбір команди ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 const SPACE = /[ \t\r]/;
+/** Місце в тексті, якого з команди не видно: $(cat файл), підстановка в heredoc без лапок. */
+const UNSEEN = '\u0000';
+const seen = (x) => (x.words[0] === 'cat' && x.words.length === 1 && x.heredoc && !x.heredoc.includes(UNSEEN)) || ['echo', 'printf', 'date'].includes(x.words[0])
+  || /^git (rev-parse|branch --show-current)\b/.test(x.words.join(' '));
+const EXPANDS = /\$\(|`|\$\{?[A-Za-z_]/;
 
 /**
  * Розбиває рядок команди (Bash або PowerShell) на прості команди, зокрема вкладені $(…), (…) і { … }.
@@ -31,7 +36,7 @@ export function parseCommand(src, shell = 'bash') {
     let word = null;
     let redirect = false;
     const pending = [];
-    const fresh = () => { seg = { words: [], quoted: [], out: [], heredoc: '', pipeline, shell, inner: [] }; };
+    const fresh = () => { seg = { words: [], quoted: [], out: [], heredoc: '', pipeline, shell }; };
     const add = (s, q = false) => { word ??= { s: '', q: false }; word.s += s; word.q ||= q; };
     const endWord = () => {
       if (!word) return;
@@ -54,8 +59,7 @@ export function parseCommand(src, shell = 'bash') {
       list(close);
       pipeline += 1;
       seg.pipeline = keep;
-      seg.inner.push(...out.slice(first));
-      add(src.slice(from, i - 1), true);
+      add(src.slice(from, i - 1) + (out.slice(first).every(seen) ? '' : UNSEEN), true);
     };
     fresh();
 
@@ -65,7 +69,8 @@ export function parseCommand(src, shell = 'bash') {
       if (until && c === until && !(until === '}' && !ps && word)) { i += 1; endSeg(); return; }
       if (ps && (two === "@'" || two === '@"') && /^@['"][ \t]*\r?\n/.test(src.slice(i, i + 80))) {
         const end = src.indexOf(`\n${two[1]}@`, i);
-        add(src.slice(i + 2, end < 0 ? src.length : end), true);
+        const body = src.slice(i + 2, end < 0 ? src.length : end);
+        add(body + (two[1] === '"' && EXPANDS.test(body.replace(/`[`"$]/g, '')) ? UNSEEN : ''), true);
         i = end < 0 ? src.length : end + 3;
       } else if (c === "'") {
         let end = src.indexOf("'", i + 1);
@@ -105,7 +110,7 @@ export function parseCommand(src, shell = 'bash') {
         endWord();
         const m = src.slice(i).match(/^<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s;&|<>()]+))/);
         if (!m) { i += 2; continue; }
-        pending.push({ strip: m[1] === '-', mark: m[2] ?? m[3] ?? m[4], seg });
+        pending.push({ strip: m[1] === '-', mark: m[2] ?? m[3] ?? m[4], plain: m[4] === undefined || m[0].includes('\\'), seg });
         i += m[0].length;
       } else if (c === '\n') {
         i += 1;
@@ -118,7 +123,7 @@ export function parseCommand(src, shell = 'bash') {
             if ((h.strip ? row.replace(/^\t+/, '') : row) === h.mark) break;
             body.push(row);
           }
-          h.seg.heredoc += `${body.join('\n')}\n`;
+          h.seg.heredoc += `${body.join('\n')}\n${!h.plain && EXPANDS.test(body.join('\n').replace(/\\[`$]/g, '')) ? UNSEEN : ''}`;
         }
         endSeg();
       } else if (two === '&&' || two === '||' || two === ';;') { i += 2; endSeg(); }
@@ -138,7 +143,7 @@ export function parseCommand(src, shell = 'bash') {
         endWord();
         list(c === '(' ? ')' : '}');
         pipeline = keep;
-        if (seg.words.length) seg.inner.push(...out.slice(first));
+        if (seg.words.length && !out.slice(first).every(seen)) { add(UNSEEN); endWord(); }
       } else if (c === ')' || (c === '}' && ps)) { i += 1; endSeg(); }
       else if (SPACE.test(c)) { i += 1; endWord(); }
       else { add(c); i += 1; }
@@ -152,7 +157,7 @@ export function parseCommand(src, shell = 'bash') {
 const PREFIX = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', 'time', 'exec', 'command', 'builtin', 'nohup', 'sudo', 'env', 'timeout', 'nice', 'xargs', 'return', 'try', 'catch', 'finally']);
 const NET = new Set(['curl', 'wget', 'invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm', 'start-bitstransfer', 'http', 'https', 'httpie', 'aria2c', 'lynx', 'start', 'start-process', 'saps', 'explorer', 'xdg-open', 'open', 'chrome', 'msedge', 'firefox']);
 const CODE = new Set(['node', 'python', 'python3', 'py', 'deno', 'bun', 'perl', 'ruby', 'php']);
-const NET_CODE = /\bfetch\s*\(|\bhttps?\s*\.\s*(?:get|request)\s*\(|\brequests\s*\.\s*(?:get|post|put|head|request|Session)\s*\(|urlopen|urlretrieve|\bhttpx\s*\.|\baxios\b|\bundici\b|XMLHttpRequest|(?:exec\w*|spawn\w*|system|popen|run|call|check_output)\s*\([^)]*\b(?:curl|wget)\b/i;
+const NET_CODE = /\bfetch\s*\(|\bhttps?(?:['"]\s*\))?\s*\.\s*(?:get|request)\s*\(|\brequests\s*\.\s*(?:get|post|put|head|request|Session)\s*\(|urlopen|urlretrieve|build_opener|\burllib3\b|\bhttpx\s*\.|\baxios\b|\bundici\b|XMLHttpRequest|(?:exec\w*|spawn\w*|system|popen|run|call|check_output)\s*\([^)]*\b(?:curl|wget)\b/i;
 const NET_PS = /WebClient|HttpClient|WebRequest|DownloadString|DownloadFile/i;
 /** Команди, для яких адреса — лише текст: пошук, вивід, git, gh. */
 const TEXT_ONLY = new Set(['grep', 'egrep', 'fgrep', 'rg', 'ag', 'findstr', 'select-string', 'sls', 'sed', 'awk', 'echo', 'printf', 'write-output', 'write-host', 'cat', 'tee', 'git', 'gh', 'jq', 'head', 'tail', 'sort', 'uniq', 'wc', 'diff', 'ls', 'test', '[']);
@@ -161,10 +166,6 @@ const programName = (w) => w.replace(/\\/g, '/').split('/').pop().toLowerCase().
 
 /** Підставляє змінні, задані в цій самій команді: U=https://…; curl "$U". */
 const expand = (s, vars) => s.replace(/\$(?:\{(\w+)\}|env:(\w+)|(\w+))/gi, (m, a, b, c) => vars.get((a || b || c).toLowerCase()) ?? m);
-
-/** Значення, якого з команди не видно: $(cat файл). */
-const UNSEEN = '\u0000';
-const seen = (x) => (x.words[0] === 'cat' && x.words.length === 1 && x.heredoc) || ['echo', 'printf', 'date'].includes(x.words[0]) || (x.words[0] === 'git' && x.words[1] === 'rev-parse');
 
 /** Прості команди з програмою, аргументами, текою, у якій вони виконуються, і командами всередині bash -c тощо. */
 export function analyse(command, shell, cwd, depth = 0) {
@@ -179,7 +180,7 @@ export function analyse(command, shell, cwd, depth = 0) {
     for (; k < words.length; k += 1) {
       const w = words[k];
       const set = w.match(/^([A-Za-z_]\w*)\+?=([\s\S]*)$/);
-      if (shell !== 'powershell' && set && !(seg.quoted[k] && !/^\w+=/.test(seg.words[k]))) { vars.set(set[1].toLowerCase(), seg.inner.every(seen) ? set[2] : UNSEEN); assigned = true; continue; }
+      if (shell !== 'powershell' && set && !(seg.quoted[k] && !/^\w+=/.test(seg.words[k]))) { vars.set(set[1].toLowerCase(), set[2]); assigned = true; continue; }
       if (/^(export|declare|local|readonly|set)$/.test(w) && /^\w+=/.test(words[k + 1] || '')) continue;
       const p = programName(w);
       if (!PREFIX.has(p)) break;
@@ -190,11 +191,11 @@ export function analyse(command, shell, cwd, depth = 0) {
       }
     }
     const psVar = shell === 'powershell' && seg.words[0]?.match(/^\$(?:env:)?(\w+)$/i);
-    if (psVar && words[1] === '=') { vars.set(psVar[1].toLowerCase(), seg.inner.every(seen) && seg.quoted[2] ? words.slice(2).join(' ') : `${UNSEEN}${words.slice(2).join(' ')}`); k = 2; }
+    if (psVar && words[1] === '=') { vars.set(psVar[1].toLowerCase(), seg.quoted[2] ? words.slice(2).join(' ') : `${UNSEEN}${words.slice(2).join(' ')}`); k = 2; }
     const prog = k < words.length && !(seg.quoted[k] && /[\s:]\S*\//.test(words[k]) && /^https?:/i.test(words[k])) ? programName(words[k]) : '';
     const args = words.slice(k + 1);
     const text = [...words, seg.heredoc, ...seg.out].join(' ');
-    const item = { prog, args, text, words, heredoc: seg.heredoc, out: seg.out.map((w) => expand(w, vars)), pipeline: seg.pipeline, hidden: !seg.inner.every(seen) || words.some((w) => w.includes(UNSEEN)), xargs, assigned: assigned && !prog, cwd: dir, shell };
+    const item = { prog, args, text, words, heredoc: seg.heredoc, out: seg.out.map((w) => expand(w, vars)), pipeline: seg.pipeline, xargs, assigned: assigned && !prog, cwd: dir, shell };
     item.net = NET.has(prog) || (CODE.has(prog) && NET_CODE.test([...args.filter((_, n) => /\s|\(/.test(args[n])), seg.heredoc].join('\n')))
       || (shell === 'powershell' && !TEXT_ONLY.has(prog) && NET_PS.test(text));
     out.push(item);
@@ -286,6 +287,13 @@ const ghValue = (args, ...names) => {
   }
   return null;
 };
+/** Файл із текстом: --body-file x, --body-file=x, -F x, -Fx, -aF x. */
+function fileOption(args, ...longs) {
+  const long = ghValue(args, ...longs);
+  if (long !== null) return long;
+  const n = args.findIndex((a) => /^-[A-Za-z]*?F/.test(a) && !/^-[A-Za-z]*?[mCct]/.test(a.split('F')[0]));
+  return n < 0 ? null : args[n].replace(/^-[A-Za-z]*?F/, '') || args[n + 1] || '';
+}
 /** gh, який щось публікує чи змінює. */
 function ghWrites(s) {
   if (s.prog !== 'gh') return false;
@@ -309,7 +317,9 @@ function leakPatterns(ctx) {
   if (ctx.config.broken) throw new Error('конфігурацію пошкоджено');
   const file = ctx.config.leakPatterns;
   if (!file) return null;
-  return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).map((l, n) => [l, n + 1]).filter(([l]) => l.trim() && !/^\s*#/.test(l)).map(([l, n]) => ({ re: new RegExp(l), n }));
+  const list = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/).map((l, n) => [l, n + 1]).filter(([l]) => l.trim() && !/^\s*#/.test(l)).map(([l, n]) => ({ re: new RegExp(l), n }));
+  if (!list.length) throw new Error('файл шаблонів порожній');
+  return list;
 }
 
 /** Чи можна публікувати цей текст. Самого збігу не показуємо: причину Claude може переказати в публічному місці. */
@@ -322,8 +332,12 @@ function leakReason(ctx, s, files, what) {
   }
   if (!patterns) return ctx.night ? `уночі ${what} публікують лише після перевірки на службові відомості, а шаблонів не налаштовано (leakPatterns)` : null;
   const option = s.prog === 'git' ? '-F' : '--body-file';
-  const bare = s.args.some((a, n) => /^\$\{?\w+\}?$/.test(a) && /^(-m|--message|-b|--body|-t|--title|-n|--notes)$/.test(s.args[n - 1] || ''));
-  if (s.hidden || bare) return `не видно, який текст буде опубліковано: запиши його у файл окремою командою і передай через ${option}`;
+  const unseen = s.heredoc.includes(UNSEEN) || s.args.some((a, n) => {
+    const before = s.args[n - 1] || '';
+    if (/^(-m|--message|-b|--body|-t|--title|-n|--notes)$/.test(before) && /\$\{?[A-Za-z_]/.test(a)) return true;
+    return a.includes(UNSEEN) && !(s.prog === 'gh' && (n === 2 || /^(--head|-H|--base|-B|--repo|-R)$/.test(before)));
+  });
+  if (unseen) return `не видно, який текст буде опубліковано: запиши його у файл окремою командою і передай через ${option}`;
   const texts = [s.text];
   for (const f of files) {
     if (f === '-') {
@@ -356,7 +370,25 @@ export function gatePassed(reportsDir, sha) {
 
 /** Чого нічна зміна не змінює (той самий перелік — у навичці й implementer.md). */
 const PROTECTED = /^(CLAUDE\.md|NEXT\.md|CHANGELOG\.md|package\.json|package-lock\.json|manifest\.json|\.gitignore|\.claude\/|\.github\/|scripts\/gate\.mjs$|scripts\/night\.mjs$|scripts\/lib\/|scripts\/eval-)|(^|\/)private\//i;
-const NOT_NIGHT = /confirmed\.json|night[\\/]+active|gate-reports[\\/]/i;
+const NOT_NIGHT = /confirmed\.json|results\.jsonl|night[\\/]+(active|done)\b|\.ua-legislation-gate\.json/i;
+const WRITERS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'cp', 'tee', 'touch', 'truncate', 'install', 'ln', 'dd', 'rsync', 'del', 'erase', 'rd', 'move', 'copy', 'ren', 'set-content', 'sc', 'add-content', 'ac', 'clear-content', 'out-file', 'copy-item', 'cpi', 'move-item', 'mi', 'remove-item', 'ri', 'rename-item', 'rni', 'new-item', 'ni']);
+
+/** Повні шляхи, які команда записує чи видаляє; для «*» — тека, у якій він стоїть. */
+function writesOf(s) {
+  const named = WRITERS.has(s.prog) || (s.prog === 'sed' && s.args.some((a) => /^(-[A-Za-z]*i|--in-place)/.test(a))) ? s.args.filter((a) => !/^-/.test(a)).map((a) => a.replace(/^of=/, '')) : [];
+  return [...s.out, ...named].filter((p) => !/^(\/dev\/null|\$null|nul)$/i.test(p)).map((p) => toPath(/[*?]/.test(p) ? p.replace(/[^\\/]*[*?].*$/, '') || '.' : p, s.cwd));
+}
+
+/** Чому цього файлу вночі не чіпають, або null. */
+function nightPathReason(full, ctx) {
+  const inside = (dir) => dir && !/^\.\.|^[A-Za-z]:|^\//.test(path.relative(dir, full));
+  if (NOT_NIGHT.test(full) || inside(ctx.config.reportsDir)) return `${WHY_NOT_NIGHT} [ніч-підтвердження]`;
+  const root = rootOf(path.dirname(full));
+  const rel = root ? path.relative(root, full).replace(/\\/g, '/') : null;
+  if (rel === null || /^private\/night\/./.test(rel)) return null;
+  if (rel === '' || /^private(\/night)?$/.test(rel)) return 'тут лежить позначка нічної зміни: свої тимчасові файли в private/night прибирай поіменно або лишай [ніч-файли]';
+  return PROTECTED.test(rel) || PROTECTED.test(`${rel}/`) ? `нічна зміна не змінює цей файл: ${rel} [ніч-файли]` : null;
+}
 
 /** Що вночі має бути правдою про гілку, перш ніж вона потрапить на GitHub. */
 function nightBranchReason(ctx, dir, branch) {
@@ -411,8 +443,7 @@ export const RULES = [
       const g = gitOf(s);
       if (g?.sub !== 'commit') return null;
       if (tryGit(g.dir, 'remote') === '') return null; // репозиторій без GitHub — опис лишається на цьому комп'ютері
-      const file = ghValue(g.args, '-F', '--file');
-      return leakReason(ctx, s, file ? [file] : [], 'опис коміту');
+      return leakReason(ctx, s, [fileOption(g.args, '--file')].filter(Boolean), 'опис коміту');
     },
   },
   {
@@ -421,7 +452,7 @@ export const RULES = [
       if (!ghWrites(s)) return null;
       const files = s.args[0] === 'api'
         ? [ghValue(s.args, '--input'), ...s.args.map((a) => a.match(/^(?:-F|--field=)?[\w[\]]+=@(.+)$/)?.[1])]
-        : [ghValue(s.args, '--body-file', '--notes-file', '-F')];
+        : [fileOption(s.args, '--body-file', '--notes-file')];
       return leakReason(ctx, s, files.filter(Boolean), 'текст для GitHub');
     },
   },
@@ -473,9 +504,11 @@ export const RULES = [
   },
   {
     id: 'ніч-підтвердження', when: 'ніч',
-    check: (s) => {
-      const touched = [...s.out, ...(TEXT_ONLY.has(s.prog) && !(s.prog === 'sed' && shortFlag(s.args, 'i')) && s.prog !== 'tee' ? [] : s.words), CODE.has(s.prog) ? s.heredoc : ''];
-      return NOT_NIGHT.test(touched.join('\n')) ? WHY_NOT_NIGHT : null;
+    check: (s, ctx) => {
+      const g = gitOf(s);
+      if (g?.sub === 'clean' && g.args.some((a) => /^-[A-Za-z]*[xX]/.test(a))) return '«git clean -x» прибрав би позначку нічної зміни й залежності';
+      if (CODE.has(s.prog) && NOT_NIGHT.test([...s.args, s.heredoc].join('\n'))) return WHY_NOT_NIGHT;
+      return writesOf(s).map((p) => nightPathReason(p, ctx)).find(Boolean) || null;
     },
   },
 
@@ -503,19 +536,27 @@ export const RULES = [
 const fresh12h = (file) => Date.now() - fs.statSync(file).mtimeMs < 12 * 3_600_000;
 const sessionFile = (id, env) => path.join(env.UA_GUARD_STATE || path.join(os.tmpdir(), 'ua-legislation-guard'), String(id).replace(/[^\w-]/g, ''));
 
-/** Сесія, яка запустила pick у робочій копії, лишається нічною, навіть якщо перейде в іншу теку, — доки є позначка. */
+/**
+ * Сесія, яка запустила pick в окремій робочій копії, — нічна, доки report не напише private/night/done. Зникла позначка зміни не завершує:
+ * її могли прибрати разом із тимчасовими файлами.
+ */
 function rememberNight(input, segments, env) {
   const pick = segments?.find((s) => s.prog === 'node' && s.args.some((a) => /(^|[\\/])night\.mjs$/.test(a)) && s.args.includes('pick'));
-  if (!pick || !input.session_id) return;
+  const root = pick && rootOf(pick.cwd);
+  if (!root || !input.session_id || !fs.statSync(path.join(root, '.git')).isFile()) return; // .git-файл — ознака окремої робочої копії
   const file = sessionFile(input.session_id, env);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, path.join(rootOf(pick.cwd) || pick.cwd, 'private', 'night', 'active'));
+  fs.writeFileSync(file, path.join(root, 'private', 'night'));
 }
 
 function nightActive(input, cwd, env) {
   try {
-    if (input.session_id && fresh12h(fs.readFileSync(sessionFile(input.session_id, env), 'utf8'))) return true;
-  } catch { /* ця сесія не нічна або зміну завершено */ }
+    const file = sessionFile(input.session_id || '-', env);
+    if (fresh12h(file)) {
+      const done = path.join(fs.readFileSync(file, 'utf8'), 'done');
+      return !(fs.existsSync(done) && fs.statSync(done).mtimeMs >= fs.statSync(file).mtimeMs);
+    }
+  } catch { /* ця сесія не нічна */ }
   try {
     return fresh12h(path.join(rootOf(cwd) || cwd, 'private', 'night', 'active'));
   } catch {
@@ -538,10 +579,7 @@ export function check(input, env = process.env) {
     const file = input.tool_input?.file_path || input.tool_input?.notebook_path;
     if (file) { // Edit, Write: удень без обмежень
       if (!ctx.night) return null;
-      const full = toPath(file, cwd);
-      const rel = path.relative(rootOf(path.dirname(full)) || cwd, full).replace(/\\/g, '/');
-      if (NOT_NIGHT.test(full)) return `${WHY_NOT_NIGHT} [ніч-підтвердження]`;
-      return PROTECTED.test(rel) && !/^private\/night\//.test(rel) ? `нічна зміна не змінює цей файл: ${rel} [ніч-файли]` : null;
+      return nightPathReason(toPath(file, cwd), ctx);
     }
     if (ctx.night && /^mcp__.*legislation/i.test(input.tool_name)) return 'уночі запитів до порталу Ради не робимо [ніч-портал]';
     const urls = urlsIn(input.tool_input);

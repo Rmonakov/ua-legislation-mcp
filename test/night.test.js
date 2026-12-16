@@ -53,6 +53,7 @@ test('вибір: задачі зі спільними файлами коду �
   const body = (...f) => `## Критерій готовності\n\nсказано в \`src/z.js\`\n\n## Файли, яких стосується\n\n${f.map((x) => `\`${x}\``).join(', ')}.\n\n## Чому\n\n\`src/y.js\``;
   assert.deepEqual(filesOf(body('src/a.js', 'scripts/eval-x.mjs', 'test/a.test.js', 'skills/')), ['src/a.js', 'scripts/eval-x.mjs']);
   assert.deepEqual(filesOf('без розділу, src/a.js'), []);
+  assert.deepEqual(filesOf(fs.readFileSync(path.join(REPO, '.github/ISSUE_TEMPLATE/zadacha.md'), 'utf8')), [], 'приклад у коментарі шаблону — не файл задачі');
   const it = (n, ...f) => ({ ...issue(n, ['можна-вночі']), body: body(...f) });
   const issues = [it(1, 'src/a.js', 'test/t.js'), it(2, 'src/a.js'), it(3, 'src/b.js', 'test/t.js'), it(4, 'src/c.js')];
   const r = pick({ issues, prs: [pr(70, 'інша', { files: [{ path: 'src/c.js' }] }), pr(71, 'стара', { state: 'MERGED', files: [{ path: 'src/b.js' }] })] });
@@ -155,4 +156,8 @@ test('report: пише обидва файли в nightDir і не затира�
   const lost = report();
   assert.equal(lost.status, 2);
   assert.match(lost.stdout, /Нічна зміна[\s\S]*nightDir/);
+  fs.rmSync(cfg);
+  const none = report();
+  assert.equal(none.status, 2);
+  assert.match(none.stdout, /Нічна зміна[\s\S]*не записано й не звірено/);
 });

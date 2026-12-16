@@ -32,7 +32,7 @@ const RESULTS = ['pr', STUCK, 'питання', 'не-завершено'];
 
 /** Файли коду з розділу «Файли, яких стосується» (тести не рахуємо: їх доповнюють, а не переписують). */
 export function filesOf(body) {
-  const section = String(body || '').replace(/\r\n/g, '\n').match(/^##\s*Файли[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m)?.[1] || '';
+  const section = String(body || '').replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '').match(/^##\s*Файли[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m)?.[1] || '';
   return [...new Set(section.match(/[\w./-]+\/[\w.-]+\.\w+/g) || [])].filter((f) => !f.startsWith('test/'));
 }
 
@@ -135,11 +135,13 @@ const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['
 function writeReport(file) {
   const r = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   const problems = reportProblems(r);
-  const { nightDir, reportsDir } = loadGateConfig();
-  for (const t of problems.length ? [] : r.tasks.filter((x) => x.result === 'pr')) {
+  let cfg = null;
+  let cfgError = null;
+  try { cfg = loadGateConfig(); } catch (err) { cfgError = err; }
+  for (const t of problems.length || !cfg ? [] : r.tasks.filter((x) => x.result === 'pr')) {
     let sha = null;
     try { sha = git('rev-parse', '--verify', `${t.branch}^{commit}`); } catch { /* немає гілки */ }
-    if (!sha || !gatePassed(reportsDir, sha)) problems.push(`задача ${t.number}: у записах воріт немає пройденого запуску для останнього коміту гілки ${t.branch}`);
+    if (!sha || !gatePassed(cfg.reportsDir, sha)) problems.push(`задача ${t.number}: у записах воріт немає пройденого запуску для останнього коміту гілки ${t.branch}`);
   }
   if (problems.length) {
     console.log(`Звіт не записано, дані суперечливі:\n${problems.map((p) => `- ${p}`).join('\n')}`);
@@ -148,13 +150,21 @@ function writeReport(file) {
   const date = localDate();
   const text = reportText(r, date);
   console.log(text); // спершу показати: якщо записати не вдасться, звіт лишиться хоча б у сесії
+  if (cfgError) {
+    console.log('Увага: звіту не записано й не звірено із записами воріт.');
+    throw cfgError;
+  }
+  const { nightDir } = cfg;
   if (typeof nightDir !== 'string' || !path.isAbsolute(nightDir)) throw new Error('у конфігурації поле «nightDir» має бути абсолютним шляхом');
   checkPrivateDir('nightDir', nightDir);
   let name = date;
   for (let n = 2; fs.existsSync(path.join(nightDir, `${name}.json`)) || fs.existsSync(path.join(nightDir, `${name}.md`)); n += 1) name = `${date}-${n}`;
   fs.writeFileSync(path.join(nightDir, `${name}.json`), `${JSON.stringify({ date, ...r }, null, 2)}\n`, { flag: 'wx' });
   fs.writeFileSync(path.join(nightDir, `${name}.md`), text, { flag: 'wx' });
-  fs.rmSync(path.join(git('rev-parse', '--show-toplevel'), ACTIVE), { force: true });
+  const night = path.join(git('rev-parse', '--show-toplevel'), path.dirname(ACTIVE));
+  if (fs.existsSync(path.join(night, 'active'))) fs.renameSync(path.join(night, 'active'), path.join(night, 'done'));
+  else if (fs.existsSync(night)) fs.writeFileSync(path.join(night, 'done'), '');
+  if (fs.existsSync(path.join(night, 'done'))) fs.utimesSync(path.join(night, 'done'), new Date(), new Date()); // для запобіжника: зміну завершено
   console.log(`Звіт записано: ${name}.md. Нічну зміну завершено.`);
   return 0;
 }

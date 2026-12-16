@@ -378,7 +378,8 @@ test('gate: той самий код — 0; корпус не запускаєт
   assert.match(last.head, /^[0-9a-f]{40}$/);
   assert.deepEqual([last.code, last.baseRef, typeof last.dirty], [0, null, 'boolean']);
   assert.match(quick.out, /Корпус: не запускався: код сервера .* той самий/);
-  const full = gate(['--full']);
+  for (const bad of [['--jobs'], ['--jobs', '0'], ['--jobs', '9'], ['--jobs', 'x']]) assert.equal(gate(bad).code, 2, bad.join(' '));
+  const full = gate(['--full', '--jobs', '1']);
   assert.equal(full.code, 0, full.out);
   assert.match(full.out, /можна застосувати: 1 → 1/);
   assert.match(full.out, /помилки: 1 → 1/);

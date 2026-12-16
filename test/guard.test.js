@@ -28,6 +28,7 @@ test('мережеві команди до заборонених сайтів �
     `echo ${Z} | xargs curl`, `echo ${Z} | xargs -n 1 curl -s`, `timeout 10 curl ${Z}`, `X=$(curl -s ${Z})`, `echo "$(curl -s ${Z})"`, `bash -c 'curl ${Z}'`,
     `node -e "fetch('${Z}').then(r => r.text())"`, `node --input-type=module - <<'EOF'\nconst r = await fetch('${Z}');\nEOF`, `python -c "import urllib.request as u; u.urlopen('${Z}')"`,
     'curl https://zakon2.rada.gov.ua/x', 'curl https://ips.ligazakon.net/document/x', 'curl https://protocol.ua/ua/x', 'curl https://kodeksy.com.ua/x', 'curl "https://eur-lex.europa.eu/eli/reg/2016/679"',
+    `node -e "require('https').get('${Z}')"`, `node -e "require('https').request('${Z}', r => r).end()"`, `python -c "import urllib3; urllib3.PoolManager().request('GET','${Z}')"`, `node -e "require('child_process').execSync('curl ${Z}')"`,
     `start ${Z}`, `powershell -Command "Invoke-WebRequest ${Z}"`, `cmd //c start ${Z}`, `(curl ${Z})`, `curl \\\n  -s \\\n  ${Z}`,
   ], /заборонені-сайти/);
   blocked('PowerShell', [
@@ -85,13 +86,14 @@ test('тексти для GitHub і описи комітів перевіряю
     'gh issue comment 4 --body "про секретне-відомство"', `S="${S(tmp)}"; gh issue edit 94 --body-file "$S/bad.md"`, `cd ${S(tmp)} && gh issue edit 94 --body-file bad.md`, `gh release create v1 --notes-file ${bad}`,
     'gh api repos/o/r/issues/4/comments -f body="секретне-відомство"', `gh api repos/o/r/issues/4/comments -F body=@${bad}`, `gh issue comment 4 --body-file - <<'EOF'\nсекретне-відомство\nEOF`,
   ], /службовими відомостями \(шаблон у рядку 3/, {}, ENV);
-  blocked('Bash', ['git commit -m "для секретне-відомство"', `git commit -F ${bad}`, `git commit -m "$(cat <<'EOF'\nсекретне-відомство\nEOF\n)"`], /опис коміту.*рядку 3/, {}, ENV);
+  blocked('Bash', ['git commit -m "для секретне-відомство"', `git commit -F ${bad}`, `git commit -F${bad}`, `git commit -aF ${bad}`, `git commit -m "$(cat <<'EOF'\nсекретне-відомство\nEOF\n)"`], /опис коміту.*рядку 3/, {}, ENV);
   blocked('Bash', ['gh issue create --title x --body-file немає.md', `printf x > ${good}; gh issue create --title x --body-file ${good}`, `node make.mjs && gh pr create --body-file ${good}`, `cat ${good} | gh issue comment 4 --body-file -`], /не вдалося прочитати|окремою командою|не видно/, {}, ENV);
   for (const c of [`gh issue create --title x --body-file ${bad}`]) assert.doesNotMatch(String(run('Bash', c, {}, ENV)), /секретне-відомство/, 'сам збіг не показуємо');
   allowed('Bash', [`gh issue create --title x --body-file ${good}`, `gh pr create --draft --title x --body-file ${good}`, 'gh issue list', 'gh pr view 4', 'gh api repos/o/r/issues/4', 'git commit -m "звичайний опис"', 'grep секретне-відомство x'], {}, ENV);
   // Файл шаблонів названо, але його немає — не перевірено, отже не можна. Не налаштовано взагалі (чужий комп'ютер) — не заважаємо.
   blocked('Bash', ['gh issue comment 4 --body x', 'git commit -m x'], /не вдалося прочитати шаблони/, {}, { RADA_GATE_CONFIG: file('cfg2.json', JSON.stringify({ leakPatterns: path.join(tmp, 'нема.txt') })) });
   blocked('Bash', ['gh issue comment 4 --body x', 'git commit -m x'], /не вдалося прочитати шаблони/, {}, { RADA_GATE_CONFIG: file('cfg3.json', '{ пошкоджено') });
+  blocked('Bash', ['gh issue comment 4 --body x'], /не вдалося прочитати шаблони/, {}, { RADA_GATE_CONFIG: file('cfg4.json', JSON.stringify({ leakPatterns: file('порожній.txt', '') })) });
   allowed('Bash', ['gh issue comment 4 --body x', 'git commit -m x']);
 });
 
@@ -100,9 +102,10 @@ test('текст, якого з команди не видно, на GitHub не
   blocked('Bash', [
     `gh issue comment 4 --body "$(cat ${f})"`, `gh issue create --title x --body "$(< ${f})"`, `gh api repos/o/r/issues/4/comments -f body="$(cat ${f})"`, `git commit -m "$(cat ${f})"`,
     `B=$(cat ${f}); gh issue comment 4 --body "$B"`, 'gh issue comment 4 --body "$BODY"', `gh issue comment 4 --body "\`cat ${f}\`"`,
+    `gh issue comment 4 --body "$(cat <<EOF\n$(cat ${f})\nEOF\n)"`, `B=$(cat ${f}); gh issue comment 4 --body-file - <<EOF\n$B\nEOF`, `git commit -F - <<EOF\n$(cat ${f})\nEOF`, 'gh issue comment 4 --body "Текст: $BODY"',
   ], /не видно, який текст/, {}, ENV);
-  blocked('PowerShell', [`gh issue comment 4 --body (Get-Content ${f} -Raw)`, `$b = Get-Content ${f} -Raw; gh issue comment 4 --body $b`], /не видно, який текст/, {}, ENV);
-  allowed('Bash', [`gh issue comment 4 --body "$(cat <<'EOF'\nЗвичайний текст із 5 $ і \`кодом\`\nEOF\n)"`, 'gh issue comment 4 --body "Коштує $5"', 'git commit -m "Версія $(git rev-parse --short HEAD)"', 'T="Назва"; gh issue create --title "$T" --body "текст"'], {}, ENV);
+  blocked('PowerShell', [`gh issue comment 4 --body (Get-Content ${f} -Raw)`, `$b = Get-Content ${f} -Raw; gh issue comment 4 --body $b`, `gh issue comment 4 --body @"\n$(Get-Content ${f} -Raw)\n"@`], /не видно, який текст/, {}, ENV);
+  allowed('Bash', [`gh issue comment 4 --body "$(cat <<'EOF'\nЗвичайний текст із 5 $ і \`кодом\`\nEOF\n)"`, 'gh issue comment 4 --body "Коштує $5"', `gh pr create --head "$(git branch --show-current)" --title x --body-file ${S(file('ok.md', 'текст'))}`, `gh pr edit "$(gh pr view --json number -q .number)" --body-file ${S(file('ok.md', 'текст'))}`, `gh issue comment 4 --body-file - <<EOF\nПростий текст за 5 $\nEOF`, 'git commit -m "Версія $(git rev-parse --short HEAD)"', 'T="Назва"; gh issue create --title "$T" --body "текст"'], {}, ENV);
 });
 
 test('коміт у репозиторії без GitHub за шаблонами не перевіряється', () => {
@@ -125,13 +128,17 @@ test('ролі: reviewer лише читає, implementer не комітить;
 
 test('нічна зміна: лише чернетка PR з гілки night/*, яка пройшла ворота і не чіпає правил', () => {
   const wt = path.join(tmp, 'wt');
-  fs.mkdirSync(path.join(wt, 'src'), { recursive: true });
-  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...a], { cwd: wt, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  git('init', '-q', '-b', 'main');
-  fs.writeFileSync(path.join(wt, '.gitignore'), 'private/\n');
-  fs.writeFileSync(path.join(wt, 'CLAUDE.md'), 'правила\n');
-  git('add', '-A'); git('commit', '-q', '-m', 'a'); git('update-ref', 'refs/remotes/origin/main', 'HEAD');
-  git('switch', '-q', '-c', 'night/4-dovidka');
+  const main = path.join(tmp, 'main');
+  fs.mkdirSync(main);
+  const gitIn = (cwd, ...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.autocrlf=false', '-c', 'core.hooksPath=', ...a], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const git = (...a) => gitIn(wt, ...a);
+  gitIn(main, 'init', '-q', '-b', 'main');
+  gitIn(main, 'remote', 'add', 'origin', 'https://example.invalid/x.git');
+  fs.writeFileSync(path.join(main, '.gitignore'), 'private/\n');
+  fs.writeFileSync(path.join(main, 'CLAUDE.md'), 'правила\n');
+  gitIn(main, 'add', '-A'); gitIn(main, 'commit', '-q', '-m', 'a'); gitIn(main, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+  gitIn(main, 'worktree', 'add', '-q', '-b', 'night/4-dovidka', wt); // нічна зміна працює в окремій робочій копії
+  fs.mkdirSync(path.join(wt, 'src'));
   fs.writeFileSync(path.join(wt, 'src', 'a.js'), '1\n'); git('add', '-A'); git('commit', '-q', '-m', 'b');
   const body = S(file('night.md', 'Опис\n'));
   const x = { cwd: wt };
@@ -156,11 +163,20 @@ test('нічна зміна: лише чернетка PR з гілки night/*,
   blocked('Bash', ['gh pr merge 4', 'gh pr ready 4', 'gh release create v9 --notes x', 'gh issue close 4', 'gh issue edit 4 --body x', 'gh issue edit 4 --remove-label можна-вночі', 'gh issue comment 4 --body x', 'gh api -X PUT repos/o/r/pulls/4/merge', 'gh workflow run release.yml', PR.replace(' --draft', ''), 'gh pr create --draft --fill'], /ніч-gh/, x, ENV);
   blocked('Bash', ['npm version patch', 'npm install left-pad', 'npm publish', 'npx x'], /ніч-npm/, x, ENV);
   blocked('Bash', ['curl -A OpenData https://data.rada.gov.ua/laws/card/435-15.json', 'node bin/cli.js --check'], /ніч-портал/, x, ENV);
-  blocked('Bash', ['echo "[]" > /c/x/private/gate-reports/confirmed.json', 'rm private/night/active', 'cp a confirmed.json'], /ніч-підтвердження/, x, ENV);
-  allowed('Bash', ['npm ci', 'npm test', 'npm run gate', 'git fetch origin', 'git commit -m "Зміна"', `gh issue comment 4 --body-file ${body}`, 'gh issue edit 4 --add-label потрібна-людина', 'gh pr list', 'node scripts/night.mjs pick', 'git remote -v', 'git tag -l', 'git config user.name', 'git config --get user.name',
+  blocked('Bash', ['echo "[]" > /c/x/private/gate-reports/confirmed.json', 'rm private/night/active', 'cp a confirmed.json'], /ніч-підтвердження|ніч-файли/, x, ENV);
+  allowed('Bash', ['npm ci', 'npm run gate -- --jobs 3', 'git switch --detach', 'rm private/night/pr-4.md', 'rm src/b.js', 'node scripts/night.mjs report private/night/zvit.json', 'npm test', 'npm run gate', 'git fetch origin', 'git commit -m "Зміна"', `gh issue comment 4 --body-file ${body}`, 'gh issue edit 4 --add-label потрібна-людина', 'gh pr list', 'node scripts/night.mjs pick', 'git remote -v', 'git tag -l', 'git config user.name', 'git config --get user.name',
     "cat > private/night/c.md <<'EOF'\nЗапис додають у confirmed.json, файл private/night/active не чіпаємо\nEOF", 'grep -c key ../gate-reports/confirmed.json'], x, ENV);
   blocked('Bash', ["node - <<'EOF'\nfs.writeFileSync('x/confirmed.json', '[]')\nEOF", 'sed -i s/a/b/ confirmed.json'], /ніч-підтвердження/, x, ENV);
   blocked('Bash', ['git remote set-url origin x', 'git config user.name x'], /ніч-push/, x, ENV);
+
+  // Захищене — і для команд, що пишуть чи видаляють, зокрема в основній теці та через «cd».
+  const M = S(main);
+  blocked('Bash', [
+    'rm -rf private/night', 'rm -f private/night/*', 'cd private/night && rm -f *', 'rm -rf private', 'git clean -fdx', 'mv private/night /tmp/x', `cd ${S(path.join(tmp, 'reports'))} && echo '{}' >> results.jsonl`, `echo x > ${S(path.join(tmp, 'reports', 'нове.md'))}`,
+    "sed -i 's/a/b/' scripts/gate.mjs", 'echo x >> CLAUDE.md', 'cp x.json .claude/settings.json', `sed -i s/a/b/ ${M}/.claude/hooks/guard.mjs`, `rm -rf ${M}/.claude`, 'tee .gitignore < x', 'echo "{}" > ~/.ua-legislation-gate.json',
+  ], /ніч-підтвердження|ніч-файли/, x, ENV);
+  blocked('PowerShell', ['Set-Content CLAUDE.md x', 'Remove-Item -Recurse private\\night', "'x' | Out-File .claude\\settings.json", 'Copy-Item a .github\\x.yml'], /ніч-файли/, x, ENV);
+  allowed('PowerShell', [`Get-Content ${path.join(tmp, 'reports', 'звіт.md')}`], x, ENV);
 
   // Edit і Write — тими самими межами.
   const write = (p, y = x) => check({ tool_name: 'Write', tool_input: { file_path: p }, ...y }, ENV);
@@ -171,8 +187,10 @@ test('нічна зміна: лише чернетка PR з гілки night/*,
   assert.match(String(check({ tool_name: 'mcp__UA_Legislation____get_act_text', tool_input: { nreg: '1' }, ...x }, ENV)), /ніч-портал/);
 
   // Нічна сесія лишається нічною і в іншій теці; інші сесії там — звичайні.
+  allowed('Bash', ['node scripts/night.mjs pick'], { cwd: main, session_id: 'den-1' }, ENV); // переглянути чергу в основній теці — ще не ніч
   allowed('Bash', ['node scripts/night.mjs pick'], { ...x, session_id: 'nich-1' }, ENV);
-  blocked('Bash', ['gh pr merge 4'], /ніч-gh/, { cwd: HOME, session_id: 'nich-1' }, ENV);
+  const merge = (re) => (re ? blocked : allowed)('Bash', ['gh pr merge 4'], ...(re ? [re] : []), { cwd: HOME, session_id: 'nich-1' }, ENV);
+  merge(/ніч-gh/);
   allowed('Bash', ['gh pr merge 4'], { cwd: HOME, session_id: 'den-1' }, ENV);
   blocked('Bash', [`gh issue comment 4 --body-file ${body}`], /шаблонів не налаштовано/, x, NO_CONFIG);
 
@@ -184,7 +202,11 @@ test('нічна зміна: лише чернетка PR з гілки night/*,
   const old = new Date(Date.now() - 13 * 3_600_000);
   fs.utimesSync(path.join(wt, 'private', 'night', 'active'), old, old);
   allowed('Bash', ['gh pr merge 4'], x, ENV); // забута позначка не блокує день
-  allowed('Bash', ['gh pr merge 4'], { cwd: HOME, session_id: 'nich-1' }, ENV);
+  fs.rmSync(path.join(wt, 'private', 'night', 'active'));
+  merge(/ніч-gh/); // зникла позначка зміни не завершує
+  fs.writeFileSync(path.join(wt, 'private', 'night', 'done'), '');
+  fs.utimesSync(path.join(wt, 'private', 'night', 'done'), new Date(Date.now() + 1000), new Date(Date.now() + 1000));
+  merge(null); // завершив report
 });
 
 test('сам хук: код 2 і пояснення в stderr; незрозумілий вхід — теж заборона', () => {
