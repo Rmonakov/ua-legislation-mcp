@@ -7,7 +7,7 @@
 //
 // Код виходу:
 //   0 — пройдено;
-//   1 — гірше, ніж у main, або є нові непідтверджені «є» / «можна застосувати» (перелік — у звіті);
+//   1 — гірше, ніж у main, або є нові непідтверджені відповіді: «є», «можна застосувати», помилки, «НЕМАЄ» (перелік — у звіті);
 //   2 — не вдалося перевірити (немає конфігурації, корпусу чи кешу, кеш змінився під час прогону тощо). Це НЕ «пройдено».
 //
 // Конфігурація — поза git: файл ~/.ua-legislation-gate.json або шлях у змінній RADA_GATE_CONFIG. Усі шляхи — абсолютні:
@@ -287,9 +287,10 @@ function writeReport(cfg, { branch, head, dirty, base, baseRef, warnings, tests,
       if (!rows.length) continue;
       out.push('', `## ${title}: ${rows.length}${rows.length > EXAMPLES ? ` (перші ${EXAMPLES})` : ''}`, ...rows.slice(0, EXAMPLES).flatMap(exampleText));
     }
-    if (result.lists.newPositives.length) {
+    const toConfirm = ['newPositives', 'newErrors', 'newMissing'].flatMap((k) => result.lists[k]);
+    if (toConfirm.length) {
       const file = `${name}-nepidtverdzheni.json`;
-      const rows = result.lists.newPositives.map((x) => ({ key: x.key, verdict: '', note: '', kind: x.kind, id: x.id, before: x.before, after: x.after }));
+      const rows = toConfirm.map((x) => ({ key: x.key, verdict: '', note: '', kind: x.kind, id: x.id, before: x.before, after: x.after }));
       fs.writeFileSync(path.join(cfg.reportsDir, file), `${JSON.stringify(rows, null, 1)}\n`);
       out.push('', `Усі нові непідтверджені — ${file}. Після звірки з офіційним текстом записи з verdict «правильно» або «хибно» додають у confirmed.json.`);
     }

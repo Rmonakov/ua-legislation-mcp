@@ -180,6 +180,33 @@ test('ворота: підтверджене виправлення проход
   }
 });
 
+test('ворота: нову помилку чи «НЕМАЄ» можна підтвердити як справжню — і лише саме її', () => {
+  const N = 40;
+  const base = run([...range(N, (i) => ins(i, 'ok')), ins(99, 'unrecognized')], [...range(N, (i) => ref(i, 'found')), ref(99, 'unchecked')]);
+  const head = run([...range(N, (i) => ins(i, 'no_words')), ins(99, 'no_element')], [...range(N, (i) => ref(i, 'missing')), ref(99, 'missing')]);
+  const r = compare(base, head, LIST);
+  assert.equal(r.code, 1);
+  const claims = [...r.lists.newErrors, ...r.lists.newMissing];
+  assert.equal(claims.length, 2 * (N + 1));
+  assert.equal(new Set(claims.map((x) => x.key)).size, claims.length);
+  const said = claims.map(({ key }) => ({ key, verdict: 'правильно' }));
+  assert.deepEqual(compare(base, head, LIST, said).worse, []); // і «так», яке зникло через справжню помилку, — не втрата
+  // Одна лишилася непідтвердженою — не пройдено: видно, скільки вже звірено.
+  assert.match(compare(base, head, LIST, said.slice(1)).worse.join(), /помилок у перевірці змін більше, ніж у main: 0 → 41, з них підтверджено 40/);
+  assert.match(compare(base, head, LIST, said.slice(0, -1)).worse.join(), /«НЕМАЄ» більше, ніж у main: 0 → 41, з них підтверджено 40/);
+  const bad = compare(base, head, LIST, [{ ...said[0], verdict: 'хибно' }, ...said.slice(1)]);
+  assert.match(bad.worse.join(), /визнала хибними: помилка — 1/);
+
+  // Інша редакція акта, інший акт, елемент чи вид помилки — інше твердження.
+  for (const k of ['line', 'nreg', 'eId', 'op', 'change', 'status', 'hash', 'edition']) assert.notEqual(confirmKey('error', 'A', ins(1, 'no_words', { [k]: 'інше' })), confirmKey('error', 'A', ins(1, 'no_words')), k);
+  for (const k of ['line', 'nreg', 'ref', 'edition']) assert.notEqual(confirmKey('missing', 'R', ref(1, 'missing', { [k]: 'інше' })), confirmKey('missing', 'R', ref(1, 'missing')), k);
+
+  // У рядку вже була помилка — на підтвердження йде саме нова, де б вона не стояла.
+  const old = ins(5, 'no_words', { eId: 'стара' });
+  const two = compare(run([old], [ref(1, 'found')]), run([ins(5, 'no_words', { eId: 'нова' }), old], [ref(1, 'found')]), LIST);
+  assert.deepEqual(two.lists.newErrors.map((x) => x.after.eId), ['нова']);
+});
+
 test('ворота: відмінність у будь-якій частині твердження робить його новим', () => {
   const one = (i, r, q) => run([ins(1, 'ok', i)], [ref(1, 'found', r)], { r: { quotes: [quote(1, 'exact', q)] } });
   const news = (...x) => compare(one(), one(...x), LIST).lists.newPositives.length;
@@ -255,6 +282,17 @@ const gate = (args = [], extra = {}) => {
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
 };
 const reports = () => fs.readdirSync(path.join(tmp, 'reports')).filter((f) => f.endsWith('.md')).sort();
+/** Останній список непідтверджених, який ворота поклали поруч зі звітом. */
+const pending = () => JSON.parse(fs.readFileSync(path.join(tmp, 'reports', fs.readdirSync(path.join(tmp, 'reports')).filter((f) => f.endsWith('-nepidtverdzheni.json')).sort().at(-1)), 'utf8'));
+function confirming(rows, check) {
+  const file = path.join(tmp, 'reports', 'confirmed.json');
+  fs.writeFileSync(file, JSON.stringify(rows.map((x) => ({ ...x, verdict: 'правильно' }))));
+  try {
+    check();
+  } finally {
+    fs.rmSync(file);
+  }
+}
 /**
  * Псує «гілку» і повертає функцію, що все відновлює. Навколо справжнього модуля — обгортка, яка змінює його відповідь (rep),
  * тож тест не залежить від того, як саме написано код сервера.
@@ -418,12 +456,7 @@ test('gate: хибне «є» на погіршеній гілці — 1; у std
     assert.match(text, /77-КТ[\s\S]*main: missing[\s\S]*гілка: found/);
 
     // Підтвердження з файлу поруч зі звітом: «правильно» — пройдено.
-    const list = fs.readdirSync(path.join(tmp, 'reports')).filter((f) => f.endsWith('-nepidtverdzheni.json')).sort().at(-1);
-    const rows = JSON.parse(fs.readFileSync(path.join(tmp, 'reports', list), 'utf8'));
-    const confirmed = path.join(tmp, 'reports', 'confirmed.json');
-    fs.writeFileSync(confirmed, JSON.stringify(rows.map((x) => ({ ...x, verdict: 'правильно' }))));
-    assert.equal(gate().code, 0);
-    fs.rmSync(confirmed);
+    confirming(pending(), () => assert.equal(gate().code, 0));
   });
 });
 
@@ -437,6 +470,9 @@ test('gate: хибне «можна застосувати» і зайве «Н�
     const r = gate();
     assert.equal(r.code, 1, r.out);
     assert.match(r.out, /«НЕМАЄ» більше, ніж у main: 1 → 2/);
+    const rows = pending();
+    assert.deepEqual(rows.map((x) => [x.kind, x.after.state]), [['missing', 'missing']]);
+    confirming(rows, () => assert.equal(gate().code, 0));
   });
 });
 
