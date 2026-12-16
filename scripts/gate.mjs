@@ -15,6 +15,7 @@
 //     "mainDir": "…/private/gate-main", сюди ворота самі кладуть копію коду, з яким порівнюють
 //     "reportsDir": "…/private/gate-reports",
 //     "nightDir": "…/private/night-reports",   звіти нічної зміни (scripts/night.mjs); воротам не потрібне
+//     "nightMaxTasks": 1,               задач за ніч, якщо менше, ніж у scripts/night.mjs; воротам не потрібне
 //     "leakPatterns": "…/leak-patterns.txt",   шаблони службових відомостей (.claude/hooks/guard.mjs); воротам не потрібне
 //     "minAmendments": 1000, "minReferences": 5000 }   скільки справ має бути в списку; менше — код 2
 //

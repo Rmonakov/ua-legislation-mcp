@@ -1,6 +1,7 @@
 // Нічна зміна (навичка .claude/skills/nichna-zmina): те, що має бути однозначним, — вибір задач і звіт.
 //
 //   node scripts/night.mjs pick [номер]        які задачі брати (або чи можна взяти саме цю): JSON у stdout; GitHub лише читає
+//   node scripts/night.mjs pick --scheduled   запуск за розкладом: після ранку задач не дає — «ніч пропущено»
 //   node scripts/night.mjs report <файл.json>  перевірити дані зміни, записати звіт у nightDir і показати його
 //
 // Код виходу: 0 — гаразд; 1 — дані звіту суперечливі (наприклад, «pr» без пройдених воріт); 2 — не вдалося.
@@ -16,10 +17,11 @@ import { checkPrivateDir, loadGateConfig } from './gate.mjs';
 /** Усі числа й назви нічної зміни — тут; навичка бере їх із виводу pick. */
 export const NIGHT = {
   base: 'origin/main', // від чого відгалужувати гілки
-  maxTasks: 3, // скільки задач за ніч
+  maxTasks: 3, // скільки задач за ніч; менше — поле nightMaxTasks у конфігурації (для розгону)
   fixRounds: 2, // кіл виправлень на задачу
   maxTries: 2, // стільки незавершених гілок — і задачу більше не беремо
   stopAtPercent: 80, // ліміт підписки (5 годин або тиждень), після якого нової задачі не починаємо
+  until: 6, // запуск за розкладом о цій годині чи пізніше — це вже наздоганяння вдень
 };
 /** Позначка «нічна зміна триває» в окремій робочій копії: за нею запобіжник (.claude/hooks/guard.mjs) вмикає нічні обмеження. */
 const ACTIVE = path.join('private', 'night', 'active');
@@ -55,6 +57,16 @@ export function pickTasks({ owner, issues, prs, branches, only = null, night = N
   if (only !== null && !mine.length) skipped.push({ number: only, reason: `немає відкритої задачі з міткою «${READY}»` });
   return { base: night.base, fixRounds: night.fixRounds, stopAtPercent: night.stopAtPercent, tasks, skipped };
 }
+
+/** Скільки задач брати цієї ночі: у конфігурації можна лише зменшити. */
+export function taskLimit(cfg, max = NIGHT.maxTasks) {
+  const n = cfg.nightMaxTasks ?? max;
+  if (!Number.isInteger(n) || n < 1 || n > max) throw new Error(`у конфігурації поле «nightMaxTasks» має бути числом від 1 до ${max}`);
+  return n;
+}
+
+/** Пропущений нічний запуск програма надолужує вдень, коли власник працює і ліміт потрібен йому. Ручного запуску це не стосується. */
+export const missedNight = (now = new Date()) => (now.getHours() >= NIGHT.until ? `ніч пропущено: запуск за розкладом відбувся о ${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}, задач не брали` : null);
 
 const time = (s) => (typeof s === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(s) ? Date.parse(s) : NaN);
 
@@ -128,7 +140,14 @@ function writeReport(file) {
 }
 
 function pick(arg) {
-  if (arg !== undefined && !/^[1-9]\d*$/.test(arg)) throw new Error('pick: номер задачі має бути числом');
+  const scheduled = arg === '--scheduled';
+  if (arg !== undefined && !scheduled && !/^[1-9]\d*$/.test(arg)) throw new Error('pick: номер задачі має бути числом');
+  const night = { ...NIGHT, maxTasks: taskLimit(loadGateConfig()) };
+  const stopped = scheduled ? missedNight() : null;
+  if (stopped) {
+    console.log(JSON.stringify({ stopped, tasks: [], skipped: [] }, null, 2));
+    return 0;
+  }
   const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 });
   const gh = (...args) => JSON.parse(run('gh', args));
   const { owner } = gh('repo', 'view', '--json', 'owner');
@@ -141,7 +160,7 @@ function pick(arg) {
     fs.mkdirSync(path.join(top, path.dirname(ACTIVE)), { recursive: true });
     fs.writeFileSync(path.join(top, ACTIVE), `${new Date().toISOString()}\n`);
   }
-  console.log(JSON.stringify(pickTasks({ owner: owner.login, issues, prs, branches, only: arg ? Number(arg) : null }), null, 2));
+  console.log(JSON.stringify(pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night }), null, 2));
   return 0;
 }
 
@@ -150,7 +169,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   try {
     if (cmd === 'pick') process.exitCode = pick(file);
     else if (cmd === 'report' && file) process.exitCode = writeReport(file);
-    else throw new Error('команди: pick [номер] | report <файл.json>');
+    else throw new Error('команди: pick [номер | --scheduled] | report <файл.json>');
   } catch (err) {
     console.log(`Не вдалося: ${String(err?.stderr || err?.message || err).trim()}`);
     process.exitCode = 2;

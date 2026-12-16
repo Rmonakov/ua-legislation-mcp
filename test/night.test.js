@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NIGHT, pickTasks, reportProblems, reportText } from '../scripts/night.mjs';
+import { NIGHT, missedNight, pickTasks, reportProblems, reportText, taskLimit } from '../scripts/night.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const issue = (number, labels, login = 'owner') => ({ number, title: `Задача ${number}`, body: 'текст', author: { login }, labels: labels.map((name) => ({ name })) });
@@ -57,6 +57,22 @@ test('вибір однієї названої задачі: за тими са�
     assert.deepEqual(r.tasks, [], String(only));
     assert.equal(r.skipped[0].number, only);
   }
+});
+
+test('розгін: у конфігурації кількість задач можна лише зменшити', () => {
+  assert.equal(taskLimit({}), NIGHT.maxTasks);
+  assert.equal(taskLimit({ nightMaxTasks: 1 }), 1);
+  for (const n of [0, NIGHT.maxTasks + 1, '1', 1.5]) assert.throws(() => taskLimit({ nightMaxTasks: n }), /nightMaxTasks/, String(n));
+  const issues = [1, 2, 3, 4].map((n) => issue(n, ['можна-вночі']));
+  assert.deepEqual(pick({ issues, night: { ...NIGHT, maxTasks: 1 } }).tasks.map((t) => t.number), [1]);
+});
+
+test('пропущена ніч: запуск за розкладом удень задач не бере', () => {
+  const at = (h, m = 5) => missedNight(new Date(2026, 11, 17, h, m));
+  assert.equal(at(1, 30), null);
+  assert.equal(at(5, 59), null);
+  assert.match(at(6), /ніч пропущено: .* о 6:05/);
+  assert.match(at(14), /ніч пропущено/);
 });
 
 const T = { start: '2026-12-17T01:30:00+02:00', end: '2026-12-17T02:15:00+02:00' };
