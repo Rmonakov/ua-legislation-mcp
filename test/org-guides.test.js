@@ -155,7 +155,10 @@ test('HTTP: нова методика діє з наступного підкл�
         resolve();
       }
     });
-    child.on('exit', (c) => reject(new Error(`exited ${c}: ${stderr}`)));
+    child.on('exit', (c) => {
+      clearTimeout(t);
+      reject(new Error(`exited ${c}: ${stderr}`));
+    });
   });
   const topics = async () => {
     const c = new Client({ name: 'q', version: '1.0.0' });

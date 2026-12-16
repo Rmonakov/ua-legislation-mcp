@@ -602,7 +602,7 @@ export function projectView(res) {
   };
 
   // ── Наслідки: чи переглянуто посилання на елемент, який змінюють ──
-  const unverified = new Set(effects.unverified.map((u) => u.instruction));
+  const unverified = new Set(effects.unverified.filter((u) => u.status !== 'ok').map((u) => u.instruction)); // про застосовані каже «effects_unseen»
   const effActs = effects.acts.filter((e) => of(e.nreg).length);
   const rawTargets = new Map(eff.acts.flatMap((e) => (e.targets || []).map((t) => [`${e.nreg}|${t.eId}`, t])));
   const targetOf = (nreg, eId) => effActs.find((e) => e.nreg === nreg)?.targets.find((t) => t.eId === eId) || null;

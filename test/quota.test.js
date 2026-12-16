@@ -139,7 +139,10 @@ async function startHttp(extraEnv) {
         resolve();
       }
     });
-    child.on('exit', (c) => reject(new Error(`exited ${c}: ${out.stderr}`)));
+    child.on('exit', (c) => {
+      clearTimeout(t);
+      reject(new Error(`exited ${c}: ${out.stderr}`));
+    });
   });
   return { child, out, base: `http://127.0.0.1:${port}` };
 }

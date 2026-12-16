@@ -352,7 +352,10 @@ async function startHttp(dir, extraArgs = [], extraEnv = {}) {
         resolve();
       }
     });
-    child.on('exit', (c) => reject(new Error(`exited ${c}: ${out.stderr}`)));
+    child.on('exit', (c) => {
+      clearTimeout(t);
+      reject(new Error(`exited ${c}: ${out.stderr}`));
+    });
   });
   return { port, child, out };
 }

@@ -447,6 +447,18 @@ test('наслідки змін: нерозпізнане дієслово («в
   assert.match(effectsText(safe), /посилань для перевірки немає/);
 });
 
+test('наслідки змін: застосована заміна елементів («пункти 5 і 6 замінити пунктом 5») — посилань не шукали, тож сказано про це', async () => {
+  const swap = '1) пункти 5 і 6 замінити пунктом 5 такого змісту: «5. Новий текст.»';
+  const alone = effectsView(await run({ text: [ORDER_HEAD, `${swap}.`].join('\n') }));
+  assert.equal(alone.targets, 0);
+  assert.deepEqual(alone.unverified.map((u) => [u.line, u.status]), [[2, 'ok']]);
+  assert.match(effectsText(alone), /Наслідків цих змін не перевірено: 1\. .*\n• зміна № 1, рядок 2 .*посилань на замінені елементи сервер не шукає/);
+  assert.doesNotMatch(effectsText(alone), /посилань для перевірки немає|сервер їх не застосував/);
+
+  const both = effectsText(effectsView(await run({ text: [ORDER_HEAD, `${swap};`, '2) пункт 12 виключити;', '3) пункт 77 виключити.'].join('\n') })));
+  assert.match(both, /Наслідків цих змін не перевірено \(незастосовані — чому, дивіться check_amendments\): 2\./);
+});
+
 test('наслідки змін: щось не перевірено з іншої причини — «посилань для перевірки немає» не пишемо', async () => {
   const annexed = effectsText(effectsView(await run({ text: 'Внести до Порядку ведення реєстру зразків, затвердженого постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001, зміни, що додаються.' })));
   assert.match(annexed, /Змін, викладених окремим документом/);
