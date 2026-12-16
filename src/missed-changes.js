@@ -196,7 +196,7 @@ function common(a0, b0) {
 const ANNEX_HEAD = /^\s*(?:ЗМІН[ИА]|З\sМ\sІ\sН\s[ИА]|Змін[иа](?:,?\s+що\s+вно(?:ся|си)ться(?!\p{L})|(?=\s*$|\s+(?:до|щодо)(?!\p{L}))(?!.*(?<!\p{L})\p{L}+(?:є|ють|ять|ать|уть|ить|їть)(?:ся)?(?!\p{L}))))(?!\p{L})/u;
 /** «Затвердити такі, що додаються:» і пункт цього переліку «зміни, що вносяться до …». */
 const ANNEX_LIST = /(?<!\p{L})дода(?:є|ю)ться\s*:\s*$/iu;
-const ANNEX_ITEM = /^\s*змін[иу](?:,?\s+що\s+вно(?:ся|си)ться|\s+до)(?!\p{L})/u;
+const ANNEX_ITEM = /^\s*[Зз]мін[иу](?:,?\s+що\s+вно(?:ся|си)ться|\s+до)(?!\p{L})/u;
 /** Кінець речення чи підпункта. Крапка після «р.», «ст.», «м.» речення не закінчує: «від 5 травня 2020 р. N 5». */
 const STOP = /;|(?<!(?<!\p{L})\p{L}{1,3})\.(?=\s+\p{Lu})/gu;
 const BLOCK_HEAD = /^\s*(?:у|в)\s[\s\S]*:\s*$/iu;
@@ -252,9 +252,8 @@ export function missedChanges(text, instructions) {
   for (const p of paras) {
     if (enough(p.i)) break;
     const body = p.text.replace(MARK, '');
-    p.head = ANNEX_HEAD.test(p.text) ? 'annexed' : headKind(body);
+    p.head = listed && ANNEX_ITEM.test(body) ? 'annex' : ANNEX_HEAD.test(p.text) ? 'annexed' : headKind(body);
     if (ANNEX_LIST.test(body)) listed = true;
-    else if (listed && !p.head && ANNEX_ITEM.test(body)) p.head = 'annex';
     else if (/\.\s*$/u.test(body)) listed = false;
     p.level = p.head === 'annexed' ? -1 : levelOf(p.text);
     p.num = Number(p.text.match(/^\s*(\d+)/u)?.[1] ?? 0);
