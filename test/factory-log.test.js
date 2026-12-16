@@ -151,7 +151,7 @@ test('наповнення: ворота — за справжньою част�
 test('дошка: кожна задача — один рядок і на своєму місці', () => {
   const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
   const part = (from, to) => script.slice(script.indexOf(from), script.indexOf(to));
-  const { linesOf } = vm.runInNewContext(`${part('const REPO', 'let github')}${part('const priority', 'function renderNow(')}${part('/** Етапи маршруту', 'const before')}({ linesOf })`, { document: {} });
+  const { linesOf } = vm.runInNewContext(`${part('const REPO', 'let github')}${part('const priority', 'function renderNow(')}${part('/** Етапи маршруту', '/** Перемикач теми')}({ linesOf })`, { document: {} });
   const issue = (number, ...labels) => ({ number, pr: false, labels, title: `Задача ${number}`, closes: [] });
   const pr = (number, closes, title = 'т') => ({ number, pr: true, labels: [], title, closes });
   const shape = (rows) => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.map((r) => [r.box, r.at])]))));
