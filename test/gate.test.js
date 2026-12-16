@@ -7,10 +7,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LIMITS, compare, confirmKey } from '../scripts/lib/gate-compare.mjs';
+import { buildSets } from '../scripts/eval-search.mjs';
+import { LIMITS as REAL_LIMITS, compare as realCompare, confirmKey, effectsCases } from '../scripts/lib/gate-compare.mjs';
 import { readCases } from '../scripts/lib/offline.mjs';
 import { loadConfig } from '../src/config.js';
 import { IndexStore } from '../src/index-store.js';
+import { LinksStore } from '../src/links.js';
 import { RadaClient } from '../src/rada-client.js';
 import { startFakeRada } from './fake-rada.js';
 
@@ -18,14 +20,24 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 // ─── Правила порівняння ───────────────────────────────────────────────────
 
+const range = (n, f) => Array.from({ length: n }, (_, i) => f(i + 1));
 const ins = (line, status, x = {}) => ({ line, status, nreg: '1-20', eId: `art_${line}`, element: `стаття ${line}`, op: 'restate', raw: `зміна ${line}`, hash: 'h', change: 'c', result: status === 'ok' ? 'r' : null, ...x });
 const ref = (line, state, x = {}) => ({ line, state, nreg: '1-20', ref: `стаття ${line}`, eId: state === 'found' ? `art_${line}` : null, mention: `згадка ${line}`, hash: 'h', ...x });
+// Наслідки змін і пошук. Найменші кількості (minHits, minFound) розраховано на справжній корпус — тут вони малі.
+const LIMITS = { ...REAL_LIMITS, effects: { ...REAL_LIMITS.effects, minHits: 1 }, search: { ...REAL_LIMITS.search, minFound: 1 } };
+const compare = (base, head, list, confirmed = [], limits = LIMITS) => realCompare(base, head, list, confirmed, limits);
+const target = (line, x = {}) => ({ line, nreg: '1-20', edition: '20260101', kind: 'delete', eId: `art_${line}`, element: `стаття ${line}`, newLabel: null, hits: 0, none: false, ...x });
+const hit = (line, x = {}) => ({ ...target(line), hits: undefined, none: undefined, self: false, source: '2-20', edition: '20260101', where: 'пункт 3', quote: `відповідно до статті ${line}`, hash: `h${line}`, ...x });
+const reviewed = (n) => range(n, (i) => `${i}-19@20260101`);
+const effect = (x = {}) => ({ id: 'A', targets: [target(1, { hits: 1 })], hits: [hit(1)], acts: [{ nreg: '1-20', edition: '20260101', state: 'checked', eligible: 20, reviewed: reviewed(20), overLimit: 0, offline: 0, failed: 0 }], unverified: [], annexed: 0, applied: [], ...x });
+const asked = (set, i, pos, x = {}) => ({ set, q: `${set} ${i}`, want: `${i}-20`, pos, found: 50, partial: false, first: pos === 0 ? `${i}-20` : '9-99', ...x });
 const run = (items, refs, x = {}) => ({
+  effects: { indexDate: 1, linksDate: 1, cases: [effect(x.e)] },
+  search: { indexDate: 1, docs: 100, cases: x.s || [asked('звичні', 1, 0)] },
   amendments: { indexDate: 1, cases: [{ id: 'A', items, table: { checked: 0, matched: 0 }, ...x.a }] },
   references: { indexDate: 1, cases: [{ id: 'R', items: refs, quotes: [], acts: [], unresolved: 0, ...x.r }] },
 });
-const LIST = { amendments: [{ id: 'A', labels: [] }], references: [{ id: 'R' }] };
-const range = (n, f) => Array.from({ length: n }, (_, i) => f(i + 1));
+const LIST = { amendments: [{ id: 'A', labels: [] }], references: [{ id: 'R' }], effects: [{ id: 'A' }] };
 const act = (line, x = {}) => ({ line, mention: `згадка ${line}`, nreg: '1-20', status: 'чинний', notes: [], ...x });
 const quote = (line, status, x = {}) => ({ line, nreg: '1-20', status, quote: `слова ${line}`, hash: 'h', ...x });
 /** Перевіряє обидва боки межі: рівно стільки — пройдено, на одне більше — код 1 з поясненням. */
@@ -269,6 +281,155 @@ test('ворота: нема з чим порівняти — 2, і це не «
   assert.equal(compare(BASE, both, LIST).code, 1);
 });
 
+// ─── Наслідки змін ────────────────────────────────────────────────────────
+
+const effects = (x) => run([ins(1, 'ok')], [ref(1, 'found')], { e: x });
+const why = (r) => r.worse.join('\n');
+const confirm = (rows, verdict = 'правильно') => rows.map(({ key }) => ({ key, verdict }));
+
+test('ворота, наслідки: жодне знайдене посилання не зникає непоміченим', () => {
+  const two = { targets: [target(1, { hits: 2 })], hits: [hit(1), hit(1, { source: '3-20', hash: 'h2' })] };
+  const r = compare(effects(two), effects(), LIST);
+  assert.equal(r.code, 1);
+  assert.match(why(r), /зникло посилань, які знаходить main: 1/);
+  assert.equal(r.lists.goneHits[0].before.source, '3-20');
+  assert.equal(compare(effects(two), effects(), LIST, confirm(r.lists.goneHits)).code, 0); // людина: це не було посилання
+  assert.match(why(compare(effects(two), effects(), LIST, confirm(r.lists.goneHits, 'хибно'))), /визнала хибними: зникле посилання — 1/);
+  // Два однакові посилання в тому самому місці: зникло одне — видно; підтвердження — лише на одне.
+  const twins = (n) => effects({ targets: [target(1, { hits: n })], hits: range(n, () => hit(1)) });
+  const one = compare(twins(3), twins(2), LIST).lists.goneHits;
+  assert.equal(one.length, 1);
+  assert.equal(compare(twins(3), twins(1), LIST, confirm(one)).lists.goneHits.length, 1);
+});
+
+test('ворота, наслідки: нове посилання показано людині й чекає на підтвердження; інше місце — інше посилання', () => {
+  const more = effects({ targets: [target(1, { hits: 2 })], hits: [hit(1), hit(1, { where: 'пункт 9', hash: 'h9' })] });
+  const r = compare(effects(), more, LIST);
+  assert.equal(r.code, 1);
+  assert.match(why(r), /нових непідтверджених посилань: 1/);
+  assert.equal(compare(effects(), more, LIST, confirm(r.lists.newHits)).code, 0);
+  for (const x of [{ line: 5 }, { nreg: '8-20' }, { eId: 'art_7' }, { kind: 'renumber' }, { newLabel: 'стаття 7' }, { source: '4-20' }, { edition: '20200101' }, { where: 'пункт 4' }, { quote: 'зовсім інші слова', hash: 'інший' }]) {
+    const other = compare(effects(), effects({ hits: [hit(1, x)] }), LIST);
+    assert.deepEqual([other.lists.goneHits.length, other.lists.newHits.length], [1, 1], JSON.stringify(x));
+  }
+  // Довший чи коротший уривок того самого речення — те саме посилання.
+  for (const q of ['…відповідно до статті 1 та наказу', 'до статті 1…']) assert.equal(compare(effects(), effects({ hits: [hit(1, { quote: q, hash: q })] }), LIST).code, 0, q);
+});
+
+test('ворота, наслідки: «посилань немає» не з’являється непідтвердженим', () => {
+  const none = { targets: [target(1, { none: true })], hits: [] };
+  const other = { targets: [target(1), target(2, { hits: 1 })], hits: [hit(2)] };
+  const r = compare(effects(other), effects({ ...other, targets: [target(1, { none: true }), target(2, { hits: 1 })] }), LIST);
+  assert.equal(r.code, 1); // раніше сервер казав: переглянуто не все
+  assert.match(why(r), /нових непідтверджених «посилань немає»: 1/);
+  assert.equal(compare(effects(other), effects({ ...other, targets: [target(1, { none: true }), target(2, { hits: 1 })] }), LIST, confirm(r.lists.newNone)).code, 0);
+  const lost = compare(effects(), effects(none), LIST);
+  assert.match(why(lost), /зникло посилань[\s\S]*«посилань немає»: 1/);
+  assert.equal(compare(effects(none), effects(none), LIST, [], { ...LIMITS, effects: { ...LIMITS.effects, minHits: 0 } }).code, 0);
+});
+
+test('ворота, наслідки: про змінюваний елемент чи неперевірену зміну не можна просто замовкнути', () => {
+  const two = { targets: [target(1, { hits: 1 }), target(2)], hits: [hit(1)] };
+  const r = compare(effects(two), effects(), LIST);
+  assert.equal(r.code, 1);
+  assert.match(why(r), /а гілка — нічого, навіть що їх не перевірено: 1/);
+  assert.equal(compare(effects(two), effects(), LIST, confirm(r.lists.silent)).code, 0);
+  const un = (line) => ({ line, nreg: '1-20', element: `стаття ${line}`, status: 'check_element' });
+  assert.equal(compare(effects(two), effects({ unverified: [un(2)] }), LIST).code, 0); // сказано, що не перевірено
+  assert.equal(compare(effects(two), effects({ ...two, targets: [two.targets[0], target(2, { eId: 'art_2a' })] }), LIST).code, 0); // той самий рядок, інший елемент
+  const act2 = { ...effect().acts[0], nreg: '5-20' };
+  const other = (acts) => effects({ targets: [two.targets[0], target(2, { nreg: '5-20' })], acts: [effect().acts[0], ...acts] });
+  assert.equal(compare(other([act2]), effects({ acts: [effect().acts[0], { ...act2, state: 'not_checked', reviewed: reviewed(20) }] }), LIST).code, 0); // сказано, що акт не перевірено цілком
+  assert.equal(compare(other([{ ...act2, reviewed: [] }]), effects(), LIST).lists.silent.length, 1); // акта у відповіді вже немає зовсім
+  // З трьох елементів рядка зник перший — видно саме його.
+  const three = range(3, (i) => target(7, { eId: `art_${i}`, hits: i === 1 ? 0 : 1 }));
+  const hits = [2, 3].map((i) => hit(7, { eId: `art_${i}`, hash: `h${i}` }));
+  assert.deepEqual(compare(effects({ targets: three, hits }), effects({ targets: three.slice(1), hits }), LIST).lists.silent.map((x) => x.before.eId), ['art_1']);
+
+  const named = (n, x = {}) => effects({ unverified: range(n, un), ...x });
+  atLimit(LIMITS.effects.unnamed, (n) => [named(40), named(40 - n)], /неперевірених змін, яких більше не названо/);
+  assert.equal(compare(named(40), named(0, { applied: range(40, (i) => i) }), LIST).code, 0); // сервер тепер застосував ці зміни
+});
+
+test('ворота, наслідки: менше переглянутих актів, збій, брак кешу', () => {
+  const act1 = effect().acts[0];
+  const acts = (x) => effects({ acts: [{ ...act1, ...x }] });
+  atLimit(LIMITS.effects.fewerActs, (n) => [acts(), acts({ reviewed: reviewed(20 - n) })], /яких гілка більше не переглядає/);
+  assert.match(why(compare(acts(), acts({ failed: 1 }), LIST)), /збої, яких немає в main: справ 1/);
+  const crash = effects();
+  crash.effects.cases[0] = { id: 'A', error: 'x is not a function' };
+  assert.match(why(compare(acts(), crash, LIST)), /збої, яких немає в main: справ 1/);
+  assert.equal(compare(crash, acts(), LIST).code, 2);
+
+  const offline = compare(acts(), acts({ offline: 1 }), LIST);
+  assert.equal(offline.code, 2);
+  assert.match(offline.unverifiable.join(), /гілці бракує кешу/);
+  const bad = (make, text) => {
+    const x = effects();
+    make(x.effects);
+    const r = compare(effects(), x, LIST);
+    assert.equal(r.code, 2, text);
+    assert.match(r.unverifiable.join(), text);
+  };
+  bad((e) => (e.linksDate = 2), /різними наборами зв'язків/);
+  bad((e) => (e.indexDate = 2), /наслідки змін: main і гілка перевірялися за різними переліками/);
+  bad((e) => (e.cases = []), /наслідки змін: немає результату для 1 справ/);
+  const share = REAL_LIMITS.offlineShare.effects;
+  const part = (k) => acts({ reviewed: reviewed(100 - k), offline: k });
+  assert.equal(compare(part(share * 100), part(share * 100), LIST).code, 0);
+  assert.match(compare(part(share * 100 + 1), part(share * 100 + 1), LIST).unverifiable.join(), /наслідки змін: у main не перевірено .* бракує кешу/);
+  // Main нічого не знаходить — порівнювати нема чого, і це не «пройдено».
+  assert.match(compare(effects(), effects(), LIST, [], REAL_LIMITS).unverifiable.join(), /у main знайдено лише 1 посилань/);
+  assert.match(compare(effects(), effects(), { ...LIST, effects: [] }).unverifiable.join(), /наслідки змін: у списку немає жодної справи/);
+});
+
+test('ворота, наслідки: перевіряються справи, де main або гілка бачить виключення, перенумерацію чи нову редакцію', () => {
+  const list = { amendments: range(4, (i) => ({ id: String(i) })) };
+  const side = (...ops) => ({ amendments: { cases: ops.map((op, i) => ({ id: String(i + 1), items: [{ op }] })) } });
+  const chosen = effectsCases(list, side('delete_element', 'replace_words', 'replace_words', null), side('replace_words', 'replace_words', 'renumber', null));
+  assert.deepEqual(chosen.map((c) => c.id), ['1', '3']);
+});
+
+// ─── Пошук ────────────────────────────────────────────────────────────────
+
+test('ворота, пошук: потрібний акт не випадає зі списку і не опускається з першого місця', () => {
+  const N = 40;
+  // Для перших n запитів акт — на місці pos, для решти — на місці from.
+  const find = (set, n, pos, { from = 0, ...x } = {}) => run([ins(1, 'ok')], [ref(1, 'found')], { s: range(N, (i) => (i <= n ? asked(set, i, pos, x) : asked(set, i, from))) });
+  for (const [set, limit, text] of [['звичні', LIMITS.search.known, /у звичних запитах і за номером/], ['«№ … від …»', LIMITS.search.known, /у звичних запитах і за номером/], ['«Порядок …»', LIMITS.search.auto, /в автоматичних запитах/]]) {
+    atLimit(limit, (n) => [find(set, 0), find(set, n, 1)], text); // уже не перший
+    atLimit(limit, (n) => [find(set, N, 5), find(set, n, 12, { from: 5 })], text); // поза першими 10
+    atLimit(limit, (n) => [find(set, 0), find(set, n, -1)], text); // зник
+    atLimit(limit, (n) => [find(set, 0), find(set, n, 0, { partial: true })], text); // «не знайдено, найближчі…»
+  }
+  assert.equal(compare(find('звичні', N, 3), find('звичні', N, 7), LIST).code, 0); // у межах перших 10
+  assert.equal(compare(find('звичні', N - 1, -1), find('звичні', 0), LIST).code, 0); // стало краще
+  const r = compare(find('звичні', 0), find('звичні', 2, 1), LIST);
+  assert.equal(compare(find('звичні', 0), find('звичні', 2, 1), LIST, confirm(r.lists.lower)).code, 0); // людина: новий перший — слушний
+  assert.equal(compare(find('звичні', 0), find('звичні', 2, 1), LIST, confirm(r.lists.lower.slice(1))).code, 1);
+});
+
+test('ворота, пошук: нема з чим порівняти — 2; менше документів у переліку — 1', () => {
+  const s = (x, cases) => ({ ...BASE, search: { ...BASE.search, ...x, ...(cases ? { cases } : {}) } });
+  assert.match(compare(BASE, s({}, [asked('звичні', 2, 0)]), LIST).unverifiable.join(), /відповідали на різні запити/);
+  assert.match(compare(BASE, s({}, []), LIST).unverifiable.join(), /відповідали на різні запити/);
+  assert.match(compare(BASE, s({ indexDate: 2 }), LIST).unverifiable.join(), /в різних переліках документів/);
+  assert.match(compare(BASE, BASE, LIST, [], REAL_LIMITS).unverifiable.join(), /main знаходить потрібний акт лише для 1 запитів/);
+  atLimit(LIMITS.search.fewerDocs, (n) => [s({ docs: 100 }), s({ docs: 100 - n })], /у переліку менше документів/);
+});
+
+test('набори запитів для пошуку: однакові при тому самому переліку; номер і дата акта — з переліку', () => {
+  const docs = range(50, (i) => ({ nreg: `${i}-2020-п`, title: `Про затвердження Порядку ведення тестового реєстру ${i}`, status: 5, organs: [{ org: 2, date: '20200131', num: String(i) }] }));
+  const sizes = { approved: 10, accusative: 10, requisites: 10 };
+  const sets = new Map(buildSets(docs, sizes));
+  assert.deepEqual([...new Map(buildSets(structuredClone(docs), sizes))], [...sets]);
+  assert.equal(sets.get('«Порядок …»').length, 10);
+  assert.match(sets.get('«Порядок …»')[0].q, /^Порядок ведення тестового/);
+  const [byNumber, byCode] = sets.get('«№ … від …»');
+  assert.equal(byNumber.q, `№ ${parseInt(byNumber.nreg, 10)} від 31.01.2020`);
+  assert.equal(byCode.q, byCode.nreg);
+});
+
 // ─── Увесь шлях: репозиторій, дві версії коду, корпус, кеш ────────────────
 
 let tmp;
@@ -316,6 +477,23 @@ const eachElement = (body) => references(`for (const row of rep.rows) for (const
 const FALSE_FOUND = eachElement('if (!e.found) Object.assign(e, { found: true, path: e.ref, eId: null });');
 const FALSE_MISSING = eachElement("if (e.found) Object.assign(e, { found: false, unverifiable: false, error: 'Елемента немає.' });");
 const FALSE_OK = () => worsen('check-amendments', 'checkAmendments', "for (const x of rep.results) if (x.r.status === 'no_words') x.r = { ...x.r, status: 'ok' };");
+const NO_HITS = () => worsen('amendment-effects', 'checkAmendmentEffects', 'for (const e of rep.acts) for (const t of e.targets || []) t.hits = [];');
+const EXTRA_HIT = () => worsen('amendment-effects', 'checkAmendmentEffects', "for (const e of rep.acts) for (const t of e.targets || []) t.hits.push({ ...t.hits[0], where: 'стаття 9' });");
+/** Пошук губить першу знахідку: клас, а не функція, тож і обгортка інша. */
+const WORSE_SEARCH = () => {
+  const [file, real] = ['index-store', 'index-store-real'].map((n) => path.join(repo, 'src', `${n}.js`));
+  fs.renameSync(file, real);
+  fs.writeFileSync(file, `export * from './index-store-real.js';
+import { IndexStore as Real } from './index-store-real.js';
+export class IndexStore extends Real {
+  searchEx(...args) {
+    const r = super.searchEx(...args);
+    return { ...r, docs: r.docs.slice(1) };
+  }
+}
+`);
+  return () => fs.renameSync(real, file);
+};
 function degraded(how, check) {
   const restore = how();
   try {
@@ -335,6 +513,15 @@ before(async () => {
   await client.getDicts();
   await client.getCard('1315-18');
   await client.getText('1315-18', '20250828');
+  // Наслідки змін: 2939-17 (у links.csv імітації посилається на 1315-18) згадує частину другу статті 23 — текст вигаданий.
+  await new LinksStore(client, client.cfg).ensure();
+  fs.writeFileSync(path.join(cacheDir, 'cards', '2939-17.json'), JSON.stringify({ nreg: '2939-17', nazva: 'Про доступ до публічної інформації', status: 5, types: '1', org: 1, poddat: 20240601, eds: [{ datred: 20240601 }] }));
+  fs.writeFileSync(path.join(cacheDir, 'texts', '2939-17@20240601.txt'), [
+    'ЗАКОН УКРАЇНИ',
+    'Про доступ до публічної інформації',
+    'Стаття 1. Тестова стаття',
+    '1. Тестові відомості оприлюднюються відповідно до частини другої статті 23 Закону України «Про стандартизацію».',
+  ].join('\n'));
 
   const cases = path.join(tmp, SECRET);
   fs.mkdirSync(cases);
@@ -349,7 +536,7 @@ before(async () => {
     amendments: [{ id: SECRET, date: '20251001', changes: [`${SECRET}/зміни.txt`], tables: [] }],
     references: [{ id: SECRET, date: '20251001', file: `${SECRET}/висновок.txt` }],
   }));
-  fs.writeFileSync(path.join(tmp, 'gate.json'), JSON.stringify({ cases: path.join(tmp, 'cases.json'), mainDir: path.join(tmp, 'main'), reportsDir: path.join(tmp, 'reports'), minAmendments: 1, minReferences: 1 }));
+  fs.writeFileSync(path.join(tmp, 'gate.json'), JSON.stringify({ cases: path.join(tmp, 'cases.json'), mainDir: path.join(tmp, 'main'), reportsDir: path.join(tmp, 'reports'), minAmendments: 1, minReferences: 1, minHits: 1, minFound: 1 }));
   env = { ...process.env, ...vars, RADA_GATE_CONFIG: path.join(tmp, 'gate.json') };
   delete env.NODE_TEST_CONTEXT;
   delete env.npm_execpath;
@@ -385,6 +572,9 @@ test('gate: той самий код — 0; корпус не запускаєт
   assert.match(full.out, /помилки: 1 → 1/);
   assert.match(full.out, /є: 1 → 1/);
   assert.match(full.out, /НЕМАЄ: 1 → 1/);
+  assert.match(full.out, /посилань знайдено: 1 → 1/);
+  assert.match(full.out, /потрібний акт перший: [1-9]\d* → /);
+  assert.match(full.out, /наслідки змін перевірено частково: на всіх справах, де є .* \(1\), але пов'язаних актів — до 3 .*; пошук — на \d+ запитах/);
   assert.match(full.out, /Підсумок: ПРОЙДЕНО, код 0/);
 });
 
@@ -500,6 +690,48 @@ test('gate: хибне «можна застосувати» і зайве «Н�
     assert.deepEqual(rows.map((x) => [x.kind, x.after.state]), [['missing', 'missing']]);
     confirming(rows, () => assert.equal(gate().code, 0));
   });
+});
+
+test('gate: наслідки змін — зникле чи нове посилання дає 1; приклади — лише у звіті; підтвердження діє', () => {
+  degraded(NO_HITS, () => {
+    const r = gate();
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /посилань знайдено: 1 → 0/);
+    assert.match(r.out, /Гірше: наслідки змін: зникло посилань, які знаходить main: 1/);
+    assert.doesNotMatch(r.out, /77-КТ|Тестові відомості/);
+    assert.match(fs.readFileSync(path.join(tmp, 'reports', reports().at(-1)), 'utf8'), /зниклі посилання: 1[\s\S]*show\/2939-17\/ed20240601[\s\S]*Тестові відомості оприлюднюються[\s\S]*гілка: —/);
+  });
+  degraded(EXTRA_HIT, () => {
+    const r = gate();
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /наслідки змін: нових непідтверджених посилань: 1/);
+    confirming(pending(), () => assert.equal(gate().code, 0));
+  });
+});
+
+test('gate: пошук губить потрібний акт — 1', () => {
+  degraded(WORSE_SEARCH, () => {
+    const r = gate();
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /Гірше: пошук: потрібний акт нижче, ніж у main, у звичних запитах і за номером: [1-9]/);
+    assert.match(fs.readFileSync(path.join(tmp, 'reports', reports().at(-1)), 'utf8'), /Пошук: потрібний акт нижче[\s\S]*закон про стандартизацію[\s\S]*гілка: потрібний акт \(1315-18\) — немає/);
+  });
+});
+
+test('gate: код 2 — немає набору зв’язків у кеші або main знаходить надто мало', () => {
+  const links = path.join(tmp, 'cache', 'index', 'links.csv');
+  fs.renameSync(links, `${links}-`);
+  try {
+    assert.match(gate(['--full']).out, /eval-effects\.mjs: перевірка на корпусі зупинилася \(код 2\)[\s\S]*код 2/);
+  } finally {
+    fs.renameSync(`${links}-`, links);
+  }
+  const conf = JSON.parse(fs.readFileSync(path.join(tmp, 'gate.json'), 'utf8'));
+  const alt = path.join(tmp, 'alt.json');
+  for (const [x, text] of [[{ minHits: undefined, minFound: undefined }, /у main знайдено лише 1 посилань[\s\S]*main знаходить потрібний акт лише для \d+ запитів[\s\S]*код 2/], [{ minHits: 0 }, /«minHits» має бути числом[\s\S]*код 2/]]) {
+    fs.writeFileSync(alt, JSON.stringify({ ...conf, ...x }));
+    assert.match(gate(['--full'], { RADA_GATE_CONFIG: alt }).out, text);
+  }
 });
 
 test('gate: код 2 — немає конфігурації, файлів корпусу, кешу чи версії для порівняння', () => {
