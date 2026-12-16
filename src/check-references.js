@@ -580,7 +580,10 @@ export function reportView(rep) {
     : [...rep.acts.values()]
         .filter((a) => a.summary?.futureEditions?.length)
         .map((a) => ({ nreg: a.nreg, title: a.summary.title, editions: a.summary.futureEditions.map(fmtFutureEdition) }));
+  const summary = summaryOf(rep, items, unresolved);
   return {
+    // Готова довідка — і для програм, що бачать лише дані; першою, щоб не загубилася, коли даних багато.
+    summaryText: summaryText(summary),
     date: rep.date,
     mentions: items.length + unresolved.length,
     acts: rep.acts.size,
@@ -594,7 +597,7 @@ export function reportView(rep) {
     quotes: (rep.quotes || []).map(quoteView),
     skipped: skipped.map((a) => ({ nreg: a.nreg, title: a.doc.title, reason: a.skipped === 'time' ? 'time' : a.skipped })),
     indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
-    summary: summaryOf(rep, items, unresolved),
+    summary,
   };
 }
 
@@ -675,7 +678,7 @@ const plural = (n, one, few, many) => {
 };
 const linesText = (ls) => (ls.length ? ` (рядки ${ls.slice(0, 12).join(', ')}${ls.length > 12 ? ', …' : ''})` : '');
 
-/** Довідка про перевірку — першим блоком відповіді check_references; асистент подає її людині без змін. */
+/** Довідка про перевірку — першим блоком відповіді check_references і полем summaryText у даних; асистент подає її людині без змін. */
 export function summaryText(sm) {
   const out = [`Довідка про перевірку (офіційна база «Законодавство України», data.rada.gov.ua; ${fmtDate(sm.checkedOn)}${sm.date ? `; редакції, чинні на ${fmtDate(sm.date)}` : ''})`];
   const c = sm.coverage;
@@ -719,7 +722,7 @@ export function summaryText(sm) {
 
 export function reportText(v) {
   const out = [];
-  if (v.summary) out.push(summaryText(v.summary), '');
+  if (v.summaryText) out.push(v.summaryText, '');
   out.push('Перевірка посилань на акти України — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
   out.push(v.date ? `Редакції: чинні на ${fmtDate(v.date)}.` : 'Редакції: поточні.');
   out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
