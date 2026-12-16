@@ -5,7 +5,7 @@
 // кеш), з межею кількості актів і тим самим лімітом часу, що в check_references. Що не переглянуто — так і кажемо;
 // «посилань немає» — лише коли переглянуто всі акти повного переліку (правило 8 CLAUDE.md). Форму погодив власник 10.12.2026.
 
-import { findTarget, toRef } from './amendments.js';
+import { STATUS_LABEL, findTarget, toRef } from './amendments.js';
 import { checkAmendments } from './check-amendments.js';
 import { resolveAll } from './check-references.js';
 import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
@@ -164,6 +164,69 @@ export function collectTargets(a) {
     }
   });
   return [...byEid.values()].sort((x, y) => KIND_ORDER[x.kind] - KIND_ORDER[y.kind] || x.n - y.n);
+}
+
+/** На речення, назву, вступну частину не посилаються як на елемент акта. */
+const NOT_REFERENCED = new Set(['sentence', 'heading', 'title', 'preamble']);
+const ELEMENT_OPS = new Set(['delete_element', 'restate', 'renumber', 'replace_elements']);
+const WORDS_MARK = /(?<![\p{L}])(?:слова|слово|цифри|цифру|число|знаки|знак)(?![\p{L}])/iu;
+const WORDS_VERB = /(?<![\p{L}])(?:виключити|замінити)(?![\p{L}])/giu;
+const INSERT_VERB = /(?<![\p{L}])доповнити(?![\p{L}])/iu;
+/** Будь-яке інше дієслово чи дієприслівник («вилучити», «визнати», «виклавши»), зокрема «викласти» й «вважати». */
+const OTHER_VERB = /(?<![\p{L}])(?!(?:доповнити|виключити|замінити|доповнивши|(?:під)?пункти)(?![\p{L}]))\p{L}+(?:ти|тися|вши|вшись)(?![\p{L}])/iu;
+const ELEMENT_WORD = /(?<![\p{L}])(?:(?:під)?пункт|абзац|стат(?:т|ей)|частин|(?:під)?розділ|глав|додат|позиці|приміт|речен)/iu;
+/** Елемент на початку інструкції чи її частини: «…, а пункт 5 втрачає чинність» — окрема зміна, хоч дієслова й не впізнано. */
+const ELEMENT_FIRST = /(^|[,;.:]\s*)(?:(?:а|та|і|й|також)\s+)*(?:(?:під)?пункти?|абзаци?|статт[яю]|частин[ау]|(?:під)?розділи?|глав[ау]|додат(?:ок|ки))(?![\p{L}])/giu;
+
+/**
+ * Чи може нерозібрана інструкція виключати, перенумеровувати чи викладати елемент. «Ні» — лише для явних змін самих слів
+ * («слова «…» замінити / виключити», елемента після них не названо) і доповнень («доповнити …»); усе інше, зокрема з
+ * незнайомим дієсловом, — «може». Текст у лапках не рахуємо.
+ */
+function mayTouchElement(raw) {
+  let t = String(raw ?? '');
+  for (let was = ''; was !== t;) {
+    was = t;
+    t = t.replace(/«[^«»]*»/gu, ' ');
+  }
+  t = t.replace(/«[^«»]*…$/u, ' '); // текст у лапках триває в наступних рядках
+  t = t.trim();
+  if (OTHER_VERB.test(t)) return true;
+  const first = [...t.matchAll(ELEMENT_FIRST)];
+  const verbs = [...t.matchAll(WORDS_VERB)];
+  if (!verbs.length) return !INSERT_VERB.test(t) || first.some((m) => m[1]);
+  let from = 0;
+  for (const m of verbs) {
+    if (!WORDS_MARK.test(t.slice(from, m.index))) return true; // виключають чи замінюють не слова
+    from = m.index + m[0].length;
+  }
+  return first.length > 0 || ELEMENT_WORD.test(t.slice(t.search(WORDS_MARK)));
+}
+
+/**
+ * Виключення, перенумерації, заміни елементів і нові редакції, яких сервер не застосував: цілями вони не стали, тож посилань
+ * на ці елементи ніхто не шукав — називаємо кожну (правило 8). Рядок, у якому розбір (parseInstructions) не впізнав
+ * інструкції змін, сюди не потрапляє — тому у відповіді лишається й загальне застереження. Не повторюємо того, про що є
+ * власний рядок: зміни окремим документом (annexed) і акти, не перевірені цілком (notCheckedActs).
+ */
+function unverifiedChanges(res) {
+  const skippedActs = new Set(res.acts.filter((e) => e.notChecked).map((e) => e.nreg));
+  return res.rep.results
+    .filter(({ ins, r, nreg }) => {
+      if (r.status === 'ok' || r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
+      if (NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return false;
+      return ins.op ? ELEMENT_OPS.has(ins.op) : mayTouchElement(ins.raw);
+    })
+    .map(({ ins, r, nreg }) => ({
+      instruction: ins.n,
+      line: ins.line,
+      nreg: nreg || null,
+      // Слова проєкту, а не r.path: за іншої лічби абзаців там може бути інший абзац.
+      element: (ins.op && ins.op !== 'renumber' && ins.targetRef) || `«${short(ins.raw).replace(/[\s.;]+$/u, '')}»`,
+      status: r.status,
+      label: r.label || STATUS_LABEL[r.status] || r.status,
+      problem: r.problems?.[0] || null,
+    }));
 }
 
 /** Рядки, що не є текстом норми: примітки бази «{…}» і такі самі примітки в дужках («(Абзац перший пункту 2 із змінами, внесеними згідно з …»). */
@@ -432,9 +495,29 @@ export function effectsView(res) {
     instructions: res.rep.results.length,
     notChecked: res.rep.results.filter((x) => x.r.status === 'not_checked').length,
     annexed: res.rep.results.filter((x) => x.ins?.annexed).length,
+    unverified: unverifiedChanges(res),
     stopReason: res.stopReason || null,
     limits: res.limits,
   };
+}
+
+const actLine = (a) => `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}: ${a.link}`;
+
+/**
+ * Незастосовані зміни — усі з v.unverified, без «і ще N»: пропущене людина прочитала б як перевірене. Акт із редакцією й
+ * посиланням — під переліком, якщо своєї шапки (з цілями) він у відповіді не має.
+ */
+function unverifiedNote(v) {
+  if (!v.unverified.length) return [];
+  return [
+    '',
+    `Наслідків цих змін не перевірено (сервер їх не застосував; чому — дивіться check_amendments): ${v.unverified.length}. Посилання на ці елементи звірте вручну:`,
+    ...v.unverified.map((u) => {
+      const why = u.problem && (u.status === 'unrecognized' || u.status === 'unsupported') ? ` — ${u.problem}` : '';
+      return `• зміна № ${u.instruction}, рядок ${u.line}${u.nreg ? ` (${u.nreg})` : ''} — ${u.element}: ${u.label}${why}`;
+    }),
+    ...v.acts.filter((a) => a.link && !a.targets.length && v.unverified.some((u) => u.nreg === a.nreg)).map(actLine),
+  ];
 }
 
 const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»`;
@@ -449,8 +532,10 @@ export function effectsText(v) {
   // Нова редакція чи зміни окремим документом («що додається») сервер не застосовує — і їхніх наслідків не бачить.
   const annexedNote = v.annexed ? ['', `Змін, викладених окремим документом («в редакції, що додається», «зміни, що додаються»): ${v.annexed}. Їх сервер не застосовував, тож посилання на елементи, які вони викладають наново, виключають чи перенумеровують, не перевірено — звірте вручну.`] : [];
   if (!v.targets) {
-    out.push('', 'Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів — посилань для перевірки немає.');
-    out.push(...annexedNote);
+    // Щось не перевірено — не пишемо, що перевіряти нічого.
+    const gaps = v.unverified.length || v.annexed || v.notChecked || v.acts.some((a) => a.notChecked);
+    out.push('', `Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів${gaps ? '' : ' — посилань для перевірки немає'}.`);
+    out.push(...annexedNote, ...unverifiedNote(v));
     const pending = v.acts.filter((a) => a.notChecked);
     if (pending.length || v.notChecked) out.push(...notCheckedActs(v));
     out.push('', 'Зміни, які сервер не застосував (помилки, «не розпізнано»), тут не враховано — дивіться check_amendments.');
@@ -463,11 +548,11 @@ export function effectsText(v) {
   out.push('', `Підсумок: виключаються чи перенумеровуються елементів — ${sev}; викладаються в новій редакції — ${counts.restate || 0}.`);
   out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).`);
   for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a)}`);
-  out.push(...annexedNote);
+  out.push(...annexedNote, ...unverifiedNote(v));
 
   for (const a of v.acts) {
     if (!a.targets.length) continue;
-    out.push('', `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}: ${a.link}`);
+    out.push('', actLine(a));
     let k = 0;
     for (const t of a.targets) {
       if (!t.hits.length) continue;
