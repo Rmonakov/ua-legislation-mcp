@@ -48,6 +48,8 @@ test('stdio: інструменти, інструкції й робочі вик
     const { tools } = await client.listTools();
     const names = tools.map((t) => t.name).sort();
     assert.deepEqual(names, ['check_act_editions', 'check_amendment_effects', 'check_amendments', 'check_project', 'check_references', 'draft_amendments', 'get_act_card', 'get_act_links', 'get_act_text', 'get_guide', 'list_recent_updates', 'make_comparison_table', 'search_acts', 'service_status']);
+    const manifest = JSON.parse(fs.readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+    assert.deepEqual(manifest.tools.map((t) => t.name).sort(), names, 'перелік інструментів у manifest.json (Claude Desktop) — той самий, що в сервера');
     assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
     // Інструкції сервера деякі асистенти бачать лише частково — нагадування про методику й фінальну перевірку є і в описах інструментів, з яких починають.
     for (const name of ['get_act_card', 'get_act_text']) {
@@ -338,7 +340,11 @@ async function startHttp(dir, extraArgs = [], extraEnv = {}) {
   const child = spawn(process.execPath, [CLI, '--http', '--port', String(port), ...extraArgs], { env: { ...env(dir), ...extraEnv }, stdio: ['ignore', 'ignore', 'pipe'] });
   const out = { stderr: '' };
   await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`HTTP server did not start: ${out.stderr}`)), 10000);
+    // На завантаженому комп'ютері запуск триває довго; покинутий процес не дав би файлу тестів завершитися.
+    const t = setTimeout(() => {
+      child.kill();
+      reject(new Error(`HTTP server did not start: ${out.stderr}`));
+    }, 60000);
     child.stderr.on('data', (d) => {
       out.stderr += d;
       if (out.stderr.includes('HTTP-сервер запущено') && out.stderr.includes('Стан:')) {
@@ -346,7 +352,10 @@ async function startHttp(dir, extraArgs = [], extraEnv = {}) {
         resolve();
       }
     });
-    child.on('exit', (c) => reject(new Error(`exited ${c}: ${out.stderr}`)));
+    child.on('exit', (c) => {
+      clearTimeout(t);
+      reject(new Error(`exited ${c}: ${out.stderr}`));
+    });
   });
   return { port, child, out };
 }

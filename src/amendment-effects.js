@@ -50,7 +50,8 @@ export async function checkAmendmentEffects({
       e.notChecked = a.skipped ? 'time' : a.error ? `error: ${a.error}` : 'no_edition';
       continue;
     }
-    e.targets = collectTargets(a);
+    e.unsearched = new Map();
+    e.targets = collectTargets(a, (ins, label) => e.unsearched.set(ins.n, label));
     if (!e.targets.length) continue;
     // Посилання в самому акті: текст уже є, запитів до порталу немає.
     for (const h of internalHits(a.structure, e.targets)) h.target.hits.push(h);
@@ -136,8 +137,9 @@ function currentEdition(card, d) {
 /**
  * Змінювані елементи з результату check_amendments: лише застосовні зміни («можна застосувати»).
  * Один елемент — один запис; виключення важливіше за перенумерацію, а та — за нову редакцію.
+ * unsearched(ins, label) — застосована зміна, для якої посилань не шукаємо, хоч вона й змінює елементи чи їхні номери.
  */
-export function collectTargets(a) {
+export function collectTargets(a, unsearched = () => {}) {
   const doc = a.structure;
   const byEid = new Map();
   const add = (t) => {
@@ -150,20 +152,25 @@ export function collectTargets(a) {
     if (!r || r.status !== 'ok') return;
     if (ins.op === 'delete_element' || ins.op === 'restate') {
       const last = ins.target?.[ins.target.length - 1];
-      // Назва, речення, вступна частина — на них не посилаються як на елемент.
-      if (!r.eId || /__heading$/.test(r.eId) || ['sentence', 'heading', 'title', 'preamble', 'operative', 'parts'].includes(last?.type)) return;
+      // Назва, речення, вступна частина — на них не посилаються як на елемент; постановляючу частину цілою не шукаємо.
+      if (/__heading$/.test(r.eId || '') || NOT_REFERENCED.has(last?.type)) return;
+      if (!r.eId || ['operative', 'parts'].includes(last?.type)) return unsearched(ins, 'посилань на цей елемент сервер не шукає');
       add({ kind: ins.op === 'delete_element' ? 'delete' : 'restate', eId: r.eId, path: r.path || r.ref, n: ins.n, line: ins.line, hits: [] });
       return;
     }
     if (ins.op === 'renumber') {
       const { from = [], to = [] } = ins.renumber || {};
       from.forEach((steps, j) => {
-        if (!to[j]) return;
-        const loc = findTarget(doc, ins, steps);
-        if (!loc.found || !loc.eId) return;
+        const loc = to[j] ? findTarget(doc, ins, steps) : null;
+        if (!loc?.found || !loc.eId) return unsearched(ins, 'посилань на ці елементи сервер шукав не всі');
         add({ kind: 'renumber', eId: loc.eId, path: loc.path, newLabel: toRef(to[j]), n: ins.n, line: ins.line, hits: [] });
       });
+      return;
     }
+    if (ins.op === 'replace_elements') return unsearched(ins, 'посилань на замінені елементи сервер не шукає');
+    // Новий елемент посередині, а «… вважати відповідно …» немає: наступні дістають інші номери.
+    const mid = ins.op === 'insert_element' && (r.info?.mid || (r.info?.type === 'subpara' && r.info.pos < r.info.total));
+    if (mid && !a.list.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) unsearched(ins, `номери наступних ${{ subpara: 'абзаців', para: 'частин' }[r.info.type] || 'елементів'} у ньому зсуваються, а посилань на них сервер не шукає`);
   });
   return [...byEid.values()].sort((x, y) => KIND_ORDER[x.kind] - KIND_ORDER[y.kind] || x.n - y.n);
 }
@@ -209,13 +216,16 @@ function mayTouchElement(raw) {
  * Виключення, перенумерації, заміни елементів і нові редакції, яких сервер не застосував: цілями вони не стали, тож посилань
  * на ці елементи ніхто не шукав — називаємо кожну (правило 8). Рядок, у якому розбір (parseInstructions) не впізнав
  * інструкції змін, сюди не потрапляє — тому у відповіді лишається й загальне застереження. Не повторюємо того, про що є
- * власний рядок: зміни окремим документом (annexed) і акти, не перевірені цілком (notCheckedActs).
+ * власний рядок: зміни окремим документом (annexed) і акти, не перевірені цілком (notCheckedActs). Сюди ж — застосовані
+ * зміни, для яких посилань не шукали (collectTargets): заміна елементів («пункти 5 і 6 замінити пунктом 5»), вставка зі зсувом номерів.
  */
 function unverifiedChanges(res) {
   const skippedActs = new Set(res.acts.filter((e) => e.notChecked).map((e) => e.nreg));
+  const unsearched = new Map(res.acts.flatMap((e) => [...(e.unsearched || [])]));
   return res.rep.results
     .filter(({ ins, r, nreg }) => {
-      if (r.status === 'ok' || r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
+      if (r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
+      if (r.status === 'ok') return unsearched.has(ins.n);
       if (NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return false;
       return ins.op ? ELEMENT_OPS.has(ins.op) : mayTouchElement(ins.raw);
     })
@@ -226,7 +236,7 @@ function unverifiedChanges(res) {
       // Слова проєкту, а не r.path: за іншої лічби абзаців там може бути інший абзац.
       element: (ins.op && ins.op !== 'renumber' && ins.targetRef) || `«${short(ins.raw).replace(/[\s.;]+$/u, '')}»`,
       status: r.status,
-      label: r.label || STATUS_LABEL[r.status] || r.status,
+      label: (r.status === 'ok' && unsearched.get(ins.n)) || r.label || STATUS_LABEL[r.status] || r.status,
       problem: r.problems?.[0] || null,
     }));
 }
@@ -635,14 +645,16 @@ export function effectsView(res) {
 const actLine = (a) => `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}: ${a.link}`;
 
 /**
- * Незастосовані зміни — усі з v.unverified, без «і ще N»: пропущене людина прочитала б як перевірене. Акт із редакцією й
+ * Неперевірені зміни — усі з v.unverified, без «і ще N»: пропущене людина прочитала б як перевірене. Акт із редакцією й
  * посиланням — під переліком, якщо своєї шапки (з цілями) він у відповіді не має.
  */
 function unverifiedNote(v) {
   if (!v.unverified.length) return [];
+  const applied = v.unverified.filter((u) => u.status === 'ok').length;
+  const reason = !applied ? ' (сервер їх не застосував; чому — дивіться check_amendments)' : applied < v.unverified.length ? ' (незастосовані — чому, дивіться check_amendments)' : '';
   return [
     '',
-    `Наслідків цих змін не перевірено (сервер їх не застосував; чому — дивіться check_amendments): ${v.unverified.length}. Посилання на ці елементи звірте вручну:`,
+    `Наслідків цих змін не перевірено${reason}: ${v.unverified.length}. Посилання на ці елементи звірте вручну:`,
     ...v.unverified.map((u) => {
       const why = u.problem && (u.status === 'unrecognized' || u.status === 'unsupported') ? ` — ${u.problem}` : '';
       return `• зміна № ${u.instruction}, рядок ${u.line}${u.nreg ? ` (${u.nreg})` : ''} — ${u.element}: ${u.label}${why}`;

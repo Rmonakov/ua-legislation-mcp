@@ -127,7 +127,11 @@ async function startHttp(extraEnv) {
   const out = { stdout: '', stderr: '' };
   child.stdout.on('data', (d) => (out.stdout += d));
   await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error(`HTTP server did not start: ${out.stderr}`)), 10000);
+    // На завантаженому комп'ютері запуск триває довго; покинутий процес не дав би файлу тестів завершитися.
+    const t = setTimeout(() => {
+      child.kill();
+      reject(new Error(`HTTP server did not start: ${out.stderr}`));
+    }, 60000);
     child.stderr.on('data', (d) => {
       out.stderr += d;
       if (out.stderr.includes('Стан:')) {
@@ -135,7 +139,10 @@ async function startHttp(extraEnv) {
         resolve();
       }
     });
-    child.on('exit', (c) => reject(new Error(`exited ${c}: ${out.stderr}`)));
+    child.on('exit', (c) => {
+      clearTimeout(t);
+      reject(new Error(`exited ${c}: ${out.stderr}`));
+    });
   });
   return { child, out, base: `http://127.0.0.1:${port}` };
 }
