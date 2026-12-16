@@ -192,8 +192,13 @@ function common(a0, b0) {
 
 // ─── Заголовки блоків ──────────────────────────────────────────────────────────────────────────────────────────────
 
-/** Заголовок додатка: «ЗМІНИ, що вносяться до …», «ЗМІНИ до Порядку …», «З М І Н И», «Зміни» окремим рядком. «Зміни до … набирають чинності» — речення. */
-const ANNEX_HEAD = /^\s*(?:З\s?М\s?І\s?Н\s?[ИА](?!\s?\p{L})|З\s?М\s?І\s?Н\s?[ИА]\s+(?:до|що|щодо|в|у)(?!\p{L})|Змін[иа](?:\s*$|,?\s+що\s+вно(?:ся|си)ться(?!\p{L})|\s+(?:до|щодо)(?!\p{L})(?!.*(?:набира|застосову|ді(?:є|ють)(?!\p{L})))))/u;
+/** Заголовок додатка: «ЗМІНИ, що вносяться до …», «З М І Н И», «Зміни до Порядку …». «Зміни до … передбачають …» — речення, а не заголовок. */
+const ANNEX_HEAD = /^\s*(?:ЗМІН[ИА]|З\sМ\sІ\sН\s[ИА]|Змін[иа](?:,?\s+що\s+вно(?:ся|си)ться(?!\p{L})|(?=\s*$|\s+(?:до|щодо)(?!\p{L}))(?!.*(?<!\p{L})\p{L}+(?:є|ють|ять|ать|уть|ить|їть)(?:ся)?(?!\p{L}))))(?!\p{L})/u;
+/** «Затвердити такі, що додаються:» і пункт цього переліку «зміни, що вносяться до …». */
+const ANNEX_LIST = /(?<!\p{L})дода(?:є|ю)ться\s*:\s*$/iu;
+const ANNEX_ITEM = /^\s*змін[иу](?:,?\s+що\s+вно(?:ся|си)ться|\s+до)(?!\p{L})/u;
+/** Кінець речення чи підпункта. Крапка після «р.», «ст.», «м.» речення не закінчує: «від 5 травня 2020 р. N 5». */
+const STOP = /;|(?<!(?<!\p{L})\p{L}{1,3})\.(?=\s+\p{Lu})/gu;
 const BLOCK_HEAD = /^\s*(?:у|в)\s[\s\S]*:\s*$/iu;
 /** Рівень позначки: «І.» — 0, «1.» — 1, «1)» — 2, «а)» — 3; без позначки — null. */
 const levelOf = (text) => {
@@ -242,16 +247,21 @@ export function missedChanges(text, instructions) {
   let end = paras.length; // абзац, на якому вичерпано межу роботи
   const enough = (i) => spent > WORK_LIMIT && (end = Math.min(end, i)) === i;
 
+  let listed = false; // усередині переліку «такі, що додаються:»
   // Заголовки блоків і їхні межі: до наступного заголовка того самого чи вищого рівня.
   for (const p of paras) {
     if (enough(p.i)) break;
     const body = p.text.replace(MARK, '');
     p.head = ANNEX_HEAD.test(p.text) ? 'annexed' : headKind(body);
+    if (ANNEX_LIST.test(body)) listed = true;
+    else if (listed && !p.head && ANNEX_ITEM.test(body)) p.head = 'annex';
+    else if (/\.\s*$/u.test(body)) listed = false;
     p.level = p.head === 'annexed' ? -1 : levelOf(p.text);
     p.num = Number(p.text.match(/^\s*(\d+)/u)?.[1] ?? 0);
     p.opens = Boolean(p.head) || (BLOCK_HEAD.test(body) && ACT.test(body));
   }
-  const annexed = paras.findLast((p) => p.head === 'annexed');
+  // Додатків передано не менше, ніж названо, — усі на місці; менше — якого саме немає, невідомо.
+  const allAnnexes = paras.filter((p) => p.head === 'annexed').length >= paras.filter((p) => p.head === 'annex').length;
   for (const p of paras) {
     if (!p.head || enough(p.i)) continue;
     p.end = p.i + 1;
@@ -268,8 +278,7 @@ export function missedChanges(text, instructions) {
     let start = 0;
     p.found = false;
     let mine = null;
-    // Крапка після «р.», «ст.», «м.» речення не закінчує: «від 5 травня 2020 р. N 5».
-    for (const part of body.split(/(;|(?<!(?<!\p{L})\p{L}{1,3})\.(?=\s+\p{Lu}))/u)) {
+    for (const part of body.split(new RegExp(`(${STOP.source})`, 'u'))) {
       const at = start;
       start += part.length;
       const hits = hitsOf(part);
@@ -295,7 +304,7 @@ export function missedChanges(text, instructions) {
       p.found = true;
     }
     // Підпункт блоку, якого розбір не показав зовсім: «1) перенести пункт 5 до розділу II;».
-    if (!p.found && !p.head && firstOpen >= 0 && p.i > firstOpen && !touches(p.line, p.to) && !/:\s*$/u.test(body)) {
+    if (!p.found && !p.head && firstOpen >= 0 && p.i > firstOpen && !touches(p.line, p.to)) {
       if (IN_BLOCK_FIRST.test(body) && hasTarget(body) && [...body.matchAll(IN_BLOCK)].some((m) => !ruled(body.slice(Math.max(0, m.index - AROUND), m.index)))) {
         out.push({ line: p.line, text: p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim(), head: false });
         p.found = true;
@@ -309,7 +318,7 @@ export function missedChanges(text, instructions) {
   const annexSaid = paras.some((q) => q.head === 'annex' && touches(q.line, q.to));
   for (const p of paras) {
     if (!p.head || !(p.end <= end)) continue; // межі блоку за непереглянутим текстом не визначено
-    if (p.head === 'annex' && annexed && annexed.i > p.i) continue;
+    if (p.head === 'annex' && allAnnexes) continue;
     if (found[p.end] > found[p.i] || touches(p.line, paras[p.end - 1].to)) continue;
     if (p.head === 'annexed' && annexSaid) continue;
     if (heads[p.end] > heads[p.i + 1]) continue; // вкладений порожній блок уже назве себе сам
@@ -346,10 +355,11 @@ function paragraphs(src) {
     for (let at = 0; at < text.length; ) {
       let to = Math.min(at + PIECE, text.length);
       if (to < text.length) {
-        // Ріжемо там, де закінчується речення чи підпункт; немає — між словами.
-        const w = text.slice(at, to);
-        const stop = Math.max(w.lastIndexOf(';'), w.lastIndexOf('. '));
-        to = at + (stop > 0 ? stop + 1 : w.lastIndexOf(' ') > 0 ? w.lastIndexOf(' ') : PIECE);
+        // Ріжемо там, де закінчується речення чи підпункт: останнє місце до PIECE, а якщо речення довше — перше після.
+        const w = text.slice(at, at + 4 * PIECE);
+        const stops = [...w.matchAll(STOP)].map((m) => m.index + 1);
+        const stop = stops.findLast((n) => n <= PIECE) ?? stops[0];
+        to = at + (stop ?? (w.length < 4 * PIECE ? w.length : w.lastIndexOf(' ') > 0 ? w.lastIndexOf(' ') : w.length));
       }
       out.push({ i: out.length, line: p.line, to: p.to, text: text.slice(at, to), raw: raw.slice(at, to) });
       at = to;
