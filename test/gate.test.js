@@ -411,10 +411,15 @@ test('gate: не вдалося прибрати тимчасову теку (Wi
   fs.mkdirSync(stuck, { recursive: true });
   fs.utimesSync(stuck, new Date('2020-01-01'), new Date('2020-01-01'));
   try {
-    const r = gate(['--full'], { NODE_OPTIONS: `--require "${busy.replace(/\\/g, '/')}"` });
+    const held = { NODE_OPTIONS: `--require "${busy.replace(/\\/g, '/')}"` };
+    const r = gate(['--full'], held);
     assert.match(r.out, /можна застосувати: 1 → 1/);
     assert.match(r.out, /тимчасову теку .*не вдалося прибрати/);
+    assert.match(r.out, /залишок давнього прогону .*не вдалося прибрати/);
     assert.equal(r.code, 0, r.out);
+    // Збій прибирання не робить із «гірше» чи «не перевірено» — «пройдено».
+    degraded(FALSE_OK, () => assert.equal(gate(['--full'], held).code, 1));
+    assert.equal(gate(['--full'], { ...held, RADA_CACHE_DIR: path.join(tmp, 'порожній-кеш') }).code, 2);
   } finally {
     for (const n of fs.readdirSync(path.join(tmp, 'main'))) if (n.startsWith('run-')) fs.rmSync(path.join(tmp, 'main', n), { recursive: true, force: true });
   }

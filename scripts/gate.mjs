@@ -144,10 +144,10 @@ function removeRun(dir) {
 }
 
 /** Проміжні результати перерваних прогонів (старші за добу — щоб не зачепити прогін, який іде зараз). */
-function removeStaleRuns(dir) {
+function removeStaleRuns(dir, log) {
   for (const n of fs.readdirSync(dir)) {
     const p = path.join(dir, n);
-    if (n.startsWith('run-') && Date.now() - fs.statSync(p).mtimeMs > 86_400_000) removeRun(p);
+    if (n.startsWith('run-') && Date.now() - fs.statSync(p).mtimeMs > 86_400_000 && !removeRun(p)) log('Увага: залишок давнього прогону воріт (уривки справ, поза git) не вдалося прибрати — його тримає інша програма');
   }
 }
 
@@ -351,7 +351,7 @@ async function gate(argv, log) {
   const repo = git(process.cwd(), ['rev-parse', '--show-toplevel']);
   const cfg = loadGateConfig();
   for (const k of ['reportsDir', 'mainDir']) checkPrivateDir(k, cfg[k]);
-  removeStaleRuns(cfg.mainDir);
+  removeStaleRuns(cfg.mainDir, log);
   const list = checkList(cfg);
   const confirmed = readConfirmed(cfg.reportsDir);
   const base = baseCommit(repo, baseRef);
