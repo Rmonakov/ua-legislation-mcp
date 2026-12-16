@@ -78,6 +78,79 @@ export function isArchiveTitle(title) {
   return /\(редакц[іїя][^)]*до\s/i.test(String(title ?? ''));
 }
 
+// Звичні скорочення у запиті — лише однозначні. Не розкриваємо: МКУ, ВКУ, ЖКУ, КВК, «ЦК» і «КК» без «України» (багатозначні);
+// «КМУ» поза «Регламент КМУ» (у назвах стоїть як є); ГКУ (кодекс втратив чинність, і навіть за повною назвою вище чинні акти).
+// Межі слова — через \p{L}\p{N}: \b з кирилицею не працює. «5-КПК» і «закупку» — не скорочення.
+const WORD_EDGE = "[\\p{L}\\p{N}'’ʼ`´‘/‐-―−-]";
+const ABBREVIATIONS = [
+  ['ПКУ|ПК\\s+України', 'Податковий кодекс України'],
+  ['ЦКУ|ЦК\\s+України', 'Цивільний кодекс України'],
+  ['ККУ|КК\\s+України', 'Кримінальний кодекс України'],
+  ['СКУ|СК\\s+України', 'Сімейний кодекс України'],
+  ['ЗКУ|ЗК\\s+України', 'Земельний кодекс України'],
+  ['БКУ|БК\\s+України', 'Бюджетний кодекс України'],
+  ['КУпАП(?:\\s+України)?', 'Кодекс України про адміністративні правопорушення'],
+  ['КЗпП(?:\\s+України)?', 'Кодекс законів про працю України'],
+  ['КПК(?:\\s+України)?', 'Кримінальний процесуальний кодекс України'],
+  ['ЦПК(?:\\s+України)?', 'Цивільний процесуальний кодекс України'],
+  ['ГПК(?:\\s+України)?', 'Господарський процесуальний кодекс України'],
+  // Лише великими літерами: «кас», «касу» — форми слова «каса».
+  ['КАСУ?(?:\\s+України)?', 'Кодекс адміністративного судочинства України', { upperOnly: true }],
+  ['КУзПБ(?:\\s+України)?', 'Кодекс України з процедур банкрутства'],
+  ['ЗУ', 'Закон України'],
+  ['Регламент(?:у|ом|і)?\\s+КМУ', 'Регламент Кабінету Міністрів України'],
+].map(([form, to, { upperOnly = false } = {}]) => ({
+  re: new RegExp(`(?<!${WORD_EDGE})(?:${form})(?!${WORD_EDGE})`, upperOnly ? 'gu' : 'giu'),
+  to,
+  upperOnly,
+  name: nameStems(to),
+}));
+
+/** Основи слів назви без слова «України»: «Кодекс про адміністративні правопорушення» — та сама назва, що й повна. */
+function nameStems(text) {
+  return splitWords(normalizeForSearch(text)).filter((w) => w !== 'україни').map(stemCandidates);
+}
+
+/** Скорочення в тексті (запиті чи назві акта) за порядком: де стоїть, як написано, що означає. */
+function findAbbreviations(text) {
+  // Кілька слів і всі великими — за регістром «КАС» від «каса» вже не відрізнити.
+  const allCaps = text === text.toUpperCase() && splitWords(text).filter((w) => !/\d/.test(w)).length > 1;
+  const hits = [];
+  for (const { re, to, upperOnly, name } of ABBREVIATIONS) {
+    if (upperOnly && allCaps) continue;
+    for (const m of text.matchAll(re)) hits.push({ at: m.index, end: m.index + m[0].length, from: m[0].replace(/\s+/g, ' '), to, name });
+  }
+  return hits.sort((a, b) => a.at - b.at);
+}
+
+/**
+ * Запит, де звичні скорочення замінено повними назвами, і перелік замін: { query, expanded: [{ from, to }] }.
+ * Бере вихідний запит (до normalizeForSearch: потрібен регістр). Якщо повна назва в запиті вже є («Податковий кодекс
+ * України (ПКУ)»), скорочення прибирається: повтор назви ламав би збіг фрази. Немає скорочень — запит повертається як є.
+ */
+export function expandAbbreviations(query) {
+  const s = String(query ?? '');
+  const hits = findAbbreviations(s);
+  if (!hits.length) return { query, expanded: [] };
+  const words = nameStems(s);
+  const same = (a, b) => !!a && a.some((x) => b.includes(x));
+  const named = new Map(); // повна назва → чи вже є в запиті
+  for (const { to, name } of hits) {
+    if (!named.has(to)) named.set(to, words.some((_, i) => name.every((w, j) => same(words[i + j], w))));
+  }
+  const expanded = [];
+  let out = '';
+  let at = 0;
+  for (const { at: start, end, from, to } of hits) {
+    out += s.slice(at, start) + (named.get(to) ? '' : to);
+    at = end;
+    named.set(to, true);
+    if (!expanded.some((e) => e.from === from && e.to === to)) expanded.push({ from, to });
+  }
+  out = (out + s.slice(at)).replace(/\(\s*\)|«\s*»/g, ' ').replace(/\s+/g, ' ').trim();
+  return { query: out, expanded };
+}
+
 /** Скільки слів запиту шукати й в інших формах (довгий вставлений текст не займе сервер надовго). */
 export const MAX_FORM_WORDS = 12;
 
@@ -243,8 +316,28 @@ export class IndexStore {
    * а missing (nreg → слова) каже, яких слів у назві немає. words — слова запиту, за якими шукали (formWords —
    * ті з них, що шукали й в інших формах), requisites — номери, роки й дати з запиту, searched — скільки документів
    * переглянуто.
+   * Звичні скорочення розкриваються (expandAbbreviations): спершу — знайдене за повною назвою, далі, до limit, — назви, де
+   * скорочення стоїть як є; неповні збіги — лише коли немає ні тих, ні тих. Тоді в результаті є ще expanded — що і як
+   * розкрито — і asIsOnly: true, якщо за повною назвою не знайдено нічого.
    */
-  searchEx(query, { limit = 10, inForceOnly = false, includeArchive = false, partial = false } = {}) {
+  searchEx(query, opts = {}) {
+    const { query: full, expanded } = expandAbbreviations(query);
+    if (!expanded.length) return this._search(query, opts);
+    const { limit = 10, partial = false } = opts;
+    const byName = this._search(full, { ...opts, partial: false });
+    const seen = new Set(byName.docs.map((d) => d.nreg));
+    const asWritten = (d) => {
+      const inTitle = findAbbreviations(d.title).map((h) => h.to);
+      return expanded.every((e) => inTitle.includes(e.to));
+    };
+    const rest = limit - byName.docs.length;
+    const asIs = rest > 0 ? this._search(query, { ...opts, limit: rest, partial: false, only: (d) => !seen.has(d.nreg) && asWritten(d) }).docs : [];
+    const r = partial && !byName.docs.length && !asIs.length ? this._search(full, opts) : byName;
+    return { ...r, docs: [...r.docs, ...asIs], expanded, asIsOnly: !byName.docs.length && asIs.length > 0 };
+  }
+
+  /** Пошук за словами запиту, як вони є (без розкриття скорочень); only — додаткова умова на документ. */
+  _search(query, { limit = 10, inForceOnly = false, includeArchive = false, partial = false, only = null } = {}) {
     const none = { docs: [], partial: false, missing: new Map(), words: [] };
     if (!this.docs) return none;
     const q = normalizeForSearch(query);
@@ -326,6 +419,7 @@ export class IndexStore {
           }
           if (!all) continue;
         }
+        if (only && !only(d)) continue;
         let score = 0;
         if (d.status === 5) score += 100;
         else if (d.status === 1) score -= 30;
