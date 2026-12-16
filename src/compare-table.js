@@ -273,14 +273,17 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
     }
     return it;
   };
-  // Підпис — останні рядки, схожі на нього, якщо жодна клітинка у своїй колонці нічого не знаходить; інакше це рядок таблиці.
+  // Підпис — останні рядки, схожі на нього, якщо ні рядка, ні його клітинок немає ні в чинному тексті, ні в тексті після змін.
+  // Клітинка знайшлася хоча б в одному з них, навіть не у своїй колонці (колонки переплутано), — це рядок таблиці.
+  // Шукаємо за обома колонками, а не «без колонки»: для тексту з PDF там вищий поріг схожості.
   // Рядок не відкидаємо: якщо це все ж положення, він лишається в підрахунку «не вдалося зіставити», а не зникає мовчки.
+  const nowhere = (text) => ['left', 'right'].every((side) => check({ text, side })?.status === 'not_found');
   const paras = [...block.paras];
   const signatures = [];
   while (paras.at(-1)?.sign) {
     const { line, sign: [left, right] } = paras.at(-1);
     const row = paras.filter((p) => p.line === line);
-    if (![...row, { text: left, side: 'left' }, { text: right, side: 'right' }].every((p) => check(p)?.status === 'not_found')) break;
+    if (![...row.map((p) => p.text), left, right].every(nowhere)) break;
     paras.splice(-row.length);
     signatures.unshift({ line, side: 'unknown', text: `${left} ${right}`, against: 'after', status: 'not_found' });
   }
