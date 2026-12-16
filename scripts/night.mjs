@@ -22,6 +22,7 @@ export const NIGHT = {
   maxTasks: 3, // скільки задач за ніч; менше — поле nightMaxTasks у конфігурації (для розгону)
   fixRounds: 2, // кіл виправлень на задачу
   maxTries: 2, // стільки незавершених гілок — і задачу більше не беремо
+  maxWaiting: 6, // стільки готових задач чекають на власника — нових не беремо: ранкове рішення має лишатися малим (з інтегратором)
   stopAtPercent: 80, // ліміт підписки (5 годин або тиждень), після якого нової задачі не починаємо
   until: 6, // запуск за розкладом о цій годині чи пізніше — це вже наздоганяння вдень
 };
@@ -61,12 +62,21 @@ export const humanOnly = (file) => isProtected(file) || OWN_RULES.test(path.posi
 /**
  * Які задачі брати: лише від власника репозиторію, з міткою «можна-вночі», за пріоритетом, потім за номером.
  * Задачі, що змінюють ті самі файли (між собою чи з відкритим PR), разом не беремо: чернетки конфліктували б.
+ * З інтегратором задачу, що змінює ті самі файли, беремо, але від гілки тієї, першої (after): збірка перевірить їх разом.
  * prs — PR цього репозиторію (без форків) у будь-якому стані; branches — локальні гілки; only — лише ця задача, за тими самими правилами.
  */
-export function pickTasks({ owner, issues, prs, branches, only = null, night = NIGHT }) {
+export function pickTasks({ owner, issues, prs, branches, only = null, night = NIGHT, integrator = false }) {
   const tasks = [];
   const skipped = [];
-  const busy = new Map(prs.filter((p) => p.state === 'OPEN').flatMap((p) => (p.files || []).map((f) => [f.path, `PR ${p.number}`])));
+  // Хто вже змінює файл: { who, after } — after є лише в задачі зміни. Збірка nightly/… своїх змін не має: це ті самі задачі.
+  const open = prs.filter((p) => p.state === 'OPEN' && !p.headRefName.startsWith('nightly/')).sort((a, b) => a.number - b.number);
+  const busy = new Map();
+  const nightTask = (p) => (integrator && !p.isCrossRepository ? Number(p.headRefName.match(/^night\/(\d+)-/)?.[1]) || null : null);
+  for (const p of open) for (const f of p.files || []) busy.set(f.path, { who: `PR ${p.number}`, after: nightTask(p) ? { number: nightTask(p), branch: p.headRefName } : null });
+  const waiting = open.filter(nightTask).length;
+  if (integrator && only === null && waiting >= night.maxWaiting) {
+    return { base: night.base, fixRounds: night.fixRounds, stopAtPercent: night.stopAtPercent, integrate: true, stopped: `${waiting} готових задач чекають на «злий»: нових не беремо`, tasks, skipped };
+  }
   const priority = (labels) => Number(labels.map((l) => l.match(/^пріоритет-(\d)$/)?.[1]).find(Boolean) || 9);
   const mine = issues
     .map((i) => ({ ...i, labels: i.labels.map((l) => l.name) }))
@@ -78,22 +88,26 @@ export function pickTasks({ owner, issues, prs, branches, only = null, night = N
       || (p.state === 'OPEN' && new RegExp(`\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\\s+#${i.number}\\b`, 'i').test(p.body || ''))));
     const tried = branches.filter((b) => b.startsWith(prefix));
     const files = filesOf(i.body);
-    const shared = files.find((f) => busy.has(f));
+    const held = files.filter((f) => busy.has(f));
+    const holders = new Set(held.map((f) => busy.get(f).after?.number ?? null));
+    // Спертися можна лише на одну задачу зміни. Чужий PR або дві різні задачі — чекаємо.
+    const after = integrator && held.length && holders.size === 1 && !holders.has(null) ? busy.get(held[0]).after : null;
+    const shared = after ? null : held[0];
     const reason = i.author?.login !== owner ? 'задачу створив не власник репозиторію'
       : i.labels.includes(STUCK) ? `мітка «${STUCK}»`
       : namedFiles(i.body).some(humanOnly) ? `змінює те, що лише разом із власником: ${namedFiles(i.body).find(humanOnly)}`
         : pr ? (pr.state === 'OPEN' ? `уже є відкритий PR ${pr.number}` : `PR ${pr.number} уже закрито — потрібне рішення людини`)
           : tried.length >= night.maxTries ? `не завершено вже ${tried.length} рази`
-            : shared && tasks.length < night.maxTasks ? `${shared} уже змінює ${busy.get(shared)}`
+            : shared && tasks.length < night.maxTasks ? `${shared} уже змінює ${busy.get(shared).who}`
               : null;
     if (reason) skipped.push({ number: i.number, reason });
     else if (tasks.length < night.maxTasks) {
-      tasks.push({ number: i.number, title: i.title, body: i.body, branchPrefix: prefix, taken: tried });
-      for (const f of files) busy.set(f, `задача ${i.number}`);
+      tasks.push({ number: i.number, title: i.title, body: i.body, branchPrefix: prefix, taken: tried, ...(after ? { after } : {}) });
+      for (const f of files) busy.set(f, { who: `задача ${i.number}`, after: integrator ? { number: i.number, branch: null } : null });
     }
   }
   if (only !== null && !mine.length) skipped.push({ number: only, reason: `немає відкритої задачі з міткою «${READY}»` });
-  return { base: night.base, fixRounds: night.fixRounds, stopAtPercent: night.stopAtPercent, tasks, skipped };
+  return { base: night.base, fixRounds: night.fixRounds, stopAtPercent: night.stopAtPercent, integrate: integrator, tasks, skipped };
 }
 
 /** Скільки задач брати цієї ночі: у конфігурації можна лише зменшити. */
@@ -134,7 +148,17 @@ export function reportProblems(r) {
       if (!/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/.test(t.pr || '')) bad('result «pr», але немає адреси PR');
     } else if (!String(t.note || '').trim()) bad('не сказано, чому не завершено (note)');
   }
+  // Збірку робив скрипт (private/night/zbirka.json): її дані підставляє report, сесія дописує лише адресу PR.
+  if (r.build?.branch && !/^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/.test(r.build.pr || '')) out.push('збірка готова, але немає адреси її PR (build.pr)');
+  if (r.build?.pr && !r.build.branch) out.push('названо PR збірки (build.pr), а збірки немає: scripts/integrate.mjs її не зробив');
   return out;
+}
+
+/** Рядок про збірку для власника. */
+function buildLine(b) {
+  const out = b.skip?.length ? ` Не ввійшли: ${b.skip.map((t) => `№${t.task} — ${line(t.reason, 110)}`).join('; ')}.` : '';
+  const rest = b.stopped ? ` Решту не перевірено: ${line(b.stopped, 110)}.` : '';
+  return `${b.branch ? `Збірка ${b.pr}: задачі ${b.tasks.map((t) => t.task).join(', ')} перевірено разом — «Злий збірку».` : 'Збірки немає.'}${out}${rest}`;
 }
 
 const GATE = { 0: 'ворота пройдено', 1: 'ворота не пройдено', 2: 'ворота не змогли перевірити' };
@@ -152,6 +176,7 @@ export function reportText(r, date) {
     const what = t.result === 'pr' ? `чернетка ${t.pr}` : t.result.replace('-', ' ');
     out.push(`- Задача ${t.number}${t.title ? ` «${line(t.title, 90)}»` : ''}: ${what} (${facts}).${t.note ? ` ${line(t.note)}` : ''}`);
   }
+  if (r.build) out.push(buildLine(r.build));
   if (!r.tasks.length && !r.stopped) out.push('- Задач, які можна взяти, не було.');
   if (r.skipped?.length) out.push(`Пропущено: ${r.skipped.map((s) => `${s.number} — ${line(s.reason, 80)}`).join('; ')}.`);
   if (r.stopped) out.push(`Зупинено раніше: ${line(r.stopped)}`);
@@ -165,6 +190,8 @@ const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['
 
 function writeReport(file) {
   const r = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  // Що ввійшло у збірку, знає скрипт, який її робив, а не сесія.
+  try { r.build = { ...JSON.parse(fs.readFileSync(path.join(path.dirname(file), 'zbirka.json'), 'utf8')), pr: r.build?.pr || null }; } catch { /* збірки не було */ }
   const problems = reportProblems(r);
   let cfg = null;
   let cfgError = null;
@@ -206,7 +233,9 @@ function writeReport(file) {
 function pick(arg) {
   const scheduled = arg === '--scheduled';
   if (arg !== undefined && !scheduled && !/^[1-9]\d*$/.test(arg)) throw new Error('pick: номер задачі має бути числом');
-  const night = { ...NIGHT, maxTasks: taskLimit(loadGateConfig()) };
+  const cfg = loadGateConfig();
+  const integrator = cfg.integrator === true;
+  const night = { ...NIGHT, maxTasks: taskLimit(cfg) };
   const stopped = scheduled ? missedNight() : null;
   if (stopped) {
     console.log(JSON.stringify({ stopped, tasks: [], skipped: [] }, null, 2));
@@ -228,7 +257,7 @@ function pick(arg) {
     fs.mkdirSync(path.join(top, path.dirname(ACTIVE)), { recursive: true });
     fs.writeFileSync(path.join(top, ACTIVE), `${id}\n`);
   }
-  const picked = pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night });
+  const picked = pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night, integrator });
   if (separate) note({ kind: 'shift-start', id, scheduled, tasks: picked.tasks.map(({ number, title }) => ({ number, title })) });
   console.log(JSON.stringify(picked, null, 2));
   return 0;

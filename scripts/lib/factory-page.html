@@ -123,7 +123,7 @@
       <tbody>
         <tr><td>Обговорити ідею чи пріоритети, відповісти на питання</td><td>новий чат</td><td class="say">/strateg і ваша думка</td></tr>
         <tr><td>Прочитати, що зроблено</td><td>чат «Нічна зміна» у списку ліворуч</td><td class="soft">лише прочитати</td></tr>
-        <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий PR №… / Не зливай №…, бо…</td></tr>
+        <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий збірку / Злий збірку без №… / Злий PR №…</td></tr>
         <tr><td>Зробити щось конкретне зараз</td><td>новий чат</td><td class="say">Візьми задачу …</td></tr>
         <tr><td>Запустити зміну вдень</td><td>новий чат</td><td class="say">/nichna-zmina</td></tr>
         <tr><td>Подивитися, чого заводик навчився</td><td>новий чат</td><td class="say">/retro</td></tr>
@@ -165,7 +165,8 @@ const STATIONS = [
     { id: 'gate', name: 'Ворота', who: 'скрипт: чи не стало гірше' },
     { id: 'review', name: 'Рецензент', who: 'агент reviewer, незалежно' },
     { id: 'pr', name: 'Чернетка PR', who: 'main не змінено' },
-  ], rule: 'Не пройшло ворота чи рецензента — назад до коду, не більше двох кіл. Далі або є питання — задача чекає на вас.', later: ['Інтегратор', 'перевірятиме готові задачі разом, у гілці nightly'] },
+    { id: 'build', name: 'Збірка', who: 'інтегратор: готове — разом' },
+  ], rule: 'Не пройшло ворота чи рецензента — назад до коду, не більше двох кіл. Далі або є питання — задача чекає на вас.' },
   { zone: 'you', title: 'Знову ви', items: [
     { id: 'merge', name: 'Ваше «злий»', who: 'лише ви' },
     { id: 'release', name: 'Реліз', who: 'лише ви' },
@@ -175,8 +176,8 @@ const STAGES = [
   ['1', 'Ворота, черга задач, агенти, запобіжник, зміна за розкладом, захист main', 'ok', 'працює'],
   ['2а', 'Рамка продукту, журнал рішень, стратег', 'ok', 'працює'],
   ['4', 'Щотижнева ретроспектива: пропонує, як не повторювати тих самих вад', 'ok', 'працює'],
+  ['3а', 'Інтегратор: готові задачі перевіряються разом, у гілці nightly', 'ok', 'збудовано; вмикає власник'],
   ['2б', 'Планувальник, перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'після 5 чистих змін, з них 2 нічні; 60 % узятих задач — до PR'],
-  ['3а', 'Гілка nightly й інтегратор: готові задачі перевіряються разом', '', 'після 2б'],
   ['3б', 'Два виконавці одночасно', '', 'лише якщо бракуватиме часу, а не ліміту'],
 ];
 const STEP_NAMES = [['plan', 'План'], ['code', 'Тест і код'], ['gate', 'Ворота'], ['review', 'Рецензент']];
@@ -205,7 +206,10 @@ function markLost(z, now) {
   for (const s of steps) s.lost = !s.end && now - Date.parse(s.last || s.start) > (s.stage === 'gate' ? z.silentMs.gate : z.silentMs.agent);
   const shift = z.shift && { ...z.shift, lost: !z.shift.end && (z.shift.lost || now - Date.parse(z.shift.last) > z.silentMs.agent) };
   const working = steps.filter((s) => !s.end && !s.lost && !(shift?.lost && s.task)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
-  return { ...z, shift, outside: recent, working };
+  // Між додаванням двох задач ідуть ворота; вони озиваються самі.
+  const gate = z.outside.find((s) => s.branch === 'nightly-proba' && !s.end);
+  const build = z.build && { ...z.build, lost: z.build.state === 'working' && now - Math.max(Date.parse(z.build.at), gate ? Date.parse(gate.last || gate.start) : 0) > z.silentMs.gate };
+  return { ...z, shift, build, outside: recent, working };
 }
 
 /**
@@ -261,7 +265,8 @@ const priority = (i) => Number(i.labels.map((l) => l.match(/^пріоритет-
 const sortTasks = (xs) => xs.sort((a, b) => priority(a) - priority(b) || a.number - b.number);
 const row = (i, note) => el('li', {}, el('a', { class: 'num', href: `https://github.com/${REPO}/${i.pr ? 'pull' : 'issues'}/${i.number}`, target: '_blank', rel: 'noopener' }, `№${i.number}`), el('div', {}, i.title, note ? el('div', { class: 'soft small' }, note) : null));
 /** Відкритий PR, який закриває цю задачу. */
-const openPr = (number, issues) => issues?.find((i) => i.pr && i.closes?.includes(number))?.number || null;
+const isBuild = (i) => i.pr && /^Збірка /.test(i.title);
+const openPr = (number, issues) => issues?.find((i) => i.pr && !isBuild(i) && i.closes?.includes(number))?.number || null;
 const empty = (text) => el('li', { class: 'soft', style: 'display:block' }, text);
 
 function renderNow(z, now) {
@@ -315,6 +320,11 @@ function renderLine(z, now) {
     merge: drafts ? [`чекає на вас: ${drafts}`, 'wait'] : drafts === 0 ? ['нічого не чекає', ''] : null,
     pr: active && issues ? [`у цій зміні: ${z.shift.tasks.filter((t) => openPr(t.number, issues)).length}`, ''] : null,
   };
+  const { build } = z;
+  if (build?.state === 'working' && !build.lost) live.build = [`додаю №${build.now}${build.tasks.length ? ` до ${build.tasks.map((n) => `№${n}`).join(', ')}` : ''}`, 'on'];
+  else if (build?.lost) live.build = ['немає звістки', ''];
+  else if (build?.state === 'ready') live.build = [`${day(build.at)}: ${build.tasks.map((n) => `№${n}`).join(', ')}`, ''];
+  else if (build?.state === 'failed') live.build = [`${day(build.at)}: не перевірено`, ''];
   for (const id of ['plan', 'code', 'gate', 'review']) {
     const s = at(id).at(-1);
     if (s) live[id] = [`${s.task ? `задача ${s.task}` : 'поза зміною'}: ${stepView(s, [s], now).text}`, 'on'];
@@ -369,7 +379,9 @@ function renderLists(z) {
   const together = sortTasks(all.filter((i) => !i.pr && has(i, 'зі-мною')));
   // Дані застаріли — «нічого» не кажемо.
   const fill = (id, rows, none) => $(id).replaceChildren(...(note ? [empty(note), ...rows] : rows.length ? rows : [empty(none)]));
-  fill('you', [...prs.map((i) => row(i, `Відкрита пропозиція${i.draft ? ', чернетка' : ''}: «Злий PR №${i.number}» або «Не зливай»`)), ...stuck.map((i) => row(i, 'Питання до вас: /strateg'))], 'Нічого: відкритих пропозицій і питань немає.');
+  const build = prs.find(isBuild);
+  const inBuild = (i) => build && !isBuild(i) && i.closes?.length > 0 && i.closes.every((n) => build.closes?.includes(n));
+  fill('you', [...prs.sort((a, b) => isBuild(b) - isBuild(a)).map((i) => row(i, isBuild(i) ? `Готові задачі, перевірені разом: «Злий збірку» або «Злий збірку без №…»` : inBuild(i) ? `Уже у збірці №${build.number}: окремо зливати не треба` : `Відкрита пропозиція${i.draft ? ', чернетка' : ''}: «Злий PR №${i.number}» або «Не зливай»`)), ...stuck.map((i) => row(i, 'Питання до вас: /strateg'))], 'Нічого: відкритих пропозицій і питань немає.');
   fill('queue', queue.map((i) => row(i, running.has(i.number) ? 'у поточній зміні' : `пріоритет ${priority(i) === 9 ? 'не вказано' : priority(i)}`)), 'Порожня. Нові задачі дає розмова: /strateg');
   fill('together', together.map((i) => row(i)), 'Немає.');
 }

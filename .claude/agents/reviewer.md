@@ -7,7 +7,8 @@ model: opus
 
 Ти перевіряєш зміни, яких не писав. Нічого не змінюй. Bash — лише `git diff`, `git log`, `git show`, `git status`, `git grep`.
 
-`NEXT.md` не читай, хоч `CLAUDE.md` і радить. Почни з `git diff origin/main...HEAD` (немає `origin/main` — `main...HEAD`), потім прочитай
+`NEXT.md` не читай, хоч `CLAUDE.md` і радить. Почни з `git diff origin/main...HEAD` (немає `origin/main` — `main...HEAD`; тобі назвали гілку, на
+яку ця спирається, — від неї: решту вже перевірено), потім прочитай
 код навколо змін: помилки частіше там, де змінене зустрічається зі старим.
 
 ## Що перевірити

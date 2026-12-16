@@ -75,6 +75,7 @@
 | `scripts/eval-amendments.mjs` | те саме для `check_amendments` (з порівняльною таблицею); `--json --cases <список>` — статус кожної інструкції; `--src <тека>` — інший код |
 | `scripts/gate.mjs`, `scripts/lib/gate-compare.mjs`, `scripts/lib/offline.mjs` | ворота `npm run gate` (розділ 7): запуск і звіт; пороги; спільне для офлайн-скриптів |
 | `scripts/night.mjs`, `.claude/skills/nichna-zmina`, `.claude/agents` | нічна зміна (розділ 7): вибір задач і звіт; порядок роботи; ролі |
+| `scripts/integrate.mjs` | інтегратор (`docs/FACTORY.md`, «Збірка»): складає готові PR зміни по одній, після кожного — ворота; команди для GitHub друкує, а не виконує |
 | `scripts/retro.mjs`, `.claude/skills/retro`, `.claude/agents/retro.md` | ретроспектива (`docs/FACTORY.md`, «Як заводик поліпшує сам себе»): лічба й перевірка доказів — скрипт, висновки — агент |
 | `docs/PRODUCT.md`, `docs/decisions/`, `docs/FACTORY.md` | рамка продукту (змінює лише власник), журнал рішень, опис розробки агентами |
 | `.claude/agents/strategist.md`, `.claude/skills/strateg` | стратег: розмова з власником про напрям, запис рішень |
