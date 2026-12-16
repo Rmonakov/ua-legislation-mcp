@@ -60,6 +60,8 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(desc('check_amendment_effects'), /це зауваження до проєкту/);
     assert.match(desc('make_comparison_table'), /«до таблиці не увійшли», людина заповнює сама/);
     assert.match(desc('draft_amendments'), /«НЕ СКЛАДЕНО» — так і скажи/);
+    // Асистент, який бачить лише дані відповіді, має знати, де в них готова довідка і що її подають дослівно.
+    assert.match(desc('check_references'), /«Довідка про перевірку»[^.]*summaryText[^.]*дослівно/);
 
     // Методика висновку — для асистентів без навичок Claude (ChatGPT): текст навички без заголовка YAML.
     const guide = text(await client.callTool({ name: 'get_guide', arguments: { topic: 'vysnovok' } }));
@@ -193,7 +195,19 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(crt, /Нерозпізнані згадки \(перевірте вручну\):\n• рядок 2 — постановою Кабінету Міністрів України від 01\.01\.2020 № 9999/);
     assert.equal(cr.structuredContent.items.length, 3);
     assert.equal(cr.structuredContent.unresolved.length, 1);
+    // Довідка про перевірку — і в даних: дослівно той самий текст, що на початку текстової відповіді, разом з «⚠» і «Не перевірено».
+    const summaryEnd = crt.indexOf('\n\nПеревірка посилань на акти України');
+    assert.ok(summaryEnd > 0, 'довідка — першим блоком текстової відповіді');
+    const summaryData = cr.structuredContent.summaryText;
+    assert.equal(summaryData, crt.slice(0, summaryEnd));
+    assert.match(summaryData, /^Довідка про перевірку \(/);
+    assert.match(summaryData, /\n• Передано на перевірку текст: 2 рядки, /);
+    assert.match(summaryData, /\n⚠ Статті й пункти: 3 — немає в редакції: 1 \(рядки 1\)\./);
+    assert.match(summaryData, /\nНе перевірено: [^\n]*нерозпізнаних згадок: 1 \(рядки 2\)[^\n]*$/);
     const crDate = await client.callTool({ name: 'check_references', arguments: { text: projectText, date: 'вчора' } });
+    // Перевірки не було — немає й довідки.
+    assert.match(text(crDate), /Не вдалося прочитати дату «вчора»/);
+    assert.equal(crDate.structuredContent, undefined);
 
     // check_amendments: інструкції змін → статус у редакції, eId, посилання; майбутня редакція; нерозпізнане окремо.
     const amendText = [
