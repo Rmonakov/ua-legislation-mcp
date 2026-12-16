@@ -5,7 +5,7 @@
 // кеш), з межею кількості актів і тим самим лімітом часу, що в check_references. Що не переглянуто — так і кажемо;
 // «посилань немає» — лише коли переглянуто всі акти повного переліку (правило 8 CLAUDE.md). Форму погодив власник 10.12.2026.
 
-import { findTarget, toRef } from './amendments.js';
+import { STATUS_LABEL, findTarget, toRef } from './amendments.js';
 import { checkAmendments } from './check-amendments.js';
 import { resolveAll } from './check-references.js';
 import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
@@ -164,6 +164,57 @@ export function collectTargets(a) {
     }
   });
   return [...byEid.values()].sort((x, y) => KIND_ORDER[x.kind] - KIND_ORDER[y.kind] || x.n - y.n);
+}
+
+/** На речення, назву, вступну частину не посилаються як на елемент акта. */
+const NOT_REFERENCED = new Set(['sentence', 'heading', 'title', 'preamble']);
+const ELEMENT_OPS = new Set(['delete_element', 'restate', 'renumber']);
+const ELEMENT_VERB = /(?<![\p{L}])(виключити|викласти|вважати)(?![\p{L}])/giu;
+const WORDS_MARK = /(?<![\p{L}])(?:слова|слово|цифри|цифру|число|знаки|знак)(?![\p{L}])/giu;
+const ELEMENT_WORD = /(?<![\p{L}])(?:(?:під)?пункт|абзац|стат(?:т|ей)|частин|(?:під)?розділ|глав|додат|позиці|приміт|речен)/iu;
+
+/**
+ * Нерозібрана інструкція може виключати, перенумеровувати чи викладати елемент: таке дієслово є поза лапками. Виключення
+ * самих слів («слово «…» виключити») — ні; якщо між «слово» і «виключити» названо ще й елемент — вважаємо, що може.
+ */
+function mayTouchElement(raw) {
+  let t = String(raw ?? '');
+  for (let was = ''; was !== t;) {
+    was = t;
+    t = t.replace(/«[^«»]*»/gu, ' ');
+  }
+  t = t.replace(/«[^«»]*…$/u, ' '); // текст у лапках триває в наступних рядках
+  return [...t.matchAll(ELEMENT_VERB)].some((m) => {
+    if (m[1].toLowerCase() !== 'виключити') return true;
+    const before = t.slice(0, m.index);
+    const mark = [...before.matchAll(WORDS_MARK)].pop();
+    return !mark || ELEMENT_WORD.test(before.slice(mark.index));
+  });
+}
+
+/**
+ * Виключення, перенумерації й нові редакції, яких сервер не застосував: цілями вони не стали, тож посилань на ці елементи
+ * ніхто не шукав — називаємо кожну (правило 8). Не повторюємо того, про що є власний рядок: зміни окремим документом
+ * (annexed) і акти, не перевірені цілком (notCheckedActs).
+ */
+function unverifiedChanges(res) {
+  const skippedActs = new Set(res.acts.filter((e) => e.notChecked).map((e) => e.nreg));
+  return res.rep.results
+    .filter(({ ins, r, nreg }) => {
+      if (r.status === 'ok' || r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
+      if (NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return false;
+      return ins.op ? ELEMENT_OPS.has(ins.op) : mayTouchElement(ins.raw);
+    })
+    .map(({ ins, r, nreg }) => ({
+      instruction: ins.n,
+      line: ins.line,
+      nreg: nreg || null,
+      // Слова проєкту, а не r.path: за іншої лічби абзаців там може бути інший абзац.
+      element: (ins.op && ins.op !== 'renumber' && ins.targetRef) || `«${short(ins.raw).replace(/[\s.;]+$/u, '')}»`,
+      status: r.status,
+      label: r.label || STATUS_LABEL[r.status] || r.status,
+      problem: r.problems?.[0] || null,
+    }));
 }
 
 /** Рядки, що не є текстом норми: примітки бази «{…}» і такі самі примітки в дужках («(Абзац перший пункту 2 із змінами, внесеними згідно з …»). */
@@ -432,9 +483,23 @@ export function effectsView(res) {
     instructions: res.rep.results.length,
     notChecked: res.rep.results.filter((x) => x.r.status === 'not_checked').length,
     annexed: res.rep.results.filter((x) => x.ins?.annexed).length,
+    unverified: unverifiedChanges(res),
     stopReason: res.stopReason || null,
     limits: res.limits,
   };
+}
+
+/** Перелік повний, без «і ще N»: пропущене людина прочитала б як перевірене. */
+function unverifiedNote(v) {
+  if (!v.unverified.length) return [];
+  return [
+    '',
+    `Наслідків цих змін не перевірено (сервер їх не застосував): ${v.unverified.length}. Посилання на ці елементи звірте вручну:`,
+    ...v.unverified.map((u) => {
+      const why = u.problem && (u.status === 'unrecognized' || u.status === 'unsupported') ? ` — ${u.problem}` : '';
+      return `• зміна № ${u.instruction}, рядок ${u.line}${u.nreg ? ` (${u.nreg})` : ''} — ${u.element}: ${u.label}${why}`;
+    }),
+  ];
 }
 
 const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»`;
@@ -449,8 +514,8 @@ export function effectsText(v) {
   // Нова редакція чи зміни окремим документом («що додається») сервер не застосовує — і їхніх наслідків не бачить.
   const annexedNote = v.annexed ? ['', `Змін, викладених окремим документом («в редакції, що додається», «зміни, що додаються»): ${v.annexed}. Їх сервер не застосовував, тож посилання на елементи, які вони викладають наново, виключають чи перенумеровують, не перевірено — звірте вручну.`] : [];
   if (!v.targets) {
-    out.push('', 'Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів — посилань для перевірки немає.');
-    out.push(...annexedNote);
+    out.push('', `Серед змін, які сервер зміг застосувати, немає виключення, перенумерації чи нової редакції елементів${v.unverified.length ? '' : ' — посилань для перевірки немає'}.`);
+    out.push(...annexedNote, ...unverifiedNote(v));
     const pending = v.acts.filter((a) => a.notChecked);
     if (pending.length || v.notChecked) out.push(...notCheckedActs(v));
     out.push('', 'Зміни, які сервер не застосував (помилки, «не розпізнано»), тут не враховано — дивіться check_amendments.');
@@ -463,7 +528,7 @@ export function effectsText(v) {
   out.push('', `Підсумок: виключаються чи перенумеровуються елементів — ${sev}; викладаються в новій редакції — ${counts.restate || 0}.`);
   out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).`);
   for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a)}`);
-  out.push(...annexedNote);
+  out.push(...annexedNote, ...unverifiedNote(v));
 
   for (const a of v.acts) {
     if (!a.targets.length) continue;
