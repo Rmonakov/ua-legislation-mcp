@@ -217,10 +217,12 @@ export async function integrate(argv, { cwd = process.cwd(), cfg = loadGateConfi
   async function build() {
     const { take, skip, builds } = look();
     // Закриті без злиття: їхніх гілок на GitHub може вже не бути, а самі коміти GitHub зберігає.
-    const rejected = take.length < 2 ? [] : gh('pr', 'list', '--state', 'closed', '--limit', '200', '--json', 'number,headRefName,headRefOid,isCrossRepository,mergedAt')
-      .filter((p) => !p.mergedAt && !p.isCrossRepository && taskOf(p.headRefName))
-      .map((p) => ({ task: taskOf(p.headRefName), pr: p.number, sha: p.headRefOid }));
-    for (const p of rejected) {
+    const closed = take.length < 2 ? [] : gh('pr', 'list', '--state', 'closed', '--limit', '200', '--json', 'number,headRefName,headRefOid,isCrossRepository,mergedAt')
+      .filter((p) => !p.mergedAt && !p.isCrossRepository);
+    const rejected = closed.filter((p) => taskOf(p.headRefName)).map((p) => ({ task: taskOf(p.headRefName), pr: p.number, sha: p.headRefOid }));
+    // Остання незлита збірка, хоч би й закрита: якщо її вже закрито, а нову не опубліковано, повторний запуск однаково скаже, що нового.
+    const before = [...builds, ...closed.filter((p) => BUILD.test(p.headRefName))].sort((a, b) => b.number - a.number)[0];
+    for (const p of [...rejected, ...(before ? [{ pr: before.number, sha: before.headRefOid }] : [])]) {
       try { git(['cat-file', '-e', `${p.sha}^{commit}`]); } catch { git(['fetch', '-q', 'origin', `refs/pull/${p.pr}/head`]); }
     }
 
@@ -261,7 +263,6 @@ export async function integrate(argv, { cwd = process.cwd(), cfg = loadGateConfi
       const now = new Date();
       const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
       // Власник погоджував стару збірку: чого в ній не було, без його слова зливати не можна.
-      const before = [...builds].sort((a, b) => b.number - a.number)[0];
       const added = before ? r.tasks.filter((t) => !inside(t.sha, before.headRefOid)) : []; // і задача, яку відтоді змінили
       const taken = git(['for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin/nightly']).split('\n').filter(Boolean);
       const to = target({ builds, sha: r.sha, date, inside, taken });

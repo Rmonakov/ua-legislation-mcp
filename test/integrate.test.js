@@ -170,6 +170,7 @@ test('усе разом: від GitHub до команд; відхилене з�
   for (const x of [...take, onClosed]) fs.appendFileSync(runs, `${JSON.stringify({ head: x.sha, dirty: false, baseRef: null, code: 0 })}\n`);
   const row = (x) => ({ number: x.pr, title: x.title, headRefName: `night/${x.task}-x`, headRefOid: x.sha, isCrossRepository: false, author: { login: 'owner' }, files: [] });
   let prs = [...take, onClosed].map(row);
+  let shut = []; // збірки, які сесія вже закрила
   const labels = {};
   const events = [];
   const hubDown = { on: false };
@@ -177,7 +178,7 @@ test('усе разом: від GitHub до команд; відхилене з�
     if (hubDown.on) throw new Error('GitHub не відповів');
     return group === 'repo' ? { owner: { login: 'owner' } }
       : group === 'issue' ? [96, 99, 101, 108].map((number) => ({ number, labels: (labels[number] || []).map((name) => ({ name })) }))
-        : a.includes('closed') ? [{ ...row(closed), mergedAt: null }] : prs;
+        : a.includes('closed') ? [{ ...row(closed), mergedAt: null }, ...shut] : prs;
   };
   const count = () => fs.readFileSync(runs, 'utf8').trim().split('\n').length;
   const call = async (...argv) => {
@@ -212,6 +213,13 @@ test('усе разом: від GitHub до команд; відхилене з�
   assert.match(three.text, /Нового проти попередньої збірки: №101\. Власник цього ще не бачив/);
   assert.doesNotMatch(one.text, /Нового проти/);
   assert.match(three.text, new RegExp(`по одній команді:\\ngh pr close ${one.saved.branch}\\ngit push`));
+
+  // Стару закрито, а нову опублікувати не вдалося: другий запуск так само скаже, що нового.
+  prs = take.map(row);
+  shut = [{ ...build, mergedAt: null }];
+  assert.match((await call()).text, /Нового проти попередньої збірки: №101/);
+  prs = [...take.map(row), build];
+  shut = [];
 
   // Лишилася одна готова: нової збірки немає, а стару все одно треба закрити.
   labels[101] = ['потрібна-людина'];
