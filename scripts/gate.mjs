@@ -130,11 +130,24 @@ export function checkPrivateDir(name, dir) {
   }
 }
 
+/**
+ * Прибрати тимчасову теку прогону. На Windows її може на мить тримати інша програма (антивірус, індексація): кілька спроб, а не вийшло —
+ * лишити наступному прогонові. Результат перевірки від прибирання не залежить.
+ */
+function removeRun(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Проміжні результати перерваних прогонів (старші за добу — щоб не зачепити прогін, який іде зараз). */
 function removeStaleRuns(dir) {
   for (const n of fs.readdirSync(dir)) {
     const p = path.join(dir, n);
-    if (n.startsWith('run-') && Date.now() - fs.statSync(p).mtimeMs > 86_400_000) fs.rmSync(p, { recursive: true, force: true });
+    if (n.startsWith('run-') && Date.now() - fs.statSync(p).mtimeMs > 86_400_000) removeRun(p);
   }
 }
 
@@ -383,7 +396,7 @@ async function gate(argv, log) {
       log(`Корпус: ${list.amendments.length} справ зі змінами, ${list.references.length} текстів із посиланнями; процесів ${jobs}…`);
       result = compare(...Object.values(await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, cases: cfg.cases, work, jobs, shards })), list, confirmed, LIMITS);
     } finally {
-      fs.rmSync(work, { recursive: true, force: true });
+      if (!removeRun(work)) log('  тимчасову теку воріт не вдалося прибрати — це зробить наступний прогін, коли їй мине доба');
     }
     if (cacheState(cacheDir) !== before) result.unverifiable.push('кеш порталу змінився під час прогону (працював інший процес сервера) — запустіть ще раз');
     if (codeState(repo) !== state) result.unverifiable.push('код змінився під час прогону — запустіть ще раз, коли правки завершено');
