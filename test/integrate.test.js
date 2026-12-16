@@ -97,6 +97,8 @@ test('збірка: задача, що спирається на вийняту,
   assert.deepEqual(both.tasks.map((x) => x.task), [96, 99]);
   const without = await assemble({ take: [b], skip: [{ ...a, reason: 'мітка' }], git: r.git, check: pass });
   assert.deepEqual([without.sha, without.skip.at(-1).reason], [null, 'спирається на №96, якої у збірці немає']);
+  // Номер PR не важить, якщо вся відкладена задача — всередині цієї.
+  assert.equal((await assemble({ take: [{ ...b, pr: 1 }], skip: [{ ...a, reason: 'мітка' }], git: r.git, check: pass })).sha, null);
   // PR 96 власник закрив без злиття — через 99 вона теж не повернеться.
   const closed = await assemble({ take: [b], rejected: [a], git: r.git, check: pass });
   assert.deepEqual([closed.sha, closed.skip.map((x) => x.task)], [null, [99]]);
@@ -206,7 +208,9 @@ test('усе разом: від GitHub до команд; відхилене з�
   // «Злий збірку без №99»: мітка на задачі діє і цього разу, і надалі. Стару збірку зливати не можна, її закриваємо першою; 101 тепер складається.
   labels[99] = ['потрібна-людина'];
   const three = await call();
-  assert.deepEqual([saved().tasks.map((x) => x.task), saved().branch !== one.saved.branch], [[96, 101], true]);
+  assert.deepEqual([saved().tasks.map((x) => x.task), saved().branch !== one.saved.branch, saved().added], [[96, 101], true, [101]]);
+  assert.match(three.text, /Нового проти попередньої збірки: №101\. Власник цього ще не бачив/);
+  assert.doesNotMatch(one.text, /Нового проти/);
   assert.match(three.text, new RegExp(`по одній команді:\\ngh pr close ${one.saved.branch}\\ngit push`));
 
   // Лишилася одна готова: нової збірки немає, а стару все одно треба закрити.
@@ -216,6 +220,12 @@ test('усе разом: від GitHub до команд; відхилене з�
   const four = await call();
   assert.deepEqual([four.code, saved().branch, saved().closed], [0, null, [140]]);
   assert.match(four.text, new RegExp(`gh pr close ${one.saved.branch}$`));
+
+  // Недороблене лишилося в робочій копії — теж видно у звіті, а не мовчки.
+  fs.writeFileSync(path.join(wt, 'lyshok.txt'), 'x');
+  await assert.rejects(call(), /незакомічені/);
+  assert.match(saved().stopped, /незакомічені/);
+  fs.rmSync(path.join(wt, 'lyshok.txt'));
 
   // GitHub не відповів: звіт зміни дізнається про це, а сторінка не показуватиме, що збірка йде.
   hubDown.on = true;

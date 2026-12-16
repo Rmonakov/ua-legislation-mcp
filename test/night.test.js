@@ -114,6 +114,8 @@ test('звіт: збірка — з адресою PR; що не ввійшло 
   assert.deepEqual(reportProblems(unpublished), []);
   assert.match(reportText(unpublished, '2026-12-17'), /складено \(задачі 96, 101\), але не опубліковано: GitHub не відповів\. Зливати нічого/);
   assert.doesNotMatch(reportText(unpublished, '2026-12-17'), /Злий/);
+  // Нової немає, а стару закрити не вдалося — теж видно.
+  assert.match(reportText(r({ branch: null, tasks: [], skip: [], stopped: null, closed: [130], pr: null, note: 'PR 130 не закрито: GitHub не відповів' }), '2026-12-17'), /Збірки немає\. Стара збірка, PR 130, більше не чинна\. PR 130 не закрито/);
   assert.match(reportProblems(r({ pr: build.pr })).join(), /збірки немає/);
   assert.match(reportText(r(build), '2026-12-17'), /Збірка https:\S+140: задачі 96, 101 перевірено разом — «Злий збірку»\. Не ввійшли: №99 — разом із №96 стало гірше\./);
   assert.doesNotMatch(reportText(r({ branch: null, tasks: [], skip: [], stopped: null, pr: null }), '2026-12-17'), /бірк/); // готова одна задача — складати нічого

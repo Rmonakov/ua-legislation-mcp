@@ -73,7 +73,7 @@ export async function assemble({ take, skip = [], rejected = [], git, check, pro
     // Що ця задача додає до вже складеного. Серед цього є коміт давнішої задачі, якої у збірці немає, — вона повернулася б потай.
     const adds = new Set(lines(['rev-list', t.sha, `^${sha}`]));
     if (!adds.size) { out.push({ ...t, reason: tasks.length ? 'уже є у збірці' : 'уже в main' }); continue; }
-    const held = [...out, ...rejected].filter((x) => x.sha && x.pr < t.pr && commitsOf(x).some((c) => adds.has(c)));
+    const held = [...out, ...rejected].filter((x) => x.sha && (adds.has(x.sha) || (x.pr < t.pr && commitsOf(x).some((c) => adds.has(c)))));
     const needs = held.find((x) => adds.has(x.sha)) || held[0];
     if (needs) { out.push({ ...t, reason: `спирається на №${needs.task}, якої у збірці немає` }); continue; }
     let tree;
@@ -199,13 +199,13 @@ export async function integrate(argv, { cwd = process.cwd(), cfg = loadGateConfi
   }
 
   if (path.resolve(repo, git(['rev-parse', '--git-dir'])) === path.resolve(repo, git(['rev-parse', '--git-common-dir']))) throw new Error('збірку робимо лише в окремій робочій копії: в основній теці може бути чиясь робота');
-  if (git(['status', '--porcelain'])) throw new Error('у робочій копії є незакомічені зміни');
   fs.mkdirSync(path.join(repo, OUT), { recursive: true });
   const save = (x) => fs.writeFileSync(path.join(repo, OUT, 'zbirka.json'), `${JSON.stringify(x, null, 2)}\n`);
   const tell = (x) => journal({ kind: 'build', ...x });
   const nothing = { tasks: [], skip: [], stopped: null, branch: null, title: null };
   save({ ...nothing, stopped: 'збірку обірвано: до кінця вона не дійшла' }); // обірветься — звіт зміни так і скаже
   try {
+    if (git(['status', '--porcelain'])) throw new Error('у робочій копії є незакомічені зміни');
     return await build();
   } catch (err) {
     const why = line(err?.stderr || err?.message || err, 300);
@@ -260,14 +260,18 @@ export async function integrate(argv, { cwd = process.cwd(), cfg = loadGateConfi
     } else {
       const now = new Date();
       const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      // Власник погоджував стару збірку: чого в ній не було, без його слова зливати не можна.
+      const before = [...builds].sort((a, b) => b.number - a.number)[0];
+      const added = before ? r.tasks.filter((t) => !inside(t.sha, before.headRefOid)) : []; // і задача, яку відтоді змінили
       const taken = git(['for-each-ref', '--format=%(refname:lstrip=3)', 'refs/remotes/origin/nightly']).split('\n').filter(Boolean);
       const to = target({ builds, sha: r.sha, date, inside, taken });
       git(['branch', '-f', to.branch, r.sha]);
       const { title, body } = describe({ ...r, date });
       fs.writeFileSync(path.join(repo, OUT, 'zbirka.md'), body);
-      save({ ...result, branch: to.branch, title, closed: to.close.map((b) => b.number) });
+      save({ ...result, branch: to.branch, title, added: only(added), closed: to.close.map((b) => b.number) });
       tell({ state: 'ready', tasks: only(r.tasks), skip: only(r.skip), branch: to.branch });
       log(`\nЗбірка готова: задачі ${only(r.tasks).join(', ')}${r.stopped ? ` (решту не перевірено: ${r.stopped})` : ''}.`);
+      if (added.length) log(`Нового проти попередньої збірки: ${numbers(added)}. Власник цього ще не бачив — покажіть склад і спитайте, перш ніж зливати.`);
       // Спершу закрити старе: навіть якщо далі щось не вийде, відхилене не лишиться у відкритій збірці.
       commands.push(...to.close.map((b) => `gh pr close ${b.headRefName}`), `git push -u origin ${to.branch}`,
         to.pr ? `gh pr edit ${to.branch} --title "${title}" --body-file private/night/zbirka.md` : `gh pr create --draft --base main --head ${to.branch} --title "${title}" --body-file private/night/zbirka.md`);

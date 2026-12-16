@@ -162,9 +162,10 @@ export function reportProblems(r) {
 /** Рядок про збірку для власника. */
 function buildLine(b) {
   const out = b.skip?.length ? ` Не ввійшли: ${b.skip.map((t) => `№${t.task} — ${line(t.reason, 110)}`).join('; ')}.` : '';
-  if (b.branch && !b.pr) return `Збірку складено (задачі ${b.tasks.map((t) => t.task).join(', ')}), але не опубліковано: ${line(b.note)}. Зливати нічого.${out}`;
+  const old = b.closed?.length ? ` Стара збірка, PR ${b.closed.join(', ')}, більше не чинна.` : '';
+  if (b.branch && !b.pr) return `Збірку складено (задачі ${b.tasks.map((t) => t.task).join(', ')}), але не опубліковано: ${line(b.note)}. Зливати нічого.${out}${old}`;
   const rest = b.stopped ? ` Решту не перевірено: ${line(b.stopped, 110)}.` : '';
-  return `${b.branch ? `Збірка ${b.pr}: задачі ${b.tasks.map((t) => t.task).join(', ')} перевірено разом — «Злий збірку».` : 'Збірки немає.'}${out}${rest}`;
+  return `${b.branch ? `Збірка ${b.pr}: задачі ${b.tasks.map((t) => t.task).join(', ')} перевірено разом — «Злий збірку».` : 'Збірки немає.'}${out}${rest}${old}${b.note ? ` ${line(b.note)}` : ''}`;
 }
 
 const GATE = { 0: 'ворота пройдено', 1: 'ворота не пройдено', 2: 'ворота не змогли перевірити' };
@@ -182,7 +183,7 @@ export function reportText(r, date) {
     const what = t.result === 'pr' ? `чернетка ${t.pr}` : t.result.replace('-', ' ');
     out.push(`- Задача ${t.number}${t.title ? ` «${line(t.title, 90)}»` : ''}: ${what} (${facts}).${t.note ? ` ${line(t.note)}` : ''}`);
   }
-  if (r.build && (r.build.branch || r.build.skip?.length || r.build.stopped)) out.push(buildLine(r.build));
+  if (r.build && (r.build.branch || r.build.skip?.length || r.build.stopped || r.build.closed?.length || r.build.note)) out.push(buildLine(r.build));
   if (!r.tasks.length && !r.stopped) out.push('- Задач, які можна взяти, не було.');
   if (r.skipped?.length) out.push(`Пропущено: ${r.skipped.map((s) => `${s.number} — ${line(s.reason, 80)}`).join('; ')}.`);
   if (r.stopped) out.push(`Зупинено раніше: ${line(r.stopped)}`);
