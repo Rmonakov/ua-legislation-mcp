@@ -256,6 +256,7 @@ function pick(arg) {
   if (separate) {
     fs.mkdirSync(path.join(top, path.dirname(ACTIVE)), { recursive: true });
     fs.writeFileSync(path.join(top, ACTIVE), `${id}\n`);
+    fs.rmSync(path.join(path.dirname(path.join(repo, ACTIVE)), 'zbirka.json'), { force: true }); // збірка минулої зміни до цього звіту не належить
   }
   const picked = pickTasks({ owner: owner.login, issues, prs, branches, only: arg && !scheduled ? Number(arg) : null, night, integrator });
   if (separate) note({ kind: 'shift-start', id, scheduled, tasks: picked.tasks.map(({ number, title }) => ({ number, title })) });

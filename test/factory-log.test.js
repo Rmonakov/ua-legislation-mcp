@@ -31,6 +31,17 @@ const onPage = (events, min) => markLost(JSON.parse(JSON.stringify(buildState(ev
 const agent = (role, id, from, to) => [ev(from, 'agent-start', { role, id, branch: B }), ...(to ? [ev(to, 'agent-end', { role, id, branch: B })] : [])];
 const gate = (id, from, to, code) => [ev(from, 'gate-start', { id, branch: B }), ...(to ? [ev(to, 'gate-end', { id, code })] : [])];
 
+test('збірка: видно, що додається зараз; ворота озиваються — вона йде, мовчать — «немає звістки»; готове лишається', () => {
+  const b = (min, state, x = {}) => ev(min, 'build', { state, ...x });
+  const going = [b(0, 'working', { now: 96, tasks: [] }), b(1, 'working', { now: 99, tasks: [96] }), ev(1, 'gate-start', { id: 'g', branch: 'nightly-proba' })];
+  assert.deepEqual([onPage(going, 5).build.now, onPage(going, 5).build.tasks, onPage(going, 5).build.lost], [99, [96], false]);
+  assert.equal(onPage([...going, ev(30, 'gate-progress', { id: 'g', step: 'corpus' })], 40).build.lost, false);
+  assert.equal(onPage(going, 60).build.lost, true);
+  const ready = onPage([...going, b(50, 'ready', { tasks: [96, 99], skip: [101], branch: 'nightly/2026-12-17' })], 600).build;
+  assert.deepEqual([ready.state, ready.tasks, ready.lost], ['ready', [96, 99], false]);
+  assert.equal(onPage([START], 5).build, null);
+});
+
 test('стан: кроки задачі за порядком, ворота з поступом і кодом', () => {
   const s = buildState([
     START,

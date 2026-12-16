@@ -72,6 +72,40 @@ test('вибір: задачу, що змінює ворота чи правил
   for (const file of ['test/server.test.js', 'README.md', 'docs/DEVELOPMENT.md']) assert.equal(pick({ issues: [{ ...issues[0], body: `## Файли\n\`src/a.js\`, \`${file}\`.` }] }).tasks.length, 1, file);
 });
 
+test('вибір з інтегратором: спільний файл — від гілки першої задачі; чужий PR чи дві різні задачі — чекаємо', () => {
+  const it = (n, ...files) => ({ ...issue(n, ['можна-вночі']), body: `## Файли\n${files.map((f) => `\`${f}\``).join(', ')}` });
+  const pr = (number, headRefName, file, x = {}) => ({ number, state: 'OPEN', headRefName, body: '', files: [{ path: file }], ...x });
+  const go = (issues, prs = [], x = {}) => pick({ issues, prs, integrator: true, ...x });
+  // Дві задачі однієї зміни: гілки першої ще немає, тож лише її номер.
+  const two = go([it(96, 'src/a.js'), it(99, 'src/a.js', 'src/b.js'), it(101, 'src/c.js')]);
+  assert.deepEqual(two.tasks.map((t) => [t.number, t.after]), [[96, undefined], [99, { number: 96, branch: null }], [101, undefined]]);
+  assert.equal(two.integrate, true);
+  // Перша вже має PR зміни — спираємося на його гілку; гілка з форка чи чужий PR — чекаємо.
+  assert.deepEqual(go([it(99, 'src/a.js')], [pr(121, 'night/96-x', 'src/a.js')]).tasks[0].after, { number: 96, branch: 'night/96-x' });
+  for (const p of [pr(121, 'moya-hilka', 'src/a.js'), pr(121, 'night/96-x', 'src/a.js', { isCrossRepository: true })]) assert.match(go([it(99, 'src/a.js')], [p]).skipped[0].reason, /уже змінює PR 121/);
+  assert.match(go([it(99, 'src/a.js', 'src/b.js')], [pr(121, 'night/96-x', 'src/a.js'), pr(122, 'night/97-x', 'src/b.js')]).skipped[0].reason, /уже змінює/);
+  // PR збірки — ті самі задачі: файли в ньому нічого не займають.
+  assert.deepEqual(go([it(99, 'src/a.js')], [pr(130, 'nightly/2026-12-17', 'src/a.js')]).tasks[0].after, undefined);
+  // Без інтегратора все, як було.
+  assert.deepEqual(pick({ issues: [it(96, 'src/a.js'), it(99, 'src/a.js')] }).tasks.map((t) => t.number), [96]);
+  // Готових задач досить — нових не беремо, доки власник не вирішить; названу прямо — беремо.
+  const waiting = Array.from({ length: NIGHT.maxWaiting }, (_, n) => pr(200 + n, `night/${50 + n}-x`, `src/w${n}.js`));
+  const full = go([it(99, 'src/a.js')], waiting);
+  assert.deepEqual([full.tasks, /6 готових задач чекають/.test(full.stopped)], [[], true]);
+  assert.equal(go([it(99, 'src/a.js')], waiting, { only: 99 }).tasks.length, 1);
+  assert.equal(pick({ issues: [it(99, 'src/a.js')], prs: waiting }).tasks.length, 1);
+});
+
+test('звіт: збірка — з адресою PR; що не ввійшло й чого не перевірено, названо', () => {
+  const r = (build) => ({ start: T.start, end: T.end, tasks: [done()], build });
+  const build = { branch: 'nightly/2026-12-17', tasks: [{ task: 96, pr: 121 }, { task: 101, pr: 123 }], skip: [{ task: 99, pr: 122, reason: 'разом із №96 стало гірше' }], stopped: null, pr: 'https://github.com/o/r/pull/140' };
+  assert.deepEqual(reportProblems(r(build)), []);
+  assert.match(reportProblems(r({ ...build, pr: null })).join(), /немає адреси її PR/);
+  assert.match(reportProblems(r({ pr: build.pr })).join(), /збірки немає/);
+  assert.match(reportText(r(build), '2026-12-17'), /Збірка https:\S+140: задачі 96, 101 перевірено разом — «Злий збірку»\. Не ввійшли: №99 — разом із №96 стало гірше\./);
+  assert.match(reportText(r({ ...build, branch: null, pr: null, stopped: 'кеш змінився' }), '2026-12-17'), /Збірки немає\.[^]*Решту не перевірено: кеш змінився/);
+});
+
 test('вибір однієї названої задачі: за тими самими правилами', () => {
   const issues = [issue(3, ['можна-вночі', 'пріоритет-1']), issue(4, ['можна-вночі']), issue(5, ['зі-мною']), issue(6, ['можна-вночі'], 'stranger')];
   assert.deepEqual(pick({ issues, only: 4 }).tasks.map((t) => t.number), [4]);
