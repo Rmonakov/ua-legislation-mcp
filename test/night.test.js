@@ -66,6 +66,10 @@ test('вибір: задачу, що змінює ворота чи правил
   const r = pick({ issues });
   assert.deepEqual(r.tasks.map((t) => t.number), [2]);
   assert.match(r.skipped[0].reason, /лише разом із власником: scripts\/lib\/gate-compare\.mjs/);
+  for (const file of ['test/guard.test.js', 'CLAUDE.md', 'package.json', '.claude/settings.json', '.claude', 'docs/FACTORY.md', 'test/eval-amendments.test.js']) {
+    assert.match(pick({ issues: [{ ...issues[0], body: `## Файли\n\`src/a.js\`, \`${file}\`.` }] }).skipped[0]?.reason || 'взято', /лише разом/, file);
+  }
+  for (const file of ['test/server.test.js', 'README.md', 'docs/DEVELOPMENT.md']) assert.equal(pick({ issues: [{ ...issues[0], body: `## Файли\n\`src/a.js\`, \`${file}\`.` }] }).tasks.length, 1, file);
 });
 
 test('вибір однієї названої задачі: за тими самими правилами', () => {

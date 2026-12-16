@@ -56,6 +56,7 @@ test('лічба: чисті зміни — лише з PR, про які вже
   const withPr = { ...A, tasks: A.tasks.map((t) => ({ ...t, pr: 'https://github.com/o/r/pull/96' })) };
   assert.equal(sum({ shifts: [withPr], prs: [open] }).clean.shifts, 0);
   assert.equal(sum({ shifts: [withPr], prs: [{ ...open, state: 'MERGED' }] }).clean.shifts, 1);
+  assert.equal(sum({ shifts: [withPr], prs: [{ ...open, state: 'CLOSED', closedAt: '2026-12-19T10:00:00Z' }] }).clean.shifts, 0);
   assert.deepEqual(sum({ missed: [{ number: 130, title: 'x', createdAt: '2026-12-17T09:00:00Z' }] }).clean, { shifts: 1, nights: 0 });
   assert.deepEqual(sum({ shifts: [shift('a', A.start, [task(1, { result: 'питання' })])] }).clean, { shifts: 0, nights: 0 });
   const silent = sum({ prs: null, missed: null });
@@ -133,10 +134,13 @@ test('звіт: до 15 рядків, із доказами й тим, хто р
 });
 
 test('контур замкнуто: наступна ретроспектива каже, чи поменшало; не видно — так і каже', () => {
-  const past = [{ date: '2026-12-13', proposals: [{ title: 'Тест на старому коді', metric: 'тест' }, { title: 'Без міри', metric: null }], counts: { тест: 4 } }];
+  const past = [{ date: '2026-12-13', days: 7, proposals: [{ title: 'Тест на старому коді', metric: 'тест' }, { title: 'Без міри', metric: null }], counts: { тест: 4 } }];
   const d = sum({ past });
   assert.deepEqual(d.followUp, [{ date: '2026-12-13', title: 'Тест на старому коді', metric: 'тест', then: 4, now: 2 }]);
-  assert.match(reportText([], d, '2026-12-20'), /Після пропозиції 13\.12\.2026 «Тест на старому коді»: задач із цією вадою було 4, стало 2\./);
+  assert.match(reportText([], d, '2026-12-20'), /Після пропозиції 13\.12\.2026 «Тест на старому коді»: задач із цією вадою було 4, стало 2 \(чи її виконано/);
+  // Минулого разу рахували за місяць або записано було не все — числа не порівнянні.
+  assert.deepEqual(sum({ past: [{ ...past[0], days: 30 }] }).followUp, []);
+  assert.deepEqual(sum({ past: [{ ...past[0], counts: null }] }).followUp, []);
   // Вада зникла зовсім — це й є успіх, про який варто сказати.
   assert.equal(sum({ past, shifts: [shift('a', A.start, [task(1)])] }).followUp[0].now, 0);
   assert.match(reportText([], sum({ past, shifts: [shift('a', A.start, [task(1, { findings: null })])] }), '2026-12-20'), /скільки тепер — не видно/);

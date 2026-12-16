@@ -12,9 +12,8 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isProtected } from '../.claude/hooks/guard.mjs';
 import { checkPrivateDir, loadGateConfig } from './gate.mjs';
-import { FINDING_KINDS } from './night.mjs';
+import { FINDING_KINDS, humanOnly } from './night.mjs';
 import { writeFactoryPage } from './lib/factory-log.mjs';
 
 export const RETRO = {
@@ -28,10 +27,8 @@ export const RETRO = {
 export const MISSED = 'пропустили-ворота';
 const DAY = 86400000;
 const KINDS = ['тест', 'інструкція', 'поріг', 'задача'];
-/** Тести самих воріт, запобіжника й цих скриптів і опис заводика: формально вночі їх міняти можна, але це теж те, чим заводик судить себе. */
-const OWN_RULES = /^(test\/(gate|guard|night|retro|integrate|factory-log)\.test\.js|docs\/FACTORY\.md)$/i;
 /** Буденна зупинка: комп'ютер спав, скінчився ліміт, власник ще не відповів. Це не вада, і висновків із неї не роблять. */
-const ORDINARY = /^ніч пропущено|ліміт|чекають на «злий»/i;
+const ORDINARY = /^ніч пропущено|ліміт[^.;]*підписки|^ліміт|чекають на «злий»/i;
 
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^﻿/, ''));
 
@@ -95,14 +92,14 @@ export function summarize({ shifts, prs, missed, past = [], now = Date.now(), da
   const repeats = (k) => k.kind !== 'інше' && new Set([...k.tasks, ...k.examplesBefore.map((x) => x.task)]).size >= RETRO.repeatedIn;
   const spent = mine.map((s) => s.usage?.week).filter((w) => Number.isFinite(w?.before) && Number.isFinite(w?.after) && w.after >= w.before).reduce((n, w) => n + w.after - w.before, 0);
 
-  // Без пропущених вад — зміна, про PR якої вже вирішено (злито чи закрито) і після якої ніхто не записав вади, пропущеної воротами.
+  // Без пропущених вад — зміна, усі PR якої злито (відхилений — уже не «чисто») і після якої ніхто не записав вади, пропущеної воротами.
   const state = new Map((prs || []).map((p) => [p.number, p.state]));
   const lastMissed = Math.max(0, ...(missed || []).map((m) => Date.parse(m.createdAt)));
-  const decided = (s) => s.tasks.filter((t) => t.result === 'pr').every((t) => state.get(prOf(t)) !== 'OPEN');
+  const decided = (s) => s.tasks.filter((t) => t.result === 'pr').every((t) => !['OPEN', 'CLOSED'].includes(state.get(prOf(t))));
   const good = worked.filter((s) => Date.parse(s.start) > lastMissed && s.tasks.some((t) => t.result === 'pr') && decided(s));
-  // Чи допомогло: вид, якого мало поменшати після минулої пропозиції.
+  // Чи допомогло: вид, якого мало поменшати після минулої пропозиції. Порівнюємо лише однакові періоди, і лише коли тоді було записано все.
   const tasksNow = (kind) => findings.find((k) => k.kind === kind)?.tasks.length || 0;
-  const followUp = past.filter((r) => within(r.date, now - 60 * DAY, since + DAY)).flatMap((r) => r.proposals.filter((p) => p.metric && Number.isInteger(r.counts?.[p.metric]))
+  const followUp = past.filter((r) => r.days === days && within(r.date, now - 60 * DAY, since + DAY)).flatMap((r) => r.proposals.filter((p) => p.metric && Number.isInteger(r.counts?.[p.metric]))
     .map((p) => ({ date: r.date, title: p.title, metric: p.metric, then: r.counts[p.metric], now: complete(recorded) ? tasksNow(p.metric) : null })));
   return {
     from: new Date(since).toISOString(), to: new Date(now).toISOString(), days,
@@ -158,6 +155,7 @@ export function proposalProblems(list, d) {
     if (!Array.isArray(p?.files) || !p.files.length || !p.files.every(isFile)) bad('files — які саме файли змінювати (не теки), шляхи від кореня репозиторію');
     const known = p?.metric !== null && Object.hasOwn(FINDING_KINDS, p?.metric ?? '');
     if (p?.metric !== null && !known) bad(`metric — вид зауваження, якого має поменшати, або null: ${Object.keys(FINDING_KINDS).join(', ')}`);
+    if (p?.metric === 'інше') bad('metric «інше» — це різні вади, а не та сама: назвіть вид або null');
     const kind = known ? d.findings.find((k) => k.kind === p.metric) : null;
     const lists = known ? [keys([...(kind?.examples || []), ...(kind?.examplesBefore || [])])] : [keys(d.notPassed), keys(d.reworked), keys(d.waited)];
     const proof = Array.isArray(p?.evidence) ? p.evidence : [];
@@ -184,7 +182,7 @@ export function proposalProblems(list, d) {
 }
 
 /** Хто робитиме: усе, чим заводик судить сам себе, — лише разом із власником. */
-export const whoDoes = (p) => (p.kind === 'поріг' || p.kind === 'інструкція' || p.files.some((f) => isProtected(f) || OWN_RULES.test(path.posix.normalize(f))) ? 'зі-мною' : 'можна-вночі');
+export const whoDoes = (p) => (p.kind === 'поріг' || p.kind === 'інструкція' || p.files.some(humanOnly) ? 'зі-мною' : 'можна-вночі');
 
 const line = (s, max) => { const x = String(s || '').replace(/\s+/g, ' ').trim(); return x.length > max ? `${x.slice(0, max - 1)}…` : x; };
 const ua = (iso) => iso.slice(0, 10).split('-').reverse().join('.');
@@ -195,12 +193,12 @@ export function reportText(list, d, date) {
   const need = RETRO.clean;
   const out = [`# Ретроспектива ${ua(date)} (за ${d.days} днів)`, ''];
   out.push(tasks.taken ? `Змін: ${shifts.count}, з них нічних ${shifts.nights}. До PR дійшло ${tasks.pr} з ${tasks.taken} задач (${tasks.share} %)${tasks.tries > tasks.taken ? `, спроб ${tasks.tries}` : ''}.` : `Змін: ${shifts.count}. Жодної задачі не взято.`);
-  out.push(clean ? `Поспіль без записаних пропущених вад: змін ${clean.shifts} з ${need.shifts}, нічних ${clean.nights} з ${need.nights} (лише ті, про PR яких уже вирішено).` : `Чистих змін не порахувати: GitHub не відповів або там немає мітки «${MISSED}».`);
+  out.push(clean ? `Поспіль без записаних пропущених вад: змін ${clean.shifts} з ${need.shifts}, нічних ${clean.nights} з ${need.nights} (лише ті, усі PR яких злито).` : `Чистих змін не порахувати: GitHub не відповів або там немає мітки «${MISSED}».`);
   for (const kind of d.repeated.slice(0, 3)) {
     const k = d.findings.find((x) => x.kind === kind);
     out.push(`Повторюється: ${k.what} — задач ${k.tasks.length}${k.tasksBefore === null ? '' : ` (попередні ${d.days} днів — ${k.tasksBefore})`}.`);
   }
-  for (const x of d.followUp.slice(-2)) out.push(`Після пропозиції ${ua(x.date)} «${line(x.title, 60)}»: задач із цією вадою було ${x.then}, ${x.now === null ? 'скільки тепер — не видно' : `стало ${x.now}`}.`);
+  for (const x of d.followUp.slice(-2)) out.push(`Після пропозиції ${ua(x.date)} «${line(x.title, 60)}»: задач із цією вадою було ${x.then}, ${x.now === null ? 'скільки тепер — не видно' : `стало ${x.now}`} (чи її виконано — знає стратег).`);
   const dark = unknowns(d);
   if (dark.length) out.push(`Чого не видно: ${dark.join('; ')}.`);
   out.push('');
@@ -264,7 +262,7 @@ function report(file) {
   const text = reportText(list, d, date);
   let name = date;
   for (let n = 2; fs.existsSync(path.join(retroDir, `${name}.json`)); n += 1) name = `${date}-${n}`;
-  fs.writeFileSync(path.join(retroDir, `${name}.json`), `${JSON.stringify({ date, days: d.days, clean: d.clean, counts: Object.fromEntries(d.findings.map((k) => [k.kind, k.tasks.length])), proposals: list.map((p) => ({ ...p, label: whoDoes(p) })) }, null, 2)}\n`, { flag: 'wx' });
+  fs.writeFileSync(path.join(retroDir, `${name}.json`), `${JSON.stringify({ date, days: d.days, clean: d.clean, counts: complete(d.recorded) ? Object.fromEntries(Object.keys(FINDING_KINDS).map((k) => [k, d.findings.find((x) => x.kind === k)?.tasks.length || 0])) : null, proposals: list.map((p) => ({ ...p, label: whoDoes(p) })) }, null, 2)}\n`, { flag: 'wx' });
   fs.writeFileSync(path.join(retroDir, `${name}.md`), text, { flag: 'wx' });
   writeFactoryPage();
   console.log(text);

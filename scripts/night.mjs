@@ -43,11 +43,20 @@ export const FINDING_KINDS = {
 };
 const FINDING_LEVELS = ['блокує', 'бажано', 'поза-задачею'];
 
-/** Файли коду з розділу «Файли, яких стосується» (тести не рахуємо: їх доповнюють, а не переписують). */
-export function filesOf(body) {
+/** Усе, що названо в розділі «Файли, яких стосується». */
+function namedFiles(body) {
   const section = String(body || '').replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '').match(/^##\s*Файли[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m)?.[1] || '';
-  return [...new Set(section.match(/[\w./-]+\/[\w.-]+\.\w+/g) || [])].filter((f) => !f.startsWith('test/'));
+  return [...new Set(section.match(/[\w./-]*[\w-]\.\w+|\.[\w./-]*\w/g) || [])];
 }
+
+/** З них файли коду: тести не рахуємо — їх доповнюють, а не переписують. */
+export const filesOf = (body) => namedFiles(body).filter((f) => /\/[\w.-]+\.\w+$/.test(f) && !f.startsWith('test/'));
+
+/** Тести самих воріт, запобіжника й скриптів заводика та його опис: запобіжник їх не стереже, але це теж те, чим заводик судить себе. */
+const OWN_RULES = /^(test\/(gate|guard|night|retro|integrate|factory-log|eval-[\w-]+)\.test\.js|docs\/FACTORY\.md)$/i;
+
+/** Файл, який змінюють лише разом із власником. */
+export const humanOnly = (file) => isProtected(file) || OWN_RULES.test(path.posix.normalize(String(file).replace(/\\/g, '/')));
 
 /**
  * Які задачі брати: лише від власника репозиторію, з міткою «можна-вночі», за пріоритетом, потім за номером.
@@ -72,7 +81,7 @@ export function pickTasks({ owner, issues, prs, branches, only = null, night = N
     const shared = files.find((f) => busy.has(f));
     const reason = i.author?.login !== owner ? 'задачу створив не власник репозиторію'
       : i.labels.includes(STUCK) ? `мітка «${STUCK}»`
-      : files.some(isProtected) ? `змінює те, що лише разом із власником: ${files.find(isProtected)}`
+      : namedFiles(i.body).some(humanOnly) ? `змінює те, що лише разом із власником: ${namedFiles(i.body).find(humanOnly)}`
         : pr ? (pr.state === 'OPEN' ? `уже є відкритий PR ${pr.number}` : `PR ${pr.number} уже закрито — потрібне рішення людини`)
           : tried.length >= night.maxTries ? `не завершено вже ${tried.length} рази`
             : shared && tasks.length < night.maxTasks ? `${shared} уже змінює ${busy.get(shared)}`
