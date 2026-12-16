@@ -340,8 +340,9 @@ function renderShift(z, now) {
         v.cls === 'run' && s.total ? el('div', { class: 'bar' }, el('i', { style: `width:${Math.round((100 * s.done) / s.total)}%` })) : null);
     });
     const opened = t.result ? null : openPr(t.number, github?.issues); // є підсумок зміни — PR з іншого чату його не прикрашає
-    const url = pull(t.pr) || (opened ? `https://github.com/${REPO}/pull/${opened}` : null);
-    cells.push(el('div', { class: `step ${url ? 'ok' : t.result ? 'fail' : ''}` }, el('b', {}, 'Підсумок'), url ? el('a', { href: url, target: '_blank', rel: 'noopener' }, `PR ${url.split('/').pop()}`) : t.result ? t.result.replace('-', ' ') : 'ще ні'));
+    const own = pull(t.pr);
+    const url = own || (opened ? `https://github.com/${REPO}/pull/${opened}` : null);
+    cells.push(el('div', { class: `step ${own ? 'ok' : url ? 'past' : t.result ? 'fail' : ''}` }, el('b', {}, 'Підсумок'), url ? el('a', { href: url, target: '_blank', rel: 'noopener' }, `PR ${url.split('/').pop()}`) : t.result ? t.result.replace('-', ' ') : 'ще ні'));
     kids.push(el('div', { class: 'task' }, el('div', {}, el('span', { class: 'num' }, `№${t.number} `), t.title), el('div', { class: 'steps' }, cells)));
   }
   if (!shift) kids.push(el('p', { class: 'soft' }, !window.ZAVODYK ? 'Журналу не прочитано.' : 'Ще не було жодної зміни з цим журналом. Кроки задач з’являться тут, щойно почнеться наступна.'));

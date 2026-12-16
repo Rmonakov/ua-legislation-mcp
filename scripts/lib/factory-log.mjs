@@ -172,6 +172,10 @@ function replaceFile(file, text) {
 
 /** Перерахувати стан і покласти його поруч зі сторінкою. */
 export function writeState({ dir, nightDir }, now = Date.now()) {
+  // Спершу сторінка, потім стан: за ним відкрита вкладка перезавантажується — і має отримати вже нову.
+  const page = fs.readFileSync(PAGE, 'utf8');
+  const copy = path.join(dir, 'zavodyk.html');
+  if (!fs.existsSync(copy) || fs.readFileSync(copy, 'utf8') !== page) replaceFile(copy, page);
   const size = () => { try { return fs.statSync(path.join(dir, 'events.jsonl')).size; } catch { return 0; } };
   let state;
   // Поки писали, інший процес міг додати подію — тоді ще раз, щоб не лишити старішого стану.
@@ -182,9 +186,6 @@ export function writeState({ dir, nightDir }, now = Date.now()) {
     replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
     if (size() === before) break;
   }
-  const page = fs.readFileSync(PAGE, 'utf8');
-  const copy = path.join(dir, 'zavodyk.html');
-  if (!fs.existsSync(copy) || fs.readFileSync(copy, 'utf8') !== page) replaceFile(copy, page);
   return state;
 }
 
