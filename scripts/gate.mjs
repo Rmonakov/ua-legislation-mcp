@@ -138,11 +138,12 @@ function removeStaleRuns(dir) {
 }
 
 function parseArgs(argv) {
-  const out = { base: null, full: false };
+  const out = { base: null, full: false, jobs: 8 };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--full') out.full = true;
     else if (argv[i] === '--base' && argv[i + 1] && !argv[i + 1].startsWith('-')) out.base = argv[++i];
-    else throw new Unverifiable(`незрозумілий параметр «${argv[i]}»: є лише --base <версія> і --full`);
+    else if (argv[i] === '--jobs' && /^[1-8]$/.test(argv[i + 1] || '')) out.jobs = Number(argv[++i]);
+    else throw new Unverifiable(`незрозумілий параметр «${argv[i]}»: є лише --base <версія>, --full і --jobs <1–8>`);
   }
   return out;
 }
@@ -332,7 +333,7 @@ function checkList(cfg) {
 }
 
 async function gate(argv, log) {
-  const { base: baseRef, full } = parseArgs(argv);
+  const { base: baseRef, full, jobs: maxJobs } = parseArgs(argv);
   const repo = git(process.cwd(), ['rev-parse', '--show-toplevel']);
   const cfg = loadGateConfig();
   for (const k of ['reportsDir', 'mainDir']) checkPrivateDir(k, cfg[k]);
@@ -377,7 +378,7 @@ async function gate(argv, log) {
     const started = Date.now();
     try {
       const shards = list.amendments.length < 50 ? 1 : 3;
-      const jobs = Math.max(2, Math.min(2 * shards + 2, os.availableParallelism?.() ?? os.cpus().length, Math.floor(os.freemem() / 1.2e9)));
+      const jobs = Math.max(Math.min(2, maxJobs), Math.min(maxJobs, 2 * shards + 2, os.availableParallelism?.() ?? os.cpus().length, Math.floor(os.freemem() / 1.2e9)));
       log(`Корпус: ${list.amendments.length} справ зі змінами, ${list.references.length} текстів із посиланнями; процесів ${jobs}…`);
       result = compare(...Object.values(await runCorpus({ base: extractBase(repo, base, cfg.mainDir), head: repo, cases: cfg.cases, work, jobs, shards })), list, confirmed, LIMITS);
     } finally {
@@ -392,6 +393,8 @@ async function gate(argv, log) {
     const covered = (rows, all) => `${Math.round(100 - (100 * rows['бракує кешу'][1]) / (rows[all][1] || 1))} %`;
     log(`  охоплення (решті бракує текстів у кеші): зміни ${covered(result.numbers.amendments, 'інструкцій')}, посилання ${covered(result.numbers.references, 'статей і пунктів')}`);
     const n = (k) => result.lists[k].length;
+    if (confirmed.length) log(`  записів у confirmed.json (відповіді, підтверджені людиною): ${confirmed.length}`);
+    if (n('warnings')) log(`  зникли застереження при «так»: ${n('warnings')}`);
     log(`  нових помилок ${n('newErrors')}, зникло ${n('softErrors')}; нових «НЕМАЄ» ${n('newMissing')}, зникло ${n('softMissing')}; зникло «так» ${n('lost')}; інша відповідь про акт ${n('acts')}, про цитату ${n('quotes')}`);
   }
   log(`Корпус: ${corpusNote}`);
@@ -419,6 +422,9 @@ function saveDetails(text) {
 
 async function main() {
   let code;
+  try {
+    os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL); // за цим комп'ютером працює людина; дочірні процеси успадковують
+  } catch { /* не критично */ }
   try {
     code = await gate(process.argv.slice(2), (s) => console.log(s));
   } catch (err) {

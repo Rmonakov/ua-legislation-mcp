@@ -61,7 +61,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|PowerShell|WebFetch|mcp__.*__(navigate|preview_start|browser_batch)",
+        "matcher": "Bash|PowerShell|WebFetch|Edit|Write|NotebookEdit|mcp__.*__(navigate|preview_start|browser_batch)|mcp__.*[Ll]egislation.*",
         "hooks": [
           {
             "type": "command",

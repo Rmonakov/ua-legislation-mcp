@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { gatePassed } from '../.claude/hooks/guard.mjs';
 import { checkPrivateDir, loadGateConfig } from './gate.mjs';
 
 /** Усі числа й назви нічної зміни — тут; навичка бере їх із виводу pick. */
@@ -29,13 +30,21 @@ const READY = 'можна-вночі';
 const STUCK = 'потрібна-людина';
 const RESULTS = ['pr', STUCK, 'питання', 'не-завершено'];
 
+/** Файли коду з розділу «Файли, яких стосується» (тести не рахуємо: їх доповнюють, а не переписують). */
+export function filesOf(body) {
+  const section = String(body || '').replace(/\r\n/g, '\n').match(/^##\s*Файли[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m)?.[1] || '';
+  return [...new Set(section.match(/[\w./-]+\/[\w.-]+\.\w+/g) || [])].filter((f) => !f.startsWith('test/'));
+}
+
 /**
  * Які задачі брати: лише від власника репозиторію, з міткою «можна-вночі», за пріоритетом, потім за номером.
+ * Задачі, що змінюють ті самі файли (між собою чи з відкритим PR), разом не беремо: чернетки конфліктували б.
  * prs — PR цього репозиторію (без форків) у будь-якому стані; branches — локальні гілки; only — лише ця задача, за тими самими правилами.
  */
 export function pickTasks({ owner, issues, prs, branches, only = null, night = NIGHT }) {
   const tasks = [];
   const skipped = [];
+  const busy = new Map(prs.filter((p) => p.state === 'OPEN').flatMap((p) => (p.files || []).map((f) => [f.path, `PR ${p.number}`])));
   const priority = (labels) => Number(labels.map((l) => l.match(/^пріоритет-(\d)$/)?.[1]).find(Boolean) || 9);
   const mine = issues
     .map((i) => ({ ...i, labels: i.labels.map((l) => l.name) }))
@@ -46,13 +55,19 @@ export function pickTasks({ owner, issues, prs, branches, only = null, night = N
     const pr = prs.find((p) => !p.isCrossRepository && (p.headRefName.startsWith(prefix)
       || (p.state === 'OPEN' && new RegExp(`\\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?\\s+#${i.number}\\b`, 'i').test(p.body || ''))));
     const tried = branches.filter((b) => b.startsWith(prefix));
+    const files = filesOf(i.body);
+    const shared = files.find((f) => busy.has(f));
     const reason = i.author?.login !== owner ? 'задачу створив не власник репозиторію'
       : i.labels.includes(STUCK) ? `мітка «${STUCK}»`
         : pr ? (pr.state === 'OPEN' ? `уже є відкритий PR ${pr.number}` : `PR ${pr.number} уже закрито — потрібне рішення людини`)
           : tried.length >= night.maxTries ? `не завершено вже ${tried.length} рази`
-            : null;
+            : shared && tasks.length < night.maxTasks ? `${shared} уже змінює ${busy.get(shared)}`
+              : null;
     if (reason) skipped.push({ number: i.number, reason });
-    else if (tasks.length < night.maxTasks) tasks.push({ number: i.number, title: i.title, body: i.body, branchPrefix: prefix, taken: tried });
+    else if (tasks.length < night.maxTasks) {
+      tasks.push({ number: i.number, title: i.title, body: i.body, branchPrefix: prefix, taken: tried });
+      for (const f of files) busy.set(f, `задача ${i.number}`);
+    }
   }
   if (only !== null && !mine.length) skipped.push({ number: only, reason: `немає відкритої задачі з міткою «${READY}»` });
   return { base: night.base, fixRounds: night.fixRounds, stopAtPercent: night.stopAtPercent, tasks, skipped };
@@ -106,7 +121,7 @@ export function reportText(r, date) {
     const what = t.result === 'pr' ? `чернетка ${t.pr}` : t.result.replace('-', ' ');
     out.push(`- Задача ${t.number}${t.title ? ` «${line(t.title, 90)}»` : ''}: ${what} (${facts}).${t.note ? ` ${line(t.note)}` : ''}`);
   }
-  if (!r.tasks.length) out.push('- Задач, які можна взяти, не було.');
+  if (!r.tasks.length && !r.stopped) out.push('- Задач, які можна взяти, не було.');
   if (r.skipped?.length) out.push(`Пропущено: ${r.skipped.map((s) => `${s.number} — ${line(s.reason, 80)}`).join('; ')}.`);
   if (r.stopped) out.push(`Зупинено раніше: ${line(r.stopped)}`);
   out.push(`Ліміт підписки: 5 годин ${percent(r.usage?.fiveHour?.before, r.usage?.fiveHour?.after)}, тиждень ${percent(r.usage?.week?.before, r.usage?.week?.after)}.`);
@@ -120,6 +135,12 @@ const git = (...args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['
 function writeReport(file) {
   const r = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   const problems = reportProblems(r);
+  const { nightDir, reportsDir } = loadGateConfig();
+  for (const t of problems.length ? [] : r.tasks.filter((x) => x.result === 'pr')) {
+    let sha = null;
+    try { sha = git('rev-parse', '--verify', `${t.branch}^{commit}`); } catch { /* немає гілки */ }
+    if (!sha || !gatePassed(reportsDir, sha)) problems.push(`задача ${t.number}: у записах воріт немає пройденого запуску для останнього коміту гілки ${t.branch}`);
+  }
   if (problems.length) {
     console.log(`Звіт не записано, дані суперечливі:\n${problems.map((p) => `- ${p}`).join('\n')}`);
     return 1;
@@ -127,7 +148,6 @@ function writeReport(file) {
   const date = localDate();
   const text = reportText(r, date);
   console.log(text); // спершу показати: якщо записати не вдасться, звіт лишиться хоча б у сесії
-  const { nightDir } = loadGateConfig();
   if (typeof nightDir !== 'string' || !path.isAbsolute(nightDir)) throw new Error('у конфігурації поле «nightDir» має бути абсолютним шляхом');
   checkPrivateDir('nightDir', nightDir);
   let name = date;
@@ -153,6 +173,8 @@ function pick(arg) {
   const { owner } = gh('repo', 'view', '--json', 'owner');
   const issues = gh('issue', 'list', '--state', 'open', '--label', READY, '--limit', '200', '--json', 'number,title,body,labels,author');
   const prs = gh('pr', 'list', '--state', 'all', '--limit', '1000', '--json', 'number,state,headRefName,body,isCrossRepository');
+  const changed = new Map(gh('pr', 'list', '--state', 'open', '--limit', '50', '--json', 'number,files').map((p) => [p.number, p.files]));
+  for (const p of prs) p.files = changed.get(p.number) || [];
   const branches = run('git', ['for-each-ref', '--format=%(refname:short)', 'refs/heads/night/']).split(/\r?\n/).filter(Boolean);
   // Лише в окремій робочій копії: в основній теці працює людина, і нічні обмеження їй заважали б.
   const top = git('rev-parse', '--show-toplevel');

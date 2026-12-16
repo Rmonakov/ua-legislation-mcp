@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NIGHT, missedNight, pickTasks, reportProblems, reportText, taskLimit } from '../scripts/night.mjs';
+import { NIGHT, filesOf, missedNight, pickTasks, reportProblems, reportText, taskLimit } from '../scripts/night.mjs';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const issue = (number, labels, login = 'owner') => ({ number, title: `Задача ${number}`, body: 'текст', author: { login }, labels: labels.map((name) => ({ name })) });
@@ -47,6 +47,17 @@ test('вибір: перервану задачу беремо ще раз, ал
   const r = pick({ issues, branches: ['night/4-a', 'night/4-b'] });
   assert.deepEqual(r.tasks, []);
   assert.match(r.skipped[0].reason, /не завершено вже 2/);
+});
+
+test('вибір: задачі зі спільними файлами коду разом не беремо; спільний тест — не перешкода', () => {
+  const body = (...f) => `## Критерій готовності\n\nсказано в \`src/z.js\`\n\n## Файли, яких стосується\n\n${f.map((x) => `\`${x}\``).join(', ')}.\n\n## Чому\n\n\`src/y.js\``;
+  assert.deepEqual(filesOf(body('src/a.js', 'scripts/eval-x.mjs', 'test/a.test.js', 'skills/')), ['src/a.js', 'scripts/eval-x.mjs']);
+  assert.deepEqual(filesOf('без розділу, src/a.js'), []);
+  const it = (n, ...f) => ({ ...issue(n, ['можна-вночі']), body: body(...f) });
+  const issues = [it(1, 'src/a.js', 'test/t.js'), it(2, 'src/a.js'), it(3, 'src/b.js', 'test/t.js'), it(4, 'src/c.js')];
+  const r = pick({ issues, prs: [pr(70, 'інша', { files: [{ path: 'src/c.js' }] }), pr(71, 'стара', { state: 'MERGED', files: [{ path: 'src/b.js' }] })] });
+  assert.deepEqual(r.tasks.map((t) => t.number), [1, 3]);
+  assert.deepEqual(r.skipped, [{ number: 2, reason: 'src/a.js уже змінює задача 1' }, { number: 4, reason: 'src/c.js уже змінює PR 70' }]);
 });
 
 test('вибір однієї названої задачі: за тими самими правилами', () => {
@@ -100,6 +111,7 @@ test('звіт: до 15 рядків, зрозуміло, що сталося; �
   assert.match(text, /Задача 6 «Довідка»: потрібна людина \(ворота не пройдено, кіл виправлень: 1, 45 хв\)\. два рядки/);
   assert.match(text, /Ліміт підписки: 5 годин 6 % → 31 %, тиждень не виміряно\./);
   assert.match(reportText({ ...T, tasks: [] }, '2026-12-17'), /Задач, які можна взяти, не було/);
+  assert.doesNotMatch(reportText({ ...T, tasks: [], stopped: 'немає входу в GitHub' }, '2026-12-17'), /не було/);
 });
 
 test('report: пише обидва файли в nightDir і не затирає попереднього звіту того самого дня; суперечливі дані — код 1', () => {
@@ -113,7 +125,10 @@ test('report: пише обидва файли в nightDir і не затира�
   const wt = path.join(dir, 'wt');
   const active = path.join(wt, 'private', 'night', 'active');
   fs.mkdirSync(path.dirname(active), { recursive: true });
-  execFileSync('git', ['init', '-q'], { cwd: wt });
+  const git = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'core.hooksPath=', ...a], { cwd: wt, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  git('commit', '-q', '--allow-empty', '-m', 'a');
+  git('branch', 'night/4-a');
   fs.writeFileSync(active, '');
   const report = () => spawnSync(process.execPath, [path.join(REPO, 'scripts/night.mjs'), 'report', data], { cwd: wt, encoding: 'utf8', env: { ...process.env, RADA_GATE_CONFIG: cfg } });
   fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done({ gate: 2 })] }));
@@ -122,7 +137,11 @@ test('report: пише обидва файли в nightDir і не затира�
   assert.match(bad.stdout, /Звіт не записано/);
   assert.ok(fs.existsSync(active), 'зміна ще триває');
 
+  // «pr» і «ворота 0» написано, але запису воріт для цього коміту немає — не віримо.
   fs.writeFileSync(data, JSON.stringify({ ...T, tasks: [done()] }));
+  assert.match(report().stdout, /Звіт не записано[\s\S]*немає пройденого запуску/);
+  fs.mkdirSync(base.reportsDir, { recursive: true });
+  fs.writeFileSync(path.join(base.reportsDir, 'results.jsonl'), `${JSON.stringify({ head: git('rev-parse', 'night/4-a'), dirty: false, baseRef: null, code: 0 })}\n`);
   assert.equal(report().status, 0);
   assert.ok(!fs.existsSync(active), 'зміну завершено');
   assert.equal(report().status, 0);
