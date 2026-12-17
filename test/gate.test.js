@@ -11,6 +11,7 @@ import { effectsItems } from '../scripts/eval-effects.mjs';
 import { buildSets } from '../scripts/eval-search.mjs';
 import { LIMITS as REAL_LIMITS, compare as realCompare, confirmKey, effectsCases } from '../scripts/lib/gate-compare.mjs';
 import { readCases } from '../scripts/lib/offline.mjs';
+import { snapshotCache } from '../scripts/gate.mjs';
 import { loadConfig } from '../src/config.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
@@ -684,17 +685,99 @@ test('gate: попереджає, коли гілка змінює самі во
   }
 });
 
-test('gate: код гілки не дістає адреси порталу; зміна коду чи кешу посеред прогону — 2', () => {
+test('знімок кешу: стара версія файла лишається, хоч кеш тим часом переписали; недописаних файлів немає; без посилань — копія', () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-snap-')));
+  const live = path.join(dir, 'live');
+  const text = path.join(live, 'texts', 'a.txt');
+  const read = (p) => fs.readFileSync(p, 'utf8');
+  try {
+    fs.mkdirSync(path.dirname(text), { recursive: true });
+    fs.writeFileSync(text, 'стара редакція');
+    fs.writeFileSync(`${text}.1.2.tmp`, 'недописане');
+    fs.writeFileSync(path.join(live, '.write-test-1'), 'ok');
+    fs.writeFileSync(path.join(live, 'pace.json'), '{}');
+    const snap = path.join(dir, 'snap');
+    const r = snapshotCache(live, snap);
+    assert.equal(r.linked + r.copied, 2);
+    // Сервер замінює файл так само, як writeFileAtomic у src/rada-client.js: новий файл і перейменування.
+    fs.writeFileSync(`${text}.3.4.tmp`, 'нова редакція');
+    fs.renameSync(`${text}.3.4.tmp`, text);
+    fs.writeFileSync(path.join(live, 'texts', 'b.txt'), 'новий акт');
+    assert.equal(read(path.join(snap, 'texts', 'a.txt')), 'стара редакція');
+    assert.deepEqual(fs.readdirSync(path.join(snap, 'texts')), ['a.txt']);
+    assert.deepEqual(fs.readdirSync(snap).sort(), ['pace.json', 'texts']);
+    // Знімок прибрали після прогону — справжній кеш цілий.
+    fs.rmSync(snap, { recursive: true });
+    assert.equal(read(text), 'нова редакція');
+    // Посилань файлова система не дає (скажімо, інший диск) — копія.
+    const link = fs.linkSync;
+    fs.linkSync = () => {
+      throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' });
+    };
+    let copied;
+    try {
+      copied = snapshotCache(live, path.join(dir, 'copy'));
+    } finally {
+      fs.linkSync = link;
+    }
+    assert.deepEqual(copied, { linked: 0, copied: 3 });
+    assert.equal(read(path.join(dir, 'copy', 'texts', 'a.txt')), 'нова редакція');
+    // Кешу немає — порожній знімок, і ворота скажуть, що бракує кешу.
+    assert.deepEqual(snapshotCache(path.join(dir, 'немає'), path.join(dir, 'empty')), { linked: 0, copied: 0 });
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'empty')), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('gate: код гілки не дістає адреси порталу; інший процес дописує кеш — ворота на знімку; зміна коду чи знімка посеред прогону — 2', () => {
   // Якби процес отримав справжню адресу, справжній код гілки міг би звернутися до порталу в обхід кешу.
   degraded(references(`if (process.env.RADA_BASE_URL === '${fake.url}') throw new Error('є адреса порталу');`), () => {
     const r = gate();
     assert.equal(r.code, 0, r.out);
   });
   const write = (file) => references(`(await import('node:fs')).writeFileSync(${JSON.stringify(file)}, String(Math.random()));`);
-  degraded(write(path.join(tmp, 'cache', 'texts', 'чужий.tmp')), () => {
+  // Інший процес сервера дописує справжній кеш посеред прогону: ворота читають свій знімок, тож відповідь та сама.
+  const live = path.join(tmp, 'cache', 'texts', 'чужий.txt');
+  degraded(write(live), () => {
+    const r = gate();
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /Кеш порталу: знімок на час прогону, файлів [1-9]/);
+    assert.ok(fs.existsSync(live), 'справжній кеш справді змінено');
+  });
+  fs.rmSync(live, { force: true });
+  // А в знімок пише сам код однієї з версій — main і гілка могли бачити різне.
+  const intoSnapshot = references("const fs = await import('node:fs'); fs.writeFileSync((await import('node:path')).join(process.env.RADA_CACHE_DIR, 'texts', 'chuzhyi.txt'), String(Math.random()));");
+  degraded(intoSnapshot, () => {
     const r = gate();
     assert.equal(r.code, 2, r.out);
-    assert.match(r.out, /кеш порталу змінився під час прогону/);
+    assert.match(r.out, /кеш порталу змінився під час прогону: у знімок писав код однієї з версій/);
+    assert.ok(!fs.existsSync(path.join(tmp, 'cache', 'texts', 'chuzhyi.txt')), 'справжній кеш не змінено');
+  });
+  // Переписує на місці наявний файл знімка (той самий зміст, новий час) — теж 2, і повідомлення каже перевірити справжній кеш.
+  const inPlace = references("const fs = await import('node:fs'); const p = (await import('node:path')).join(process.env.RADA_CACHE_DIR, 'texts', '2939-17@20240601.txt'); fs.writeFileSync(p, fs.readFileSync(p));");
+  degraded(inPlace, () => {
+    const r = gate();
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /перевірте його/);
+  });
+  // Код гілки не зважає на RADA_CACHE_DIR і читає справжній кеш, а main — знімок: 2.
+  const config = path.join(repo, 'src', 'config.js');
+  const realConfig = path.join(repo, 'src', 'config-real.js');
+  const elsewhere = () => {
+    fs.renameSync(config, realConfig);
+    fs.writeFileSync(config, `export * from './config-real.js';
+import { loadConfig as real } from './config-real.js';
+export function loadConfig(...args) {
+  return { ...real(...args), cacheDir: ${JSON.stringify(path.join(tmp, 'cache'))} };
+}
+`);
+    return () => fs.renameSync(realConfig, config);
+  };
+  degraded(elsewhere, () => {
+    const r = gate();
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /читав не знімок кешу порталу/);
   });
   const extra = path.join(repo, 'src', 'novyi.js');
   fs.writeFileSync(extra, '');

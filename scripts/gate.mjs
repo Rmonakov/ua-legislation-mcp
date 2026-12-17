@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Ворота: чи не стало гірше, ніж у main. Тести (npm test) і прогін обох версій коду на корпусі справ — лише з кешу, без мережі:
+// Ворота: чи не стало гірше, ніж у main. Тести (npm test) і прогін обох версій коду на корпусі справ — лише з кешу, без мережі
+// (зі знімка кешу на час прогону: інший процес сервера, що дописує кеш, на результат не впливає):
 // перевірка змін, перевірка посилань, наслідки змін (на справах, де їх може бути) і пошук актів (на наборі запитів).
 //
 //   npm run gate                      — порівняти цю робочу копію з main
@@ -11,7 +12,7 @@
 //   0 — пройдено;
 //   1 — гірше, ніж у main, або є нові непідтверджені відповіді: «є», «можна застосувати», помилки, «НЕМАЄ», знайдені й зниклі
 //       посилання в наслідках змін (перелік — у звіті);
-//   2 — не вдалося перевірити (немає конфігурації, корпусу чи кешу, кеш змінився під час прогону тощо). Це НЕ «пройдено».
+//   2 — не вдалося перевірити (немає конфігурації, корпусу чи кешу, код однієї з версій писав у знімок кешу тощо). Це НЕ «пройдено».
 //
 // Конфігурація — поза git: файл ~/.ua-legislation-gate.json або шлях у змінній RADA_GATE_CONFIG. Усі шляхи — абсолютні:
 //   { "cases": "…/список-справ.json",   список справ (формат — scripts/lib/offline.mjs)
@@ -171,7 +172,48 @@ function parseArgs(argv) {
   return out;
 }
 
-/** Стан кешу порталу: якщо під час прогону його змінив інший процес, main і гілка могли бачити різне. */
+/**
+ * Знімок кешу порталу на час прогону: обидві версії коду читають той самий незмінний набір, хоч би що тим часом дописував у кеш
+ * інший процес сервера. Сервер пише в кеш лише через тимчасовий файл і перейменування (writeFileAtomic у src/rada-client.js), тож
+ * жорстке посилання зберігає ту версію файла, яку ми застали: заміна в кеші створює новий файл, а не переписує цей. Посилання
+ * зробити не вдалося (інший диск, файлова система без них) — копія. Кешу немає — порожній знімок: тоді ворота скажуть, що бракує кешу.
+ * Код гілки й раніше міг дістати справжній кеш, тож посилання нового ризику не додають: переписаний на місці файл знімка змінився б і
+ * там, але ворота це помічають (cacheState) і кажуть перевірити справжній кеш.
+ */
+export function snapshotCache(from, to) {
+  const out = { linked: 0, copied: 0 };
+  const walk = (rel) => {
+    fs.mkdirSync(path.join(to, rel), { recursive: true });
+    for (const e of fs.readdirSync(path.join(from, rel), { withFileTypes: true })) {
+      if (e.name.endsWith('.tmp') || e.name.startsWith('.write-test-')) continue; // недописаний файл чи проба запису
+      const r = path.join(rel, e.name);
+      if (e.isDirectory()) walk(r);
+      else if (e.isFile()) {
+        const [a, b] = [path.join(from, r), path.join(to, r)];
+        try {
+          fs.linkSync(a, b);
+          out.linked++;
+        } catch (err) {
+          if (err.code === 'ENOENT') continue; // файл саме прибрали
+          try {
+            fs.copyFileSync(a, b);
+            out.copied++;
+          } catch (e) {
+            if (e.code !== 'ENOENT') throw e; // прибрали, поки копіювали
+          }
+        }
+      }
+    }
+  };
+  if (fs.existsSync(from)) walk('');
+  else fs.mkdirSync(to, { recursive: true });
+  return out;
+}
+
+/** Чи лежить файл у теці (на Windows регістр літер у шляхах не важить). */
+const within = (file, dir) => typeof file === 'string' && path.resolve(file).toLowerCase().startsWith(`${path.resolve(dir).toLowerCase()}${path.sep}`);
+
+/** Стан кешу порталу: якщо під час прогону його змінив код однієї з версій, main і гілка могли бачити різне. */
 function cacheState(dir) {
   const one = (f) => {
     try {
@@ -206,13 +248,13 @@ function runTests(repo) {
   return { ok: r.status === 0, pass: num('pass'), fail: num('fail'), failed: [...new Set(failed)] };
 }
 
-function runWorker({ script, src, args, out }) {
+function runWorker({ script, src, args, out, cacheDir }) {
   return new Promise((resolve, reject) => {
     const fd = fs.openSync(out, 'w');
     const child = spawn(process.execPath, [path.join(REPO, 'scripts', script), '--json', '--src', src, ...args], {
       stdio: ['ignore', fd, 'pipe'],
       // Клієнт і так працює лише з кешу; неробоча адреса — запобіжник на випадок, якщо код гілки обійде його.
-      env: { ...process.env, RADA_BASE_URL: 'http://127.0.0.1:9' },
+      env: { ...process.env, RADA_BASE_URL: 'http://127.0.0.1:9', RADA_CACHE_DIR: cacheDir },
     });
     let err = '';
     child.stderr.on('data', (d) => (err = (err + d).slice(-2000)));
@@ -233,7 +275,7 @@ function runWorker({ script, src, args, out }) {
  * Обидві версії коду на всіх справах: паралельно, по кілька процесів. Наслідки змін — щойно завершилася перевірка змін: вона
  * показує, у яких справах є що виключати, перенумеровувати чи викладати наново.
  */
-async function runCorpus({ base, head, list, cases, work, jobs, shards, onProgress = () => {} }) {
+async function runCorpus({ base, head, list, cases, work, cacheDir, jobs, shards, onProgress = () => {} }) {
   const sides = [['base', base], ['head', head]];
   const sharded = (kind, file) => sides.flatMap(([side, src]) => Array.from({ length: shards }, (_, i) => ({ side, kind, script: `eval-${kind}.mjs`, src, args: ['--cases', file, '--shard', `${i + 1}/${shards}`] })));
   const result = { base: {}, head: {} };
@@ -264,10 +306,12 @@ async function runCorpus({ base, head, list, cases, work, jobs, shards, onProgre
       if (!queue.length) await effectsReady;
       const t = queue.shift();
       if (!t || failure) return;
-      const r = await runWorker({ ...t, out: path.join(work, `${n++}.json`) });
+      const r = await runWorker({ ...t, cacheDir, out: path.join(work, `${n++}.json`) });
       onProgress(++done, total);
       const prev = result[t.side][t.kind];
-      if (prev && (prev.indexDate !== r.indexDate || prev.linksDate !== r.linksDate)) throw new Unverifiable('перелік документів або набір зв\'язків змінився під час прогону — запустіть ще раз');
+      // Код версії, який не зважає на RADA_CACHE_DIR, читав би справжній кеш, а не знімок: тоді main і гілка бачили б різне.
+      if (!within(r.indexFile, cacheDir)) throw new Unverifiable('код однієї з версій читав не знімок кешу порталу, а іншу теку — потрібен погляд людини');
+      if (prev && (prev.indexDate !== r.indexDate || prev.linksDate !== r.linksDate)) throw new Unverifiable('перелік документів або набір зв\'язків різний у процесах прогону: у знімок писав код однієї з версій — потрібен погляд людини');
       result[t.side][t.kind] = { ...r, cases: [...(prev?.cases || []), ...r.cases] };
       if (t.kind === 'amendments' && --left === 0) {
         addEffects();
@@ -449,12 +493,21 @@ async function gate(argv, log) {
     corpusNote = 'не запускався: код сервера (src, залежності) той самий, що в main, тож і відповіді ті самі';
   } else {
     const { loadConfig } = await import(pathToFileURL(path.join(repo, 'src', 'config.js')).href);
-    const { cacheDir } = loadConfig();
-    const before = cacheState(cacheDir);
+    const { cacheDir: liveCache } = loadConfig();
     const work = fs.mkdtempSync(path.join(cfg.mainDir, 'run-'));
+    const cacheDir = path.join(work, 'cache');
     const started = Date.now();
+    let cacheChanged = false;
     trace({ kind: 'gate-progress', phase: 'corpus' });
     try {
+      let snap;
+      try {
+        snap = snapshotCache(liveCache, cacheDir);
+      } catch (err) {
+        throw new Unverifiable('не вдалося зробити знімок кешу порталу для прогону', err?.stack || String(err));
+      }
+      const before = cacheState(cacheDir);
+      log(`Кеш порталу: знімок на час прогону, файлів ${snap.linked + snap.copied}${snap.copied ? `, з них скопійовано ${snap.copied}` : ''}`);
       const shards = list.amendments.length < 50 ? 1 : 3;
       const jobs = Math.max(Math.min(2, maxJobs), Math.min(maxJobs, 2 * shards + 2, os.availableParallelism?.() ?? os.cpus().length, Math.floor(os.freemem() / 1.2e9)));
       log(`Корпус: ${list.amendments.length} справ зі змінами, ${list.references.length} текстів із посиланнями; процесів ${jobs}…`);
@@ -463,17 +516,18 @@ async function gate(argv, log) {
       let progress = {};
       const beat = setInterval(() => trace({ kind: 'gate-progress', phase: 'corpus', ...progress }), 60000);
       beat.unref(); // слід — не причина тримати процес
-      const run = await runCorpus({ base: mainCopy, head: repo, list, cases: cfg.cases, work, jobs, shards, onProgress: (done, total) => trace({ kind: 'gate-progress', phase: 'corpus', ...(progress = { done, total }) }) }).finally(() => clearInterval(beat));
+      const run = await runCorpus({ base: mainCopy, head: repo, list, cases: cfg.cases, work, cacheDir, jobs, shards, onProgress: (done, total) => trace({ kind: 'gate-progress', phase: 'corpus', ...(progress = { done, total }) }) }).finally(() => clearInterval(beat));
       const limits = { ...LIMITS, effects: { ...LIMITS.effects, minHits: cfg.minHits ?? LIMITS.effects.minHits }, search: { ...LIMITS.search, minFound: cfg.minFound ?? LIMITS.search.minFound } };
+      cacheChanged = cacheState(cacheDir) !== before;
       result = compare(run.base, run.head, run.list, confirmed, limits);
     } finally {
       if (!removeRun(work)) log('  тимчасову теку воріт не вдалося прибрати — це зробить наступний прогін, коли їй мине доба');
     }
-    if (cacheState(cacheDir) !== before) result.unverifiable.push('кеш порталу змінився під час прогону (працював інший процес сервера) — запустіть ще раз');
+    if (cacheChanged) result.unverifiable.push('кеш порталу змінився під час прогону: у знімок писав код однієї з версій — повторний запуск не допоможе, потрібен погляд людини; переписаний на місці файл змінився й у справжньому кеші, перевірте його');
     if (codeState(repo) !== state) result.unverifiable.push('код змінився під час прогону — запустіть ще раз, коли правки завершено');
     reasons.worse.push(...result.worse);
     reasons.unverifiable.push(...result.unverifiable);
-    corpusNote = `${Math.round((Date.now() - started) / 1000)} с, лише з кешу, без мережі`;
+    corpusNote = `${Math.round((Date.now() - started) / 1000)} с, лише зі знімка кешу, без мережі`;
     for (const x of numbersText(result.numbers)) log(x);
     const covered = (rows, all) => `${Math.round(100 - (100 * rows['бракує кешу'][1]) / (rows[all][1] || 1))} %`;
     const { effects } = result.numbers;
