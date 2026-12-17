@@ -470,6 +470,9 @@ test('хук: записує лише агентів заводика, з гіл
   const log = path.join(dir, 'log');
   const hook = (input) => spawnSync(process.execPath, [path.join(REPO, '.claude/hooks/trace.mjs')], { input, encoding: 'utf8', timeout: 60000, env: { ...process.env, RADA_FACTORY_DIR: log } });
   const call = (hook_event_name, agent_type) => hook(JSON.stringify({ hook_event_name, agent_type, agent_id: 'x', cwd: wt }));
-  for (const r of [call('SubagentStart', 'reviewer'), call('SubagentStop', 'reviewer'), call('SubagentStart', 'Explore'), hook('не json')]) assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', '']);
-  assert.deepEqual(readEvents(log).map((e) => [e.kind, e.role, e.branch]), [['agent-start', 'reviewer', B], ['agent-end', 'reviewer', B]]);
+  for (const r of [call('SubagentStart', 'reviewer'), call('SubagentStop', 'reviewer'), call('SubagentStart', 'Explore'), call('SubagentStart', 'designer'), hook('не json')]) assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', '']);
+  assert.deepEqual(readEvents(log).map((e) => [e.kind, e.role, e.branch]), [['agent-start', 'reviewer', B], ['agent-end', 'reviewer', B], ['agent-start', 'designer', B]]);
+  // Хук викликає Claude Code лише для агентів із matcher у settings.json: designer має бути й там.
+  const matchers = JSON.parse(fs.readFileSync(path.join(REPO, '.claude/settings.json'), 'utf8')).hooks;
+  for (const event of ['SubagentStart', 'SubagentStop']) assert.ok(matchers[event].some((m) => m.matcher.split('|').includes('designer')), event);
 });

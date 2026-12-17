@@ -198,7 +198,7 @@ export function reportText(list, d, date) {
     const k = d.findings.find((x) => x.kind === kind);
     out.push(`Повторюється: ${k.what} — задач ${k.tasks.length}${k.tasksBefore === null ? '' : ` (попередні ${d.days} днів — ${k.tasksBefore})`}.`);
   }
-  for (const x of d.followUp.slice(-2)) out.push(`Після пропозиції ${ua(x.date)} «${line(x.title, 60)}»: задач із цією вадою було ${x.then}, ${x.now === null ? 'скільки тепер — не видно' : `стало ${x.now}`} (чи її виконано — знає стратег).`);
+  for (const x of d.followUp.slice(-2)) out.push(`Після пропозиції ${ua(x.date)} «${line(x.title, 60)}»: задач із цією вадою було ${x.then}, ${x.now === null ? 'скільки тепер — не видно' : `стало ${x.now}`} (чи її виконано — знає архітектор).`);
   const dark = unknowns(d);
   if (dark.length) out.push(`Чого не видно: ${dark.join('; ')}.`);
   out.push('');
