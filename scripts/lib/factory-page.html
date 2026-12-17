@@ -284,11 +284,19 @@ function loadGithub(soon = false) {
   asked = Date.now();
   const get = (what) => fetch(`https://api.github.com/repos/${REPO}/${what}?state=open&per_page=100`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))));
   const own = (list) => list.filter((i) => i.user?.login === OWNER);
+  const merged = { ...github?.merged };
+  const needs = (p) => [...String(p.body || '').matchAll(/Спирається на PR [№#](\d+)/g)].map((m) => Number(m[1]));
   Promise.all([get('issues'), get('pulls')]) // гілку й коміт PR віддає лише другий
-    .then(([issues, pulls]) => {
-      github = { at: Date.now(), failed: false, issues: [
+    .then(async ([issues, pulls]) => {
+      // PR спирається на інший, а того серед відкритих немає: злито його чи відхилено — питаємо окремо (злите запам'ятовуємо).
+      for (const n of new Set(own(pulls).flatMap(needs))) {
+        if (merged[n] || pulls.some((p) => p.number === n)) continue;
+        merged[n] = await fetch(`https://api.github.com/repos/${REPO}/pulls/${n}`).then((r) => r.json()).then((p) => (typeof p.merged === 'boolean' ? p.merged : null), () => null);
+      }
+      github = { at: Date.now(), failed: false, merged, issues: [
         ...own(issues).filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, pr: false, labels: i.labels.map((l) => l.name), closes: [] })),
         ...own(pulls).map((p) => ({ number: p.number, title: p.title, pr: true, labels: p.labels.map((l) => l.name), branch: p.head.repo?.full_name === REPO ? p.head.ref : null, sha: p.head.sha,
+          needs: needs(p).map((n) => ({ number: n, merged: merged[n] ?? null })),
           closes: [...String(p.body || '').matchAll(/\bcloses\s+#(\d+)\b/gi)].map((m) => Number(m[1])) })),
       ] };
       try { localStorage.setItem('zavodyk-github', JSON.stringify(github)); } catch { /* не критично */ }
@@ -300,9 +308,12 @@ function loadGithub(soon = false) {
 const priority = (i) => Number(i.labels.map((l) => l.match(/^пріоритет-(\d)$/)?.[1]).find(Boolean) || 9);
 const sortTasks = (xs) => xs.sort((a, b) => priority(a) - priority(b) || a.number - b.number);
 const isBuild = (i) => i.pr && /^Збірка \d\d\.\d\d: задачі \d/.test(i.title);
-/** Відкритий PR, який закриває цю задачу. */
-const openPr = (number, issues) => issues?.find((i) => i.pr && !isBuild(i) && i.closes?.includes(number))?.number || null;
 const taskOf = (branch) => Number(String(branch || '').match(/^night\/(\d+)-/)?.[1]) || null;
+/** Відкритий PR, який закриває цю задачу; їх кілька — той, що з гілки зміни: у збірку йде він. */
+function openPr(number, issues) {
+  const all = issues?.filter((i) => i.pr && !isBuild(i) && i.closes?.includes(number)) || [];
+  return (all.find((i) => taskOf(i.branch) === number) || all[0])?.number || null;
+}
 /** Збірка ще з тих самих задач? Відхилили чи відклали хоч одну — зливати її вже не можна. */
 function buildStale(b, issues) {
   const ready = (n) => openPr(n, issues) && issues.some((i) => !i.pr && i.number === n && !i.labels.includes('потрібна-людина'));
@@ -313,36 +324,49 @@ function buildStale(b, issues) {
 function gateOf(p, z) {
   if (!z.gates || !p.sha) return { ok: null, text: 'не знаю, чи пройдено' };
   const g = z.gates[p.sha];
-  if (!g) return { ok: false, text: 'останнього коміту не перевіряли' };
-  return g.ok ? { ok: true, text: 'пройдено' } : { ok: false, text: g.code === 1 ? 'не пройдено' : 'не змогли перевірити' };
+  if (!g) return { ok: false, text: 'запису про останній коміт немає' };
+  return g.ok ? { ok: true, text: 'пройдено' } : { ok: false, text: g.code === 1 ? 'не пройдено' : g.code === 0 ? 'чистого запуску проти main немає' : 'не змогли перевірити' };
 }
-/** Чому не радити «Злий»: рядок або null. «Злий» — лише коли ворота пройшов цей самий коміт, над ним ніхто не працює і питань до власника немає. */
-function heldPr(p, z, issues) {
+/** Чи дивився рецензент саме цей коміт: null — так; інакше чому ні. Правок не агента журнал не бачить, тож звіряємо з тим, коли коміт уперше перевіряли ворота. */
+function unseen(p, z) {
+  const steps = (z.trail.get(p.branch) || []).filter((s) => s.stage && s.stage !== 'gate');
+  const last = steps.at(-1);
+  if (last && (last.lost || last.cut)) return `${last.stage === 'review' ? 'Рецензент' : 'Агент'} не закінчив`;
+  const review = steps.findLast((s) => s.stage === 'review');
+  if (!review) return taskOf(p.branch) && steps.length ? 'Рецензента не записано' : null; // не від зміни чи давніше за журнал — про це каже примітка
+  const since = Date.parse(z.gates?.[p.sha]?.since);
+  return steps.at(-1).stage === 'code' || Date.parse(review.start) < since ? 'Рецензент бачив попередній код' : null;
+}
+/**
+ * Чому не радити «Злий»: рядок або null. «Злий» — лише коли ворота пройшов цей самий коміт, рецензент його бачив, над ним ніхто не працює, питань до
+ * власника немає і все, на що він спирається, вже в main. joint — PR, які зливають разом із ним.
+ */
+function heldPr(p, z, issues, joint = []) {
   const asks = p.closes?.find((n) => issues.some((i) => !i.pr && i.number === n && i.labels.includes('потрібна-людина')));
   if (asks) return `Задача №${asks} чекає вашої відповіді`;
   if (z.working.some((s) => p.branch && s.branch === p.branch)) return 'Його саме переробляють';
   const gate = gateOf(p, z);
   if (!gate.ok) return `Ворота: ${gate.text}`;
-  const steps = z.trail.get(p.branch) || [];
-  const review = steps.findLast((s) => s.stage === 'review');
-  if (!review) return null; // PR зроблено не зміною: рецензента журнал міг і не записати
-  return review.lost || review.cut ? 'Рецензент не закінчив' : stepView(review, steps, 0).text === 'бачив попередній код' ? 'Рецензент бачив попередній код' : null;
+  const need = p.needs?.find((x) => !x.merged && !joint.includes(x.number));
+  if (need) return `Спирається на PR ${need.number}: ${issues.some((i) => i.number === need.number) ? 'спершу він' : need.merged === false ? 'його відхилено' : 'не знаю, чи його злито'}`;
+  return isBuild(p) ? null : unseen(p, z); // у збірці рецензент дивиться кожну задачу окремо
 }
-/** Те саме для збірки: ще й кожна її задача має лишитися такою, якою збірка її взяла. */
+/** Те саме для збірки: ще й кожна її задача має лишитися такою, якою збірка її взяла. Чи не змінився main, перед злиттям звіряє integrate.mjs --check. */
 function heldBuild(b, z, issues) {
-  const newest = issues.filter(isBuild).reduce((x, y) => (y.number > x.number ? y : x));
-  if (newest !== b) return `Застаріла: є новіша, PR ${newest.number}`;
+  const builds = issues.filter(isBuild).sort((x, y) => y.number - x.number);
+  if (builds[0] !== b) return `Застаріла: є новіша, PR ${builds[0].number}`;
   const gone = buildStale(b, issues);
   if (gone) return `Застаріла: №${gone} відхилено, відкладено або вже злито`;
   const own = heldPr(b, z, issues);
   if (own) return own;
   const at = Date.parse(z.gates[b.sha].at);
-  for (const n of b.closes) {
-    const p = issues.find((i) => i.number === openPr(n, issues));
-    const why = heldPr(p, z, issues);
-    if (why) return `№${n}: ${why[0].toLowerCase()}${why.slice(1)}`;
-    if (Date.parse(z.gates[p.sha].at) > at) return `Застаріла: №${n} відтоді змінено`;
+  const parts = b.closes.map((n) => issues.find((i) => i.number === openPr(n, issues)));
+  for (const [i, p] of parts.entries()) {
+    const why = heldPr(p, z, issues, parts.map((x) => x.number));
+    if (why) return `№${b.closes[i]}: ${why[0].toLowerCase()}${why.slice(1)}`;
+    if (Date.parse(z.gates[p.sha].since) > at) return `Застаріла: №${b.closes[i]} відтоді змінено`;
   }
+  if (builds.length > 1) return `Спершу закрити стару збірку, PR ${builds[1].number}`;
   return z.build?.state === 'failed' && Date.parse(z.build.at) > at ? 'Новішої збірки не вдалося перевірити' : null;
 }
 
@@ -477,19 +501,21 @@ function linesOf(z, issues, now) {
   // 3. Відкриті PR. Збірка, яку можна злити, — одна пропозиція замість своїх задач; яку не можна — поруч із ними.
   const joined = new Set(prs.filter((b) => isBuild(b) && !heldBuild(b, z, issues)).flatMap((b) => b.closes));
   for (const i of prs.filter((p) => !seen.has(p.number)).sort((a, b) => isBuild(b) - isBuild(a) || a.number - b.number)) {
-    if (!isBuild(i) && i.closes.length && i.closes.every((n) => joined.has(n))) continue;
+    if (!isBuild(i) && i.closes.length && i.closes.every((x) => joined.has(x) && openPr(x, issues) === i.number)) continue; // інший PR до тієї самої задачі не ховаємо
     const n = i.closes.length === 1 ? i.closes[0] : null;
+    if (n && seen.has(n)) continue; // задачу саме переробляють, хай і на іншій гілці
     const why = isBuild(i) ? heldBuild(i, z, issues) : heldPr(i, z, issues);
     const steps = z.trail.get(i.branch) || [];
     const gate = gateOf(i, z);
     const ran = marks(steps);
     // Ворота — про той коміт, що в PR; журнал додає лише тривалість. Етапи малюємо, коли журнал знає хоч одного агента.
+    const old = ran.review?.cls === 'past' && unseen(i, z) === 'Рецензент бачив попередній код';
     const path = steps.some((s) => s.stage && s.stage !== 'gate')
-      ? { ...ran, gate: gate.ok && ran.gate?.cls === 'ok' ? ran.gate : { cls: gate.ok ? 'ok' : gate.ok === null ? '' : 'fail', fill: gate.ok === null ? 0 : 1, text: gate.text } } : {};
+      ? { ...ran, ...(old ? { review: { ...ran.review, text: 'бачив попередній код' } } : {}), gate: gate.ok && ran.gate?.cls === 'ok' ? ran.gate : { cls: gate.ok ? 'ok' : gate.ok === null ? '' : 'fail', fill: gate.ok === null ? 0 : 1, text: gate.text } } : {};
     const asks = /чекає вашої відповіді$/.test(why || '');
     out.you.push({ key: `pr-${i.number}`, box: isBuild(i) ? 'Збірка' : n ? `№${n}` : `PR ${i.number}`, title: i.title, url: link(i), at: 'you', tone: 'you', marks: path,
       say: asks ? 'Є питання до вас: /strateg' : why ? `PR ${i.number}: зливати рано` : isBuild(i) ? 'Злий збірку' : `Злий PR №${i.number}`, ask: !why,
-      note: asks ? `Є PR ${i.number}, але зливати його рано` : why || (Object.keys(path).length ? null : 'Ворота: пройдено') });
+      note: asks ? `Є PR ${i.number}, але зливати його рано` : why || (isBuild(i) ? 'Ворота: пройдено. Перед злиттям її ще звірять із main' : steps.some((s) => s.stage === 'review') ? null : 'Ворота: пройдено. Чи дивився рецензент, журнал не знає') });
   }
 
   // 4. Задачі без PR.

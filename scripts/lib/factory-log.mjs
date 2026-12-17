@@ -21,6 +21,7 @@ const PAGE = fileURLToPath(new URL('./factory-page.html', import.meta.url));
 /** Сторінку змінено — відкрита вкладка перезавантажиться сама, а не читатиме новий стан старим кодом. */
 const PAGE_ID = (() => { try { return createHash('sha256').update(fs.readFileSync(PAGE)).digest('hex').slice(0, 12); } catch { return null; } })();
 const KEEP_DAYS = 14;
+const GATE_DAYS = 60; // PR може чекати довго, а записи воріт короткі
 const HOUR = 3600000;
 /**
  * Скільки можна мовчати, перш ніж сторінка скаже «немає звістки» (комп'ютер заснув, сесію закрито). Рахує це вона сама (markLost): після
@@ -171,15 +172,17 @@ export function readReports(nightDir, max = 10) {
 }
 
 /**
- * Що сказали ворота про кожен коміт: { <коміт>: { at, code, ok } } — з тих самих записів і за тим самим правилом, що й gatePassed у запобіжнику:
+ * Що сказали ворота про кожен коміт: { <коміт>: { at, since, code, ok } } — з тих самих записів і за тим самим правилом, що й gatePassed у запобіжнику:
  * ok — останній запуск на цьому коміті, код 0, без незакомічених змін, проти main. Лише так видно, чи чинні ворота для PR, який на GitHub.
+ * since — коли цей коміт перевіряли вперше: хто дивився код раніше, той бачив інший.
  */
-export function readGates(reportsDir, max = 200) {
+export function readGates(reportsDir, now = Date.now()) {
   const out = {};
   try {
-    for (const line of fs.readFileSync(path.join(reportsDir, 'results.jsonl'), 'utf8').split('\n').filter(Boolean).slice(-max)) {
+    for (const line of fs.readFileSync(path.join(reportsDir, 'results.jsonl'), 'utf8').split('\n').filter(Boolean)) {
       const r = JSON.parse(line);
-      if (/^[0-9a-f]{40}$/.test(r.head)) out[r.head] = { at: r.at, code: r.code ?? null, ok: r.code === 0 && r.dirty === false && !r.baseRef };
+      if (!/^[0-9a-f]{40}$/.test(r.head) || now - Date.parse(r.at) > GATE_DAYS * 24 * HOUR) continue;
+      out[r.head] = { at: r.at, since: out[r.head]?.since || r.at, code: r.code ?? null, ok: r.code === 0 && r.dirty === false && !r.baseRef };
     }
     return out;
   } catch {
@@ -227,7 +230,7 @@ export function writeState({ dir, nightDir, reportsDir = null, integrator = fals
   // Поки писали, інший процес міг додати подію — тоді ще раз, щоб не лишити старішого стану.
   for (let tries = 3; tries > 0; tries -= 1) {
     const before = size();
-    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null, gates: reportsDir ? readGates(reportsDir) : null, integrator };
+    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null, gates: reportsDir ? readGates(reportsDir, now) : null, integrator };
     // «<» екрануємо: назва задачі не має закрити тег сторінки.
     replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
     if (size() === before) break;
