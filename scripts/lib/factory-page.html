@@ -195,7 +195,7 @@ const NIGHT = [1, 30];
 const STAGES = [
   ['1', 'Ворота, черга задач, агенти, запобіжник, зміна за розкладом, захист main', 'ok', 'працює'],
   ['2а', 'Рамка продукту, журнал рішень, стратег', 'ok', 'працює'],
-  ['4', 'Щотижнева ретроспектива: пропонує, як не повторювати тих самих вад', 'ok', 'працює'],
+  ['4', 'Ретроспектива: пропонує, як не повторювати тих самих вад', 'ok', 'збудовано; запуск — /retro, розкладу ще немає'],
   ['3а', 'Інтегратор: готові задачі перевіряються разом, у гілці nightly', 'ok', 'збудовано; вмикає власник'],
   ['2б', 'Планувальник, перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'після 5 чистих змін, з них 2 нічні; 60 % узятих задач — до PR'],
   ['3б', 'Два виконавці одночасно', '', 'лише якщо бракуватиме часу, а не ліміту'],
@@ -260,11 +260,12 @@ function fresh(g, now) {
 
 let github = null; // { at, issues, failed }
 let asked = 0;
-function loadGithub() {
+/** Питаємо раз на п'ять хвилин; частіше — лише коли є причина (soon), і не частіше разу на хвилину. Не відповів — причина не рахується. */
+function loadGithub(soon = false) {
   if (!github) {
     try { github = JSON.parse(localStorage.getItem('zavodyk-github')); } catch { /* сховище недоступне — просто питаємо GitHub */ }
   }
-  if (Date.now() - Math.max(asked, github?.at || 0) < GITHUB_EVERY) return;
+  if (Date.now() - Math.max(asked, github?.at || 0) < (soon && !github?.failed ? 60000 : GITHUB_EVERY)) return;
   asked = Date.now();
   fetch(`https://api.github.com/repos/${REPO}/issues?state=open&per_page=100`)
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
@@ -363,7 +364,7 @@ function marksOf(t, now, typical) {
     const v = stepView(all.at(-1), t.steps, now);
     const usual = typical?.[id] || TYPICAL[id];
     const hint = v.cls === 'run' && usual ? `, зазвичай ≈ ${usual} хв` : '';
-    marks[id] = { fill: fillOf(all.at(-1), typical, now), cls: v.cls === 'run' ? 'run-now' : v.cls, text: `${v.cls === 'ok' ? '✓ ' : v.cls === 'fail' ? '✕ ' : ''}${v.text}${hint}${all.length > 1 ? `, коло ${all.length}` : ''}` };
+    marks[id] = { fill: fillOf(all.at(-1), typical, now), cls: v.cls === 'run' ? 'run-now' : v.cls, text: `${v.cls === 'ok' ? '✓ ' : v.cls === 'fail' ? '✕ ' : ''}${v.text}${hint}${all.length > 1 ? `, ${id === 'gate' ? 'запуск' : 'коло'} ${all.length}` : ''}` };
   }
   return marks;
 }
@@ -538,6 +539,7 @@ function poll() {
     page ||= now;
     const key = `${window.ZAVODYK?.updated}|${Math.floor(Date.now() / 60000)}`;
     if (key !== seen) { seen = key; render(); }
+    if (Date.parse(window.ZAVODYK?.shift?.end) > (github?.at || 0)) loadGithub(true); // зміна скінчилася — на GitHub уже є її PR
   };
   document.head.append(s);
 }
@@ -545,6 +547,7 @@ poll();
 loadGithub();
 setInterval(poll, 4000);
 setInterval(loadGithub, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadGithub(true); }); // повернулися на сторінку — щойно злите має зникнути
 </script>
 </body>
 </html>

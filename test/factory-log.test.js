@@ -132,6 +132,27 @@ test('сторінка: GitHub не відповів або дані старі 
   assert.match(PAGE, /known\.note \? 'Не знаю: GitHub не відповідає\.' : none/);
 });
 
+test('GitHub: звично — раз на п\'ять хвилин; є причина — раніше, але не частіше разу на хвилину', async () => {
+  const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
+  const asks = [];
+  let now = T0;
+  let ok = true;
+  const load = vm.runInNewContext(`${script.slice(script.indexOf('let github'), script.indexOf('const priority'))}(loadGithub)`, {
+    GITHUB_EVERY: 5 * 60000, REPO: 'a/b', OWNER: 'a', render() {}, localStorage: { getItem: () => null, setItem() {} }, Date: { now: () => now },
+    fetch: () => { asks.push((now - T0) / 1000); return ok ? Promise.resolve({ ok: true, json: () => [] }) : Promise.reject(new Error('немає мережі')); },
+  });
+  const ask = async (sec, soon) => { now = T0 + sec * 1000; load(soon); await new Promise(setImmediate); };
+  await ask(0);
+  await ask(30, true); // щойно питали
+  await ask(120); // без причини — рано
+  await ask(120, true);
+  ok = false;
+  await ask(200, true);
+  await ask(280, true); // не відповів — не засипаємо запитами
+  await ask(501, true);
+  assert.deepEqual(asks, [0, 120, 200, 501]);
+});
+
 test('наповнення: ворота — за справжньою часткою, агент — за звичайним часом, не знаємо — не вигадуємо', () => {
   const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
   const fillOf = vm.runInNewContext(`${script.slice(script.indexOf('/** Етапи маршруту'), script.indexOf('/** Що вже пройшла'))}(fillOf)`);
