@@ -39,8 +39,8 @@ function readJson(file) {
 export function factoryPaths(env = process.env) {
   if (env.RADA_FACTORY_DIR) return { dir: env.RADA_FACTORY_DIR, nightDir: env.RADA_FACTORY_REPORTS || null };
   try {
-    const { nightDir, integrator } = readJson(env.RADA_GATE_CONFIG || path.join(os.homedir(), '.ua-legislation-gate.json'));
-    return typeof nightDir === 'string' && path.isAbsolute(nightDir) ? { dir: path.join(path.dirname(nightDir), 'zavodyk'), nightDir, integrator: integrator === true } : null;
+    const { nightDir, reportsDir, integrator } = readJson(env.RADA_GATE_CONFIG || path.join(os.homedir(), '.ua-legislation-gate.json'));
+    return typeof nightDir === 'string' && path.isAbsolute(nightDir) ? { dir: path.join(path.dirname(nightDir), 'zavodyk'), nightDir, reportsDir, integrator: integrator === true } : null;
   } catch {
     return null;
   }
@@ -95,7 +95,7 @@ function typicalOf(steps) {
 /**
  * Стан заводика з подій: остання зміна з кроками кожної задачі й робота поза зміною.
  * Крок — { stage: plan|code|gate|review, start, end, code, cut, role, round }: code — код воріт; cut — кінця не записано, закрито згодом.
- * У задачі зміни ще after — кроки на її гілці вже після зміни: без них ворота зміни здавалися б чинними для переписаного коду.
+ * older — давніші кроки: PR чекає й тоді, коли почалася вже наступна зміна, і його етапів сторінка не має забути.
  */
 export function buildState(events, reports = [], now = Date.now()) {
   const sorted = events.map((e, i) => ({ ...e, i, t: Date.parse(e.at) })).sort((a, b) => a.t - b.t || a.i - b.i);
@@ -148,13 +148,9 @@ export function buildState(events, reports = [], now = Date.now()) {
       if (s) Object.assign(s, { end: e.at, code: e.code ?? null });
     }
   }
-  for (const t of shift?.tasks || []) t.after = [];
-  const beside = outside.filter((s) => {
-    const t = shift && Date.parse(s.start) >= Date.parse(shift.start) && shift.tasks.find((x) => x.number === taskOf(s.branch));
-    if (t) t.after.push(s);
-    return !t;
-  });
-  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, typical: typicalOf(steps), shift, build, outside: beside.slice(-20).reverse(), shifts: reports };
+  const recent = outside.slice(-20).reverse();
+  const shown = new Set([...(shift?.tasks || []).flatMap((t) => t.steps), ...recent]);
+  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, typical: typicalOf(steps), shift, build, outside: recent, older: steps.filter((s) => !shown.has(s)).slice(-300), shifts: reports };
 }
 
 /** Останні звіти змін — коротко: коли, скільки задач дійшло до PR, чи зупинилася раніше. */
@@ -171,6 +167,23 @@ export function readReports(nightDir, max = 10) {
     }).sort((a, b) => Date.parse(b.start) - Date.parse(a.start)).slice(0, max);
   } catch {
     return [];
+  }
+}
+
+/**
+ * Що сказали ворота про кожен коміт: { <коміт>: { at, code, ok } } — з тих самих записів і за тим самим правилом, що й gatePassed у запобіжнику:
+ * ok — останній запуск на цьому коміті, код 0, без незакомічених змін, проти main. Лише так видно, чи чинні ворота для PR, який на GitHub.
+ */
+export function readGates(reportsDir, max = 200) {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(path.join(reportsDir, 'results.jsonl'), 'utf8').split('\n').filter(Boolean).slice(-max)) {
+      const r = JSON.parse(line);
+      if (/^[0-9a-f]{40}$/.test(r.head)) out[r.head] = { at: r.at, code: r.code ?? null, ok: r.code === 0 && r.dirty === false && !r.baseRef };
+    }
+    return out;
+  } catch {
+    return null; // не прочитано — це «не знаємо», а не «не запускали»
   }
 }
 
@@ -204,7 +217,7 @@ function replaceFile(file, text) {
 }
 
 /** Перерахувати стан і покласти його поруч зі сторінкою. */
-export function writeState({ dir, nightDir, integrator = false }, now = Date.now()) {
+export function writeState({ dir, nightDir, reportsDir = null, integrator = false }, now = Date.now()) {
   // Спершу сторінка, потім стан: за ним відкрита вкладка перезавантажується — і має отримати вже нову.
   const page = fs.readFileSync(PAGE, 'utf8');
   const copy = path.join(dir, 'zavodyk.html');
@@ -214,7 +227,7 @@ export function writeState({ dir, nightDir, integrator = false }, now = Date.now
   // Поки писали, інший процес міг додати подію — тоді ще раз, щоб не лишити старішого стану.
   for (let tries = 3; tries > 0; tries -= 1) {
     const before = size();
-    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null, integrator };
+    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null, gates: reportsDir ? readGates(reportsDir) : null, integrator };
     // «<» екрануємо: назва задачі не має закрити тег сторінки.
     replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
     if (size() === before) break;

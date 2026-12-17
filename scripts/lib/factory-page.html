@@ -197,7 +197,7 @@
 'use strict';
 const REPO = 'Rmonakov/ua-legislation-mcp';
 const OWNER = 'Rmonakov';
-const GITHUB_EVERY = 5 * 60000; // без входу GitHub дає 60 запитів на годину
+const GITHUB_EVERY = 5 * 60000; // без входу GitHub дає 60 запитів на годину, а питаємо двома
 const NIGHT = [1, 30];
 
 const STAGES = [
@@ -226,17 +226,22 @@ const span = (a, b) => { const m = Math.max(0, Math.round((b - a) / 60000)); ret
 const lasts = (a, b) => (b - a < 60000 ? 'до хвилини' : span(a, b));
 const pull = (url) => (/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url || '') ? url : null);
 
-/** Давно мовчить — не «працює», а «немає звістки». working — кроки, які справді йдуть зараз. */
+/**
+ * Давно мовчить — не «працює», а «немає звістки». working — кроки, які справді йдуть зараз; trail — усі кроки за гілками: гілка, а не номер
+ * задачі, каже, до якого коду вони належать.
+ */
 function markLost(z, now) {
-  const recent = z.outside.filter((s) => now - Date.parse(s.end || s.last || s.start) < 12 * 3600000);
-  const steps = [...(z.shift?.tasks || []).flatMap((t) => [...t.steps, ...(t.after || [])]), ...recent];
+  const steps = [...(z.shift?.tasks || []).flatMap((t) => t.steps), ...z.outside, ...(z.older || [])].sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
   for (const s of steps) s.lost = !s.end && now - Date.parse(s.last || s.start) > (s.stage === 'gate' ? z.silentMs.gate : z.silentMs.agent);
   const shift = z.shift && { ...z.shift, lost: !z.shift.end && (z.shift.lost || now - Date.parse(z.shift.last) > z.silentMs.agent) };
-  const working = steps.filter((s) => !s.end && !s.lost && !(shift?.lost && s.task)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
+  const working = steps.filter((s) => !s.end && !s.lost && !(shift?.lost && s.task));
   // Між додаванням двох задач ідуть ворота; вони озиваються самі.
-  const gate = z.outside.find((s) => /^nightly-proba/.test(s.branch || '') && !s.end);
+  const gate = steps.findLast((s) => /^nightly-proba/.test(s.branch || '') && !s.end);
   const build = z.build && { ...z.build, lost: z.build.state === 'working' && now - Math.max(Date.parse(z.build.at), gate ? Date.parse(gate.last || gate.start) : 0) > z.silentMs.gate };
-  return { ...z, shift, build, outside: recent, working };
+  const trail = new Map();
+  for (const s of steps) if (s.branch && s.branch !== 'HEAD') trail.set(s.branch, [...(trail.get(s.branch) || []), s]);
+  const aside = steps.filter((s) => !s.task && now - Date.parse(s.end || s.last || s.start) < 12 * 3600000).reverse();
+  return { ...z, shift, build, outside: aside, working, trail };
 }
 
 /**
@@ -252,10 +257,12 @@ function stepView(s, steps, now) {
   }
   const t = took(Date.parse(s.end));
   if (s.cut) return { cls: 'fail', text: 'обірвано, не завершено' };
+  // Агент писав код і після того, як цей крок почався, — тоді ворота й рецензент бачили не той код.
+  const changed = steps.some((x) => x.stage === 'code' && x !== s && (!x.end || Date.parse(x.end) > Date.parse(s.start)));
+  if (s.stage === 'review' && changed) return { cls: 'past', text: 'бачив попередній код' };
   if (s.stage !== 'gate') return { cls: 'past', text: `закінчив, ${t}` };
   if (s.code === 1) return { cls: 'fail', text: `не пройдено, ${t}` };
   if (s.code !== 0) return { cls: 'fail', text: `не змогли перевірити, ${t}` };
-  const changed = steps.slice(steps.indexOf(s) + 1).some((x) => x.stage === 'code');
   return changed ? { cls: 'past', text: 'код змінено, треба ще раз' } : { cls: 'ok', text: `пройдено, ${t}` };
 }
 
@@ -268,21 +275,22 @@ function fresh(g, now) {
 
 let github = null; // { at, issues, failed }
 let asked = 0;
-/** Питаємо раз на п'ять хвилин; частіше — лише коли є причина (soon), і не частіше разу на хвилину. Не відповів — причина не рахується. */
+/** Питаємо раз на п'ять хвилин; частіше — лише коли є причина (soon), і не частіше ніж раз на дві з половиною. Не відповів — причина не рахується. */
 function loadGithub(soon = false) {
   if (!github) {
     try { github = JSON.parse(localStorage.getItem('zavodyk-github')); } catch { /* сховище недоступне — просто питаємо GitHub */ }
   }
-  if (Date.now() - Math.max(asked, github?.at || 0) < (soon && !github?.failed ? 60000 : GITHUB_EVERY)) return;
+  if (Date.now() - Math.max(asked, github?.at || 0) < (soon && !github?.failed ? GITHUB_EVERY / 2 : GITHUB_EVERY)) return;
   asked = Date.now();
-  fetch(`https://api.github.com/repos/${REPO}/issues?state=open&per_page=100`)
-    .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
-    .then((list) => {
-      const issues = list.filter((i) => i.user?.login === OWNER).map((i) => ({
-        number: i.number, title: i.title, pr: Boolean(i.pull_request), draft: Boolean(i.draft), labels: i.labels.map((l) => l.name),
-        closes: i.pull_request ? [...String(i.body || '').matchAll(/\bcloses\s+#(\d+)\b/gi)].map((m) => Number(m[1])) : [],
-      }));
-      github = { at: Date.now(), issues, failed: false };
+  const get = (what) => fetch(`https://api.github.com/repos/${REPO}/${what}?state=open&per_page=100`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))));
+  const own = (list) => list.filter((i) => i.user?.login === OWNER);
+  Promise.all([get('issues'), get('pulls')]) // гілку й коміт PR віддає лише другий
+    .then(([issues, pulls]) => {
+      github = { at: Date.now(), failed: false, issues: [
+        ...own(issues).filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, pr: false, labels: i.labels.map((l) => l.name), closes: [] })),
+        ...own(pulls).map((p) => ({ number: p.number, title: p.title, pr: true, labels: p.labels.map((l) => l.name), branch: p.head.repo?.full_name === REPO ? p.head.ref : null, sha: p.head.sha,
+          closes: [...String(p.body || '').matchAll(/\bcloses\s+#(\d+)\b/gi)].map((m) => Number(m[1])) })),
+      ] };
       try { localStorage.setItem('zavodyk-github', JSON.stringify(github)); } catch { /* не критично */ }
       render();
     })
@@ -291,22 +299,54 @@ function loadGithub(soon = false) {
 
 const priority = (i) => Number(i.labels.map((l) => l.match(/^пріоритет-(\d)$/)?.[1]).find(Boolean) || 9);
 const sortTasks = (xs) => xs.sort((a, b) => priority(a) - priority(b) || a.number - b.number);
-/** Відкритий PR, який закриває цю задачу. */
 const isBuild = (i) => i.pr && /^Збірка \d\d\.\d\d: задачі \d/.test(i.title);
+/** Відкритий PR, який закриває цю задачу. */
+const openPr = (number, issues) => issues?.find((i) => i.pr && !isBuild(i) && i.closes?.includes(number))?.number || null;
+const taskOf = (branch) => Number(String(branch || '').match(/^night\/(\d+)-/)?.[1]) || null;
 /** Збірка ще з тих самих задач? Відхилили чи відклали хоч одну — зливати її вже не можна. */
 function buildStale(b, issues) {
   const ready = (n) => openPr(n, issues) && issues.some((i) => !i.pr && i.number === n && !i.labels.includes('потрібна-людина'));
   return b.closes?.find((n) => !ready(n));
 }
-const inBuild = (i, b, issues) => b && !isBuild(i) && i.closes?.length > 0 && i.closes.every((n) => b.closes?.includes(n)) && !buildStale(b, issues);
-const openPr = (number, issues) => issues?.find((i) => i.pr && !isBuild(i) && i.closes?.includes(number))?.number || null;
-const whose = (s) => (s.stage === 'gate' ? 'ворота' : ROLE[s.role] || s.role);
-/** Кроки поза зміною за 12 годин, зокрема й над її задачами після неї; найновіші першими. */
-function asideOf(z, now) {
-  const after = (z.shift?.tasks || []).flatMap((t) => t.after || []).filter((s) => now - ms(s.end || s.last || s.start) < 12 * 3600000);
-  return [...z.outside, ...after].sort((a, b) => ms(b.start) - ms(a.start));
+
+/** Що сказали ворота саме про той коміт, який зараз у PR: { ok, text }. ok === null — не знаємо. */
+function gateOf(p, z) {
+  if (!z.gates || !p.sha) return { ok: null, text: 'не знаю, чи пройдено' };
+  const g = z.gates[p.sha];
+  if (!g) return { ok: false, text: 'останнього коміту не перевіряли' };
+  return g.ok ? { ok: true, text: 'пройдено' } : { ok: false, text: g.code === 1 ? 'не пройдено' : 'не змогли перевірити' };
+}
+/** Чому не радити «Злий»: рядок або null. «Злий» — лише коли ворота пройшов цей самий коміт, над ним ніхто не працює і питань до власника немає. */
+function heldPr(p, z, issues) {
+  const asks = p.closes?.find((n) => issues.some((i) => !i.pr && i.number === n && i.labels.includes('потрібна-людина')));
+  if (asks) return `Задача №${asks} чекає вашої відповіді`;
+  if (z.working.some((s) => p.branch && s.branch === p.branch)) return 'Його саме переробляють';
+  const gate = gateOf(p, z);
+  if (!gate.ok) return `Ворота: ${gate.text}`;
+  const steps = z.trail.get(p.branch) || [];
+  const review = steps.findLast((s) => s.stage === 'review');
+  if (!review) return null; // PR зроблено не зміною: рецензента журнал міг і не записати
+  return review.lost || review.cut ? 'Рецензент не закінчив' : stepView(review, steps, 0).text === 'бачив попередній код' ? 'Рецензент бачив попередній код' : null;
+}
+/** Те саме для збірки: ще й кожна її задача має лишитися такою, якою збірка її взяла. */
+function heldBuild(b, z, issues) {
+  const newest = issues.filter(isBuild).reduce((x, y) => (y.number > x.number ? y : x));
+  if (newest !== b) return `Застаріла: є новіша, PR ${newest.number}`;
+  const gone = buildStale(b, issues);
+  if (gone) return `Застаріла: №${gone} відхилено, відкладено або вже злито`;
+  const own = heldPr(b, z, issues);
+  if (own) return own;
+  const at = Date.parse(z.gates[b.sha].at);
+  for (const n of b.closes) {
+    const p = issues.find((i) => i.number === openPr(n, issues));
+    const why = heldPr(p, z, issues);
+    if (why) return `№${n}: ${why[0].toLowerCase()}${why.slice(1)}`;
+    if (Date.parse(z.gates[p.sha].at) > at) return `Застаріла: №${n} відтоді змінено`;
+  }
+  return z.build?.state === 'failed' && Date.parse(z.build.at) > at ? 'Новішої збірки не вдалося перевірити' : null;
 }
 
+const whose = (s) => (s.stage === 'gate' ? 'ворота' : ROLE[s.role] || s.role);
 /** Що сказати вгорі: { bad, title, text }. */
 function nowOf(z, now) {
   const { shift } = z;
@@ -335,8 +375,8 @@ function nowOf(z, now) {
   if (shift?.lost && now - ms(shift.last) < 24 * 3600000) return { bad: true, title: `Від зміни немає звістки після ${clock(shift.last)}`, text: `Схоже, вона обірвалася: звіту немає. Відкрийте чат «Нічна зміна» ліворуч — там видно, на чому вона стала. ${next}` };
   const last = z.lastEvent ? ` Останній запис у журналі — ${day(z.lastEvent)}, ${clock(z.lastEvent)}.` : '';
   // Хтось почав і замовк: чи справді все стоїть, не знаємо.
-  const gone = asideOf(z, now).filter((s) => s.lost);
-  if (gone.length) return { title: 'Роботи зараз не видно', text: `Немає звістки: ${whose(gone[0])}, ${place(gone[0])}, після ${clock(gone[0].last || gone[0].start)}${gone.length > 1 ? ` (і ще ${gone.length - 1})` : ''}. ${next}` };
+  const gone = [...(z.build?.lost ? [['збірка', z.build.at]] : []), ...z.outside.filter((s) => s.lost).map((s) => [`${whose(s)}, ${place(s)}`, s.last || s.start])];
+  if (gone.length) return { title: 'Роботи зараз не видно', text: `Немає звістки: ${gone[0][0]}, після ${clock(gone[0][1])}${gone.length > 1 ? ` (і ще ${gone.length - 1})` : ''}. ${next}` };
   return { title: 'Заводик відпочиває', text: next + last };
 }
 
@@ -393,32 +433,39 @@ function linesOf(z, issues, now) {
   const link = (i) => `https://github.com/${REPO}/${i.pr ? 'pull' : 'issues'}/${i.number}`;
   const { shift, build } = z;
   const tasks = shift?.tasks || [];
-  // Усе, що відомо про задачу, — і те, що робили на її гілці вже після зміни.
-  const history = new Map(tasks.map((t) => [t.number, { steps: [...t.steps, ...(t.after || [])] }]));
-  const running = new Set(z.working);
-  const marks = (n) => (history.has(n) ? marksOf(history.get(n), now, z.typical) : {});
-  const seen = new Set();
-  const fresher = !shift || now - ms(shift.last) < 24 * 3600000;
-  const asks = (n) => issues?.some((i) => !i.pr && i.number === n && i.labels.includes('потрібна-людина'));
-  for (const t of tasks) {
-    const row = { key: t.number, box: `№${t.number}`, title: t.title, url: link(t), marks: marks(t.number) };
-    const doing = history.get(t.number).steps.findLast((s) => s.stage && running.has(s));
-    if (doing) {
-      seen.add(t.number);
-      out.work.push({ ...row, at: doing.stage, tone: 'work' });
-      continue;
-    }
-    if (!fresher || shift.end || t.result || openPr(t.number, issues) || asks(t.number)) continue;
-    const last = t.steps.at(-1);
+  const marks = (steps) => marksOf({ steps }, now, z.typical);
+  const issue = (n) => issues?.find((i) => !i.pr && i.number === n);
+  const prs = issues?.filter((i) => i.pr) || [];
+  const seen = new Set(); // номери задач і PR, які вже мають рядок
+
+  // 1. Що йде просто зараз — хоч у зміні, хоч у сусідньому чаті: один рядок на гілку.
+  const busy = new Map(z.working.filter((s) => !/^nightly-proba/.test(s.branch || '')).map((s) => [s.branch && s.branch !== 'HEAD' ? s.branch : s.id, s]));
+  for (const [key, s] of busy) {
+    const p = prs.find((i) => i.branch && i.branch === s.branch);
+    const n = taskOf(s.branch) || (p?.closes.length === 1 ? p.closes[0] : null);
+    const at = s.stage || 'review'; // перевірка правил — теж перевірка
+    const extra = s.stage ? {} : { review: { cls: 'run-now', fill: null, text: `${whose(s)}: ${stepView(s, [s], now).text}` } };
+    const row = { key, at, tone: 'work', marks: { ...marks(z.trail.get(s.branch) || [s]), ...extra } };
+    if (n) seen.add(n);
+    if (p) seen.add(p.number);
+    if (n) out.work.push({ ...row, box: `№${n}`, title: tasks.find((t) => t.number === n)?.title || issue(n)?.title || `Гілка ${s.branch}`, url: link({ number: n }) });
+    else if (p) out.work.push({ ...row, box: `PR ${p.number}`, title: p.title, url: link(p), alone: true });
+    else out.work.push({ ...row, box: 'разом', title: `Робота з вами в іншому чаті${s.branch ? `: гілка ${s.branch}` : ''}`, alone: true });
+  }
+
+  // 2. Решта задач зміни, яка йде або обірвалася. Має підсумок, PR чи питання або вже закрита — про неї скаже GitHub.
+  const going = shift && !shift.end && now - ms(shift.last) < 24 * 3600000;
+  for (const t of going ? tasks : []) {
+    if (seen.has(t.number) || t.result || openPr(t.number, issues) || (issues && (!issue(t.number) || issue(t.number).labels.includes('потрібна-людина')))) continue;
+    const row = { key: t.number, box: `№${t.number}`, title: t.title, url: link(t), marks: marks(t.steps) };
+    const last = t.steps.findLast((s) => s.stage);
+    // Зміна обірвалася, а над задачею працювали далі: рядок про обрив уже застарів.
+    if (shift.lost && last && [...z.trail].some(([b, steps]) => taskOf(b) === t.number && steps.some((s) => !s.task && ms(s.start) > ms(last.start)))) continue;
     seen.add(t.number);
     if (!last) out.queue.push({ ...row, at: 'queue', marks: { queue: { cls: '', text: shift.lost ? 'не почата: зміна обірвалася' : 'у цій зміні' } } });
     else if (shift.lost) out.lost.push({ ...row, at: last.stage, tone: 'bad', marks: { ...row.marks, [last.stage]: { cls: 'fail', text: 'немає звістки' } } });
     else if (last.lost) out.lost.push({ ...row, at: last.stage, tone: 'bad' });
     else out.work.push({ ...row, at: last.stage, tone: 'work still' }); // між кроками
-  }
-  const after = new Set(tasks.flatMap((t) => t.after || []));
-  for (const s of z.working.filter((x) => !x.task && x.stage && !after.has(x) && !/^nightly-proba/.test(x.branch || ''))) {
-    out.work.push({ key: `поруч-${s.id}`, box: 'разом', title: `Робота з вами в іншому чаті${s.branch ? `: гілка ${s.branch}` : ''}`, at: s.stage, tone: 'work', alone: true, marks: { [s.stage]: { cls: 'run-now', fill: fillOf(s, z.typical, now), text: stepView(s, [s], now).text } } });
   }
   if (build?.state === 'working') {
     const gate = z.working.find((s) => /^nightly-proba/.test(s.branch || ''));
@@ -426,20 +473,31 @@ function linesOf(z, issues, now) {
       marks: { build: build.lost ? { cls: 'fail', text: 'немає звістки' } : { cls: 'run-now', fill: gate ? fillOf(gate, z.typical, now) : null, text: gate ? stepView(gate, [gate], now).text : `додаю №${build.now}` } } });
   }
   if (!issues) return out;
-  const ours = issues.find(isBuild);
-  const stale = ours && buildStale(ours, issues);
-  for (const i of issues.filter((x) => x.pr && !inBuild(x, ours, issues)).sort((a, b) => isBuild(b) - isBuild(a) || a.number - b.number)) {
-    const number = i.closes.length === 1 ? i.closes[0] : null;
-    if (number && seen.has(number)) continue; // її саме переробляють — зливати рано
-    const row = { key: `pr-${i.number}`, box: isBuild(i) ? 'Збірка' : number ? `№${number}` : `PR ${i.number}`, title: i.title, url: link(i), at: 'you', tone: 'you', marks: number ? marks(number) : {} };
-    if (isBuild(i)) { out.you.push({ ...row, say: stale ? `Застаріла: №${stale} відхилено, відкладено або вже злито` : 'Злий збірку', ask: !stale }); continue; }
-    const { gate } = row.marks;
-    // «Злий» радимо, лише коли ворота пройдено; не знаємо — кажемо, що не знаємо.
-    if (gate && gate.cls !== 'ok') out.you.push({ ...row, say: `PR ${i.number}: зливати рано`, ask: false, note: `Ворота: ${bare(gate.text)}` });
-    else out.you.push({ ...row, say: `Злий PR №${i.number}`, ask: true, note: gate ? null : 'Чи пройдено ворота, журнал не знає — дивіться опис PR' });
+
+  // 3. Відкриті PR. Збірка, яку можна злити, — одна пропозиція замість своїх задач; яку не можна — поруч із ними.
+  const joined = new Set(prs.filter((b) => isBuild(b) && !heldBuild(b, z, issues)).flatMap((b) => b.closes));
+  for (const i of prs.filter((p) => !seen.has(p.number)).sort((a, b) => isBuild(b) - isBuild(a) || a.number - b.number)) {
+    if (!isBuild(i) && i.closes.length && i.closes.every((n) => joined.has(n))) continue;
+    const n = i.closes.length === 1 ? i.closes[0] : null;
+    const why = isBuild(i) ? heldBuild(i, z, issues) : heldPr(i, z, issues);
+    const steps = z.trail.get(i.branch) || [];
+    const gate = gateOf(i, z);
+    const ran = marks(steps);
+    // Ворота — про той коміт, що в PR; журнал додає лише тривалість. Етапи малюємо, коли журнал знає хоч одного агента.
+    const path = steps.some((s) => s.stage && s.stage !== 'gate')
+      ? { ...ran, gate: gate.ok && ran.gate?.cls === 'ok' ? ran.gate : { cls: gate.ok ? 'ok' : gate.ok === null ? '' : 'fail', fill: gate.ok === null ? 0 : 1, text: gate.text } } : {};
+    const asks = /чекає вашої відповіді$/.test(why || '');
+    out.you.push({ key: `pr-${i.number}`, box: isBuild(i) ? 'Збірка' : n ? `№${n}` : `PR ${i.number}`, title: i.title, url: link(i), at: 'you', tone: 'you', marks: path,
+      say: asks ? 'Є питання до вас: /strateg' : why ? `PR ${i.number}: зливати рано` : isBuild(i) ? 'Злий збірку' : `Злий PR №${i.number}`, ask: !why,
+      note: asks ? `Є PR ${i.number}, але зливати його рано` : why || (Object.keys(path).length ? null : 'Ворота: пройдено') });
   }
+
+  // 4. Задачі без PR.
   const open = (label) => sortTasks(issues.filter((i) => !i.pr && i.labels.includes(label) && !seen.has(i.number) && !openPr(i.number, issues)));
-  for (const i of open('потрібна-людина')) out.you.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: history.get(i.number)?.steps.findLast((s) => s.stage)?.stage || 'queue', tone: 'you', marks: marks(i.number), say: 'Є питання до вас: /strateg' });
+  for (const i of open('потрібна-людина')) {
+    const steps = [...z.trail].filter(([b]) => taskOf(b) === i.number).map(([, s]) => s).sort((a, b) => ms(a.at(-1).start) - ms(b.at(-1).start)).at(-1) || [];
+    out.you.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: steps.findLast((s) => s.stage)?.stage || 'queue', tone: 'you', marks: marks(steps), say: 'Є питання до вас: /strateg' });
+  }
   for (const i of open('можна-вночі').filter((x) => !x.labels.includes('потрібна-людина'))) out.queue.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: 'queue', marks: {} });
   return out;
 }
@@ -450,10 +508,10 @@ function segsOf(r, path) {
   const at = path.findIndex(([id]) => id === r.at);
   return path.map(([id, name], i) => {
     const m = r.marks[id];
-    if (r.at === id && r.tone === 'you' && m?.cls !== 'fail') return { id, name, cls: 'you', fill: 1, text: id !== 'you' ? 'питання до вас' : r.ask ? 'чекає на вас' : 'зливати рано' };
+    if (r.at === id && r.tone === 'you' && m?.cls !== 'fail') return { id, name, cls: 'you', fill: 1, text: id !== 'you' ? 'питання до вас' : r.ask ? 'чекає на вас' : /рано$/.test(r.say) ? 'зливати рано' : 'питання до вас' };
     if (!m) return { id, name, cls: '', fill: 0, text: i >= at || r.alone ? '' : id === 'build' ? 'окремо, без збірки' : 'немає запису' };
     const cls = { 'run-now': 'run', ok: 'ok', fail: 'bad', past: 'done' }[m.cls] || '';
-    return { id, name, cls, fill: cls === 'run' ? m.fill ?? null : 1, text: bare(m.text) };
+    return { id, name, cls, fill: cls === 'run' ? m.fill ?? null : m.fill ?? 1, text: bare(m.text) };
   });
 }
 
@@ -478,7 +536,8 @@ function boardOf(z, known, now) {
   });
   const sure = known.issues && !known.note;
   const shift = z.shift && !z.shift.lost && now - ms(z.shift.last) < 24 * 3600000 ? z.shift : null;
-  const ready = shift?.tasks.filter((t) => pull(t.pr) || openPr(t.number, known.issues)).length;
+  // Готове — лише те, що здала сама зміна: PR з іншого чату її не прикрашає.
+  const ready = shift?.tasks.filter((t) => pull(t.pr) || (!t.result && known.issues?.some((i) => i.pr && taskOf(i.branch) === t.number))).length;
   const stats = [
     [sure ? rows.you.length : '—', 'чекає на вас', sure && rows.you.length ? 'you' : ''],
     [z.missing ? '—' : rows.work.length, 'у роботі', rows.work.length ? 'work' : ''],
@@ -555,7 +614,7 @@ function renderBoard(z, now) {
   );
   $('stats').replaceChildren(...stats.map(([n, what, cls]) => el('div', { class: `stat ${cls}` }, el('b', {}, String(n)), el('span', {}, what))));
 
-  const aside = asideOf(z, now);
+  const aside = z.outside;
   $('outside-n').textContent = z.missing ? '' : String(aside.length);
   $('outside').replaceChildren(...(aside.length ? aside.map((s) => el('li', {}, `${clock(s.start)} — ${whose(s)}${s.branch ? `, ${s.branch}` : ''}: ${stepView(s, [s], now).text}`)) : [el('li', { class: 'soft' }, z.missing ? 'Журналу не прочитано.' : 'Не було.')]));
 
