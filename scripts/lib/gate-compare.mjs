@@ -17,7 +17,7 @@ export const LIMITS = {
   changed: { acts: 10, quotes: 3, warnings: 10 }, // скільки відповідей про акт чи цитату може стати іншими; скільки застережень при «так» — зникнути
   table: 50, // на скільки більше чи менше абзаців порівняльних таблиць може збігатися
   // Яка частка може лишитися неперевіреною, бо в кеші немає тексту акта. Корпус 16.12.2026: зміни — 0,6 %, посилання — 25 %,
-  // пов'язані акти в наслідках змін — 54 % (740 з 1369). Межа ловить зникнення кешу; саме охоплення ворота показують щоразу.
+  // пов'язані акти в наслідках змін — 54 %. Межа ловить зникнення кешу; саме охоплення ворота показують щоразу.
   offlineShare: { amendments: 0.05, references: 0.3, effects: 0.7 },
 
   // Наслідки змін (check_amendment_effects). Та сама версія коду дає ті самі відповіді до букви, тож запасу на випадкове немає:
@@ -219,6 +219,8 @@ const SECTIONS = [
  * @param {Array<{key, verdict}>} confirmed — підтвердження: verdict «правильно» | «хибно»
  * @returns {{code: 0|1|2, worse: string[], unverifiable: string[], numbers, lists}}
  */
+/** Частка справ для тексту, що йде в опис PR: число справ видало б розмір корпусу прикладів. Не нуль — щонайменше «<1 %». */
+const share = (n, total) => (!total ? 'усіх' : n && (100 * n) / total < 1 ? '<1 %' : `${Math.round((100 * n) / total)} %`);
 export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   const worse = [];
   const unverifiable = [];
@@ -242,7 +244,7 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
     const before = new Map(base[name].cases.map((c) => [c.id, c]));
     const after = new Map(head[name].cases.map((c) => [c.id, c]));
     const gone = count(want, (c) => !before.has(c.id) || !after.has(c.id));
-    if (gone) unverifiable.push(`${title}: немає результату для ${gone} справ зі списку`);
+    if (gone) unverifiable.push(`${title}: немає результату для ${share(gone, want.length)} справ зі списку`);
     if (base[name].indexDate !== head[name].indexDate) unverifiable.push(`${title}: main і гілка перевірялися за різними переліками документів`);
     return want.flatMap((c) => {
       const a = before.get(c.id);
@@ -261,7 +263,7 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   };
   const cached = (name, title, [off], [total]) => {
     if ((list[name] || []).length && (!total || off / total > limits.offlineShare[name])) {
-      unverifiable.push(`${title}: у main не перевірено ${total ? Math.round((100 * off) / total) : 100} % — бракує кешу (межа ${Math.round(limits.offlineShare[name] * 100)} %)`);
+      unverifiable.push(`${title}: у main не перевірено ${total ? ((100 * off) / total).toFixed(1).replace('.', ',') : 100} % — бракує кешу (межа ${Math.round(limits.offlineShare[name] * 100)} %)`);
     }
   };
 
@@ -468,7 +470,7 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   over(up(A['не розпізнано']), limits.moreUnrecognized, `«не розпізнано» більше, ніж у main: ${was(A['не розпізнано'])} (межа +${limits.moreUnrecognized})`);
   const mentions = R['актів визначено'].map((n, i) => n + R['згадок не розпізнано'][i]);
   for (const [what, pair] of [['інструкцій змін', A.інструкцій], ['згадок актів', mentions], ['статей і пунктів', R['статей і пунктів']]]) {
-    over(-up(pair), limits.fewerChecks, `у відповіді менше ${what}, ніж у main: ${was(pair)} (межа −${limits.fewerChecks})`);
+    over(-up(pair), limits.fewerChecks, `у відповіді менше ${what}, ніж у main: на ${share(pair[0] - pair[1], pair[0])} (межа −${limits.fewerChecks})`);
   }
   over(lists.warnings.length, limits.changed.warnings, `зникли застереження при відповідях «так»: ${lists.warnings.length} (межа ${limits.changed.warnings})`);
   over(lists.acts.length, limits.changed.acts, `інша відповідь про акт (який це акт, статус, зауваження): згадок ${lists.acts.length} (межа ${limits.changed.acts})`);
@@ -492,10 +494,11 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   over(-up(numbers.search['документів у переліку']), S.fewerDocs, `пошук: у переліку менше документів, ніж у main: ${was(numbers.search['документів у переліку'])} (межа −${S.fewerDocs})`);
 
   over(lists.labels.length, 0, `зникли помилки, які людина визнала справжніми: ${lists.labels.length}`);
-  over(lists.crashes.length, 0, `збої, яких немає в main: справ ${lists.crashes.length}`);
+  const all = Object.values(list).reduce((s, xs) => s + (Array.isArray(xs) ? xs.length : 0), 0);
+  over(lists.crashes.length, 0, `збої, яких немає в main: у ${share(lists.crashes.length, all)} справ`);
   const offline = lists.offline.filter((x) => x.n);
-  if (offline.length) unverifiable.push(`гілці бракує кешу там, де main його вистачило: справ ${offline.length}, перевірок ${offline.reduce((s, x) => s + x.n, 0)}`);
-  if (lists.offline.length > offline.length) unverifiable.push(`збій у main, порівняти нема з чим: справ ${lists.offline.length - offline.length}`);
+  if (offline.length) unverifiable.push(`гілці бракує кешу там, де main його вистачило: у ${share(offline.length, all)} справ`);
+  if (lists.offline.length > offline.length) unverifiable.push(`збій у main, порівняти нема з чим: у ${share(lists.offline.length - offline.length, all)} справ`);
 
   return { code: worse.length ? 1 : unverifiable.length ? 2 : 0, worse, unverifiable, numbers, lists };
 }

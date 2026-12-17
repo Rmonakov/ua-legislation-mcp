@@ -455,7 +455,7 @@ function checkList(cfg) {
   const dir = path.dirname(cfg.cases);
   const files = [...amendments.flatMap((c) => [...c.changes, ...(c.tables || [])]), ...references.map((c) => c.file)];
   const missing = files.filter((f) => !fs.existsSync(path.resolve(dir, f))).length;
-  if (missing) throw new Unverifiable(`немає ${missing} файлів зі списку справ — оновіть список`);
+  if (missing) throw new Unverifiable(`немає ${missing === files.length ? 'жодного файла' : 'частини файлів'} зі списку справ — оновіть список`, `бракує ${missing} з ${files.length}`);
   return { amendments, references };
 }
 
