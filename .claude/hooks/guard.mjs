@@ -369,7 +369,7 @@ export function gatePassed(reportsDir, sha) {
 }
 
 /** Чого нічна зміна не змінює (той самий перелік — у навичці й implementer.md). */
-const PROTECTED = /^(CLAUDE\.md|NEXT\.md|CHANGELOG\.md|package\.json|package-lock\.json|manifest\.json|docs\/PRODUCT\.md$|docs\/decisions\/|\.gitignore|\.claude\/|\.github\/|scripts\/gate\.mjs$|scripts\/night\.mjs$|scripts\/retro\.mjs$|scripts\/lib\/|scripts\/eval-)|(^|\/)private\//i;
+const PROTECTED = /^(CLAUDE\.md|NEXT\.md|CHANGELOG\.md|package\.json|package-lock\.json|manifest\.json|docs\/PRODUCT\.md$|docs\/decisions\/|\.gitignore|\.claude\/|\.github\/|scripts\/gate\.mjs$|scripts\/night\.mjs$|scripts\/(retro|integrate)\.mjs$|scripts\/lib\/|scripts\/eval-)|(^|\/)private\//i;
 /** Чи є цей файл (шлях від кореня репозиторію) серед них: за цим і ретроспектива вирішує, чи робити задачу разом із власником. */
 export function isProtected(rel) {
   const p = path.posix.normalize(String(rel).replace(/\\/g, '/')).replace(/\/+$/, '');
@@ -424,6 +424,9 @@ function nightBranchReason(ctx, dir, branch) {
   if (bad.length) return `нічна зміна не змінює ці файли: ${bad.join(', ')}`;
   return gatePassed(ctx.config.reportsDir, sha) ? null : `для останнього коміту гілки ${branch} немає пройдених воріт (npm run gate, код 0, без незакомічених змін)`;
 }
+
+/** Гілка збірки (scripts/integrate.mjs): машинна, у main не веде без людини. */
+const NIGHTLY = /^nightly\/\d{4}-\d\d-\d\d(-\d+)?$/;
 
 const WHY_NOT_NIGHT = 'підтвердження нових відповідей, звіти воріт і позначка зміни — не за нічною зміною';
 const READ_GIT = /^(diff|log|show|status|grep|rev-parse|ls-files|ls-tree|blame|cat-file|merge-base|shortlog|describe)$/;
@@ -496,8 +499,8 @@ export const RULES = [
       if (g.sub !== 'push') return null;
       const flags = g.args.filter((a) => /^-/.test(a));
       const [remote, ref, ...more] = g.args.filter((a) => !/^-/.test(a));
-      if (flags.some((f) => !/^(-u|--set-upstream|-q|--quiet|--progress)$/.test(f)) || remote !== 'origin' || more.length || !/^night\/\d+-[\w.-]+$/.test(ref || '')) {
-        return 'уночі дозволено лише «git push -u origin night/<номер>-<назва>»';
+      if (flags.some((f) => !/^(-u|--set-upstream|-q|--quiet|--progress)$/.test(f)) || remote !== 'origin' || more.length || !(/^night\/\d+-[\w.-]+$/.test(ref || '') || NIGHTLY.test(ref || ''))) {
+        return 'уночі дозволено лише «git push -u origin night/<номер>-<назва>» або «… nightly/<дата>»';
       }
       return nightBranchReason(ctx, g.dir, ref);
     },
@@ -515,11 +518,17 @@ export const RULES = [
       if (name === 'issue edit') {
         return s.args.slice(2).every((a) => /^\d+$/.test(a) || /^--add-label(=потрібна-людина)?$/.test(a) || a === 'потрібна-людина') ? null : 'уночі в задачі можна лише додати мітку «потрібна-людина»';
       }
+      // Збірка: оновити її опис і закрити застарілу. Свої PR машина впізнає за назвою гілки, а не за номером.
+      if (name === 'pr close' || name === 'pr edit') {
+        const [head, ...rest] = s.args.slice(2);
+        const ok = NIGHTLY.test(head || '') && (action === 'close' ? !rest.length : rest.length === 4 && ghValue(rest, '--title') && fromFile && fromFile !== '-');
+        return ok ? null : `уночі «gh ${name}» — лише для збірки: nightly/<дата>${action === 'edit' ? ' --title … --body-file …' : ''}`;
+      }
       if (name !== 'pr create') return `«gh ${name}» уночі заборонено: злиття, релізи й зміни на GitHub — за людиною`;
       if (!s.args.some((a) => a === '--draft' || a === '-d')) return 'уночі PR — лише чернетка (--draft)';
       if (!fromFile || fromFile === '-') return 'уночі опис PR — лише з файлу (--body-file)';
       const branch = ghValue(s.args, '--head', '-H') || tryGit(s.cwd, 'rev-parse', '--abbrev-ref', 'HEAD');
-      return /^night\/\d+-/.test(branch || '') ? nightBranchReason(ctx, s.cwd, branch) : 'уночі PR — лише з гілки night/<номер>-<назва>';
+      return /^night\/\d+-/.test(branch || '') || NIGHTLY.test(branch || '') ? nightBranchReason(ctx, s.cwd, branch) : 'уночі PR — лише з гілки night/<номер>-<назва> або nightly/<дата>';
     },
   },
   {

@@ -31,6 +31,31 @@ const onPage = (events, min) => markLost(JSON.parse(JSON.stringify(buildState(ev
 const agent = (role, id, from, to) => [ev(from, 'agent-start', { role, id, branch: B }), ...(to ? [ev(to, 'agent-end', { role, id, branch: B })] : [])];
 const gate = (id, from, to, code) => [ev(from, 'gate-start', { id, branch: B }), ...(to ? [ev(to, 'gate-end', { id, code })] : [])];
 
+test('збірка: видно, що додається зараз; ворота озиваються — вона йде, мовчать — «немає звістки»; готове лишається', () => {
+  const b = (min, state, x = {}) => ev(min, 'build', { state, ...x });
+  const going = [b(0, 'working', { now: 96, tasks: [] }), b(1, 'working', { now: 99, tasks: [96] }), ev(1, 'gate-start', { id: 'g', branch: 'nightly-proba-12-x' })];
+  assert.deepEqual([onPage(going, 5).build.now, onPage(going, 5).build.tasks, onPage(going, 5).build.lost], [99, [96], false]);
+  assert.equal(onPage([...going, ev(30, 'gate-progress', { id: 'g', step: 'corpus' })], 40).build.lost, false);
+  assert.equal(onPage(going, 60).build.lost, true);
+  const ready = onPage([...going, b(50, 'ready', { tasks: [96, 99], skip: [101], branch: 'nightly/2026-12-17' })], 600).build;
+  assert.deepEqual([ready.state, ready.tasks, ready.lost], ['ready', [96, 99], false]);
+  assert.equal(onPage([START], 5).build, null);
+});
+
+test('збірка на сторінці: хоч одну задачу відхилено, відкладено чи злито — «застаріла», а не «Злий збірку»', () => {
+  const issue = (number, labels = ['можна-вночі']) => ({ number, pr: false, labels, title: 'т' });
+  const pr = (number, closes, title = 'Задача') => ({ number, pr: true, labels: [], title, closes });
+  const b = pr(130, [96, 99], 'Збірка 17.12: задачі 96, 99');
+  const isBuild = vm.runInNewContext(PAGE.match(/const isBuild = (.*);\n/)[1]);
+  const openPr = vm.runInNewContext(PAGE.match(/const openPr = (.*);\n/)[1], { isBuild });
+  const stale = vm.runInNewContext(`(${PAGE.match(/function buildStale\([\s\S]*?\n}\n/)[0]})`, { openPr });
+  assert.deepEqual([isBuild(b), isBuild(pr(5, [], 'Збірка пакета .mcpb'))], [true, false]);
+  assert.equal(stale(b, [b, pr(121, [96]), pr(122, [99]), issue(96), issue(99)]), undefined);
+  assert.equal(stale(b, [b, pr(122, [99]), issue(96), issue(99)]), 96); // PR закрито
+  assert.equal(stale(b, [b, pr(121, [96]), pr(122, [99]), issue(96), issue(99, ['можна-вночі', 'потрібна-людина'])]), 99);
+  assert.equal(stale(b, [b, pr(121, [96]), pr(122, [99]), issue(99)]), 96); // задачу закрито
+});
+
 test('стан: кроки задачі за порядком, ворота з поступом і кодом', () => {
   const s = buildState([
     START,

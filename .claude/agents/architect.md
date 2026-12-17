@@ -27,7 +27,7 @@ model: opus
 Задача завелика для одного PR — замість плану запропонуй поділ на кроки; кожен має бути корисним окремо.
 
 Нічна зміна не змінює: `CLAUDE.md`, `NEXT.md`, `CHANGELOG.md`, `docs/PRODUCT.md`, `docs/decisions/`, `.gitignore`, `.claude/`, `.github/`, `package.json`, `package-lock.json`, `manifest.json`,
- `scripts/gate.mjs`, `scripts/night.mjs`, `scripts/retro.mjs`, `scripts/lib/`, `scripts/eval-*`. Якщо без цього задачу не зробити — це теж рішення власника.
+ `scripts/gate.mjs`, `scripts/night.mjs`, `scripts/retro.mjs`, `scripts/integrate.mjs`, `scripts/lib/`, `scripts/eval-*`. Якщо без цього задачу не зробити — це теж рішення власника.
 
 Якщо задача потребує рішення власника (форма нового інструмента, правила доступу до джерел, безпека, реліз, номер версії, зміна
 порогів чи правил воріт) — не вирішуй за нього: постав питання в пункті 7 і познач план словами «Потрібне рішення власника».

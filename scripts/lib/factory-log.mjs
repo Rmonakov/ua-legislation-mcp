@@ -1,6 +1,6 @@
 // Бортовий журнал заводика: хто й над чим зараз працює. З нього живе сторінка «Заводик» (factory-page.html).
 //
-// Етапи позначають скрипти, а не модель: початок і кінець зміни — scripts/night.mjs, ворота — scripts/gate.mjs, роботу агентів —
+// Етапи позначають скрипти, а не модель: початок і кінець зміни — scripts/night.mjs, ворота — scripts/gate.mjs, збірку — scripts/integrate.mjs, роботу агентів —
 // хук .claude/hooks/trace.mjs. Журнал лежить поза git, поруч зі звітами змін: <тека nightDir>/../zavodyk/ (або RADA_FACTORY_DIR).
 //   events.jsonl — події; stan.js — готовий стан для сторінки; zavodyk.html — сама сторінка, її відкривають подвійним клацанням.
 //
@@ -39,8 +39,8 @@ function readJson(file) {
 export function factoryPaths(env = process.env) {
   if (env.RADA_FACTORY_DIR) return { dir: env.RADA_FACTORY_DIR, nightDir: env.RADA_FACTORY_REPORTS || null };
   try {
-    const { nightDir } = readJson(env.RADA_GATE_CONFIG || path.join(os.homedir(), '.ua-legislation-gate.json'));
-    return typeof nightDir === 'string' && path.isAbsolute(nightDir) ? { dir: path.join(path.dirname(nightDir), 'zavodyk'), nightDir } : null;
+    const { nightDir, integrator } = readJson(env.RADA_GATE_CONFIG || path.join(os.homedir(), '.ua-legislation-gate.json'));
+    return typeof nightDir === 'string' && path.isAbsolute(nightDir) ? { dir: path.join(path.dirname(nightDir), 'zavodyk'), nightDir, integrator: integrator === true } : null;
   } catch {
     return null;
   }
@@ -89,6 +89,7 @@ export function readEvents(dir) {
 export function buildState(events, reports = [], now = Date.now()) {
   const sorted = events.map((e, i) => ({ ...e, i, t: Date.parse(e.at) })).sort((a, b) => a.t - b.t || a.i - b.i);
   let shift = null;
+  let build = null; // збірка nightly: { state: working|ready|none|failed, now, tasks, skip, branch, at }
   const outside = [];
   const steps = [];
   const open = (match) => steps.findLast((s) => !s.end && match(s));
@@ -102,7 +103,10 @@ export function buildState(events, reports = [], now = Date.now()) {
       if (e.t - Date.parse(shift.last) > SILENT_MS.agent) shift.lost = true;
       else shift.last = e.at;
     }
-    if (e.kind === 'shift-start') {
+    if (e.kind === 'build') {
+      build = { state: e.state, now: e.now || null, tasks: e.tasks || [], skip: e.skip || [], branch: e.branch || null, at: e.at };
+      if (going()) shift.last = e.at;
+    } else if (e.kind === 'shift-start') {
       shift = { id: e.id || null, start: e.at, last: e.at, end: null, lost: false, scheduled: Boolean(e.scheduled), stopped: null, tasks: (e.tasks || []).map((t) => ({ number: t.number, title: t.title || '', result: null, pr: null, steps: [] })) };
     } else if (e.kind === 'shift-end' && shift && !shift.end && (e.id || null) === shift.id) {
       Object.assign(shift, { end: e.at, last: e.at, lost: false, stopped: e.stopped || null });
@@ -133,7 +137,7 @@ export function buildState(events, reports = [], now = Date.now()) {
       if (s) Object.assign(s, { end: e.at, code: e.code ?? null });
     }
   }
-  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, shift, outside: outside.slice(-20).reverse(), shifts: reports };
+  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, shift, build, outside: outside.slice(-20).reverse(), shifts: reports };
 }
 
 /** Останні звіти змін — коротко: коли, скільки задач дійшло до PR, чи зупинилася раніше. */
@@ -183,7 +187,7 @@ function replaceFile(file, text) {
 }
 
 /** Перерахувати стан і покласти його поруч зі сторінкою. */
-export function writeState({ dir, nightDir }, now = Date.now()) {
+export function writeState({ dir, nightDir, integrator = false }, now = Date.now()) {
   // Спершу сторінка, потім стан: за ним відкрита вкладка перезавантажується — і має отримати вже нову.
   const page = fs.readFileSync(PAGE, 'utf8');
   const copy = path.join(dir, 'zavodyk.html');
@@ -193,7 +197,7 @@ export function writeState({ dir, nightDir }, now = Date.now()) {
   // Поки писали, інший процес міг додати подію — тоді ще раз, щоб не лишити старішого стану.
   for (let tries = 3; tries > 0; tries -= 1) {
     const before = size();
-    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null };
+    state = { ...buildState(readEvents(dir), readReports(nightDir), now), retro: nightDir ? lastRetro(nightDir) : null, integrator };
     // «<» екрануємо: назва задачі не має закрити тег сторінки.
     replaceFile(path.join(dir, 'stan.js'), `window.ZAVODYK = ${JSON.stringify(state).replace(/</g, '\\u003c')};\n`);
     if (size() === before) break;

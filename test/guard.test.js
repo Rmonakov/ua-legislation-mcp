@@ -188,6 +188,16 @@ test('нічна зміна: лише чернетка PR з гілки night/*,
 
   blocked('Bash', ['git push', 'git push origin main', 'git push origin HEAD:main', 'git push origin night/4-dovidka:main', 'git push --force origin night/4-dovidka', 'git push origin +night/4-dovidka', 'git push --all', 'git merge main', 'git tag v9'], /ніч-push/, x, ENV);
   blocked('Bash', ['gh pr merge 4', 'gh pr ready 4', 'gh release create v9 --notes x', 'gh issue close 4', 'gh issue edit 4 --body x', 'gh issue edit 4 --remove-label можна-вночі', 'gh issue comment 4 --body x', 'gh api -X PUT repos/o/r/pulls/4/merge', 'gh workflow run release.yml', PR.replace(' --draft', ''), 'gh pr create --draft --fill'], /ніч-gh/, x, ENV);
+  // Збірка: лише гілка nightly/<дата> з пройденими воротами; закрити й виправити опис можна лише в неї.
+  const NIGHTLY = 'nightly/2026-12-17';
+  const build = [`git push -u origin ${NIGHTLY}`, `gh pr create --draft --base main --head ${NIGHTLY} --title "Збірка" --body-file ${body}`];
+  blocked('Bash', build, /немає гілки/, x, ENV);
+  git('branch', NIGHTLY); allowed('Bash', [...build, `gh pr edit ${NIGHTLY} --title "Збірка" --body-file ${body}`, `gh pr close ${NIGHTLY}`], x, ENV);
+  git('switch', '-q', NIGHTLY); git('commit', '-q', '--allow-empty', '-m', 'ще'); git('switch', '-q', 'night/4-dovidka');
+  blocked('Bash', build, /немає пройдених воріт/, x, ENV);
+  blocked('Bash', [`gh pr create --base main --head ${NIGHTLY} --title "Збірка" --body-file ${body}`, `git push --force origin ${NIGHTLY}`, `git push origin ${NIGHTLY}:main`, 'git push -u origin nightly', 'git push -u origin nightly/x', `gh pr merge ${NIGHTLY}`, `gh pr ready ${NIGHTLY}`,
+    'gh pr close 4', 'gh pr close night/4-dovidka', `gh pr close ${NIGHTLY} --delete-branch`, `gh pr close ${NIGHTLY} 4`, `gh pr edit 4 --title "x" --body-file ${body}`, `gh pr edit ${NIGHTLY} --base x --body-file ${body}`, `gh pr edit ${NIGHTLY} --title x --body y`], /ніч-/, x, ENV);
+
   blocked('Bash', ['npm version patch', 'npm install left-pad', 'npm publish', 'npx x'], /ніч-npm/, x, ENV);
   blocked('Bash', ['curl -A OpenData https://data.rada.gov.ua/laws/card/435-15.json', 'node bin/cli.js --check'], /ніч-портал/, x, ENV);
   blocked('Bash', ['echo "[]" > /c/x/private/gate-reports/confirmed.json', 'rm private/night/active', 'cp a confirmed.json'], /ніч-підтвердження|ніч-файли/, x, ENV);
