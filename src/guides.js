@@ -134,9 +134,22 @@ export function guideText(topic, extras = []) {
   ].join('\n');
 }
 
-/** Рядок для інструкцій сервера: які методики органу є на цьому сервері і коли їх брати. */
-export function extraGuidesInstruction(extras) {
+/**
+ * Рядок для інструкцій сервера: які методики органу є на цьому сервері і коли їх брати.
+ * level: 'full' — з описами; стислі, коли описи не вміщаються (тоді вони в описі topic інструмента get_guide):
+ * 'titles' — теми з назвами, 'topics' — лише теми. shown — скільки тем назвати; про решту сказано числом.
+ */
+export function extraGuidesInstruction(extras, level = 'full', shown = extras.length) {
   if (!extras.length) return '';
+  if (level !== 'full') {
+    const list = extras.slice(0, shown);
+    const rest = extras.length - list.length;
+    return (
+      'Методики органу від адміністратора (коли яку брати — в описі topic у get_guide). Потрібну бери через get_guide разом із загальною; форма й формулювання — за методикою органу: ' +
+      (level === 'titles' ? extraList(list) : list.map((g) => `«${g.topic}»`).join(', ')) +
+      (rest > 0 ? ` і ще ${rest} — у переліку topic інструмента get_guide` : '')
+    );
+  }
   const items = extras.map((g) => `«${g.topic}»${g.description ? ` — ${g.description}` : ` — ${g.title}`}`).join('\n');
   return (
     'Методики органу на цьому сервері (додав адміністратор). Якщо робота стосується однієї з них, отримай її через get_guide разом із загальною методикою і дотримуйся її форми та формулювань:\n' +

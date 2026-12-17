@@ -12,6 +12,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { loadExtraGuides, guideText, extraGuidesInstruction } from '../src/guides.js';
 import { loadConfig } from '../src/config.js';
+import { feedbackInstruction } from '../src/feedback.js';
+import { SERVER_INSTRUCTIONS } from '../src/server.js';
 import { startFakeRada } from './fake-rada.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
@@ -104,7 +106,7 @@ test('тексти get_guide і інструкцій: методика орга�
 });
 
 const env = (extra) => {
-  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_KEYS_FILE: _k, RADA_ACCESS_LOG: _l, RADA_GUIDES_DIR: _g, ...rest } = process.env;
+  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_KEYS_FILE: _k, RADA_ACCESS_LOG: _l, RADA_GUIDES_DIR: _g, RADA_FEEDBACK_FILE: _f, ...rest } = process.env;
   return { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: fs.mkdtempSync(path.join(tmp, 'c-')), ...extra };
 };
 const text = (r) => r.content.map((c) => c.text).join('\n');
@@ -175,5 +177,122 @@ test('HTTP: нова методика діє з наступного підкл�
     assert.deepEqual(await topics(), ['vysnovok', 'perevirka', 'dzherela', 'zrazok-forma']);
   } finally {
     child.kill();
+  }
+});
+
+// Claude Code читає лише перші 4096 знаків інструкцій сервера: усе, що далі, асистент не побачить.
+const LIMIT = 4096;
+const LAST_BASE_RULE = SERVER_INSTRUCTIONS.split('\n').at(-1);
+
+/** n вигаданих методик: тема — 48 знаків (найдовша дозволена), опис — рівно 600, назва — довга. */
+function longGuides(n) {
+  const guides = Array.from({ length: n }, (_, i) => {
+    const id = String(i + 1).padStart(2, '0');
+    const description = `Вигадана методика ${id}: коли її брати. `.padEnd(590, 'опис ') + `кінець-${id}.`;
+    return { topic: `metodyka-${id}-`.padEnd(48, 'x'), description, title: `Вигадана методика ${id} `.padEnd(180, 'н') };
+  });
+  for (const g of guides) assert.deepEqual([g.topic.length, g.description.length], [48, 600]);
+  const dir = guidesDir(Object.fromEntries(guides.map((g) => [`${g.topic}/SKILL.md`, `---\ndescription: "${g.description}"\n---\n# ${g.title}\nТекст\n`])));
+  return { guides, dir };
+}
+
+/** Інструкції та параметр topic інструмента get_guide — так, як їх отримує асистент. */
+async function connectInfo(extra) {
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI], env: env(extra) }));
+  try {
+    const { tools } = await client.listTools();
+    return { instructions: client.getInstructions(), topic: tools.find((t) => t.name === 'get_guide').inputSchema.properties.topic };
+  } finally {
+    await client.close();
+  }
+}
+const feedbackFile = () => path.join(tmp, 'feedback.jsonl');
+
+function assertFeedbackRule(s) {
+  assert.match(s, /send_feedback/);
+  assert.match(s, /один раз/);
+  assert.match(s, /покажи запис і надішли лише після її згоди/);
+  assert.match(s, /тексту проєкту, назв документів, прізвищ і службових відомостей/);
+  assert.match(s, /більше не пропонуй/);
+}
+
+test('інструкції до 4096 знаків: чотири методики з описом по 600 і відгуки — усі теми названо, описи — в get_guide', async () => {
+  const { guides, dir } = longGuides(4);
+  const { instructions, topic } = await connectInfo({ RADA_GUIDES_DIR: dir, RADA_FEEDBACK_FILE: feedbackFile() });
+  assert.ok(instructions.length <= LIMIT, `${instructions.length} знаків`);
+  assert.ok(instructions.startsWith(`${SERVER_INSTRUCTIONS}\n`), 'базові правила не скорочено');
+  assert.match(LAST_BASE_RULE, /^Агрегатори/);
+  for (const g of guides) {
+    assert.ok(instructions.includes(g.topic), g.topic);
+    assert.ok(topic.description.includes(g.description), `повний опис ${g.topic} — в описі topic`);
+  }
+  assert.match(instructions, /адміністратор/);
+  assert.match(instructions, /в описі topic у get_guide/, 'сказано, де описи');
+  assert.match(instructions, /разом із загальною/);
+  assert.match(instructions, /форм[аи] й формулювання/);
+  assert.doesNotMatch(instructions, /і ще \d+/, 'перелік повний');
+  assertFeedbackRule(instructions);
+});
+
+test('інструкції до 4096 знаків: ті самі методики без відгуків', async () => {
+  const { guides, dir } = longGuides(4);
+  const { instructions, topic } = await connectInfo({ RADA_GUIDES_DIR: dir });
+  assert.ok(instructions.length <= LIMIT, `${instructions.length} знаків`);
+  assert.ok(instructions.startsWith(`${SERVER_INSTRUCTIONS}\n`));
+  for (const g of guides) {
+    assert.ok(instructions.includes(g.topic), g.topic);
+    assert.ok(topic.description.includes(g.description), g.topic);
+  }
+  assert.doesNotMatch(instructions, /send_feedback/);
+});
+
+test('інструкції до 4096 знаків: 30 методик — сказано, скільки тем не вмістилося і де їх узяти', async () => {
+  const { guides, dir } = longGuides(30);
+  for (const extra of [{}, { RADA_FEEDBACK_FILE: feedbackFile() }]) {
+    const { instructions, topic } = await connectInfo({ RADA_GUIDES_DIR: dir, ...extra });
+    assert.ok(instructions.length <= LIMIT, `${instructions.length} знаків`);
+    assert.ok(instructions.startsWith(`${SERVER_INSTRUCTIONS}\n`));
+    const shown = guides.filter((g) => instructions.includes(g.topic)).length;
+    assert.ok(shown > 0);
+    const more = instructions.match(/і ще (\d+) — у переліку topic інструмента get_guide/);
+    assert.ok(more, 'про решту сказано');
+    assert.equal(Number(more[1]), 30 - shown);
+    assert.deepEqual(topic.enum.slice(3), guides.map((g) => g.topic));
+    if (extra.RADA_FEEDBACK_FILE) assertFeedbackRule(instructions);
+  }
+});
+
+test('інструкції до 4096 знаків: одна методика з коротким описом і відгуки — опис цілий, правило про відгук коротке', async () => {
+  const dir = guidesDir({ 'zrazok-forma/SKILL.md': SAMPLE });
+  const { instructions, topic } = await connectInfo({ RADA_GUIDES_DIR: dir, RADA_FEEDBACK_FILE: feedbackFile() });
+  assert.ok(instructions.length <= LIMIT, `${instructions.length} знаків`);
+  assert.ok(instructions.startsWith(`${SERVER_INSTRUCTIONS}\n${extraGuidesInstruction(loadExtraGuides(dir))}\n`));
+  assert.ok(!instructions.includes(feedbackInstruction()));
+  assertFeedbackRule(instructions);
+  assert.doesNotMatch(topic.description, /Використовуй, коли/, 'опис уже в інструкціях — не повторюємо');
+});
+
+test('без методик інструкції такі, як були: базові, а з відгуками — з повним правилом', async () => {
+  assert.equal((await connectInfo({})).instructions, SERVER_INSTRUCTIONS);
+  assert.equal((await connectInfo({ RADA_FEEDBACK_FILE: feedbackFile() })).instructions, `${SERVER_INSTRUCTIONS}\n${feedbackInstruction()}`);
+});
+
+test('складання інструкцій: за будь-якої кількості й довжини описів — у межах, і опис або тут, або в get_guide', async () => {
+  const { composeInstructions } = await import('../src/server.js');
+  for (const feedback of [false, true]) {
+    for (let n = 1; n <= 12; n++) {
+      for (let len = 0; len <= 600; len += 20) {
+        const extras = Array.from({ length: n }, (_, i) => ({ topic: `tema-${i + 1}-kinets`, title: `Назва ${i + 1}`, description: 'о'.repeat(len) }));
+        const { text: s, hasDescriptions } = composeInstructions(extras, { feedback });
+        const at = `n=${n} len=${len} feedback=${feedback}`;
+        assert.ok(s.length <= LIMIT, `${at}: ${s.length}`);
+        assert.ok(s.startsWith(`${SERVER_INSTRUCTIONS}\n`), at);
+        const shown = extras.filter((g) => s.includes(`«${g.topic}»`)).length;
+        assert.equal(Number(s.match(/і ще (\d+)/)?.[1] || 0), n - shown, at);
+        assert.equal(hasDescriptions, s.includes(extraGuidesInstruction(extras)), at);
+        assert.equal(s.includes('send_feedback'), feedback, at);
+      }
+    }
   }
 });
