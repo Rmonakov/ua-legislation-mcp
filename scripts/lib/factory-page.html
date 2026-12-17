@@ -126,6 +126,7 @@
         <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий PR №… / Не зливай №…, бо…</td></tr>
         <tr><td>Зробити щось конкретне зараз</td><td>новий чат</td><td class="say">Візьми задачу …</td></tr>
         <tr><td>Запустити зміну вдень</td><td>новий чат</td><td class="say">/nichna-zmina</td></tr>
+        <tr><td>Подивитися, чого заводик навчився</td><td>новий чат</td><td class="say">/retro</td></tr>
         <tr><td>Зупинити</td><td>чат зміни, що йде</td><td class="soft">кнопка зупинки; щоб не запускалася вночі — вимкнути «Нічна зміна» в розділі Scheduled</td></tr>
       </tbody>
     </table></div>
@@ -168,15 +169,15 @@ const STATIONS = [
   { zone: 'you', title: 'Знову ви', items: [
     { id: 'merge', name: 'Ваше «злий»', who: 'лише ви' },
     { id: 'release', name: 'Реліз', who: 'лише ви' },
-  ], later: ['Ретроспектива', 'щотижня пропонуватиме нові тести й правила'] },
+  ], rule: 'Раз на тиждень ретроспектива дивиться, що повторювалося, і пропонує, як це прибрати. Пропозиції повертаються стратегові.' },
 ];
 const STAGES = [
   ['1', 'Ворота, черга задач, агенти, запобіжник, зміна за розкладом, захист main', 'ok', 'працює'],
   ['2а', 'Рамка продукту, журнал рішень, стратег', 'ok', 'працює'],
+  ['4', 'Щотижнева ретроспектива: пропонує, як не повторювати тих самих вад', 'ok', 'працює'],
   ['2б', 'Планувальник, перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'після 5 чистих змін, з них 2 нічні; 60 % узятих задач — до PR'],
   ['3а', 'Гілка nightly й інтегратор: готові задачі перевіряються разом', '', 'після 2б'],
   ['3б', 'Два виконавці одночасно', '', 'лише якщо бракуватиме часу, а не ліміту'],
-  ['4', 'Щотижнева ретроспектива', '', 'після 3а'],
 ];
 const STEP_NAMES = [['plan', 'План'], ['code', 'Тест і код'], ['gate', 'Ворота'], ['review', 'Рецензент']];
 const ROLE = { architect: 'план', implementer: 'код', reviewer: 'рецензент', 'rules-reviewer': 'перевірка правил' };
@@ -192,6 +193,7 @@ function el(tag, props = {}, ...kids) {
 const ms = (s) => Date.parse(s);
 const clock = (s) => new Date(s).toLocaleTimeString('uk-UA', { hour: '2-digit', minute: '2-digit' });
 const day = (s) => new Date(s).toLocaleDateString('uk-UA', { day: '2-digit', month: '2-digit' });
+const ua = (d) => d.split('-').reverse().join('.');
 const span = (a, b) => { const m = Math.max(0, Math.round((b - a) / 60000)); return m < 1 ? 'щойно' : m < 60 ? `${m} хв` : `${Math.floor(m / 60)} год ${m % 60} хв`; };
 const lasts = (a, b) => (b - a < 60000 ? 'до хвилини' : span(a, b));
 const pull = (url) => (/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(url || '') ? url : null);
@@ -321,7 +323,8 @@ function renderLine(z, now) {
     el('h3', {}, z2.title),
     el('ol', { class: 'stations' }, z2.items.map((s) => el('li', {}, el('div', { class: `station ${live[s.id]?.[1] || ''}` }, el('b', {}, s.name), el('span', { class: 'who' }, s.who), el('span', { class: 'live' }, live[s.id]?.[0] || ''))))),
     z2.rule ? el('p', { class: 'rule' }, z2.rule) : null,
-    el('p', { class: 'later' }, 'Попереду: ', el('b', {}, z2.later[0]), ` — ${z2.later[1]}`),
+    z2.zone === 'you' && z2.rule ? el('p', { class: 'rule' }, z.retro ? `Остання — ${ua(z.retro.date)}: ${z.retro.proposals.length ? `пропозицій ${z.retro.proposals.length}` : 'пропозицій немає'}.` : 'Ще не проводилася: /retro') : null,
+    z2.later && el('p', { class: 'later' }, 'Попереду: ', el('b', {}, z2.later[0]), ` — ${z2.later[1]}`),
   )));
 }
 

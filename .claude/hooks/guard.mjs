@@ -369,7 +369,13 @@ export function gatePassed(reportsDir, sha) {
 }
 
 /** Чого нічна зміна не змінює (той самий перелік — у навичці й implementer.md). */
-const PROTECTED = /^(CLAUDE\.md|NEXT\.md|CHANGELOG\.md|package\.json|package-lock\.json|manifest\.json|docs\/PRODUCT\.md$|docs\/decisions\/|\.gitignore|\.claude\/|\.github\/|scripts\/gate\.mjs$|scripts\/night\.mjs$|scripts\/lib\/|scripts\/eval-)|(^|\/)private\//i;
+const PROTECTED = /^(CLAUDE\.md|NEXT\.md|CHANGELOG\.md|package\.json|package-lock\.json|manifest\.json|docs\/PRODUCT\.md$|docs\/decisions\/|\.gitignore|\.claude\/|\.github\/|scripts\/gate\.mjs$|scripts\/night\.mjs$|scripts\/retro\.mjs$|scripts\/lib\/|scripts\/eval-)|(^|\/)private\//i;
+/** Чи є цей файл (шлях від кореня репозиторію) серед них: за цим і ретроспектива вирішує, чи робити задачу разом із власником. */
+export function isProtected(rel) {
+  const p = path.posix.normalize(String(rel).replace(/\\/g, '/')).replace(/\/+$/, '');
+  // Тека, у якій лежить захищене, — теж: задача «змінити scripts» може зачепити й ворота.
+  return PROTECTED.test(p) || PROTECTED.test(`${p}/`) || /^(\.|\.\..*|scripts|docs)$/i.test(p);
+}
 const NOT_NIGHT = /confirmed\.json|results\.jsonl|night[\\/]+(active|done)\b|\.ua-legislation-gate\.json/i;
 const WRITERS = new Set(['rm', 'rmdir', 'unlink', 'mv', 'cp', 'tee', 'touch', 'truncate', 'install', 'ln', 'dd', 'rsync', 'del', 'erase', 'rd', 'move', 'copy', 'ren', 'set-content', 'sc', 'add-content', 'ac', 'clear-content', 'out-file', 'copy-item', 'cpi', 'move-item', 'mi', 'remove-item', 'ri', 'rename-item', 'rni', 'new-item', 'ni']);
 

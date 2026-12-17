@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { gatePassed } from '../.claude/hooks/guard.mjs';
+import { gatePassed, isProtected } from '../.claude/hooks/guard.mjs';
 import { checkPrivateDir, loadGateConfig } from './gate.mjs';
 import { note } from './lib/factory-log.mjs';
 
@@ -30,12 +30,33 @@ const ACTIVE = path.join('private', 'night', 'active');
 const READY = 'можна-вночі';
 const STUCK = 'потрібна-людина';
 const RESULTS = ['pr', STUCK, 'питання', 'не-завершено'];
+/** Види зауважень рецензента (ті самі — у .claude/agents/reviewer.md). За ними ретроспектива бачить, що повторюється. */
+export const FINDING_KINDS = {
+  'хибне-так': 'неперевірене видано за перевірене',
+  мовчання: 'зникла помилка чи застереження',
+  критерій: 'критерій задачі не виконано',
+  тест: 'тест нічого не доводить',
+  зайве: 'змінено те, чого задача не просила',
+  правила: 'джерела, публічність чи залежності',
+  текст: 'людині незрозуміло',
+  інше: 'інше',
+};
+const FINDING_LEVELS = ['блокує', 'бажано', 'поза-задачею'];
 
-/** Файли коду з розділу «Файли, яких стосується» (тести не рахуємо: їх доповнюють, а не переписують). */
-export function filesOf(body) {
+/** Усе, що названо в розділі «Файли, яких стосується». */
+function namedFiles(body) {
   const section = String(body || '').replace(/\r\n/g, '\n').replace(/<!--[\s\S]*?-->/g, '').match(/^##\s*Файли[^\n]*\n([\s\S]*?)(?=^##\s|(?![\s\S]))/m)?.[1] || '';
-  return [...new Set(section.match(/[\w./-]+\/[\w.-]+\.\w+/g) || [])].filter((f) => !f.startsWith('test/'));
+  return [...new Set(section.match(/[\w./-]*[\w-]\.\w+|\.[\w./-]*\w/g) || [])];
 }
+
+/** З них файли коду: тести не рахуємо — їх доповнюють, а не переписують. */
+export const filesOf = (body) => namedFiles(body).filter((f) => /\/[\w.-]+\.\w+$/.test(f) && !f.startsWith('test/'));
+
+/** Тести самих воріт, запобіжника й скриптів заводика та його опис: запобіжник їх не стереже, але це теж те, чим заводик судить себе. */
+const OWN_RULES = /^(test\/(gate|guard|night|retro|integrate|factory-log|eval-[\w-]+)\.test\.js|docs\/FACTORY\.md)$/i;
+
+/** Файл, який змінюють лише разом із власником. */
+export const humanOnly = (file) => isProtected(file) || OWN_RULES.test(path.posix.normalize(String(file).replace(/\\/g, '/')));
 
 /**
  * Які задачі брати: лише від власника репозиторію, з міткою «можна-вночі», за пріоритетом, потім за номером.
@@ -60,6 +81,7 @@ export function pickTasks({ owner, issues, prs, branches, only = null, night = N
     const shared = files.find((f) => busy.has(f));
     const reason = i.author?.login !== owner ? 'задачу створив не власник репозиторію'
       : i.labels.includes(STUCK) ? `мітка «${STUCK}»`
+      : namedFiles(i.body).some(humanOnly) ? `змінює те, що лише разом із власником: ${namedFiles(i.body).find(humanOnly)}`
         : pr ? (pr.state === 'OPEN' ? `уже є відкритий PR ${pr.number}` : `PR ${pr.number} уже закрито — потрібне рішення людини`)
           : tried.length >= night.maxTries ? `не завершено вже ${tried.length} рази`
             : shared && tasks.length < night.maxTasks ? `${shared} уже змінює ${busy.get(shared)}`
@@ -98,6 +120,14 @@ export function reportProblems(r) {
     if (![0, 1, 2, null].includes(t.gate)) bad('gate має бути 0, 1, 2 або null (ворота не запускалися)');
     for (const k of ['rounds', 'blocks']) if (t[k] !== null && !(Number.isInteger(t[k]) && t[k] >= 0)) bad(`${k} має бути числом або null`);
     if (Number.isNaN(time(t.start)) || Number.isNaN(time(t.end))) bad('start і end мають бути датою й часом (ISO)');
+    // Зауваження, які вже виправлено, більше ніде не лишаються: без них ретроспективі ні з чого вчитися.
+    if (t.blocks !== null && !Array.isArray(t.findings) && !(t.findings === null && String(t.note || '').trim())) bad('немає findings — усіх зауважень рецензента за всі кола (не було жодного — []; не збереглися — null і чому в note)');
+    for (const [n, f] of (Array.isArray(t.findings) ? t.findings : []).entries()) {
+      if (!Object.hasOwn(FINDING_KINDS, f?.kind ?? '')) bad(`findings[${n}]: kind має бути одним із: ${Object.keys(FINDING_KINDS).join(', ')}`);
+      if (!FINDING_LEVELS.includes(f?.level)) bad(`findings[${n}]: level має бути одним із: ${FINDING_LEVELS.join(', ')}`);
+      if (!String(f?.text || '').trim()) bad(`findings[${n}]: немає text — одного речення, що не так`);
+    }
+    if (t.rounds > 0 && t.gate === 0 && t.blocks === 0 && Array.isArray(t.findings) && !t.findings.length && !String(t.note || '').trim()) bad('були кола виправлень, а що виправляли — не сказано (findings або note)');
     if (t.result === 'pr') {
       if (t.gate !== 0) bad('result «pr», але ворота не пройдено');
       if (t.blocks !== 0) bad('result «pr», але є «Блокує» або рецензента не було');
