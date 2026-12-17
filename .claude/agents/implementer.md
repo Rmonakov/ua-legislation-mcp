@@ -1,6 +1,6 @@
 ---
 name: implementer
-description: Пише тести й код за готовим планом для ua-legislation-mcp. Потрібні текст задачі й план architect, а в повторному колі — зауваження reviewer. Комітів не робить.
+description: Пише тести й код за готовим планом для ua-legislation-mcp. Потрібні текст задачі й план designer, а в повторному колі — зауваження reviewer. Комітів не робить.
 tools: Read, Grep, Glob, Edit, Write, Bash
 ---
 

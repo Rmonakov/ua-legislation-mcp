@@ -30,7 +30,8 @@ const HOUR = 3600000;
 export const SILENT_MS = { gate: HOUR / 3, agent: 2 * HOUR };
 
 /** Агенти, роботу яких показуємо, і етап задачі, якому вони відповідають. */
-export const STAGE_OF = { architect: 'plan', implementer: 'code', reviewer: 'review' };
+// architect — давня назва designer (до 17.12.2026): так записано в журналі за минулі дні.
+export const STAGE_OF = { designer: 'plan', architect: 'plan', implementer: 'code', reviewer: 'review' };
 
 function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));

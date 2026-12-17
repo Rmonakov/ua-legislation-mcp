@@ -1,5 +1,5 @@
 ---
-name: architect
+name: designer
 description: Складає короткий план однієї задачі для ua-legislation-mcp до того, як хтось пише код. Лише читає. Потрібен текст задачі (issue) від головної сесії. Не для перевірки готових змін — для цього reviewer.
 tools: Read, Grep, Glob
 model: opus

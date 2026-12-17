@@ -57,7 +57,7 @@ test('збірка на сторінці: хоч одну задачу відх�
 test('стан: кроки задачі за порядком, ворота з поступом і кодом', () => {
   const s = buildState([
     START,
-    ev(1, 'agent-start', { role: 'architect', id: 'a', branch: B }), ev(4, 'agent-end', { role: 'architect', id: 'a', branch: B }),
+    ev(1, 'agent-start', { role: 'designer', id: 'a', branch: B }), ev(4, 'agent-end', { role: 'designer', id: 'a', branch: B }),
     ev(5, 'agent-start', { role: 'implementer', id: 'b', branch: B }), ev(9, 'agent-end', { role: 'implementer', id: 'b', branch: B }),
     ev(10, 'gate-start', { id: 'g', branch: B }), ev(12, 'gate-progress', { id: 'g', phase: 'corpus', done: 5, total: 16 }),
   ], [], T0 + 13 * 60000);
@@ -65,6 +65,15 @@ test('стан: кроки задачі за порядком, ворота з �
   assert.deepEqual(task.steps.map((x) => [x.stage, Boolean(x.end)]), [['plan', true], ['code', true], ['gate', false]]);
   assert.deepEqual([task.steps[2].done, task.steps[2].total, task.steps[2].phase], [5, 16, 'corpus']);
   assert.equal(s.shift.end, null);
+});
+
+test('стан: designer — етап «план», як і давня назва architect у журналі за минулі дні', () => {
+  const s = buildState([
+    START,
+    ev(1, 'agent-start', { role: 'designer', id: 'd', branch: B }), ev(3, 'agent-end', { role: 'designer', id: 'd', branch: B }),
+    ev(4, 'agent-start', { role: 'architect', id: 'a', branch: B }), ev(6, 'agent-end', { role: 'architect', id: 'a', branch: B }),
+  ], [], T0 + 7 * 60000);
+  assert.deepEqual(s.shift.tasks[0].steps.map((x) => [x.stage, x.role]), [['plan', 'designer'], ['plan', 'architect']]);
 });
 
 test('стан: друге коло — окремий крок; підсумок і адреса PR — зі звіту зміни', () => {
@@ -75,7 +84,7 @@ test('стан: друге коло — окремий крок; підсумо�
 });
 
 test('стан: робота поза зміною не потрапляє в її задачі й не подовжує її', () => {
-  const s = buildState([START, ev(1, 'agent-start', { role: 'architect', id: 'a', branch: B }), ev(60, 'gate-start', { id: 'g', branch: 'moya-hilka' })], [], T0 + 61 * 60000);
+  const s = buildState([START, ev(1, 'agent-start', { role: 'designer', id: 'a', branch: B }), ev(60, 'gate-start', { id: 'g', branch: 'moya-hilka' })], [], T0 + 61 * 60000);
   assert.equal(s.shift.tasks[0].steps.length, 1);
   assert.deepEqual(s.outside.map((x) => x.branch), ['moya-hilka']);
   assert.equal(s.shift.last, at(1));
@@ -99,7 +108,7 @@ test('сторінка: зелене — лише пройдені ворота,
 });
 
 test('сторінка: хто мовчить, той не «працює», хоч стану ніхто не переписав', () => {
-  const events = [START, ...agent('architect', 'a', 1)];
+  const events = [START, ...agent('designer', 'a', 1)];
   assert.deepEqual([onPage(events, 30).shift.lost, onPage(events, 30).working.length], [false, 1]);
   const late = onPage(events, 2 + SILENT_MS.agent / 60000);
   assert.deepEqual([late.shift.lost, late.working.length], [true, 0]);
@@ -113,11 +122,11 @@ test('сторінка: хто мовчить, той не «працює», х�
 });
 
 test('стан: обірвану зміну не оживляє ні робота над її гілкою вранці, ні звіт іншої зміни', () => {
-  const morning = buildState([START, ...agent('architect', 'a', 1, 3), ...gate('g', 500, 510, 0)], [], T0 + 511 * 60000);
+  const morning = buildState([START, ...agent('designer', 'a', 1, 3), ...gate('g', 500, 510, 0)], [], T0 + 511 * 60000);
   const [task] = morning.shift.tasks;
   assert.equal(morning.outside[0].branch, B); // сторінка скаже: «можливо, продовження зміни»
   assert.deepEqual([morning.shift.lost, morning.shift.last, task.steps.length, morning.outside.length], [true, at(3), 1, 1]);
-  const other = buildState([START, ...agent('architect', 'a', 1, 3), ev(1440, 'shift-end', { id: 'z2', stopped: 'ніч пропущено', tasks: [] })], [], T0 + 1441 * 60000);
+  const other = buildState([START, ...agent('designer', 'a', 1, 3), ev(1440, 'shift-end', { id: 'z2', stopped: 'ніч пропущено', tasks: [] })], [], T0 + 1441 * 60000);
   assert.deepEqual([other.shift.end, other.shift.stopped], [null, null]);
 });
 
@@ -205,7 +214,7 @@ const seg = (row, id) => row.segs.find((s) => s.id === id);
 const stat = (b, what) => b.stats.find((s) => s[1] === what)?.[0];
 
 test('дошка: кожна задача — один рядок і на своєму місці', () => {
-  const z = onPage([two, ...agent('architect', 'a', 1, 3), ...agent('implementer', 'i', 4)], 10);
+  const z = onPage([two, ...agent('designer', 'a', 1, 3), ...agent('implementer', 'i', 4)], 10);
   // Узята, але ще не почата — у черзі; та, що йде, — на своїй зупинці, з тим, що вже пройшла.
   const rows = linesOf(z, [night(96), night(101), night(99), night(103, 'потрібна-людина'), issue(105, 'зі-мною'), pr(121, [])], T0 + 10 * 60000);
   assert.deepEqual(shape(rows), { work: [['№96', 'code']], you: [['PR 121', 'you'], ['№103', 'queue']], queue: [['№101', 'queue'], ['№99', 'queue']] });
@@ -227,13 +236,13 @@ test('дошка: кожна задача — один рядок і на сво
 });
 
 test('дошка: зміна ще триває, а задача вже потребує людини — питання видно одразу', () => {
-  const events = [two, ...agent('reviewer', 'r', 1, 5), ev(6, 'agent-start', { role: 'architect', id: 'p', branch: 'night/101-x' })];
+  const events = [two, ...agent('reviewer', 'r', 1, 5), ev(6, 'agent-start', { role: 'designer', id: 'p', branch: 'night/101-x' })];
   const b = board(events, 8, [night(96, 'потрібна-людина'), night(101)]);
   assert.deepEqual(shape(b.rows), { work: [['№101', 'plan']], you: [['№96', 'review']] });
   assert.equal(stat(b, 'чекає на вас'), 1);
 });
 
-const SHIFT = [START, ...agent('architect', 'p', 0.5, 0.9), ...agent('implementer', 'i', 1, 3), ...gate('g', 4, 9, 0), ...agent('reviewer', 'r', 10, 11), END(12)];
+const SHIFT = [START, ...agent('designer', 'p', 0.5, 0.9), ...agent('implementer', 'i', 1, 3), ...gate('g', 4, 9, 0), ...agent('reviewer', 'r', 10, 11), END(12)];
 const G = { gates: gates({ c123: [0, 9] }) };
 const you = (...x) => board(...x).rows.you.map((r) => [r.box, r.say, r.note]);
 
@@ -295,7 +304,7 @@ test('дошка: PR з іншого чату не бере воріт змін�
 });
 
 test('дошка: питання до власника видно, навіть коли PR уже є', () => {
-  assert.deepEqual(you(SHIFT, 20, [night(96, 'потрібна-людина'), pr(123, [96])], G), [['№96', 'Є питання до вас: /strateg', 'Є PR 123, але зливати його рано']]);
+  assert.deepEqual(you(SHIFT, 20, [night(96, 'потрібна-людина'), pr(123, [96])], G), [['№96', 'Є питання до вас: чат архітектора', 'Є PR 123, але зливати його рано']]);
 });
 
 test('дошка: «Злий збірку» — лише поки збірка й кожна її задача такі, якими їх перевірено', () => {
