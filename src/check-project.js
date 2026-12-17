@@ -32,7 +32,7 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', unverifiable: '«Посилання, які сервер не перевірив»',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—',
   },
   // check_references: згадка акта
   mention: {

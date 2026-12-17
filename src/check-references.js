@@ -355,8 +355,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref, { title: row.m.elementsDoc });
             // countNote — в елементі є виключені абзаци, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
+            // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
             return loc.found
-              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null }
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
           });
         }
@@ -480,7 +481,8 @@ function rowView(row, acts) {
   if (m.elements.length) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ' (перевірте лічбу: перед ним є виключені абзаци)' : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ' (перевірте лічбу: перед ним є виключені абзаци)' : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
         if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
