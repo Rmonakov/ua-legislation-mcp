@@ -17,7 +17,8 @@ import { findQuotes } from '../src/quotes.js';
 import { splitLeadNotes } from '../src/text.js';
 import { createMcpServer } from '../src/server.js';
 import { locate, namesNode, parseReference, parseStructure, pickByTitle } from '../src/structure.js';
-import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
+import { DOC_TXT, ORGANS_TXT, TEXT_950, TYP_TXT, encodeCp1251 } from './fake-rada.js';
+import { REPORT_FIELDS, checkProject, projectText, projectView } from '../src/check-project.js';
 
 // Вигадана постанова за будовою справжніх: затверджує два положення про міністерства, критерії (назва з комою) і зміни.
 const TEXT = [
@@ -574,4 +575,93 @@ test('справжній текст 2456-17: примітка про пункт 
     for (const a of d.attachments) walk(a);
     assert.ok(nodes > 1, f);
   }
+});
+
+// Задача № 99: постанова затверджує кілька документів — check_references називає той, у якому знайшов елемент, якщо вибирав
+// його серед кількох (за повною назвою чи за тим, де елемент є). Якщо документ однозначно визначає слово з посилання
+// («пункт 2 Критеріїв», «§ 33 Регламенту») чи документ один — рядок як раніше.
+const inDocOf = (d, ref, o) => {
+  const r = locate(d, ref, o);
+  assert.ok(r.found, `${ref}: ${r.error}`);
+  return r.inDoc;
+};
+
+test('locate: документ, вибраний серед кількох, названо (inDoc); однозначний за словом, єдиний чи сама постанова — ні', () => {
+  assert.equal(inDocOf(doc, 'підпункт 2 пункту 4 Положення про Міністерство вигаданих справ України'), 'Положення про Міністерство вигаданих справ України');
+  assert.equal(inDocOf(doc, 'підпункт 2 пункту 4 Положення про Міністерство казкових справ України'), 'Положення про Міністерство казкових справ України');
+  assert.equal(inDocOf(doc, 'пункт 4 Положення', { title: 'Положенням про Міністерство казкових справ України' }), 'Положення про Міністерство казкових справ України');
+  // Документ визначає слово з посилання, елемент самої постанови — без назви.
+  assert.equal(inDocOf(doc, 'пункт 2 Критеріїв'), undefined);
+  assert.equal(inDocOf(doc, 'пункт 1'), undefined);
+  assert.equal(inDocOf(parseStructure(TEXT_950), 'пункт 5 § 33 Регламенту'), undefined);
+  // Дві «Політики»: елемент лише в одній чи названо повну назву (назва великими у двох рядках — як у тексті).
+  const d = parseStructure(POLICY);
+  assert.equal(inDocOf(d, 'пункт 5 Політики'), 'ПОЛІТИКА ВИГАДАНОЇ ВЛАСНОСТІ');
+  assert.equal(inDocOf(d, 'пункт 5'), 'ПОЛІТИКА ВИГАДАНОЇ ВЛАСНОСТІ');
+  assert.equal(inDocOf(d, 'пункт 2 Політики винагороди вигаданих керівників'), 'Політика винагороди вигаданих керівників');
+});
+
+// Вигадана постанова з одним затвердженим документом.
+const ONE_DOC = [
+  'Про затвердження Порядку обліку вигаданих справ',
+  'Кабінет Міністрів України постановляє:',
+  '1. Затвердити Порядок обліку вигаданих справ, що додається.',
+  '2. Мінвигадок забезпечити облік.',
+  'ЗАТВЕРДЖЕНО', 'постановою Кабінету Міністрів України', 'від 4 квітня 2026 р. № 904',
+  'ПОРЯДОК', 'обліку вигаданих справ',
+  '1. Облік ведуть щодня.', '2. Облік веде Мінвигадок.', '3. Відомості про вигадки відкриті.',
+].join('\n');
+
+const ACTS_99 = {
+  '901-2026-п': { id: 9101, title: 'Деякі питання діяльності Міністерства вигаданих справ і Міністерства казкових справ', date: 20260301, num: '901', text: TEXT },
+  '904-2026-п': { id: 9904, title: 'Про затвердження Порядку обліку вигаданих справ', date: 20260404, num: '904', text: ONE_DOC },
+};
+/** Індекс, клієнт і довідники для check_references / check_project на вигаданих постановах № 901 і № 904. */
+function setup99() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-99-'));
+  const index = new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251([DOC_TXT, ...Object.entries(ACTS_99).map(([n, a]) => `${a.id}\t${n}\t${a.title}\t5\t2\t2:${a.date}:${a.num}\t\t0\t${a.date}`)].join('\r\n')));
+  const card = (n) => ({ nreg: n, nazva: ACTS_99[n].title, status: 5, orgdat: ACTS_99[n].date, orgnum: ACTS_99[n].num, poddat: ACTS_99[n].date, types: '2', org: 2, eds: [{ datred: ACTS_99[n].date, pidstava: '' }] });
+  const client = { peekCard: () => null, hasText: () => false, getCard: async (n) => card(n), getText: async (n, ed) => ({ text: ACTS_99[n].text, edition: String(ed), card: card(n) }) };
+  const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+  return { client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } };
+}
+const ACT_901 = 'постановою Кабінету Міністрів України від 1 березня 2026 р. № 901';
+const TEXT_99 = [
+  `Відповідно до підпункту 2 пункту 4 Положення про Міністерство вигаданих справ України, затвердженого ${ACT_901}, готують пропозиції.`,
+  `Відповідно до підпункту 2 пункту 4 Положення про Міністерство казкових справ України, затвердженого ${ACT_901}, готують звіти.`,
+  `Згідно з пунктом 2 Критеріїв, затверджених ${ACT_901}, бали визначає Мінвигадок.`,
+].join('\n');
+
+test('check_references: два «Положення» в одній постанові — у рядку названо документ, у якому знайдено підпункт; «пункт 2 Критеріїв» — як раніше', async () => {
+  const v = reportView(await checkReferences({ text: TEXT_99, ...setup99() }));
+  assert.deepEqual(v.items.map((x) => x.elements), [
+    'підпункту 2 пункту 4 Положення: є — у документі «Положення про Міністерство вигаданих справ України»',
+    'підпункту 2 пункту 4 Положення: є — у документі «Положення про Міністерство казкових справ України»',
+    'пунктом 2 Критеріїв: є',
+  ]);
+  // Назва документа — не зауваження і не застереження: лічба та довідка ті самі.
+  assert.deepEqual(v.items.map((x) => x.issues), [[], [], []]);
+  assert.equal(v.summary.elements.total, 3);
+  assert.equal(v.summary.elements.missing, 0);
+  assert.equal(v.summary.elements.unchecked, 0);
+  assert.match(v.summaryText, /\n✔ Статті й пункти: 3 — є в редакціях\./);
+});
+
+test('check_references: документ у постанові один — рядок не довшає', async () => {
+  // locate вибирав би «серед» одного документа («пункт 3» є лише в Порядку) — назви все одно немає.
+  assert.equal(inDocOf(parseStructure(ONE_DOC), 'пункт 3'), undefined);
+  const text = 'Згідно з пунктом 3 Порядку обліку вигаданих справ, затвердженого постановою Кабінету Міністрів України від 4 квітня 2026 р. № 904, відомості відкриті.';
+  const v = reportView(await checkReferences({ text, ...setup99() }));
+  assert.deepEqual(v.items.map((x) => x.elements), ['пунктом 3 Порядку: є']);
+});
+
+test('check_project: назва документа при «є» — не застереження; статті й пункти «є» усі три', async () => {
+  const res = await checkProject({ text: TEXT_99, ...setup99(), links: null, linksState: 'ready' });
+  for (const e of res.refs.rows.flatMap((r) => r.elements || [])) {
+    assert.deepEqual(Object.keys(e).filter((k) => !Object.hasOwn(REPORT_FIELDS.element, k)), [], `${e.ref}: поле, якого звіт не знає`);
+  }
+  const t = projectText(projectView(res));
+  assert.match(t, /статті й пункти в текстах актів є \(3\)/);
+  assert.doesNotMatch(t, /сервер має до цього застереження/);
 });
