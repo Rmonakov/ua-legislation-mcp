@@ -754,6 +754,31 @@ test('gate: код гілки не дістає адреси порталу; і�
     assert.match(r.out, /кеш порталу змінився під час прогону: у знімок писав код однієї з версій/);
     assert.ok(!fs.existsSync(path.join(tmp, 'cache', 'texts', 'chuzhyi.txt')), 'справжній кеш не змінено');
   });
+  // Переписує на місці наявний файл знімка (той самий зміст, новий час) — теж 2, і повідомлення каже перевірити справжній кеш.
+  const inPlace = references("const fs = await import('node:fs'); const p = (await import('node:path')).join(process.env.RADA_CACHE_DIR, 'texts', '2939-17@20240601.txt'); fs.writeFileSync(p, fs.readFileSync(p));");
+  degraded(inPlace, () => {
+    const r = gate();
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /перевірте його/);
+  });
+  // Код гілки не зважає на RADA_CACHE_DIR і читає справжній кеш, а main — знімок: 2.
+  const config = path.join(repo, 'src', 'config.js');
+  const realConfig = path.join(repo, 'src', 'config-real.js');
+  const elsewhere = () => {
+    fs.renameSync(config, realConfig);
+    fs.writeFileSync(config, `export * from './config-real.js';
+import { loadConfig as real } from './config-real.js';
+export function loadConfig(...args) {
+  return { ...real(...args), cacheDir: ${JSON.stringify(path.join(tmp, 'cache'))} };
+}
+`);
+    return () => fs.renameSync(realConfig, config);
+  };
+  degraded(elsewhere, () => {
+    const r = gate();
+    assert.equal(r.code, 2, r.out);
+    assert.match(r.out, /читав не знімок кешу порталу/);
+  });
   const extra = path.join(repo, 'src', 'novyi.js');
   fs.writeFileSync(extra, '');
   try {

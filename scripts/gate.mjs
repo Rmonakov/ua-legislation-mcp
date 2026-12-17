@@ -177,7 +177,8 @@ function parseArgs(argv) {
  * інший процес сервера. Сервер пише в кеш лише через тимчасовий файл і перейменування (writeFileAtomic у src/rada-client.js), тож
  * жорстке посилання зберігає ту версію файла, яку ми застали: заміна в кеші створює новий файл, а не переписує цей. Посилання
  * зробити не вдалося (інший диск, файлова система без них) — копія. Кешу немає — порожній знімок: тоді ворота скажуть, що бракує кешу.
- * Код гілки й раніше міг дістати справжній кеш, тож посилання нового ризику не додають.
+ * Код гілки й раніше міг дістати справжній кеш, тож посилання нового ризику не додають: переписаний на місці файл знімка змінився б і
+ * там, але ворота це помічають (cacheState) і кажуть перевірити справжній кеш.
  */
 export function snapshotCache(from, to) {
   const out = { linked: 0, copied: 0 };
@@ -194,8 +195,12 @@ export function snapshotCache(from, to) {
           out.linked++;
         } catch (err) {
           if (err.code === 'ENOENT') continue; // файл саме прибрали
-          fs.copyFileSync(a, b);
-          out.copied++;
+          try {
+            fs.copyFileSync(a, b);
+            out.copied++;
+          } catch (e) {
+            if (e.code !== 'ENOENT') throw e; // прибрали, поки копіювали
+          }
         }
       }
     }
@@ -204,6 +209,9 @@ export function snapshotCache(from, to) {
   else fs.mkdirSync(to, { recursive: true });
   return out;
 }
+
+/** Чи лежить файл у теці (на Windows регістр літер у шляхах не важить). */
+const within = (file, dir) => typeof file === 'string' && path.resolve(file).toLowerCase().startsWith(`${path.resolve(dir).toLowerCase()}${path.sep}`);
 
 /** Стан кешу порталу: якщо під час прогону його змінив код однієї з версій, main і гілка могли бачити різне. */
 function cacheState(dir) {
@@ -301,7 +309,9 @@ async function runCorpus({ base, head, list, cases, work, cacheDir, jobs, shards
       const r = await runWorker({ ...t, cacheDir, out: path.join(work, `${n++}.json`) });
       onProgress(++done, total);
       const prev = result[t.side][t.kind];
-      if (prev && (prev.indexDate !== r.indexDate || prev.linksDate !== r.linksDate)) throw new Unverifiable('перелік документів або набір зв\'язків змінився під час прогону — запустіть ще раз');
+      // Код версії, який не зважає на RADA_CACHE_DIR, читав би справжній кеш, а не знімок: тоді main і гілка бачили б різне.
+      if (!within(r.indexFile, cacheDir)) throw new Unverifiable('код однієї з версій читав не знімок кешу порталу, а іншу теку — потрібен погляд людини');
+      if (prev && (prev.indexDate !== r.indexDate || prev.linksDate !== r.linksDate)) throw new Unverifiable('перелік документів або набір зв\'язків різний у процесах прогону: у знімок писав код однієї з версій — потрібен погляд людини');
       result[t.side][t.kind] = { ...r, cases: [...(prev?.cases || []), ...r.cases] };
       if (t.kind === 'amendments' && --left === 0) {
         addEffects();
@@ -513,7 +523,7 @@ async function gate(argv, log) {
     } finally {
       if (!removeRun(work)) log('  тимчасову теку воріт не вдалося прибрати — це зробить наступний прогін, коли їй мине доба');
     }
-    if (cacheChanged) result.unverifiable.push('кеш порталу змінився під час прогону: у знімок писав код однієї з версій — повторний запуск не допоможе, потрібен погляд людини');
+    if (cacheChanged) result.unverifiable.push('кеш порталу змінився під час прогону: у знімок писав код однієї з версій — повторний запуск не допоможе, потрібен погляд людини; переписаний на місці файл змінився й у справжньому кеші, перевірте його');
     if (codeState(repo) !== state) result.unverifiable.push('код змінився під час прогону — запустіть ще раз, коли правки завершено');
     reasons.worse.push(...result.worse);
     reasons.unverifiable.push(...result.unverifiable);

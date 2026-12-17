@@ -64,7 +64,7 @@ const quoteItem = (q) => ({
   hash: textHash((q.row?.elements || []).filter((e) => e.found).map((e) => e.text).join('\n') || q.act?.edition),
 });
 
-/** Справи зі списку → {tool, indexDate, cases: [{id, items, quotes, acts, unresolved} | {id, error}]}. */
+/** Справи зі списку → {tool, indexDate, indexFile, cases: [{id, items, quotes, acts, unresolved} | {id, error}]}. */
 export async function evaluateCases(cases, { mod, client, index, dicts }) {
   const { checkReferences, reportView } = await mod('check-references.js');
   const out = [];
@@ -82,7 +82,7 @@ export async function evaluateCases(cases, { mod, client, index, dicts }) {
       out.push({ id: c.id, error: String(err?.message || err) });
     }
   }
-  return { tool: 'check_references', indexDate: index.loadedFrom || null, cases: out };
+  return { tool: 'check_references', indexDate: index.loadedFrom || null, indexFile: index.file, cases: out };
 }
 
 function readDict(dir, name) {
