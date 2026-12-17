@@ -10,13 +10,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { checkReferences, reportView } from '../src/check-references.js';
+import { checkReferences, reportView, suspensionOf } from '../src/check-references.js';
 import { IndexStore } from '../src/index-store.js';
 import { findReferences } from '../src/references.js';
 import { findQuotes } from '../src/quotes.js';
 import { splitLeadNotes } from '../src/text.js';
 import { createMcpServer } from '../src/server.js';
-import { locate, parseReference, parseStructure, pickByTitle } from '../src/structure.js';
+import { locate, namesNode, parseReference, parseStructure, pickByTitle } from '../src/structure.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
 // Вигадана постанова за будовою справжніх: затверджує два положення про міністерства, критерії (назва з комою) і зміни.
@@ -414,4 +414,164 @@ test('check_references: неоднозначний пункт (два «пунк
   assert.doesNotMatch(els, /НЕМАЄ|: є/);
   assert.equal(v.summary.elements.missing, 0);
   assert.equal(v.summary.elements.unchecked, 1);
+});
+
+// Задача № 96: дію зупинено для вищого елемента (статті, частини, пункту), а згадано нижчий. Примітки — справжні тексти бази
+// (data.rada.gov.ua), крім вигаданої примітки з переліком «пунктів 2 і 3». Портал ставить примітку про елемент після його
+// останнього рядка, тож розбір чіпляє її до останнього нащадка (як у 2456-17: примітка про пункт 22 — при підпункті 5).
+const NOTE_54 = '{Дію статті 54 тимчасово зупинено …}';
+const NOTE_18_2 = '{Дію частини другої статті 18 зупинено на 2026 рік згідно із Законом № 4695-IX від 03.12.2025}';
+const NOTE_14_1_3 = '{Дію абзацу третього частини першої статті 14 зупинено на 2026 рік згідно із Законом № 4695-IX від 03.12.2025}';
+const NOTE_VI_52 = '{Дію пункту 52 розділу VI "Прикінцеві та перехідні положення" зупинено на 2026 рік згідно із Законом № 4695-IX від 03.12.2025}';
+const NOTE_18_1_1 = '{Дію абзацу першого частини першої статті 18 (в частині гарантованого державою боргу) зупинено на 2022 рік згідно із Законом № 1928-IX від 02.12.2021}';
+const NOTE_15_2 = '{Дію частини другої статті 15 тимчасово зупинено - див. пункт 53 розділу VI}';
+const NOTE_20_LIST = '{Дію пунктів 2 і 3 частини першої статті 20 зупинено на 2026 рік згідно із Законом № 9302-IX від 01.12.2025}';
+// Як check_references показує примітку: без дужок, не довше 140 знаків.
+const shown = (note) => {
+  const t = note.replace(/^\{\s*|\s*\}$/gu, '').replace(/\s+/gu, ' ');
+  return t.length > 140 ? `${t.slice(0, 139)}…` : t;
+};
+// Стаття 54 у двох варіантах: примітка одразу після заголовка (при самій статті) і після частини другої (при ній).
+const ART_54 = {
+  head: ['Стаття 54. Вигадані запозичення', NOTE_54, '1. Запозичення здійснюють за рішенням уряду.', '2. Обсяг запозичень визначає закон про бюджет.'],
+  tail: ['Стаття 54. Вигадані запозичення', '1. Запозичення здійснюють за рішенням уряду.', '2. Обсяг запозичень визначає закон про бюджет.', NOTE_54],
+};
+const SUSPENDED_LAW = (art54) => [
+  'ЗАКОН УКРАЇНИ',
+  'Про вигаданий бюджетний устрій',
+  'Стаття 14. Вигадані доходи',
+  '1. До вигаданих доходів належать:',
+  'податки;',
+  'збори;',
+  NOTE_14_1_3,
+  'плата за послуги.',
+  'Стаття 15. Вигадані видатки',
+  '1. Видатки здійснюють у межах призначень.',
+  '2. Видатки на оборону захищено.',
+  NOTE_15_2,
+  'Стаття 18. Вигаданий борг',
+  '1. Граничний обсяг боргу визначає закон про бюджет.',
+  NOTE_18_1_1,
+  'Обсяг боргу оприлюднюють щокварталу.',
+  '2. Уряд забезпечує:',
+  '1) облік боргу;',
+  '2) обслуговування боргу.',
+  NOTE_18_2,
+  '3. Звіт про борг подають щороку.',
+  'Стаття 20. Вигадані виплати',
+  '1. Виплати здійснюють:',
+  '1) щомісяця;',
+  '2) щокварталу;',
+  NOTE_20_LIST,
+  '3) щороку.',
+  ...ART_54[art54],
+  'Стаття 55. Вигадані гарантії',
+  '1. Гарантії надає уряд.',
+  'Розділ VI.',
+  'ПРИКІНЦЕВІ ТА ПЕРЕХІДНІ ПОЛОЖЕННЯ',
+  '52. Установити, що у 2026 році:',
+  '1) вигадані доходи зараховують до загального фонду;',
+  '2) вигадані видатки здійснюють щомісяця.',
+  NOTE_VI_52,
+  '53. Установити, що частина друга статті 15 цього Закону не застосовується у 2026 році.',
+].join('\n');
+const LAW_HEAD = parseStructure(SUSPENDED_LAW('head'));
+const LAW_TAIL = parseStructure(SUSPENDED_LAW('tail'));
+const suspendedAt = (d, ref) => {
+  const loc = locate(d, ref);
+  assert.ok(loc.found, `${ref}: ${loc.error}`);
+  return suspensionOf(d, loc.node);
+};
+
+test('дію зупинено для вищого елемента (статті, частини, пункту) — згаданий нижчий теж отримує примітку', () => {
+  for (const [d, ref, note] of [
+    [LAW_HEAD, 'частина друга статті 54', NOTE_54],
+    [LAW_TAIL, 'частина перша статті 54', NOTE_54],
+    [LAW_TAIL, 'стаття 54', NOTE_54],
+    [LAW_HEAD, 'пункт 1 частини другої статті 18', NOTE_18_2],
+    // Примітка висить на пункті 2, але називає частину другу.
+    [LAW_HEAD, 'частина друга статті 18', NOTE_18_2],
+    [LAW_HEAD, 'підпункт 1 пункту 52 розділу VI', NOTE_VI_52],
+    // Примітка після підпункту 2 — про сам пункт 52 (раніше пункт лишався без попередження).
+    [LAW_HEAD, 'пункт 52 розділу VI', NOTE_VI_52],
+  ]) assert.equal(suspendedAt(d, ref), shown(note), ref);
+});
+
+test('примітка при самому згаданому елементі — попередження за будь-якого її формулювання (рішення власника 17.12.2026)', () => {
+  for (const [d, ref, note] of [
+    [LAW_HEAD, 'пункт 2 частини другої статті 18', NOTE_18_2], // називає частину, а не пункт
+    [LAW_HEAD, 'частина друга статті 15', NOTE_15_2], // «- див. пункт 53 розділу VI»
+    [LAW_HEAD, 'частина перша статті 18', NOTE_18_1_1], // про абзац перший «(в частині …)»
+    [LAW_HEAD, 'абзац третій частини першої статті 14', NOTE_14_1_3],
+    [LAW_TAIL, 'частина друга статті 54', NOTE_54],
+    [LAW_HEAD, 'пункт 2 частини першої статті 20', NOTE_20_LIST], // перелік «пунктів 2 і 3» — посилання не розібрати
+  ]) assert.equal(suspendedAt(d, ref), shown(note), ref);
+});
+
+test('без примітки при собі й поза названим у примітці елементом — без попередження', () => {
+  for (const d of [LAW_HEAD, LAW_TAIL]) {
+    for (const ref of [
+      'частина третя статті 18',
+      'стаття 18', // зупинено лише частину другу
+      'стаття 14', // зупинено лише абзац
+      'частина перша статті 15',
+      'абзац другий частини першої статті 18', // примітка про абзац перший не поширюється на всю частину
+      'абзац четвертий частини першої статті 14',
+      'пункт 53 розділу VI',
+      'частина перша статті 55',
+    ]) assert.equal(suspendedAt(d, ref), null, ref);
+  }
+});
+
+test('check_references: згадано частину статті, дію якої зупинено, — «є» з приміткою бази і рядок «⚠ Дію зупинено»', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-96-'));
+  const index = new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251(`${DOC_TXT}\r\n9300\t9300-20\tПро вигаданий бюджетний устрій\t5\t1\t1:20260115:9300-IX\t\t0\t20260115`));
+  const CARD = { nreg: '9300-20', nazva: 'Про вигаданий бюджетний устрій', status: 5, orgdat: 20260115, orgnum: '9300-IX', poddat: 20260115, types: '1', org: 1, eds: [{ datred: 20260115, pidstava: '' }] };
+  const client = { peekCard: () => null, hasText: () => false, getCard: async () => CARD, getText: async (n, ed) => ({ text: SUSPENDED_LAW('head'), edition: String(ed), card: CARD }) };
+  const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+  const LAW_REF = 'Закону України від 15 січня 2026 р. № 9300-IX «Про вигаданий бюджетний устрій»';
+  const text = [
+    `Згідно з частиною другою статті 54 ${LAW_REF} запозичення обмежено.`,
+    `Згідно з частиною третьою статті 18 ${LAW_REF} звіт подають щороку.`,
+    `Згідно з пунктом 2 частини другої статті 18 ${LAW_REF} борг обслуговують.`,
+  ].join('\n');
+  const v = reportView(await checkReferences({ text, client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } }));
+  assert.deepEqual(v.items.map((x) => x.elements), [
+    `частиною другою статті 54: є (примітка бази: «${shown(NOTE_54)}»)`,
+    'частиною третьою статті 18: є',
+    `пунктом 2 частини другої статті 18: є (примітка бази: «${shown(NOTE_18_2)}»)`,
+  ]);
+  // Попередження — окремим рядком довідки, не зауваженням до акта чи елемента.
+  assert.deepEqual(v.items.map((x) => x.issues), [[], [], []]);
+  assert.equal(v.summary.elements.suspended, 2);
+  assert.deepEqual(v.summary.elements.suspendedLines, [1, 3]);
+  assert.match(v.summaryText, /\n⚠ Дію зупинено \(за приміткою бази\) — елементів: 2 \(рядки 1, 3\); урахуйте це в тексті\./);
+  assert.match(v.summaryText, /\n✔ Статті й пункти: 3 — є в редакціях\./);
+});
+
+test('справжній текст 2456-17: примітка про пункт 22 висить на підпункті 5 — названо пункт 22, а не 22¹; без приміток про зупинення — null', () => {
+  const read = (f) => fs.readFileSync(new URL(`./fixtures/${f}`, import.meta.url), 'utf8');
+  const budget = parseStructure(read('2456-17.ed20260101.excerpt.txt'));
+  const sp5 = locate(budget, 'підпункт 5 пункту 22 розділу VI').node;
+  assert.ok(sp5.notes.some((n) => n.n === 48 && n.text.startsWith('{Пункт 22 розділу VI доповнено підпунктом 5')), 'примітка рядка 48 — при підпункті 5');
+  const steps = parseReference('Пункт 22 розділу VI').steps;
+  let named = null;
+  for (let a = sp5; a && !named; a = a.parent) if (namesNode(steps, a)) named = a;
+  assert.equal(named, locate(budget, 'пункт 22 розділу VI').node);
+  assert.equal(namesNode(steps, locate(budget, 'пункт 22-1 розділу VI').node), false, 'пункт 22¹ (у базі «221.») — інший пункт');
+  // У справжніх текстах актів у фікстурах приміток «Дію … зупинено» немає: на жодному елементі попередження не з'являється і
+  // нічого не падає (vidnosh.txt — довідник видів зв'язків, не текст акта).
+  for (const f of fs.readdirSync(new URL('./fixtures/', import.meta.url)).filter((x) => /\.ed\d{8}(?:\.excerpt)?\.txt$/.test(x))) {
+    const d = parseStructure(read(f));
+    let nodes = 0;
+    const walk = (x) => {
+      nodes++;
+      assert.equal(suspensionOf(d, x), null, `${f}: ${x.eId}`);
+      for (const c of x.children) walk(c);
+    };
+    walk(d.root);
+    for (const a of d.attachments) walk(a);
+    assert.ok(nodes > 1, f);
+  }
 });
