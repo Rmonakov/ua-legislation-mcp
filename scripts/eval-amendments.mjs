@@ -150,7 +150,7 @@ export function instructionItems(rep) {
 
 // ─── Для програм ──────────────────────────────────────────────────────────
 
-/** Справи зі списку → {tool, indexDate, cases: [{id, items, table} | {id, error}]}. Збій на одній справі не зупиняє решту. */
+/** Справи зі списку → {tool, indexDate, indexFile, cases: [{id, items, table} | {id, error}]}. Збій на одній справі не зупиняє решту. */
 export async function evaluateCases(cases, { mod, client, index, dicts }) {
   const { checkAmendments, reportView } = await mod('check-amendments.js');
   const out = [];
@@ -170,7 +170,7 @@ export async function evaluateCases(cases, { mod, client, index, dicts }) {
       out.push({ id: c.id, error: String(err?.message || err) });
     }
   }
-  return { tool: 'check_amendments', indexDate: index.loadedFrom || null, cases: out };
+  return { tool: 'check_amendments', indexDate: index.loadedFrom || null, indexFile: index.file, cases: out };
 }
 
 // ─── Запуск ───────────────────────────────────────────────────────────────

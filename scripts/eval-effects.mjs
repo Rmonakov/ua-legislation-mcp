@@ -58,7 +58,7 @@ export function effectsItems(view, applied = []) {
   };
 }
 
-/** Справи зі списку → {tool, indexDate, linksDate, cases: [{id, targets, hits, acts, unverified, …} | {id, error}]}. */
+/** Справи зі списку → {tool, indexDate, indexFile, linksDate, cases: [{id, targets, hits, acts, unverified, …} | {id, error}]}. */
 export async function evaluateCases(cases, { mod, client, index, dicts, links }) {
   const { checkAmendmentEffects, effectsView } = await mod('amendment-effects.js');
   const out = [];
@@ -72,7 +72,7 @@ export async function evaluateCases(cases, { mod, client, index, dicts, links })
       out.push({ id: c.id, error: String(err?.message || err) });
     }
   }
-  return { tool: 'check_amendment_effects', indexDate: index.loadedFrom || null, linksDate: links.loadedAt, cases: out };
+  return { tool: 'check_amendment_effects', indexDate: index.loadedFrom || null, indexFile: index.file, linksDate: links.loadedAt, cases: out };
 }
 
 /** Набір зв'язків з кешу (index/links.csv), без перевірки свіжості: оновлює його лише сервер. */

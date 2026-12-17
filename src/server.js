@@ -232,6 +232,29 @@ async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
   return out.join('\n');
 }
 
+// Claude Code читає лише перші 4096 знаків інструкцій сервера, решту відкидає без попередження.
+const INSTRUCTIONS_MAX = 4096;
+
+/**
+ * Інструкції сервера: базові правила (ніколи не скорочуються), методики органу, правило про відгук.
+ * З методиками — найповніший варіант, що вміщається в INSTRUCTIONS_MAX. hasDescriptions: false — описи методик
+ * не ввійшли, їх треба дати в описі параметра topic інструмента get_guide.
+ */
+export function composeInstructions(extraGuides, { feedback = false } = {}) {
+  const join = (guides, short) => [SERVER_INSTRUCTIONS, guides, feedback ? feedbackInstruction({ short }) : ''].filter(Boolean).join('\n');
+  const full = extraGuidesInstruction(extraGuides);
+  if (!extraGuides.length) return { text: join(full, false), hasDescriptions: true };
+  for (const short of [false, true]) {
+    const text = join(full, short);
+    if (text.length <= INSTRUCTIONS_MAX) return { text, hasDescriptions: true };
+  }
+  let text = join(extraGuidesInstruction(extraGuides, 'titles'), true);
+  for (let shown = extraGuides.length; text.length > INSTRUCTIONS_MAX && shown > 0; shown--) {
+    text = join(extraGuidesInstruction(extraGuides, 'topics', shown), true);
+  }
+  return { text, hasDescriptions: false };
+}
+
 /**
  * Створює екземпляр MCP-сервера. Клієнт порталу та індекс спільні для всіх підключень,
  * тож паузи й ліміти діють глобально.
@@ -243,10 +266,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
   // Методики органу (RADA_GUIDES_DIR) читаються під час створення сервера: у HTTP-режимі — на кожне звернення,
   // тож новий чи змінений файл діє без перезапуску.
   const extraGuides = loadExtraGuides(client.cfg?.guidesDir, { log: client.log });
-  const extraNote = extraGuidesInstruction(extraGuides);
   // Відгуки — лише коли адміністратор задав файл (RADA_FEEDBACK_FILE); інакше інструмента send_feedback немає.
   const feedbackFile = client.cfg?.feedbackFile || '';
-  const instructions = [SERVER_INSTRUCTIONS, extraNote, feedbackFile ? feedbackInstruction() : ''].filter(Boolean).join('\n');
+  const { text: instructions, hasDescriptions } = composeInstructions(extraGuides, { feedback: Boolean(feedbackFile) });
   const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions });
   // Невідомий параметр («date» замість «edition») SDK мовчки відкидає — і відповідь була б не про те, про що просили
   // (поточна редакція замість редакції на дату). Приймаємо зайві ключі в схему й відмовляємо з поясненням.
@@ -1088,7 +1110,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           .enum([...GUIDE_TOPICS, ...extraGuides.map((g) => g.topic)])
           .describe(
             'vysnovok — висновок на чужий проєкт; perevirka — перевірка проєкту змін; dzherela — офіційні джерела й цитування' +
-              (extraGuides.length ? `; ${extraGuides.map((g) => `${g.topic} — методика органу: ${g.title}`).join('; ')}` : ''),
+              (extraGuides.length ? `; ${extraGuides.map((g) => `${g.topic} — методика органу: ${hasDescriptions ? g.title : g.description || g.title}`).join('; ')}` : ''),
           ),
       },
       annotations: { title: 'Методика', ...READ_ONLY, openWorldHint: false },

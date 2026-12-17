@@ -330,7 +330,7 @@ export function parseStructure(text) {
       scope.heading = `${word.charAt(0)}${word.slice(1).toLowerCase()}${comma}${rest}`;
       scope.nameKey = word.toLowerCase();
       // Назва, набрана великими в кількох рядках («ПОЛІТИКА» / «ДЕРЖАВНОЇ ВЛАСНОСТІ»), — для вибору документа за назвою
-      // (pickByTitle); показуємо, як і раніше, heading.
+      // (pickByTitle); показуємо, як і раніше, heading, а як назву документа, вибраного серед кількох, — її (inDoc у locate).
       let k = ti + 1;
       while (k < header.length && k <= ti + 3 && isTitleLine(header[k])) k++;
       if (k > ti + 1) scope.titleText = `${header.slice(ti, k).join(' ')}${header[k] && !isTitleLine(header[k]) ? ` ${header[k]}` : ''}`;
@@ -1006,6 +1006,17 @@ export function nodePath(node) {
   return parts.join(' → ');
 }
 
+/**
+ * Назва затвердженого документа, у якому лежить елемент: повна назва з кількох рядків великими (titleText; у «Політиці»
+ * heading — одне слово), а для додатка — heading («Додаток 1 до …»). Елемент самої постанови — null.
+ */
+function docName(node) {
+  let a = node;
+  while (a && a.type !== 'attachment') a = a.parent;
+  if (!a) return null;
+  return a.titleText && a.annex == null ? a.titleText : nodeLabel(a);
+}
+
 const typeMatches = (nodeType, want) => nodeType === want || (want === 'subpoint' && nodeType === 'item');
 
 /** Нащадки потрібного виду: крізь розділи/глави (і частини — для пунктів), не заходячи в знайдені. */
@@ -1145,6 +1156,21 @@ function excludedSubparaOwner(noteText) {
 function isNamed(owner, node) {
   const key = (v) => normalizeNum(v).replace(/-/g, '');
   return (node.dotted || typeMatches(lawType(node), owner.type)) && [node.num, node.rawNum].some((v) => v != null && key(v) === key(owner.num));
+}
+
+/**
+ * Чи називають кроки посилання (від більшого до меншого, як дає parseReference) саме цей вузол: найменший крок — сам вузол,
+ * більші — його предки в тому самому порядку; проміжні рівні можна пропускати («пункт 52 розділу VI» — без глави між ними).
+ */
+export function namesNode(steps, node) {
+  if (!steps?.length || !node || !isNamed(steps[steps.length - 1], node)) return false;
+  let p = node.parent;
+  for (let i = steps.length - 2; i >= 0; i--) {
+    while (p && !isNamed(steps[i], p)) p = p.parent;
+    if (!p) return false;
+    p = p.parent;
+  }
+  return true;
 }
 
 /**
@@ -1335,7 +1361,8 @@ export function renderNode(node) {
  * Знаходить елемент за посиланням.
  * countNote — лічба абзаців непевна, бо в елементі є виключені: знайдений абзац може бути не тим, а незнайдений — бути
  * (тоді й unverifiable: «не перевірено», а не «немає»).
- * @returns {{found:true, node, eId, path, text, notes, scopeNote?, countNote?} | {found:false, error, unverifiable?, countNote?}}
+ * inDoc — назва затвердженого документа, якщо його вибрано серед кількох (див. finish).
+ * @returns {{found:true, node, eId, path, text, notes, scopeNote?, countNote?, inDoc?} | {found:false, error, unverifiable?, countNote?}}
  */
 export function locate(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
@@ -1344,31 +1371,39 @@ export function locate(doc, ref, { title = null } = {}) {
   const docTitle = title || parsed.title;
   let steps = parsed.steps;
   const first = steps[0];
-  const finish = (r, scopeNote) => {
+  // chosen — документ вибрано серед кількох (за повною назвою, за словом не з початку назви, за тим, у якому елемент є), а не
+  // визначено словом з посилання чи номером. Тоді й лише тоді, якщо документів два і більше, називаємо його (inDoc): людина
+  // бачить, у якому з них знайдено елемент (правило 8).
+  const finish = (r, scopeNote, chosen = false) => {
     if (!r.found) {
       const where = r.at.type === 'body' ? (doc.attachments.length ? 'В основному тексті' : 'У тексті') : `У «${nodePath(r.at)}»`;
       const what = r.reason === 'ambiguous' ? `${stepLabel(r.want)} — неоднозначно` : `немає: ${stepLabel(r.want)}`;
       return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, ambiguous: r.reason === 'ambiguous', ...(r.countNote && { countNote: r.countNote, unverifiable: true }) };
     }
     const { text, notes } = renderNode(r.node);
-    return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote: [scopeNote, r.note].filter(Boolean).join(' ') || undefined, countNote: r.countNote };
+    const inDoc = chosen && doc.attachments.length >= 2 ? docName(r.node) : null;
+    return {
+      found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node), text, notes, scopeNote: [scopeNote, r.note].filter(Boolean).join(' ') || undefined, countNote: r.countNote,
+      ...(inDoc && { inDoc }),
+    };
   };
 
   if (first.type === 'attachment') {
     steps = steps.slice(1);
     let att = null;
+    let chosen = false;
     if (first.name) {
       const key = first.name.slice(0, 5);
       // «Плану» → «план»: коротка назва (nameKey) може бути коротшою за ключ.
       const hits = doc.attachments.filter((a) => (a.nameKey || '').startsWith(key) || (a.nameKey && !/\s/u.test(a.nameKey) && key.startsWith(a.nameKey)));
       att = hits.length === 1 ? hits[0] : null;
       // Кілька документів з тим самим першим словом (два «Положення про Міністерство …», кілька «Політик …») — за повною назвою.
-      if (!att && docTitle) att = pickByTitle(hits.length ? hits : doc.attachments, docTitle);
+      if (!att && docTitle) chosen = !!(att = pickByTitle(hits.length ? hits : doc.attachments, docTitle));
       // «пункт 26⁵ … вимог» — у назві «Обов'язкові вимоги до …» потрібне слово не перше.
       if (!att && !hits.length) {
         // Лише серед перших трьох слів: у «Зміни, що вносяться до Положення …» положення — інший документ.
         const inHeading = doc.attachments.filter((a) => (a.heading || '').toLowerCase().split(/[^\p{L}'’]+/u).filter(Boolean).slice(0, 3).some((w) => w.startsWith(key)));
-        if (inHeading.length === 1) att = inHeading[0];
+        if (inHeading.length === 1) [att, chosen] = [inHeading[0], true];
       }
       // Єдиний затверджений документ — лише якщо його назви не визначено: «пункт 1 Положення» не має вести в «Перелік …»
       // (положення втратило чинність або подане окремим файлом, а в тексті лишився інший документ).
@@ -1380,7 +1415,7 @@ export function locate(doc, ref, { title = null } = {}) {
         const inHits = hits.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
         const score = (a) => (docTitle ? titleScore(a, docTitle) : 0);
         if (inHits.length === 1 && score(inHits[0].a) >= Math.max(...hits.map(score))) {
-          return finish(inHits[0].r, `Документів «${first.name}» кілька; елемент є лише в «${inHits[0].a.heading || inHits[0].a.eId}».`);
+          return finish(inHits[0].r, `Документів «${first.name}» кілька; елемент є лише в «${inHits[0].a.heading || inHits[0].a.eId}».`, true);
         }
       }
     } else {
@@ -1394,7 +1429,7 @@ export function locate(doc, ref, { title = null } = {}) {
       // Документа не визначено (чи його немає в тексті) — елемент не перевірено, а не «немає».
       return { found: false, unverifiable: true, error: `${doc.attachments.length ? `Не вдалося визначити затверджений документ. Наявні: ${list}.` : 'У тексті немає затверджених документів (порядків, положень).'}${tail}` };
     }
-    return finish(locateIn(att, steps));
+    return finish(locateIn(att, steps), undefined, chosen);
   }
   if (first.type === 'body') steps = steps.slice(1);
 
@@ -1406,12 +1441,12 @@ export function locate(doc, ref, { title = null } = {}) {
   if (named) {
     // Документ визначено за назвою — шукаємо в ньому («немає» — справді немає в ньому).
     const byTitle = pickByTitle(doc.attachments, docTitle);
-    if (byTitle) return finish(locateIn(byTitle, steps), `Затверджений документ «${byTitle.heading || byTitle.eId}».`);
+    if (byTitle) return finish(locateIn(byTitle, steps), `Затверджений документ «${byTitle.heading || byTitle.eId}».`, true);
     // Назва не розрізняє, але елемент є лише в одному документі, схожому за назвою.
     const tries = doc.attachments.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
     const want = new Set(titleStems(docTitle)).size;
     if (tries.length === 1 && titleScore(tries[0].a, docTitle) >= Math.min(2, want) && sameLead(tries[0].a, docTitle)) {
-      return finish(tries[0].r, `Знайдено в затвердженому документі «${tries[0].a.heading || tries[0].a.eId}».`);
+      return finish(tries[0].r, `Знайдено в затвердженому документі «${tries[0].a.heading || tries[0].a.eId}».`, true);
     }
     // Документа не визначено — це не «елемента немає», а «не перевірено» (правило 8).
     const absent = absentTextNote(doc);
@@ -1430,13 +1465,13 @@ export function locate(doc, ref, { title = null } = {}) {
   // Елемент є в кількох документах («пункт 2 Політики …») — той, назву якого названо в посиланні.
   if (hits.length > 1 && docTitle) {
     const pick = pickByTitle(hits.map((x) => x.a), docTitle);
-    if (pick) return finish(hits.find((x) => x.a === pick).r, `Знайдено в затвердженому документі «${pick.heading || pick.eId}».`);
+    if (pick) return finish(hits.find((x) => x.a === pick).r, `Знайдено в затвердженому документі «${pick.heading || pick.eId}».`, true);
   }
   if (hits.length === 1) {
     // «пункт 5» є лише в Переліку, а в Регламенті — у кількох параграфах: показуємо знайдене, але попереджаємо.
     const amb = tries.filter((x) => x.r.reason === 'ambiguous').map((x) => `«${x.a.heading || x.a.eId}»`);
     const warn = amb.length ? ` Увага: у ${amb.join(', ')} таких елементів кілька — якщо йдеться про ${amb.length > 1 ? 'один із цих документів' : 'цей документ'}, уточніть посилання (параграф, розділ чи главу).` : '';
-    return finish(hits[0].r, `Знайдено в затвердженому документі «${hits[0].a.heading || hits[0].a.eId}».${warn}`);
+    return finish(hits[0].r, `Знайдено в затвердженому документі «${hits[0].a.heading || hits[0].a.eId}».${warn}`, true);
   }
   if (!hits.length) {
     // Ніде немає — пояснюємо за тим документом, якого посилання стосується: де елемент неоднозначний («пункт 3» є в кількох

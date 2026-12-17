@@ -185,7 +185,7 @@ async function main(argv) {
   if (argv.includes('--json')) {
     const by = path.resolve(option(argv, '--queries') || src);
     const { docs } = by === src ? idx : await openIndex(by);
-    const result = { tool: 'search_acts', indexDate: idx.loadedFrom || null, docs: idx.docs.length, cases: askAll(idx, buildSets(docs, SIZES.gate)) };
+    const result = { tool: 'search_acts', indexDate: idx.loadedFrom || null, indexFile: idx.file, docs: idx.docs.length, cases: askAll(idx, buildSets(docs, SIZES.gate)) };
     await new Promise((done) => process.stdout.write(JSON.stringify(result), done));
     return;
   }
