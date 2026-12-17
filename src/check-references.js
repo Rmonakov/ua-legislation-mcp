@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { locate, parseStructure } from './structure.js';
+import { locate, namesNode, parseReference, parseStructure } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -69,11 +69,64 @@ export function sameNum(base, written) {
 
 // Примітка бази «{Дію пункту 2 зупинено …}» у самого елемента — текст є, але норма не діє: показуємо людині (до 140 знаків).
 const SUSPENDED_NOTE = /^\{?\s*(?:Дію|Дія)\s[^}]{0,200}?зупинен/iu;
+const noteShown = (text) => {
+  const t = String(text).replace(/^\{\s*|\s*\}$/gu, '').replace(/\s+/gu, ' ');
+  return t.length > 140 ? `${t.slice(0, 139)}…` : t;
+};
 function suspensionNote(node) {
   const n = (node?.notes || []).find((x) => SUSPENDED_NOTE.test(String(x.text || '')));
-  if (!n) return null;
-  const t = String(n.text).replace(/^\{\s*|\s*\}$/gu, '').replace(/\s+/gu, ' ');
-  return t.length > 140 ? `${t.slice(0, 139)}…` : t;
+  return n ? noteShown(n.text) : null;
+}
+
+// Що саме зупинено: «Дію частини другої статті 18 зупинено …» → кроки «стаття 18 → частина 2». Назва елемента — до дужки,
+// лапок, «в/у частині», «тимчасово», «зупинено» чи « - »: далі уточнення й підстава (а «тимчасово» і «"Прикінцеві …
+// положення"» розбір посилання прочитав би як назву затвердженого документа). Не розібрано чи зупинено абзац (діє лише на
+// сам абзац, не на всю частину) — null.
+const SUSPENDED_WHAT = /^\{?\s*(?:Дію|Дія)\s+(.*?)(?=\s*[(«"„“}]|\s+[ву]\s+частині|\s+тимчасово|\s+(?:при)?зупинен|\s+[-–—]\s)/iu;
+function suspensionTarget(text) {
+  const m = String(text).replace(/\s+/gu, ' ').match(SUSPENDED_WHAT);
+  const parsed = m && parseReference(m[1]);
+  if (!parsed?.ok) return null;
+  const steps = parsed.steps.filter((s) => s.type !== 'attachment' && s.type !== 'body');
+  return steps.length && steps[steps.length - 1].type !== 'subpara' ? steps : null;
+}
+
+// Портал ставить примітку про елемент після його останнього рядка, тож розбір чіпляє її до останнього нащадка: «{Дію статті 54
+// зупинено …}» після частини другої — при частині. Елемент → примітка, якщо примітка стоїть усередині нього й називає саме його.
+const suspendedCache = new WeakMap();
+function suspendedNodes(doc) {
+  if (suspendedCache.has(doc)) return suspendedCache.get(doc);
+  const map = new Map();
+  const walk = (x) => {
+    for (const note of x.notes || []) {
+      const text = String(note.text || '');
+      const steps = SUSPENDED_NOTE.test(text) && suspensionTarget(text);
+      if (!steps) continue;
+      for (let a = x; a && a.type !== 'body' && a.type !== 'attachment'; a = a.parent) {
+        if (!namesNode(steps, a)) continue;
+        if (!map.has(a)) map.set(a, noteShown(text));
+        break;
+      }
+    }
+    for (const c of x.children || []) walk(c);
+  };
+  walk(doc.root);
+  for (const a of doc.attachments || []) walk(a);
+  suspendedCache.set(doc, map);
+  return map;
+}
+
+/**
+ * Примітка бази про зупинення дії згаданого елемента (до 140 знаків) або null. Примітка при самому елементі — завжди, хоч би
+ * як вона його називала (рішення власника 17.12.2026); інакше — примітка про вищий елемент, що його містить (стаття, частина,
+ * пункт). Абзац (вузол, який створює locate) перевіряємо сам, далі — елемент, якому він належить.
+ */
+export function suspensionOf(doc, node) {
+  const own = suspensionNote(node);
+  if (own || !doc?.root || !node) return own;
+  const map = suspendedNodes(doc);
+  for (let x = node; x; x = x.parent) if (map.has(x)) return map.get(x);
+  return null;
 }
 
 const reqLabel = (date, num) => [date ? `від ${fmtDate(date)}` : '', num ? `№ ${num}` : ''].filter(Boolean).join(' ');
@@ -302,8 +355,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref, { title: row.m.elementsDoc });
             // countNote — в елементі є виключені абзаци, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
+            // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
             return loc.found
-              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionNote(loc.node), countNote: loc.countNote || null }
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
           });
         }
@@ -427,7 +481,8 @@ function rowView(row, acts) {
   if (m.elements.length) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ' (перевірте лічбу: перед ним є виключені абзаци)' : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ' (перевірте лічбу: перед ним є виключені абзаци)' : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
         if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
