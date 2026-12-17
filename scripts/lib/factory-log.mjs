@@ -82,10 +82,6 @@ export function readEvents(dir) {
   });
 }
 
-/**
- * Стан заводика з подій: остання зміна з кроками кожної задачі й робота поза зміною.
- * Крок — { stage: plan|code|gate|review, start, end, code, cut, role, round }: code — код воріт; cut — кінця не записано, закрито згодом.
- */
 /** Скільки хвилин зазвичай триває робота агента: медіана останніх 20 завершених кроків, якщо їх не менше трьох. */
 function typicalOf(steps) {
   const out = {};
@@ -96,6 +92,11 @@ function typicalOf(steps) {
   return out;
 }
 
+/**
+ * Стан заводика з подій: остання зміна з кроками кожної задачі й робота поза зміною.
+ * Крок — { stage: plan|code|gate|review, start, end, code, cut, role, round }: code — код воріт; cut — кінця не записано, закрито згодом.
+ * У задачі зміни ще after — кроки на її гілці вже після зміни: без них ворота зміни здавалися б чинними для переписаного коду.
+ */
 export function buildState(events, reports = [], now = Date.now()) {
   const sorted = events.map((e, i) => ({ ...e, i, t: Date.parse(e.at) })).sort((a, b) => a.t - b.t || a.i - b.i);
   let shift = null;
@@ -147,7 +148,13 @@ export function buildState(events, reports = [], now = Date.now()) {
       if (s) Object.assign(s, { end: e.at, code: e.code ?? null });
     }
   }
-  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, typical: typicalOf(steps), shift, build, outside: outside.slice(-20).reverse(), shifts: reports };
+  for (const t of shift?.tasks || []) t.after = [];
+  const beside = outside.filter((s) => {
+    const t = shift && Date.parse(s.start) >= Date.parse(shift.start) && shift.tasks.find((x) => x.number === taskOf(s.branch));
+    if (t) t.after.push(s);
+    return !t;
+  });
+  return { updated: new Date(now).toISOString(), page: PAGE_ID, lastEvent: sorted.at(-1)?.at || null, silentMs: SILENT_MS, typical: typicalOf(steps), shift, build, outside: beside.slice(-20).reverse(), shifts: reports };
 }
 
 /** Останні звіти змін — коротко: коли, скільки задач дійшло до PR, чи зупинилася раніше. */

@@ -116,8 +116,8 @@ test('сторінка: хто мовчить, той не «працює», х�
 
 test('стан: обірвану зміну не оживляє ні робота над її гілкою вранці, ні звіт іншої зміни', () => {
   const morning = buildState([START, ...agent('architect', 'a', 1, 3), ...gate('g', 500, 510, 0)], [], T0 + 511 * 60000);
-  assert.equal(morning.outside[0].branch, B); // сторінка скаже: «можливо, продовження зміни»
-  assert.deepEqual([morning.shift.lost, morning.shift.last, morning.shift.tasks[0].steps.length, morning.outside.length], [true, at(3), 1, 1]);
+  const [task] = morning.shift.tasks;
+  assert.deepEqual([morning.shift.lost, morning.shift.last, task.steps.length, task.after.map((s) => s.id), morning.outside.length], [true, at(3), 1, ['g'], 0]);
   const other = buildState([START, ...agent('architect', 'a', 1, 3), ev(1440, 'shift-end', { id: 'z2', stopped: 'ніч пропущено', tasks: [] })], [], T0 + 1441 * 60000);
   assert.deepEqual([other.shift.end, other.shift.stopped], [null, null]);
 });
@@ -169,33 +169,130 @@ test('наповнення: ворота — за справжньою част�
   assert.deepEqual(buildState(runs(3), [], T0 + 200 * 60000).typical, { review: 6 });
 });
 
-test('дошка: кожна задача — один рядок і на своєму місці', () => {
+/** Усе, що сторінка вирішує до малювання. */
+const { linesOf, boardOf, nowOf } = (() => {
   const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
   const part = (from, to) => script.slice(script.indexOf(from), script.indexOf(to));
-  const { linesOf } = vm.runInNewContext(`${part('const REPO', 'let github')}${part('const priority', 'function renderNow(')}${part('/** Етапи маршруту', '/** Перемикач теми')}({ linesOf })`, { document: {} });
-  const issue = (number, ...labels) => ({ number, pr: false, labels, title: `Задача ${number}`, closes: [] });
-  const pr = (number, closes, title = 'т') => ({ number, pr: true, labels: [], title, closes });
-  const shape = (rows) => JSON.parse(JSON.stringify(Object.fromEntries(Object.entries(rows).map(([k, v]) => [k, v.map((r) => [r.box, r.at])]))));
-  const two = { ...START, tasks: [{ number: 96, title: 'а' }, { number: 101, title: 'б' }] };
+  return vm.runInNewContext(`${part('const REPO', 'let github')}${part('const priority', 'function renderNow(')}${part('/** Етапи маршруту', '/** Перемикач теми')}({ linesOf, boardOf, nowOf })`, { document: {} });
+})();
+const plain = (x) => JSON.parse(JSON.stringify(x));
+const issue = (number, ...labels) => ({ number, pr: false, labels, title: `Задача ${number}`, closes: [] });
+const night = (n, ...x) => issue(n, 'можна-вночі', ...x);
+const pr = (number, closes, title = 'т') => ({ number, pr: true, labels: [], title, closes });
+/** Непорожні групи рядків: [що на ящику, на якій зупинці]. */
+const shape = (rows) => plain(Object.fromEntries(Object.entries(rows).filter(([, v]) => v.length).map(([k, v]) => [k, v.map((r) => [r.box, r.at])])));
+const two = { ...START, tasks: [{ number: 96, title: 'а' }, { number: 101, title: 'б' }] };
+const END = (min, result = 'pr') => ev(min, 'shift-end', { id: 'z1', tasks: [{ number: 96, result, pr: result === 'pr' ? 'https://github.com/o/r/pull/123' : null }] });
+/** Дошка о цій хвилині: issues — що відповів GitHub, null — не відповів. */
+const board = (events, min, issues, more = {}) => plain(boardOf({ ...onPage(events, min), ...more }, issues ? { issues, note: null } : { issues: null, note: 'не знаю' }, T0 + min * 60000));
+const seg = (row, id) => row.segs.find((s) => s.id === id);
+const stat = (b, what) => b.stats.find((s) => s[1] === what)?.[0];
+
+test('дошка: кожна задача — один рядок і на своєму місці', () => {
   const z = onPage([two, ...agent('architect', 'a', 1, 3), ...agent('implementer', 'i', 4)], 10);
-  const night = (n, ...x) => issue(n, 'можна-вночі', ...x);
   // Узята, але ще не почата — у черзі; та, що йде, — на своїй зупинці, з тим, що вже пройшла.
   const rows = linesOf(z, [night(96), night(101), night(99), night(103, 'потрібна-людина'), issue(105, 'зі-мною'), pr(121, [])], T0 + 10 * 60000);
   assert.deepEqual(shape(rows), { work: [['№96', 'code']], you: [['PR 121', 'you'], ['№103', 'queue']], queue: [['№101', 'queue'], ['№99', 'queue']] });
   assert.deepEqual([rows.work[0].marks.plan.text, rows.work[0].marks.code.cls], ['закінчив, 2 хв', 'run-now']);
   // PR уже є — задача чекає на власника, а не працює; номер на ящику — задачі, у відповіді — PR.
-  const ready = linesOf(z, [night(96), night(101), pr(123, [96])], T0 + 10 * 60000);
-  assert.deepEqual(shape(ready), { work: [], you: [['№96', 'you']], queue: [['№101', 'queue']] });
-  assert.match(ready.you[0].say, /Злий PR №123/);
+  const done = onPage([two, ...agent('implementer', 'i', 1, 3), ...gate('g', 4, 9, 0)], 10);
+  const ready = linesOf(done, [night(96), night(101), pr(123, [96])], T0 + 10 * 60000);
+  assert.deepEqual(shape(ready), { you: [['№96', 'you']], queue: [['№101', 'queue']] });
+  assert.deepEqual([ready.you[0].say, ready.you[0].ask, ready.you[0].note], ['Злий PR №123', true, null]);
   // Збірка — одна пропозиція замість своїх задач; застаріла «злий» не радить.
   const b = pr(130, [96, 99], 'Збірка 17.12: задачі 96, 99');
   const all = [b, pr(123, [96]), pr(124, [99]), night(96), night(99)];
   const idle = { ...z, shift: null, working: [] };
-  assert.deepEqual(shape(linesOf(idle, all, T0)), { work: [], you: [['Збірка', 'you']], queue: [] });
+  assert.deepEqual(shape(linesOf(idle, all, T0)), { you: [['Збірка', 'you']] });
   assert.doesNotMatch(linesOf(idle, all.filter((i) => i.number !== 124), T0).you[0].say, /Злий/);
   // Зміна обірвалася — «немає звістки», а не «працює». GitHub мовчить — лише те, що знає журнал.
   const lost = linesOf(onPage([two, ...agent('implementer', 'i', 4)], 200), null, T0 + 200 * 60000);
-  assert.deepEqual([lost.work[0].tone, lost.work[0].marks.code.text, lost.you.length], ['bad', 'немає звістки', 0]);
+  assert.deepEqual([shape(lost), lost.lost[0].marks.code.text], [{ lost: [['№96', 'code']], queue: [['№101', 'queue']] }, 'немає звістки']);
+});
+
+test('дошка: зміна ще триває, а задача вже потребує людини — питання видно одразу', () => {
+  const events = [two, ...agent('reviewer', 'r', 1, 5), ev(6, 'agent-start', { role: 'architect', id: 'p', branch: 'night/101-x' })];
+  const b = board(events, 8, [night(96, 'потрібна-людина'), night(101)]);
+  assert.deepEqual(shape(b.rows), { work: [['№101', 'plan']], you: [['№96', 'review']] });
+  assert.equal(stat(b, 'чекає на вас'), 1);
+});
+
+test('дошка: після зміни код переписали чи ворота не пройшли — «пройдено» й «Злий» зникають', () => {
+  const ready = [START, ...agent('implementer', 'i', 1, 3), ...gate('g', 4, 9, 0), END(12)];
+  const issues = [night(96), pr(123, [96])];
+  const row = (more, min) => board([...ready, ...more], min, issues).rows.you[0];
+  assert.deepEqual([seg(row([], 20), 'gate').cls, row([], 20).ask], ['ok', true]);
+  // Саме переробляють — у роботі, а не «чекає на вас».
+  const doing = board([...ready, ...agent('implementer', 'i2', 600)], 603, issues);
+  assert.deepEqual(shape(doing.rows), { work: [['№96', 'code']] });
+  // Навіть через два дні, коли зміни на сторінці вже немає: кроки на її гілці не губляться.
+  for (const min of [700, 3000]) {
+    const changed = row(agent('implementer', 'i2', 600, 610), min);
+    assert.deepEqual([seg(changed, 'gate').cls, changed.ask, changed.say], ['done', false, 'PR 123: зливати рано']);
+    assert.match(changed.note, /код змінено, треба ще раз/);
+  }
+  const failed = row([...agent('implementer', 'i2', 600, 610), ...gate('g2', 611, 620, 1)], 700);
+  assert.deepEqual([seg(failed, 'gate').cls, failed.ask], ['bad', false]);
+  assert.equal(row([...agent('implementer', 'i2', 600, 610), ...gate('g2', 611, 620, 0)], 700).ask, true);
+});
+
+test('дошка: чого журнал не записав, те не намальовано пройденим', () => {
+  // Без збірки й без рецензента: порожні відрізки з поясненням.
+  const b = board([START, ...agent('implementer', 'i', 1, 3), ...gate('g', 4, 9, 0), END(12)], 20, [night(96), pr(123, [96])], { integrator: true });
+  const [row] = b.rows.you;
+  assert.deepEqual(['plan', 'review', 'build'].map((id) => [seg(row, id).cls, seg(row, id).fill, seg(row, id).text]), [['', 0, 'немає запису'], ['', 0, 'немає запису'], ['', 0, 'окремо, без збірки']]);
+  // PR зроблено не зміною: етапів немає, а про ворота сказано прямо.
+  const own = board([], 20, [pr(121, [])]).rows.you[0];
+  assert.equal(own.segs, null);
+  assert.match(own.note, /журнал не знає/);
+});
+
+test('дошка: обірване — не «у роботі»; немає журналу — не «0»', () => {
+  const b = board([two, ...agent('implementer', 'i', 4)], 200, [night(96), night(101)]);
+  assert.deepEqual([stat(b, 'у роботі'), stat(b, 'без звістки'), stat(b, 'у черзі')], [0, 1, 1]);
+  const none = plain(boardOf({ missing: true, shift: null, outside: [], working: [], shifts: [] }, { issues: [], note: null }, T0));
+  assert.equal(stat(none, 'у роботі'), '—');
+});
+
+test('дошка: скільки лишилося, не знаємо — так і показано, а не вигадану частку', () => {
+  const fill = (more, min) => board([START, ...gate('g', 1), ...more], min, []).route.find((s) => s.id === 'gate').fill;
+  assert.equal(fill([], 5), null);
+  assert.equal(fill([ev(9, 'gate-progress', { id: 'g', phase: 'corpus', done: 1, total: 16 })], 10), 1 / 16);
+  assert.match(PAGE, /s\.fill === null \? 'ring blind'/);
+  assert.doesNotMatch(PAGE, /\.blind[^}]*width: (?!100%)/); // нерухома смуга незнання не схожа на частку
+});
+
+test('угорі: ворота поза зміною замовкли — «відпочиває» не кажемо; збірку не перевірено — видно', () => {
+  const say = (events, min) => plain(nowOf(onPage(events, min), T0 + min * 60000));
+  const run = ev(0, 'gate-start', { id: 'g', branch: 'moya-hilka' });
+  assert.match(say([run], 5).title, /разом із вами: ворота/);
+  const gone = say([run], 60);
+  assert.deepEqual([gone.title, /Немає звістки: ворота, гілка moya-hilka/.test(gone.text)], ['Роботи зараз не видно', true]);
+  assert.equal(say([run, ev(3, 'gate-end', { id: 'g', code: 0 })], 60).title, 'Заводик відпочиває');
+  // Так само й про роботу над задачею після зміни.
+  assert.match(say([START, ...gate('g0', 1, 2, 0), END(3, 'потрібна-людина'), ...gate('g', 30)], 90).text, /Немає звістки: ворота, гілка night/);
+  const build = board([ev(0, 'build', { state: 'failed' })], 5, []).route.find((s) => s.id === 'build');
+  assert.deepEqual([build.cls, /не вдалося перевірити/.test(build.who)], ['bad', true]);
+});
+
+test('тема: вибір пам\'ятає браузер; вибрали ту саму, що в системі, — далі знову як у системі', () => {
+  const script = PAGE.match(/<script>([\s\S]*)<\/script>/)[1];
+  const code = script.slice(script.indexOf('/** Перемикач теми'), script.indexOf('const before = new Map()'));
+  const store = new Map();
+  const root = { dataset: {} };
+  let label;
+  let click;
+  const button = { addEventListener: (_, f) => { click = f; }, replaceChildren: (_, text) => { label = text; } };
+  const icons = { content: { querySelector: () => ({ cloneNode() {} }) } };
+  vm.runInNewContext(code, {
+    $: (id) => (id === 'theme' ? button : icons), document: { documentElement: root }, matchMedia: () => ({ matches: true, addEventListener() {} }),
+    localStorage: { setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) },
+  });
+  assert.equal(label, 'Світла тема'); // у системі темна
+  click();
+  assert.deepEqual([root.dataset.theme, store.get('zavodyk-theme'), label], ['light', 'light', 'Темна тема']);
+  click();
+  assert.deepEqual([root.dataset.theme, store.size, label], [undefined, 0, 'Світла тема']);
 });
 
 test('журнал: обірваний рядок не заважає; назва задачі не стає розміткою сторінки', (t) => {

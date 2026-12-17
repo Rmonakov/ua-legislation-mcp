@@ -45,7 +45,7 @@
   .stat b { display: block; font-size: 1.5rem; font-weight: 680; line-height: 1.2; }
   .stat span { font-size: .8125rem; line-height: 1.3; color: var(--soft); white-space: nowrap; }
   .stat.you { background: var(--you-soft); } .stat.you span, .stat.you b { color: var(--you-ink); }
-  .stat.work b { color: var(--work-ink); }
+  .stat.work b { color: var(--work-ink); } .stat.bad { background: var(--bad-soft); } .stat.bad span, .stat.bad b { color: var(--bad-ink); }
 
   /* Маршрут: етапи зліва направо; кільце наповнюється, поки етап іде */
   #route { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); text-align: center; padding-block: 24px 20px; }
@@ -55,6 +55,8 @@
   .node.on::before { animation: flow 1.1s linear infinite; }
   .node.on + .node::before { background: var(--track); }
   .ring { --p: 0; width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center; margin-bottom: 8px; background: radial-gradient(closest-side, var(--card) 84%, transparent 86%), conic-gradient(var(--tone, var(--track)) calc(var(--p) * 1%), var(--track) 0); transition: --p .8s; }
+  /* Іде, але скільки лишилося — не знаємо: рівні штрихи, а не частка */
+  .ring.blind { background: radial-gradient(closest-side, var(--card) 84%, transparent 86%), repeating-conic-gradient(var(--tone) 0 18deg, var(--track) 0 36deg); }
   .ring svg { width: 40px; height: 40px; padding: 9px; border-radius: 50%; background: var(--page); color: var(--soft); fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
   .node.on { --tone: var(--work); } .node.on svg { background: var(--work); color: #fff; }
   .node.wait { --tone: var(--you); } .node.wait .ring { --p: 100; } .node.wait svg { background: var(--you); color: #171a1f; }
@@ -70,7 +72,9 @@
   .tasks { display: grid; gap: 10px; }
   .task { display: grid; gap: 12px; padding: 16px 20px; border-radius: 14px; }
   .top { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 14px; align-items: center; }
+  .top .chip { justify-self: start; }
   .top .title { font-weight: 600; line-height: 1.35; }
+  .top .note { display: block; font-size: .875rem; font-weight: 400; color: var(--soft); }
   .top .where { font-size: .875rem; color: var(--soft); white-space: nowrap; }
   .ask { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
   .ask code { font: inherit; font-weight: 650; color: var(--you-ink); }
@@ -80,11 +84,12 @@
   .seg { font-size: .8125rem; line-height: 1.35; color: var(--dim); }
   .seg .fill { display: block; height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; margin-bottom: 6px; }
   .seg .fill i { display: block; height: 100%; border-radius: 4px; background: var(--work); transition: width .8s ease-out; }
+  .seg.done .fill i { background: color-mix(in oklab, var(--work) 50%, var(--track)); }
   .seg b { display: block; font-weight: 600; color: var(--soft); }
   .seg.done b, .seg.run b, .seg.you b, .seg.ok b, .seg.bad b { color: var(--ink); }
   .seg.run { color: var(--work-ink); font-weight: 600; } .seg.ok { color: var(--ok-ink); } .seg.bad { color: var(--bad-ink); font-weight: 600; } .seg.you { color: var(--you-ink); font-weight: 600; }
   .seg.run .fill { background: var(--work-soft); } .seg.ok .fill i { background: var(--ok); } .seg.bad .fill i { background: var(--bad); } .seg.you .fill i { background: var(--you); }
-  .seg.run.blind .fill i { width: 35% !important; animation: look 1.6s ease-in-out infinite alternate; }
+  .seg.run.blind .fill i { width: 100% !important; border-radius: 0; background: repeating-linear-gradient(90deg, var(--work) 0 8px, transparent 8px 14px); background-size: 28px 100%; animation: flow 1.1s linear infinite; }
   .none { color: var(--soft); }
 
   details { border-bottom: 1px solid var(--hair); }
@@ -106,14 +111,13 @@
 
   @property --p { syntax: "<number>"; inherits: true; initial-value: 0; }
   @keyframes flow { to { background-position: 28px 0; } }
-  @keyframes look { to { transform: translateX(185%); } }
   @media (max-width: 900px) { header { grid-template-columns: minmax(0, 1fr); } .stat { flex: 1; min-width: 0; } .card { padding-inline: 18px; } }
   @media (max-width: 640px) {
     main { padding-top: 20px; gap: 16px; } #stats { display: grid; grid-template-columns: 1fr 1fr; }
     #route { grid-template-columns: minmax(0, 1fr); text-align: left; gap: 14px; }
     .node { grid-template-columns: 56px minmax(0, 1fr) auto; justify-items: start; gap: 0 12px; align-items: center; } .node .ring { grid-row: 1 / 3; margin: 0; } .node b { align-self: end; } .node .who { align-self: start; } .node .here { grid-area: 1 / 3 / 3 / 4; margin: 0; }
     .node + .node::before { top: -14px; left: 26px; right: auto; width: 3px; height: 14px; animation: none; }
-    .top { grid-template-columns: auto minmax(0, 1fr); } .top .where { grid-column: 1 / -1; white-space: normal; }
+    .top { grid-template-columns: auto minmax(0, 1fr); } .top .where, .top .ask { grid-column: 1 / -1; white-space: normal; }
     .segs { gap: 4px; } .seg:not(.run, .bad, .you) > :not(.fill) { display: none; } .seg > :not(.fill) { white-space: nowrap; }
     td.tight { white-space: normal; } th, td { padding-right: 12px; }
   }
@@ -146,7 +150,7 @@
         <tbody>
           <tr><td>Обговорити ідею чи пріоритети, відповісти на питання</td><td>новий чат</td><td class="say">/strateg і ваша думка</td></tr>
           <tr><td>Прочитати, що зроблено</td><td>чат «Нічна зміна» у списку ліворуч</td><td class="soft">лише прочитати</td></tr>
-          <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий збірку / Злий збірку без №… / Злий PR №…</td></tr>
+          <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий збірку / Злий збірку без №… / Злий PR №… / Не зливай PR №…</td></tr>
           <tr><td>Зробити щось конкретне зараз</td><td>новий чат</td><td class="say">Візьми задачу …</td></tr>
           <tr><td>Запустити зміну вдень</td><td>новий чат</td><td class="say">/nichna-zmina</td></tr>
           <tr><td>Подивитися, чого заводик навчився</td><td>новий чат</td><td class="say">/retro</td></tr>
@@ -160,7 +164,11 @@
     </details>
     <details>
       <summary>Останні зміни</summary>
-      <div id="past" class="scroll"></div>
+      <div><div id="past" class="scroll"></div><p id="retro" class="soft small"></p></div>
+    </details>
+    <details>
+      <summary>Робота поза змінами за 12 годин <span id="outside-n" class="soft"></span></summary>
+      <div><ul id="outside" class="plain"></ul></div>
     </details>
     <details>
       <summary>Що побудовано, а що попереду</summary>
@@ -221,7 +229,7 @@ const pull = (url) => (/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.te
 /** Давно мовчить — не «працює», а «немає звістки». working — кроки, які справді йдуть зараз. */
 function markLost(z, now) {
   const recent = z.outside.filter((s) => now - Date.parse(s.end || s.last || s.start) < 12 * 3600000);
-  const steps = [...(z.shift?.tasks || []).flatMap((t) => t.steps), ...recent];
+  const steps = [...(z.shift?.tasks || []).flatMap((t) => [...t.steps, ...(t.after || [])]), ...recent];
   for (const s of steps) s.lost = !s.end && now - Date.parse(s.last || s.start) > (s.stage === 'gate' ? z.silentMs.gate : z.silentMs.agent);
   const shift = z.shift && { ...z.shift, lost: !z.shift.end && (z.shift.lost || now - Date.parse(z.shift.last) > z.silentMs.agent) };
   const working = steps.filter((s) => !s.end && !s.lost && !(shift?.lost && s.task)).sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
@@ -292,44 +300,51 @@ function buildStale(b, issues) {
 }
 const inBuild = (i, b, issues) => b && !isBuild(i) && i.closes?.length > 0 && i.closes.every((n) => b.closes?.includes(n)) && !buildStale(b, issues);
 const openPr = (number, issues) => issues?.find((i) => i.pr && !isBuild(i) && i.closes?.includes(number))?.number || null;
-function renderNow(z, now) {
+const whose = (s) => (s.stage === 'gate' ? 'ворота' : ROLE[s.role] || s.role);
+/** Кроки поза зміною за 12 годин, зокрема й над її задачами після неї; найновіші першими. */
+function asideOf(z, now) {
+  const after = (z.shift?.tasks || []).flatMap((t) => t.after || []).filter((s) => now - ms(s.end || s.last || s.start) < 12 * 3600000);
+  return [...z.outside, ...after].sort((a, b) => ms(b.start) - ms(a.start));
+}
+
+/** Що сказати вгорі: { bad, title, text }. */
+function nowOf(z, now) {
   const { shift } = z;
-  const say = $('now');
-  const sub = $('sub');
   const going = shift && !shift.end && !shift.lost;
   const build = z.build?.state === 'working' && !z.build.lost ? z.build : null;
   const adding = build && `додаю №${build.now}${build.tasks.length ? ` до ${build.tasks.map((n) => `№${n}`).join(', ')}` : ''}`;
   // Зміна триває — кажемо про неї, а не про сусідній чат.
   const w = z.working.filter((s) => !going || s.task).at(-1);
-  const where = w && (w.task ? `задача ${w.task}` : w.branch ? `гілка ${w.branch}` : 'поза гілкою');
-  const what = w && (w.stage === 'gate' ? 'ворота' : ROLE[w.role] || w.role);
-  say.className = '';
+  const place = (s) => (s.task ? `задача ${s.task}` : s.branch ? `гілка ${s.branch}` : 'поза гілкою');
   const [h, m] = NIGHT;
   const t = new Date(now);
   const soon = t.getHours() < h || (t.getHours() === h && t.getMinutes() < m);
   const next = `Наступна зміна — ${soon ? 'цієї ночі, скоро' : 'вночі'}, о ${h}:${m}, якщо розклад увімкнено, комп'ютер не спить і Claude Desktop відкрито.`;
-  const last = z.lastEvent ? ` Останній запис у журналі — ${day(z.lastEvent)}, ${clock(z.lastEvent)}.` : '';
-  if (!window.ZAVODYK) {
-    say.className = 'bad';
-    say.textContent = 'Журналу не прочитано';
-    sub.textContent = 'Поруч зі сторінкою немає файлу stan.js, тож що робить заводик — не видно. Створити його: node scripts/lib/factory-log.mjs';
-  } else if (going) {
-    say.textContent = build ? `Працює: збірка — ${adding}` : w ? `Працює: ${where} — ${what}` : 'Зміна триває, між кроками';
-    sub.textContent = `Зміна почалася о ${clock(shift.start)}, триває ${span(ms(shift.start), now)}. Останній слід — ${span(ms(shift.last), now) === 'щойно' ? 'щойно' : `${span(ms(shift.last), now)} тому`}.`;
-  } else if (build) {
-    say.textContent = `Іде збірка: ${adding}`;
-    sub.textContent = 'Готові задачі складаються по одній, після кожної — ворота. Це не зміна: нових задач зараз не беруть.';
-  } else if (shift?.lost && now - ms(shift.last) < 24 * 3600000 && !w) {
-    say.className = 'bad';
-    say.textContent = `Від зміни немає звістки після ${clock(shift.last)}`;
-    sub.textContent = `Схоже, вона обірвалася: звіту немає. Відкрийте чат «Нічна зміна» ліворуч — там видно, на чому вона стала. ${next}`;
-  } else if (w) {
-    say.textContent = `Іде робота разом із вами: ${what}`;
-    sub.textContent = `${where[0].toUpperCase()}${where.slice(1)}, ${span(ms(w.start), now)}. ${shift?.lost && /^night\//.test(w.branch || '') ? `Можливо, це продовження зміни, від якої не було звістки після ${clock(shift.last)}.` : 'Це не зміна, а звичайний чат.'} ${next}`;
-  } else {
-    say.textContent = 'Заводик відпочиває';
-    sub.textContent = next + last;
+  if (z.missing) return { bad: true, title: 'Журналу не прочитано', text: 'Поруч зі сторінкою немає файлу stan.js, тож що робить заводик — не видно. Створити його: node scripts/lib/factory-log.mjs' };
+  if (going) {
+    const ago = span(ms(shift.last), now);
+    return { title: build ? `Працює: збірка — ${adding}` : w ? `Працює: ${place(w)} — ${whose(w)}` : 'Зміна триває, між кроками',
+      text: `Зміна почалася о ${clock(shift.start)}, триває ${span(ms(shift.start), now)}. Останній слід — ${ago === 'щойно' ? ago : `${ago} тому`}.` };
   }
+  if (build) return { title: `Іде збірка: ${adding}`, text: 'Готові задачі складаються по одній, після кожної — ворота. Це не зміна: нових задач зараз не беруть.' };
+  if (w) {
+    const where = place(w);
+    return { title: `Іде робота разом із вами: ${whose(w)}`,
+      text: `${where[0].toUpperCase()}${where.slice(1)}, ${span(ms(w.start), now)}. ${shift?.lost && /^night\//.test(w.branch || '') ? `Можливо, це продовження зміни, від якої не було звістки після ${clock(shift.last)}.` : 'Це не зміна, а звичайний чат.'} ${next}` };
+  }
+  if (shift?.lost && now - ms(shift.last) < 24 * 3600000) return { bad: true, title: `Від зміни немає звістки після ${clock(shift.last)}`, text: `Схоже, вона обірвалася: звіту немає. Відкрийте чат «Нічна зміна» ліворуч — там видно, на чому вона стала. ${next}` };
+  const last = z.lastEvent ? ` Останній запис у журналі — ${day(z.lastEvent)}, ${clock(z.lastEvent)}.` : '';
+  // Хтось почав і замовк: чи справді все стоїть, не знаємо.
+  const gone = asideOf(z, now).filter((s) => s.lost);
+  if (gone.length) return { title: 'Роботи зараз не видно', text: `Немає звістки: ${whose(gone[0])}, ${place(gone[0])}, після ${clock(gone[0].last || gone[0].start)}${gone.length > 1 ? ` (і ще ${gone.length - 1})` : ''}. ${next}` };
+  return { title: 'Заводик відпочиває', text: next + last };
+}
+
+function renderNow(z, now) {
+  const say = nowOf(z, now);
+  $('now').className = say.bad ? 'bad' : '';
+  $('now').textContent = say.title;
+  $('sub').textContent = say.text;
 }
 
 /** Етапи маршруту. Збірка — лише коли інтегратора ввімкнено або вона справді була. */
@@ -370,33 +385,44 @@ function marksOf(t, now, typical) {
 }
 
 /**
- * Задачі на маршруті: { work, you, queue }. Рядок — { key, box, title, url, at, marks, say, tone }.
- * Кожна задача — один раз: є відкритий PR — чекає на власника, є кроки — у роботі, інакше — в черзі.
+ * Задачі на маршруті: { work, lost, you, queue }. Рядок — { key, box, title, url, at, marks, say, ask, note, tone }.
+ * Кожна задача — один раз: її роблять — у роботі; є відкритий PR чи питання — чекає на власника; решта — в черзі.
  */
 function linesOf(z, issues, now) {
-  const out = { work: [], you: [], queue: [] };
+  const out = { work: [], lost: [], you: [], queue: [] };
   const link = (i) => `https://github.com/${REPO}/${i.pr ? 'pull' : 'issues'}/${i.number}`;
   const { shift, build } = z;
-  const active = shift && !shift.end && !shift.lost;
-  const history = new Map((shift?.tasks || []).map((t) => [t.number, t]));
+  const tasks = shift?.tasks || [];
+  // Усе, що відомо про задачу, — і те, що робили на її гілці вже після зміни.
+  const history = new Map(tasks.map((t) => [t.number, { steps: [...t.steps, ...(t.after || [])] }]));
+  const running = new Set(z.working);
+  const marks = (n) => (history.has(n) ? marksOf(history.get(n), now, z.typical) : {});
   const seen = new Set();
   const fresher = !shift || now - ms(shift.last) < 24 * 3600000;
-  for (const t of fresher ? shift?.tasks || [] : []) {
-    if (openPr(t.number, issues) || t.result || (shift.end && !active)) continue;
-    const at = t.steps.at(-1)?.stage;
-    const issue = { number: t.number };
+  const asks = (n) => issues?.some((i) => !i.pr && i.number === n && i.labels.includes('потрібна-людина'));
+  for (const t of tasks) {
+    const row = { key: t.number, box: `№${t.number}`, title: t.title, url: link(t), marks: marks(t.number) };
+    const doing = history.get(t.number).steps.findLast((s) => s.stage && running.has(s));
+    if (doing) {
+      seen.add(t.number);
+      out.work.push({ ...row, at: doing.stage, tone: 'work' });
+      continue;
+    }
+    if (!fresher || shift.end || t.result || openPr(t.number, issues) || asks(t.number)) continue;
+    const last = t.steps.at(-1);
     seen.add(t.number);
-    const row = { key: t.number, box: `№${t.number}`, title: t.title, url: link(issue), at: at || 'queue', marks: marksOf(t, now, z.typical) };
-    if (shift.lost) out.work.push({ ...row, tone: 'bad', marks: { ...row.marks, [row.at]: { cls: 'fail', text: 'немає звістки' } } });
-    else if (at) out.work.push({ ...row, tone: t.steps.at(-1).lost ? 'bad' : t.steps.at(-1).end ? 'work still' : 'work' }); // між кроками стрічка стоїть
-    else out.queue.push({ ...row, marks: { queue: { cls: '', text: 'у цій зміні' } } });
+    if (!last) out.queue.push({ ...row, at: 'queue', marks: { queue: { cls: '', text: shift.lost ? 'не почата: зміна обірвалася' : 'у цій зміні' } } });
+    else if (shift.lost) out.lost.push({ ...row, at: last.stage, tone: 'bad', marks: { ...row.marks, [last.stage]: { cls: 'fail', text: 'немає звістки' } } });
+    else if (last.lost) out.lost.push({ ...row, at: last.stage, tone: 'bad' });
+    else out.work.push({ ...row, at: last.stage, tone: 'work still' }); // між кроками
   }
-  for (const s of z.working.filter((x) => !x.task && x.stage && !/^nightly-proba/.test(x.branch || ''))) {
-    out.work.push({ key: `поруч-${s.stage}`, box: 'разом', title: `Робота з вами в іншому чаті${s.branch ? `: гілка ${s.branch}` : ''}`, at: s.stage, tone: 'work', marks: { [s.stage]: { cls: 'run-now', fill: fillOf(s, z.typical, now), text: stepView(s, [s], now).text } } });
+  const after = new Set(tasks.flatMap((t) => t.after || []));
+  for (const s of z.working.filter((x) => !x.task && x.stage && !after.has(x) && !/^nightly-proba/.test(x.branch || ''))) {
+    out.work.push({ key: `поруч-${s.id}`, box: 'разом', title: `Робота з вами в іншому чаті${s.branch ? `: гілка ${s.branch}` : ''}`, at: s.stage, tone: 'work', alone: true, marks: { [s.stage]: { cls: 'run-now', fill: fillOf(s, z.typical, now), text: stepView(s, [s], now).text } } });
   }
   if (build?.state === 'working') {
     const gate = z.working.find((s) => /^nightly-proba/.test(s.branch || ''));
-    out.work.push({ key: 'збірка', box: 'Збірка', title: `Готові задачі разом: ${[...build.tasks, build.now].map((n) => `№${n}`).join(', ')}`, at: 'build', tone: build.lost ? 'bad' : 'work',
+    (build.lost ? out.lost : out.work).push({ key: 'збірка', box: 'Збірка', title: `Готові задачі разом: ${[...build.tasks, build.now].map((n) => `№${n}`).join(', ')}`, at: 'build', tone: build.lost ? 'bad' : 'work', alone: true,
       marks: { build: build.lost ? { cls: 'fail', text: 'немає звістки' } : { cls: 'run-now', fill: gate ? fillOf(gate, z.typical, now) : null, text: gate ? stepView(gate, [gate], now).text : `додаю №${build.now}` } } });
   }
   if (!issues) return out;
@@ -404,13 +430,63 @@ function linesOf(z, issues, now) {
   const stale = ours && buildStale(ours, issues);
   for (const i of issues.filter((x) => x.pr && !inBuild(x, ours, issues)).sort((a, b) => isBuild(b) - isBuild(a) || a.number - b.number)) {
     const number = i.closes.length === 1 ? i.closes[0] : null;
-    const row = { key: `pr-${i.number}`, box: isBuild(i) ? 'Збірка' : number ? `№${number}` : `PR ${i.number}`, title: i.title, url: link(i), at: 'you', tone: 'you', marks: number && history.has(number) ? marksOf(history.get(number), now, z.typical) : {} };
-    out.you.push(isBuild(i) ? { ...row, say: stale ? `Застаріла: №${stale} відхилено, відкладено або вже злито` : 'Злий збірку', ask: !stale } : { ...row, say: `Злий PR №${i.number}`, ask: true });
+    if (number && seen.has(number)) continue; // її саме переробляють — зливати рано
+    const row = { key: `pr-${i.number}`, box: isBuild(i) ? 'Збірка' : number ? `№${number}` : `PR ${i.number}`, title: i.title, url: link(i), at: 'you', tone: 'you', marks: number ? marks(number) : {} };
+    if (isBuild(i)) { out.you.push({ ...row, say: stale ? `Застаріла: №${stale} відхилено, відкладено або вже злито` : 'Злий збірку', ask: !stale }); continue; }
+    const { gate } = row.marks;
+    // «Злий» радимо, лише коли ворота пройдено; не знаємо — кажемо, що не знаємо.
+    if (gate && gate.cls !== 'ok') out.you.push({ ...row, say: `PR ${i.number}: зливати рано`, ask: false, note: `Ворота: ${bare(gate.text)}` });
+    else out.you.push({ ...row, say: `Злий PR №${i.number}`, ask: true, note: gate ? null : 'Чи пройдено ворота, журнал не знає — дивіться опис PR' });
   }
   const open = (label) => sortTasks(issues.filter((i) => !i.pr && i.labels.includes(label) && !seen.has(i.number) && !openPr(i.number, issues)));
-  for (const i of open('потрібна-людина')) out.you.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: history.get(i.number)?.steps.at(-1)?.stage || 'queue', tone: 'you', marks: { ...(history.has(i.number) ? marksOf(history.get(i.number), now, z.typical) : {}) }, say: 'Є питання до вас: /strateg' });
+  for (const i of open('потрібна-людина')) out.you.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: history.get(i.number)?.steps.findLast((s) => s.stage)?.stage || 'queue', tone: 'you', marks: marks(i.number), say: 'Є питання до вас: /strateg' });
   for (const i of open('можна-вночі').filter((x) => !x.labels.includes('потрібна-людина'))) out.queue.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: 'queue', marks: {} });
   return out;
+}
+
+const bare = (text) => text.replace(/^[✓✕] /, '');
+/** Відрізки картки: { id, name, cls, fill, text }. fill — 0…1; null — іде, але скільки лишилося, не знаємо. Немає запису — порожній, а не пройдений. */
+function segsOf(r, path) {
+  const at = path.findIndex(([id]) => id === r.at);
+  return path.map(([id, name], i) => {
+    const m = r.marks[id];
+    if (r.at === id && r.tone === 'you' && m?.cls !== 'fail') return { id, name, cls: 'you', fill: 1, text: id !== 'you' ? 'питання до вас' : r.ask ? 'чекає на вас' : 'зливати рано' };
+    if (!m) return { id, name, cls: '', fill: 0, text: i >= at || r.alone ? '' : id === 'build' ? 'окремо, без збірки' : 'немає запису' };
+    const cls = { 'run-now': 'run', ok: 'ok', fail: 'bad', past: 'done' }[m.cls] || '';
+    return { id, name, cls, fill: cls === 'run' ? m.fill ?? null : 1, text: bare(m.text) };
+  });
+}
+
+/** Усе, що показує дошка, — без малювання, щоб це можна було перевірити тестом. known — з fresh(). */
+function boardOf(z, known, now) {
+  const stops = STOPS.filter(([id]) => id !== 'build' || z.integrator || z.build);
+  const path = stops.filter(([id]) => id !== 'queue' && id !== 'main');
+  const rows = linesOf(z, known.issues, now);
+  for (const r of Object.values(rows).flat()) {
+    r.step = path.findIndex(([id]) => id === r.at) + 1;
+    r.segs = r.step && Object.keys(r.marks).length ? segsOf(r, path) : null;
+  }
+  const all = Object.values(rows).flat();
+  const b = z.build;
+  const route = stops.map(([id, name, who]) => {
+    const here = all.filter((r) => r.at === id);
+    const run = here.find((r) => r.tone === 'work');
+    const list = b && b.tasks.map((n) => `№${n}`).join(', ');
+    const told = id === 'build' && b ? { failed: `${day(b.at)}: не вдалося перевірити`, ready: `${day(b.at)}: ${list}`, none: `${day(b.at)}: складати нічого` }[b.state] : null;
+    const cls = here.some((r) => r.tone === 'bad') ? 'bad' : run ? 'on' : here.some((r) => r.tone === 'you') ? 'wait' : id === 'build' && b?.state === 'failed' ? 'bad' : '';
+    return { id, name, who: told || who, cls, fill: run ? run.marks[id]?.fill ?? null : undefined, here: here.map((r) => [(r.tone || '').split(' ')[0], r.box]) };
+  });
+  const sure = known.issues && !known.note;
+  const shift = z.shift && !z.shift.lost && now - ms(z.shift.last) < 24 * 3600000 ? z.shift : null;
+  const ready = shift?.tasks.filter((t) => pull(t.pr) || openPr(t.number, known.issues)).length;
+  const stats = [
+    [sure ? rows.you.length : '—', 'чекає на вас', sure && rows.you.length ? 'you' : ''],
+    [z.missing ? '—' : rows.work.length, 'у роботі', rows.work.length ? 'work' : ''],
+    rows.lost.length ? [rows.lost.length, 'без звістки', 'bad'] : null,
+    [sure ? rows.queue.length : '—', 'у черзі', ''],
+    shift?.tasks.length && sure ? [`${ready} з ${shift.tasks.length}`, shift.end ? 'готово за зміну' : 'готово цієї зміни', ''] : null,
+  ].filter(Boolean);
+  return { rows, route, stats, of: path.length };
 }
 
 /** Перемикач теми: вибір пам'ятає цей браузер. Вибрали те саме, що й у системі, — далі знову як у системі. */
@@ -447,56 +523,41 @@ function copyButton(text) {
 
 function renderBoard(z, now) {
   const known = fresh(github, now);
-  const stops = STOPS.filter(([id]) => id !== 'build' || z.integrator || z.build);
-  const rows = linesOf(z, known.issues, now);
-  const all = [...rows.work, ...rows.you, ...rows.queue];
-  const tone = (r) => (r.tone || '').split(' ')[0];
+  const { rows, route, stats, of } = boardOf(z, known, now);
 
-  // Маршрут: де зараз що є; кільце — наскільки наповнився етап, що йде.
-  $('route').style.setProperty('--n', stops.length);
-  $('route').replaceChildren(...stops.map(([id, name, who]) => {
-    const here = all.filter((r) => r.at === id);
-    const run = here.find((r) => r.tone === 'work');
-    const cls = here.some((r) => r.tone === 'bad') ? 'bad' : run ? 'on' : here.some((r) => r.tone === 'you') ? 'wait' : '';
-    const ring = el('span', { class: 'ring' }, $('icons').content.querySelector(`[data-i="${id}"]`).cloneNode(true));
-    if (cls === 'on') grow(ring, '--p', `ring-${id}`, Math.round(100 * (run.marks[id]?.fill ?? 0.15)), '');
-    else before.delete(`ring-${id}`);
-    return el('li', { class: `node ${cls}` }, ring, el('b', {}, name), el('span', { class: 'who' }, who), el('span', { class: 'here' }, here.map((r) => el('span', { class: `chip ${tone(r)}` }, r.box))));
+  // Маршрут: де зараз що є; кільце — наскільки наповнився етап, що йде; штрихи — іде, але скільки лишилося, не знаємо.
+  $('route').style.setProperty('--n', route.length);
+  $('route').replaceChildren(...route.map((s) => {
+    const ring = el('span', { class: s.cls === 'on' && s.fill === null ? 'ring blind' : 'ring' }, $('icons').content.querySelector(`[data-i="${s.id}"]`).cloneNode(true));
+    if (s.cls === 'on' && s.fill !== null) grow(ring, '--p', `ring-${s.id}`, Math.round(100 * s.fill), '');
+    else before.delete(`ring-${s.id}`);
+    return el('li', { class: `node ${s.cls}` }, ring, el('b', {}, s.name), el('span', { class: 'who' }, s.who), el('span', { class: 'here' }, s.here.map(([tone, box]) => el('span', { class: `chip ${tone}` }, box))));
   }));
 
-  // Картка задачі: відрізки шляху, кожен наповнюється сам. Журнал про неї не знає (PR зроблено вручну) — відрізків не малюємо, щоб не вигадувати.
-  const path = stops.filter(([id]) => id !== 'queue' && id !== 'main');
+  // Картка задачі. Журнал про неї не знає (PR зроблено не зміною) — відрізків немає зовсім.
   const card = (r) => {
-    const at = path.findIndex(([id]) => id === r.at);
-    const segs = path.map(([id, name], i) => {
-      const m = r.marks[id];
-      const cls = r.at === id && r.tone === 'you' ? 'you' : m ? { 'run-now': 'run', ok: 'ok', fail: 'bad', past: 'done' }[m.cls] || '' : i < at ? 'done' : '';
-      const fill = cls === 'you' ? 1 : m ? m.fill ?? (cls === 'run' ? null : 1) : i < at ? 1 : 0;
+    const segs = r.segs?.map((s) => {
       const bar = el('i');
-      grow(bar, 'width', `${r.key}-${id}`, Math.round(100 * (fill ?? 0)), '%');
-      return el('li', { class: `seg ${cls}${cls === 'run' && fill === null ? ' blind' : ''}` }, el('span', { class: 'fill' }, bar), el('b', {}, name), el('span', {}, cls === 'you' ? (r.ask ? 'чекає на вас' : 'питання до вас') : m?.text.replace(/^[✓✕] /, '') || ''));
+      grow(bar, 'width', `${r.key}-${s.id}`, Math.round(100 * (s.fill ?? 0)), '%');
+      return el('li', { class: `seg ${s.cls}${s.fill === null ? ' blind' : ''}` }, el('span', { class: 'fill' }, bar), el('b', {}, s.name), el('span', {}, s.text));
     });
-    const title = r.url ? el('a', { class: 'title', href: r.url, target: '_blank', rel: 'noopener' }, r.title) : el('span', { class: 'title' }, r.title);
+    const title = el('span', { class: 'title' }, r.url ? el('a', { href: r.url, target: '_blank', rel: 'noopener' }, r.title) : r.title, r.note && el('span', { class: 'note' }, r.note));
     const where = r.say ? el('span', { class: 'ask' }, el('code', {}, r.ask ? `«${r.say}»` : r.say), r.ask ? copyButton(r.say) : null)
-      : el('span', { class: 'where' }, at < 0 ? (r.marks.queue?.text || 'чекає зміни') : `етап ${at + 1} з ${path.length}`);
-    return el('li', { class: 'card task' }, el('div', { class: 'top' }, el('span', { class: `chip ${tone(r)}` }, r.box), title, where), at < 0 || !Object.keys(r.marks).length ? null : el('ol', { class: 'segs', style: `--n:${path.length}` }, segs));
+      : el('span', { class: 'where' }, r.step ? `етап ${r.step} з ${of}` : r.marks.queue?.text || 'чекає зміни');
+    return el('li', { class: 'card task' }, el('div', { class: 'top' }, el('span', { class: `chip ${(r.tone || '').split(' ')[0]}` }, r.box), title, where), segs && el('ol', { class: 'segs', style: `--n:${of}` }, segs));
   };
   const group = (name, list, none) => [el('h2', { class: 'group' }, name), list.length ? el('ul', { class: 'tasks' }, list.map(card)) : el('p', { class: 'none' }, known.note ? 'Не знаю: GitHub не відповідає.' : none)]; // застаріле чи невідоме — це не «нічого»
   $('lines').replaceChildren(
-    ...(rows.work.length ? group(rows.work.every((r) => r.tone === 'bad') ? 'Зв’язок втрачено' : 'У роботі', rows.work) : []),
+    ...(rows.lost.length ? group('Зв’язок втрачено', rows.lost) : []),
+    ...(rows.work.length ? group('У роботі', rows.work) : []),
     ...(known.note ? [el('p', { class: 'none' }, known.note)] : []),
     ...(known.issues ? [...group('Чекає на вас', rows.you, 'Нічого: відкритих пропозицій і питань немає.'), ...group('У черзі', rows.queue, 'Порожня. Нові задачі дає розмова: /strateg')] : []),
   );
+  $('stats').replaceChildren(...stats.map(([n, what, cls]) => el('div', { class: `stat ${cls}` }, el('b', {}, String(n)), el('span', {}, what))));
 
-  const sure = known.issues && !known.note;
-  const shift = z.shift && !z.shift.lost && now - ms(z.shift.last) < 24 * 3600000 ? z.shift : null;
-  const ready = shift?.tasks.filter((t) => pull(t.pr) || openPr(t.number, known.issues)).length;
-  $('stats').replaceChildren(...[
-    [sure ? rows.you.length : '—', 'чекає на вас', sure && rows.you.length ? 'you' : ''],
-    [rows.work.length, 'у роботі', rows.work.length ? 'work' : ''],
-    [sure ? rows.queue.length : '—', 'у черзі', ''],
-    shift?.tasks.length && sure ? [`${ready} з ${shift.tasks.length}`, shift.end ? 'готово за зміну' : 'готово цієї зміни', ''] : null,
-  ].filter(Boolean).map(([n, what, cls]) => el('div', { class: `stat ${cls}` }, el('b', {}, String(n)), el('span', {}, what))));
+  const aside = asideOf(z, now);
+  $('outside-n').textContent = z.missing ? '' : String(aside.length);
+  $('outside').replaceChildren(...(aside.length ? aside.map((s) => el('li', {}, `${clock(s.start)} — ${whose(s)}${s.branch ? `, ${s.branch}` : ''}: ${stepView(s, [s], now).text}`)) : [el('li', { class: 'soft' }, z.missing ? 'Журналу не прочитано.' : 'Не було.')]));
 
   const together = known.issues && sortTasks(known.issues.filter((i) => !i.pr && i.labels.includes('зі-мною')));
   $('together-n').textContent = together ? String(together.length) : '';
@@ -504,6 +565,7 @@ function renderBoard(z, now) {
 }
 
 function renderPast(z) {
+  $('retro').textContent = z.missing ? '' : z.retro ? `Остання ретроспектива — ${ua(z.retro.date)}: ${z.retro.proposals.length ? `пропозицій ${z.retro.proposals.length}` : 'пропозицій немає'}.` : 'Ретроспективи ще не було: /retro';
   if (!z.shifts?.length) { $('past').replaceChildren(el('p', { class: 'soft' }, 'Звітів ще немає.')); return; }
   const RESULT = { pr: ['PR', 'ok'], 'потрібна-людина': ['потрібна людина', ''], питання: ['питання', ''], 'не-завершено': ['не завершено', 'bad'] };
   $('past').replaceChildren(el('table', {},
@@ -520,7 +582,7 @@ $('built').replaceChildren(...STAGES.map(([n, what, cls, state]) => el('tr', {},
 
 function render() {
   const now = Date.now();
-  const z = markLost(window.ZAVODYK || { shift: null, outside: [], shifts: [], silentMs: {} }, now);
+  const z = markLost(window.ZAVODYK || { missing: true, shift: null, outside: [], shifts: [], silentMs: {} }, now);
   renderNow(z, now);
   renderBoard(z, now);
   renderPast(z);
@@ -539,7 +601,9 @@ function poll() {
     page ||= now;
     const key = `${window.ZAVODYK?.updated}|${Math.floor(Date.now() / 60000)}`;
     if (key !== seen) { seen = key; render(); }
-    if (Date.parse(window.ZAVODYK?.shift?.end) > (github?.at || 0)) loadGithub(true); // зміна скінчилася — на GitHub уже є її PR
+    const { shift } = window.ZAVODYK || {};
+    // Зміна скінчилася чи взяла наступну задачу — на GitHub уже є PR або питання попередньої.
+    if (Math.max(...[shift?.end, ...(shift?.tasks || []).map((t) => t.steps[0]?.start)].map((x) => Date.parse(x) || 0)) > (github?.at || 0)) loadGithub(true);
   };
   document.head.append(s);
 }
