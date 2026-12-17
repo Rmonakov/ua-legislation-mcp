@@ -261,7 +261,7 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
   };
   const cached = (name, title, [off], [total]) => {
     if ((list[name] || []).length && (!total || off / total > limits.offlineShare[name])) {
-      unverifiable.push(`${title}: у main не перевірено ${off} з ${total} — бракує кешу (межа ${Math.round(limits.offlineShare[name] * 100)} %)`);
+      unverifiable.push(`${title}: у main не перевірено ${total ? Math.round((100 * off) / total) : 100} % — бракує кешу (межа ${Math.round(limits.offlineShare[name] * 100)} %)`);
     }
   };
 
@@ -406,7 +406,7 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
     };
     const E = numbers.effects;
     cached('effects', 'наслідки змін', E['бракує кешу'], E['бракує кешу'].map((n, i) => n + E["пов'язаних актів переглянуто"][i]));
-    if (E['посилань знайдено'][0] < limits.effects.minHits) unverifiable.push(`наслідки змін: у main знайдено лише ${E['посилань знайдено'][0]} посилань, а має бути не менше ${limits.effects.minHits} — порівнювати нема чого`);
+    if (E['посилань знайдено'][0] < limits.effects.minHits) unverifiable.push('наслідки змін: у main знайдено менше посилань, ніж задає поріг minHits, — замало, щоб порівнювати');
     if (base.effects.linksDate !== head.effects.linksDate) unverifiable.push("наслідки змін: main і гілка перевірялися за різними наборами зв'язків");
   }
 
@@ -435,13 +435,14 @@ export function compare(base, head, list, confirmed = [], limits = LIMITS) {
       'без повного збігу': row((x) => x.partial || !x.found),
     };
     const [known] = numbers.search['серед перших 50'];
-    if (known < limits.search.minFound) unverifiable.push(`пошук: main знаходить потрібний акт лише для ${known} запитів, а має — не менше ніж для ${limits.search.minFound}`);
+    if (known < limits.search.minFound) unverifiable.push('пошук: main знаходить потрібний акт у меншій кількості запитів, ніж задає поріг minFound, — замало, щоб порівнювати');
   }
 
   const A = numbers.amendments;
   const R = numbers.references;
   const up = ([a, b]) => b - a;
-  const was = ([a, b]) => `${a} → ${b}`;
+  // Лише зміна: пара «було → стало» видала б розмір корпусу прикладів, а цей текст іде в опис PR.
+  const was = ([a, b]) => (b > a ? `+${b - a}` : b < a ? `−${a - b}` : '0');
   const of = (kind, rows) => count(rows, (x) => x.kind === kind);
   const byKind = (rows) => Object.entries(CLAIMS).map(([k, { label }]) => [of(k, rows), label]).filter(([n]) => n).map(([n, label]) => `${label} — ${n}`).join(', ');
   const over = (value, limit, message) => {

@@ -21,11 +21,12 @@
 //     "nightDir": "…/private/night-reports",   звіти нічної зміни (scripts/night.mjs); воротам не потрібне
 //     "nightMaxTasks": 1,               задач за ніч, якщо менше, ніж у scripts/night.mjs; воротам не потрібне
 //     "leakPatterns": "…/leak-patterns.txt",   шаблони службових відомостей (.claude/hooks/guard.mjs); воротам не потрібне
-//     "minAmendments": 1000, "minReferences": 5000,   скільки справ має бути в списку; менше — код 2
+//     "minAmendments": <число>, "minReferences": <число>,   скільки справ має бути в списку; менше — код 2 (розміри корпусу публічно не наводимо)
 //     "minHits": 300, "minFound": 150 } скільки посилань у наслідках змін і потрібних актів у пошуку щонайменше має знайти main;
 //                                       необов'язкові (типові — LIMITS у scripts/lib/gate-compare.mjs), менші — лише для тестів
 //
-// У stdout — лише числа, без цитат, назв і номерів справ (цей вивід іде в опис PR). Приклади — у звіті в reportsDir.
+// У stdout — лише зміни відносно main і відсотки, без розмірів корпусу прикладів (кількості справ, проєктів, текстів), цитат, назв і номерів справ:
+// цей вивід іде в опис PR. Абсолютні числа й приклади — у звіті в reportsDir.
 // Підтвердження нових відповідей — <reportsDir>/confirmed.json: [{ "key": …, "verdict": "правильно" | "хибно", … }];
 // готові записи з ключами ворота кладуть поруч зі звітом у файл «…-nepidtverdzheni.json».
 
@@ -334,6 +335,17 @@ async function runCorpus({ base, head, list, cases, work, cacheDir, jobs, shards
 const SECTION = { amendments: 'Перевірка змін (check_amendments)', references: 'Перевірка посилань (check_references)', effects: 'Наслідки змін (check_amendment_effects)', search: 'Пошук (search_acts)' };
 const signed = (n) => (n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '0');
 
+/**
+ * Числа для stdout і опису PR: розмірів корпусу прикладів публічно не наводимо (рішення власника 17.12.2026), тож лише «як у main» або зміна.
+ * Відсотка поруч зі зміною немає: разом вони видали б розмір. Абсолютні числа — numbersText, у звіті поза git.
+ */
+export function publicNumbersText(numbers, pad = '  ') {
+  return Object.entries(numbers).flatMap(([name, rows]) => {
+    const changed = Object.entries(rows).filter(([, [a, b]]) => a !== b);
+    return changed.length ? [`${SECTION[name]}: зміни відносно main`, ...changed.map(([k, [a, b]]) => `${pad}${k}: ${signed(b - a)}`)] : [`${SECTION[name]}: усі числа як у main`];
+  });
+}
+
 function numbersText(numbers, pad = '  ') {
   return Object.entries(numbers).flatMap(([name, rows]) => [`${SECTION[name]}: main → гілка`, ...Object.entries(rows).map(([k, [a, b]]) => `${pad}${k}: ${a} → ${b}${a === b ? '' : ` (${signed(b - a)})`}`)]);
 }
@@ -439,7 +451,7 @@ function checkList(cfg) {
   const amendments = list.amendments || [];
   const references = list.references || [];
   const need = [['minAmendments', amendments, 'змін'], ['minReferences', references, 'посилань']];
-  for (const [k, xs, what] of need) if (xs.length < cfg[k]) throw new Unverifiable(`у списку ${xs.length} справ для перевірки ${what}, а має бути не менше ${cfg[k]}`);
+  for (const [k, xs, what] of need) if (xs.length < cfg[k]) throw new Unverifiable(`у списку справ для перевірки ${what} менше, ніж задає поле «${k}» конфігурації`, `у списку ${xs.length}, а має бути не менше ${cfg[k]}`);
   const dir = path.dirname(cfg.cases);
   const files = [...amendments.flatMap((c) => [...c.changes, ...(c.tables || [])]), ...references.map((c) => c.file)];
   const missing = files.filter((f) => !fs.existsSync(path.resolve(dir, f))).length;
@@ -510,7 +522,7 @@ async function gate(argv, log) {
       log(`Кеш порталу: знімок на час прогону, файлів ${snap.linked + snap.copied}${snap.copied ? `, з них скопійовано ${snap.copied}` : ''}`);
       const shards = list.amendments.length < 50 ? 1 : 3;
       const jobs = Math.max(Math.min(2, maxJobs), Math.min(maxJobs, 2 * shards + 2, os.availableParallelism?.() ?? os.cpus().length, Math.floor(os.freemem() / 1.2e9)));
-      log(`Корпус: ${list.amendments.length} справ зі змінами, ${list.references.length} текстів із посиланнями; процесів ${jobs}…`);
+      log(`Корпус прикладів: обидві версії коду, процесів ${jobs}…`);
       const mainCopy = extractBase(repo, base, cfg.mainDir);
       // Найдовша частина прогону триває кілька хвилин: щохвилинний слід показує, що ворота живі.
       let progress = {};
@@ -528,12 +540,12 @@ async function gate(argv, log) {
     reasons.worse.push(...result.worse);
     reasons.unverifiable.push(...result.unverifiable);
     corpusNote = `${Math.round((Date.now() - started) / 1000)} с, лише зі знімка кешу, без мережі`;
-    for (const x of numbersText(result.numbers)) log(x);
+    for (const x of publicNumbersText(result.numbers)) log(x);
     const covered = (rows, all) => `${Math.round(100 - (100 * rows['бракує кешу'][1]) / (rows[all][1] || 1))} %`;
     const { effects } = result.numbers;
     const reviewed = effects["пов'язаних актів переглянуто"][1];
     log(`  охоплення (решті бракує текстів у кеші): зміни ${covered(result.numbers.amendments, 'інструкцій')}, посилання ${covered(result.numbers.references, 'статей і пунктів')}, пов'язані акти в наслідках змін ${Math.round((100 * reviewed) / (reviewed + effects['бракує кешу'][1] || 1))} %`);
-    log(`  наслідки змін перевірено частково: на всіх справах, де розпізнано виключення, перенумерацію чи нову редакцію (${effects.справ[1]}), але пов'язаних актів — до ${LINKED_ACTS} на змінюваний акт (людині сервер переглядає більше); пошук — на ${result.numbers.search.запитів[1]} запитах`);
+    log(`  наслідки змін перевірено частково: на всіх справах, де розпізнано виключення, перенумерацію чи нову редакцію, але пов'язаних актів — до ${LINKED_ACTS} на змінюваний акт (людині сервер переглядає більше); пошук — на наборі запитів`);
     const n = (k) => result.lists[k].length;
     if (confirmed.length) log(`  записів у confirmed.json (відповіді, підтверджені людиною): ${confirmed.length}`);
     if (n('warnings')) log(`  зникли застереження при «так»: ${n('warnings')}`);
