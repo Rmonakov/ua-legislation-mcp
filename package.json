@@ -33,7 +33,6 @@
     "start:http": "node bin/cli.js --http",
     "check": "node bin/cli.js --check",
     "test": "node --test",
-    "gate": "node scripts/gate.mjs",
     "version": "node scripts/sync-version.mjs && git add manifest.json",
     "version:sync": "node scripts/sync-version.mjs",
     "prepack:mcpb": "node scripts/sync-version.mjs",

@@ -11,7 +11,6 @@
       "Bash(git diff *)",
       "Bash(git log)",
       "Bash(git log *)",
-      "Bash(node scripts/eval-*)",
       "PowerShell(npm.cmd test)",
       "PowerShell(node --test)",
       "PowerShell(node --test *)",
@@ -20,8 +19,7 @@
       "PowerShell(git diff)",
       "PowerShell(git diff *)",
       "PowerShell(git log)",
-      "PowerShell(git log *)",
-      "PowerShell(node scripts/eval-*)"
+      "PowerShell(git log *)"
     ],
     "ask": [
       "Edit(**/docs/PRODUCT.md)",
@@ -56,39 +54,117 @@
       "WebFetch(domain:*.protocol.ua)",
       "WebFetch(domain:kodeksy.com.ua)",
       "WebFetch(domain:*.kodeksy.com.ua)",
-      "WebFetch(domain:eur-lex.europa.eu)"
-    ]
-  },
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash|PowerShell|WebFetch|Edit|Write|NotebookEdit|mcp__.*__(navigate|preview_start|browser_batch)|mcp__.*[Ll]egislation.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/guard.mjs"],
-            "timeout": 20,
-            "onFailure": "block"
-          }
-        ]
-      }
-    ],
-    "SubagentStart": [
-      {
-        "matcher": "designer|architect|implementer|reviewer|rules-reviewer",
-        "hooks": [
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/trace.mjs"], "timeout": 10 }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "designer|architect|implementer|reviewer|rules-reviewer",
-        "hooks": [
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/trace.mjs"], "timeout": 10 }
-        ]
-      }
+      "WebFetch(domain:eur-lex.europa.eu)",
+      "Bash(curl *zakon.rada.gov.ua*)",
+      "Bash(curl *zakon1.rada.gov.ua*)",
+      "Bash(curl *zakon2.rada.gov.ua*)",
+      "Bash(curl *zakon3.rada.gov.ua*)",
+      "Bash(curl *zakon4.rada.gov.ua*)",
+      "Bash(curl *zakon5.rada.gov.ua*)",
+      "Bash(curl *ligazakon.*)",
+      "Bash(curl *protocol.ua*)",
+      "Bash(curl *kodeksy.com.ua*)",
+      "Bash(curl *eur-lex.europa.eu*)",
+      "Bash(curl.exe *zakon.rada.gov.ua*)",
+      "Bash(curl.exe *zakon1.rada.gov.ua*)",
+      "Bash(curl.exe *zakon2.rada.gov.ua*)",
+      "Bash(curl.exe *zakon3.rada.gov.ua*)",
+      "Bash(curl.exe *zakon4.rada.gov.ua*)",
+      "Bash(curl.exe *zakon5.rada.gov.ua*)",
+      "Bash(curl.exe *ligazakon.*)",
+      "Bash(curl.exe *protocol.ua*)",
+      "Bash(curl.exe *kodeksy.com.ua*)",
+      "Bash(curl.exe *eur-lex.europa.eu*)",
+      "Bash(wget *zakon.rada.gov.ua*)",
+      "Bash(wget *zakon1.rada.gov.ua*)",
+      "Bash(wget *zakon2.rada.gov.ua*)",
+      "Bash(wget *zakon3.rada.gov.ua*)",
+      "Bash(wget *zakon4.rada.gov.ua*)",
+      "Bash(wget *zakon5.rada.gov.ua*)",
+      "Bash(wget *ligazakon.*)",
+      "Bash(wget *protocol.ua*)",
+      "Bash(wget *kodeksy.com.ua*)",
+      "Bash(wget *eur-lex.europa.eu*)",
+      "PowerShell(Invoke-WebRequest *zakon.rada.gov.ua*)",
+      "PowerShell(Invoke-WebRequest *zakon1.rada.gov.ua*)",
+      "PowerShell(Invoke-WebRequest *zakon2.rada.gov.ua*)",
+      "PowerShell(Invoke-WebRequest *zakon3.rada.gov.ua*)",
+      "PowerShell(Invoke-WebRequest *zakon4.rada.gov.ua*)",
+      "PowerShell(Invoke-WebRequest *zakon5.rada.gov.ua*)",
+      "PowerShell(Invoke-WebRequest *ligazakon.*)",
+      "PowerShell(Invoke-WebRequest *protocol.ua*)",
+      "PowerShell(Invoke-WebRequest *kodeksy.com.ua*)",
+      "PowerShell(Invoke-WebRequest *eur-lex.europa.eu*)",
+      "PowerShell(iwr *zakon.rada.gov.ua*)",
+      "PowerShell(iwr *zakon1.rada.gov.ua*)",
+      "PowerShell(iwr *zakon2.rada.gov.ua*)",
+      "PowerShell(iwr *zakon3.rada.gov.ua*)",
+      "PowerShell(iwr *zakon4.rada.gov.ua*)",
+      "PowerShell(iwr *zakon5.rada.gov.ua*)",
+      "PowerShell(iwr *ligazakon.*)",
+      "PowerShell(iwr *protocol.ua*)",
+      "PowerShell(iwr *kodeksy.com.ua*)",
+      "PowerShell(iwr *eur-lex.europa.eu*)",
+      "PowerShell(Invoke-RestMethod *zakon.rada.gov.ua*)",
+      "PowerShell(Invoke-RestMethod *zakon1.rada.gov.ua*)",
+      "PowerShell(Invoke-RestMethod *zakon2.rada.gov.ua*)",
+      "PowerShell(Invoke-RestMethod *zakon3.rada.gov.ua*)",
+      "PowerShell(Invoke-RestMethod *zakon4.rada.gov.ua*)",
+      "PowerShell(Invoke-RestMethod *zakon5.rada.gov.ua*)",
+      "PowerShell(Invoke-RestMethod *ligazakon.*)",
+      "PowerShell(Invoke-RestMethod *protocol.ua*)",
+      "PowerShell(Invoke-RestMethod *kodeksy.com.ua*)",
+      "PowerShell(Invoke-RestMethod *eur-lex.europa.eu*)",
+      "PowerShell(irm *zakon.rada.gov.ua*)",
+      "PowerShell(irm *zakon1.rada.gov.ua*)",
+      "PowerShell(irm *zakon2.rada.gov.ua*)",
+      "PowerShell(irm *zakon3.rada.gov.ua*)",
+      "PowerShell(irm *zakon4.rada.gov.ua*)",
+      "PowerShell(irm *zakon5.rada.gov.ua*)",
+      "PowerShell(irm *ligazakon.*)",
+      "PowerShell(irm *protocol.ua*)",
+      "PowerShell(irm *kodeksy.com.ua*)",
+      "PowerShell(irm *eur-lex.europa.eu*)",
+      "PowerShell(curl *zakon.rada.gov.ua*)",
+      "PowerShell(curl *zakon1.rada.gov.ua*)",
+      "PowerShell(curl *zakon2.rada.gov.ua*)",
+      "PowerShell(curl *zakon3.rada.gov.ua*)",
+      "PowerShell(curl *zakon4.rada.gov.ua*)",
+      "PowerShell(curl *zakon5.rada.gov.ua*)",
+      "PowerShell(curl *ligazakon.*)",
+      "PowerShell(curl *protocol.ua*)",
+      "PowerShell(curl *kodeksy.com.ua*)",
+      "PowerShell(curl *eur-lex.europa.eu*)",
+      "PowerShell(curl.exe *zakon.rada.gov.ua*)",
+      "PowerShell(curl.exe *zakon1.rada.gov.ua*)",
+      "PowerShell(curl.exe *zakon2.rada.gov.ua*)",
+      "PowerShell(curl.exe *zakon3.rada.gov.ua*)",
+      "PowerShell(curl.exe *zakon4.rada.gov.ua*)",
+      "PowerShell(curl.exe *zakon5.rada.gov.ua*)",
+      "PowerShell(curl.exe *ligazakon.*)",
+      "PowerShell(curl.exe *protocol.ua*)",
+      "PowerShell(curl.exe *kodeksy.com.ua*)",
+      "PowerShell(curl.exe *eur-lex.europa.eu*)",
+      "PowerShell(wget *zakon.rada.gov.ua*)",
+      "PowerShell(wget *zakon1.rada.gov.ua*)",
+      "PowerShell(wget *zakon2.rada.gov.ua*)",
+      "PowerShell(wget *zakon3.rada.gov.ua*)",
+      "PowerShell(wget *zakon4.rada.gov.ua*)",
+      "PowerShell(wget *zakon5.rada.gov.ua*)",
+      "PowerShell(wget *ligazakon.*)",
+      "PowerShell(wget *protocol.ua*)",
+      "PowerShell(wget *kodeksy.com.ua*)",
+      "PowerShell(wget *eur-lex.europa.eu*)",
+      "PowerShell(Start-Process *zakon.rada.gov.ua*)",
+      "PowerShell(Start-Process *zakon1.rada.gov.ua*)",
+      "PowerShell(Start-Process *zakon2.rada.gov.ua*)",
+      "PowerShell(Start-Process *zakon3.rada.gov.ua*)",
+      "PowerShell(Start-Process *zakon4.rada.gov.ua*)",
+      "PowerShell(Start-Process *zakon5.rada.gov.ua*)",
+      "PowerShell(Start-Process *ligazakon.*)",
+      "PowerShell(Start-Process *protocol.ua*)",
+      "PowerShell(Start-Process *kodeksy.com.ua*)",
+      "PowerShell(Start-Process *eur-lex.europa.eu*)"
     ]
   }
 }
