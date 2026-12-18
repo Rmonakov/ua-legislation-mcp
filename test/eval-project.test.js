@@ -303,3 +303,34 @@ test('підсумок для людини — лише частки: жодно
   // Розміри корпусу публічно не наводимо: кожне число в тексті — частка.
   assert.deepEqual(text.match(/(?<![\d,])\d+(?:,\d+)?(?![\d,]| ?%)/gu) || [], []);
 });
+
+test('рядки змін, яких розбір не показав (задача 130): є і в check_amendments, і в звіті — по одному разу, без суперечностей', async () => {
+  // Рядки 5 і 7 — зміни без номера після нової редакції в лапках; 8 — «визнати таким, що втратив чинність»; 9 — «вилучити».
+  const text = [
+    `Внести до ${ORDER}, такі зміни:`,
+    '1) пункт 7 викласти в такій редакції:',
+    '«7. Реєстр ведеться державною мовою.',
+    'Дані Реєстру відкриті.»;',
+    'пункт 5 викласти в такій редакції:',
+    '«5. Користувачі Реєстру — усі охочі.»;',
+    'пункт 9 виключити;',
+    '2) визнати пункт 10 таким, що втратив чинність;',
+    '3) вилучити пункт 11.',
+  ].join('\n');
+  const unparsed = [5, 7, 8, 9];
+  const { v, s, same } = await checkCase({ ...world(), client: portal, text, date: null });
+  assert.deepEqual(same, { amendments: true, references: true, effects: true });
+  assert.deepEqual(s.amendments.unrecognized.map((x) => x.line), unparsed);
+  // Наслідки змін: посилань на ці елементи сервер не шукав — і каже про це.
+  assert.deepEqual(s.effects.unverified.map((x) => x.line).filter((l) => unparsed.includes(l)), unparsed);
+  for (const line of unparsed) {
+    const said = v.self.filter((x) => x.lines.includes(line) && ['unrecognized', 'unsupported', 'annexed', 'missed'].includes(x.kind));
+    assert.equal(said.length, 1, `рядок ${line}: ${JSON.stringify(v.self.map((x) => [x.kind, x.title, x.lines]))}`);
+  }
+  assert.equal(v.counts.missed, 0, 'той самий рядок — не ще раз як «схожий на зміну»');
+  assert.ok(!v.self.some((x) => x.title === 'Перевірка в цілому'), 'нових полів, яких звіт не знає, немає');
+  const r = projectLosses(v, s);
+  assert.deepEqual(r.lost, []);
+  assert.deepEqual(r.conflicts, []);
+  assert.deepEqual(r.stray, []);
+});
