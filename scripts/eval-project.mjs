@@ -42,6 +42,20 @@ const FIX_OF = { no_element: FIX.element, no_words: FIX.words, many_words: FIX.w
 /** Рядок «Виправити» про елемент, якого немає (а не про сам акт): дія — виправити підставу чи посилання. */
 const ELEMENT_TODO = /^Виправити (?:підставу|посилання)$/u;
 
+/**
+ * Рядки цитат з «Цитату (рядки 5–7, 9) через це не звірено» у рядку «Виправити» про елемент (atLines у src/check-project.js).
+ * Після «і ще N» номерів не названо — їх замір не вгадує.
+ */
+export function quoteLinesOf(wrong) {
+  const m = String(wrong ?? '').match(/Цитату \((?:рядок|рядки) ([^)]*)\)/u);
+  if (!m) return [];
+  return m[1].replace(/ і ще \d+$/u, '').split(/,\s*/u).flatMap((part) => {
+    const r = part.match(/^(\d+)–(\d+)$/u);
+    if (r) return Array.from({ length: Number(r[2]) - Number(r[1]) + 1 }, (_, i) => Number(r[1]) + i);
+    return /^\d+$/u.test(part) ? [Number(part)] : [];
+  });
+}
+
 /** Номер елемента для звірки: «7¹» і «7-1» — те саме. */
 const numKey = (s) => String(s ?? '').replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]+/gu, (m) => `-${[...m].map((c) => '⁰¹²³⁴⁵⁶⁷⁸⁹'.indexOf(c)).join('')}`);
 
@@ -211,7 +225,7 @@ export function projectLosses(v, s) {
     if (q.status === 'exact') continue;
     const own = byLine(q.line, (x) => (group(FIX.reference)(x) && Boolean(x.quotes)) || kind('quotes')(x) || UNAVAILABLE(x));
     // Цитату до елемента, якого немає, звіт називає в рядку про цей елемент: «Цитату (рядок N) через це не звірено».
-    const viaElement = q.status === 'not_checked' ? where((x) => ELEMENT_ROW(x) && has(x, 'acts', q.nreg) && new RegExp(`Цитату \\([^)]*\\b${q.line}\\b`, 'u').test(x.wrong || '')) : null;
+    const viaElement = q.status === 'not_checked' ? where((x) => ELEMENT_ROW(x) && has(x, 'acts', q.nreg) && quoteLinesOf(x.wrong).includes(q.line)) : null;
     find(RF, 'цитата', { line: q.line, nreg: q.nreg, note: q.label }, own || viaElement);
   }
   for (const k of R.skipped) find(RF, 'акт не перевірено', { nreg: k.nreg, note: k.reason }, byAct(k.nreg, UNAVAILABLE));

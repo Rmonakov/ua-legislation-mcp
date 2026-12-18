@@ -8,7 +8,7 @@ import path from 'node:path';
 import { IndexStore } from '../src/index-store.js';
 import { parseLinks } from '../src/links.js';
 import { RadaError } from '../src/rada-client.js';
-import { checkCase, mentionRemarks, projectLosses, publicText, share, summarize } from '../scripts/eval-project.mjs';
+import { checkCase, mentionRemarks, projectLosses, publicText, quoteLinesOf, share, summarize } from '../scripts/eval-project.mjs';
 import { DOC_TXT, EXTRA_ACTS, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
 const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
@@ -109,6 +109,16 @@ test('звіт без розділу «Виправити» — зниклі п�
     assert.ok(lost.has(w), w);
   }
   assert.ok(r.lost.some((x) => x.what === 'згадка' && x.line === 4), 'стаття 99, якої немає');
+});
+
+test('рядок 4 має два рядки «Виправити»: прибрано лише той, що про дату закону, — одна втрата виду «акт»', async () => {
+  const { v, s } = await run();
+  const rows = v.fix.filter((f) => f.lines.includes(4));
+  assert.equal(rows.length, 2);
+  const dateRow = rows.find((f) => /^Реквізити не збігаються/u.test(f.wrong));
+  assert.ok(dateRow);
+  const r = projectLosses({ ...v, fix: v.fix.filter((f) => f !== dateRow) }, s);
+  assert.deepEqual(r.lost.map((x) => [x.tool, x.remark, x.line]), [['check_references', 'act', 4]]);
 });
 
 test('пункт, що перелічує всі зміни до акта («є ще пізніші редакції»), не заміняє рядків «Виправити» про помилки змін', async () => {
@@ -255,6 +265,9 @@ test('цитату до елемента, якого немає, названо 
   const row = (wrong) => ({ group: 5, references: ['Порядку'], todo: 'Виправити посилання', lines: [8], acts: ['376-2001-п'], changes: [], tableLines: [], wrong });
   const v = (wrong) => ({ ...reportOf(), fix: [row(wrong)] });
   assert.deepEqual(projectLosses(v('Пункту 99 немає. Цитату (рядок 9) через це не звірено'), s).lost, []);
+  assert.deepEqual(projectLosses(v('Пункту 99 немає. Цитату (рядки 5–12, 40) через це не звірено'), s).lost, [], 'рядок усередині діапазону');
+  assert.equal(projectLosses(v('Пункту 99 немає. Цитату (рядки 10–12) через це не звірено'), s).lost.length, 1, 'іншої цитати');
+  assert.deepEqual(quoteLinesOf('… Цитату (рядки 3, 5–7 і ще 4) через це не звірено'), [3, 5, 6, 7]);
   assert.equal(projectLosses(v('Пункту 99 немає'), s).lost.length, 1);
 });
 
