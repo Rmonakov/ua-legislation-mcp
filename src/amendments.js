@@ -3,6 +3,7 @@
 // Що не вдалося розібрати однозначно, позначається «не розпізнано» (або «не перевіряється автоматично»), а не вгадується.
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
+import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, readQuoted, stems } from './references.js';
 import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, ordinalValue } from './structure.js';
 
@@ -730,6 +731,11 @@ function annexedNotes(out, srcLines, { codes, docAct }) {
     }
     added.push({ n: 0, line, raw: l.length > 300 ? `${l.slice(0, 299)}…` : l, act: actView(act), attachment: null, status: 'unsupported', reason, op: null, annexed: true });
   }
+  insertNotes(out, added);
+}
+
+/** Нові записи (n: 0) — серед інструкцій за порядком рядків; номери всіх — наново, посилання на номер (renumber.after) — теж. */
+function insertNotes(out, added) {
   if (!added.length) return;
   out.push(...added);
   out.sort((a, b) => a.line - b.line || (a.n || Infinity) - (b.n || Infinity));
@@ -738,7 +744,31 @@ function annexedNotes(out, srcLines, { codes, docAct }) {
   for (const x of out) if (x.renumber?.after != null) x.renumber.after = renum.get(x.renumber.after) ?? null;
 }
 
-export function parseInstructions(input, { codes = [] } = {}) {
+const MISSED_REASON = 'сервер таких змін не розбирає («вилучити», «скасувати», «визнати таким, що втратив чинність» тощо), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено';
+const MISSED_BLOCK_REASON = 'схоже на зміну, але сервер її не розібрав, тож чи можна її внести і чи посилаються на цей елемент інші норми, не перевірено';
+
+/**
+ * Рядки, схожі на зміни, яких розбір вище мовчки не показав (src/missed-changes.js): «визнати таким, що втратив чинність»,
+ * «вилучити», «скасувати», зміна без номера після нової редакції в лапках. Кожен — окремим записом «не перевіряється
+ * автоматично» чи «не розпізнано»: інакше check_amendments про них мовчав би, і людина вважала б перевіреним усе (правило 8).
+ * Самої зміни не розбираємо. check_project передає ці записи в missedChanges, тож удруге той самий рядок він не називає.
+ * Заголовок «Внести … такі зміни:» без жодної розібраної зміни й непереглянутий кінець задовгого тексту називає лише check_project.
+ */
+function missedNotes(out, src) {
+  const added = missedChanges(src, out).filter((x) => !x.head && !x.rest).map((x) => ({
+    n: 0, line: x.line, raw: x.text.replace(/[\s:;,]+$/u, ''), act: null, attachment: null, op: null, missed: true,
+    status: x.block ? 'unrecognized' : 'unsupported', reason: x.block ? MISSED_BLOCK_REASON : MISSED_REASON,
+  }));
+  insertNotes(out, added);
+}
+
+/**
+ * @param {string} input — текст змін
+ * @param {object} [o]
+ * @param {string[]} [o.codes] — назви кодексів з переліку документів
+ * @param {boolean} [o.missed] — додати рядки, схожі на зміни, яких розбір не показав (missedNotes): так робить check_amendments
+ */
+export function parseInstructions(input, { codes = [], missed = false } = {}) {
   const src = String(input ?? '');
   const { text, map } = prepareText(src);
   const starts = [0];
@@ -1426,6 +1456,7 @@ export function parseInstructions(input, { codes = [] } = {}) {
     if (/^[1-9]\d?$/.test(prev)) ins.supHint = prev;
   }
   annexedNotes(out, srcLines, { codes, docAct });
+  if (missed) missedNotes(out, src);
   return { instructions: out, docAct: actView(docAct) };
 }
 

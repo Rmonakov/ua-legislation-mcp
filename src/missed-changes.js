@@ -229,8 +229,10 @@ function headKind(part) {
 /**
  * @param {string} text — проєкт, як його передано
  * @param {Array} instructions — результат parseInstructions: про те, що він показав нерозібраним, удруге не кажемо
- * @returns {Array<{line, text, head: boolean, annex?: boolean, rest?: true}>} head — «Внести … такі зміни:», у блоці якого не
- *   розібрано жодної зміни; annex — зміни «додаються», а додатка в тексті немає; rest — з цього рядка текст не переглянуто: вичерпано WORK_LIMIT
+ * @returns {Array<{line, text, head: boolean, annex?: boolean, block?: true, rest?: true}>} head — «Внести … такі зміни:», у блоці якого не
+ *   розібрано жодної зміни; annex — зміни «додаються», а додатка в тексті немає; block — підпункт блоку зі звичайною зміною («перенести»,
+ *   «виключити»), якого розбір не показав; решта — «визнати таким, що втратив чинність», «вилучити», «скасувати» тощо;
+ *   rest — з цього рядка текст не переглянуто: вичерпано WORK_LIMIT
  */
 export function missedChanges(text, instructions) {
   spent = 0;
@@ -305,7 +307,7 @@ export function missedChanges(text, instructions) {
     // Підпункт блоку, якого розбір не показав зовсім: «1) перенести пункт 5 до розділу II;».
     if (!p.found && !p.head && firstOpen >= 0 && p.i > firstOpen && !touches(p.line, p.to)) {
       if (IN_BLOCK_FIRST.test(body) && hasTarget(body) && [...body.matchAll(IN_BLOCK)].some((m) => !ruled(body.slice(Math.max(0, m.index - AROUND), m.index)))) {
-        out.push({ line: p.line, text: p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim(), head: false });
+        out.push({ line: p.line, text: p.raw.replace(MARK, '').replace(/\s+/g, ' ').trim(), head: false, block: true });
         p.found = true;
       }
     }

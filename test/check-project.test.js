@@ -641,7 +641,8 @@ test('відносне посилання («абзацом другим цьо�
 test('«визнати таким, що втратив чинність», «вилучити», «скасувати» — у «Перевірити самостійно», і заголовок не каже, що змін не знайдено', async () => {
   for (const line of [`1. Визнати пункт 5 ${ORDER_ACT}, таким, що втратив чинність.`, `1. Вилучити пункт 9 ${ORDER_ACT}.`, `1. Пункт 9 ${ORDER_ACT}, вилучити.`, `1. Скасувати пункт 2 ${ORDER_ACT}.`, '1. Визнати такою, що втратила чинність, постанову Кабінету Міністрів України від 12 березня 2024 р. № 9102.']) {
     const { v, t } = await check(CAVEATS, line);
-    assert.equal(v.amendments.total, 0, `передумова: розбір змін такого рядка не показує — ${line}`);
+    // Такої зміни сервер не розбирає, але й не мовчить про неї: check_amendments — «не перевіряється автоматично» (задача 130).
+    assert.deepEqual([v.amendments.items.length, v.amendments.unrecognized.map((x) => [x.line, x.status])], [0, [[1, 'unsupported']]], line);
     assert.doesNotMatch(head(t), /змін до інших актів сервер не впізнав|зауважень у сервера немає/, line);
     assert.match(selfOf(t), /рядок 1/i, line);
   }
@@ -708,7 +709,8 @@ test('нова частина чи абзац посередині зсуває 
 
 test('рядок, якого розбір не показав, рахується в підсумку: «без зауважень — 1 зміна з 2»', async () => {
   const { v, t } = await check(CAVEATS, [ORDER_HEAD, '1) пункт 12 виключити;', '2) визнати пункт 5 таким, що втратив чинність.'].join('\n'));
-  assert.deepEqual([v.counts.total, v.counts.missed, v.counts.clean], [1, 1, 1]);
+  // Рядок 3 check_amendments показує нерозібраним (задача 130) — тут він серед змін, а не серед «схожих на зміни».
+  assert.deepEqual([v.counts.total, v.counts.unparsed, v.counts.missed, v.counts.clean], [2, 1, 0, 1]);
   assert.match(head(t), /без зауважень — 1 зміна з 2\*\*$/);
   assert.match(selfOf(t), /Підпункт 2, рядок 3\*\* \(«визнати пункт 5 таким, що втратив чинність\.?»\): сервер таких змін не розбирає/);
 });
@@ -954,7 +956,7 @@ test('назва акта не впливає на відповідь: «доз�
     assert.deepEqual(missedLines(`2. Пункт 5 ${name}, визнати таким, що втратив чинність.`), [1], `без реквізитів: ${name}`);
   }
   const { v, t } = await check(CAVEATS, `2. Пункт 5 Порядку видачі дозволів на зберігання зразків, ${ACT_9101}, визнати таким, що втратив чинність.`);
-  assert.equal(v.counts.missed, 1);
+  assert.deepEqual([v.counts.unparsed, v.counts.missed], [1, 0]);
   assert.match(head(t), /без зауважень — 0 змін з 1/);
   assert.doesNotMatch(t, /змін до інших актів сервер не впізнав/);
 });
@@ -1123,7 +1125,7 @@ test('блок, у якому нічого не розібрано, поміче
   const text = [`1. ${ORDER_HEAD}`, '1) перенести пункт 5 до розділу II;', `2. ${RULES_HEAD}`, '1) пункт 2 виключити.'];
   assert.deepEqual(missedLines(...text), [2]);
   const { v, t } = await check(SAMPLES, text.join('\n'));
-  assert.deepEqual([v.counts.total, v.counts.missed], [1, 1]);
+  assert.deepEqual([v.counts.total, v.counts.unparsed, v.counts.missed], [2, 1, 0]);
   assert.match(head(t), /з 2\*\*$/);
   assert.match(selfOf(t), /рядок 2\*\* \(«перенести пункт 5 до розділу II/);
   // Змісту блоку не впізнано зовсім — називаємо сам заголовок.

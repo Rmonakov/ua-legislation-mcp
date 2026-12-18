@@ -27,7 +27,8 @@ const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, 
  */
 export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
-  const { instructions } = parseInstructions(text, { codes: index.codes() });
+  // missed — і рядки, схожі на зміни, яких розбір не показав: «не розібрано», а не мовчки (правило 8 CLAUDE.md).
+  const { instructions } = parseInstructions(text, { codes: index.codes(), missed: true });
   const acts = new Map(); // nreg → {nreg, doc, list}
   const unresolvedActs = new Map(); // ключ акта → {act, reason, candidates, list}
   const results = new Map(); // n → {ins, r, nreg?}

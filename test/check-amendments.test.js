@@ -6,7 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { IndexStore } from '../src/index-store.js';
+import { parseInstructions } from '../src/amendments.js';
+import { missedChanges } from '../src/missed-changes.js';
 import { checkAmendments, reportText, reportView } from '../src/check-amendments.js';
+import { makeComparisonTable, tableReportText, tableReportView } from '../src/make-table.js';
 import { RadaError } from '../src/rada-client.js';
 import { CARD_1315, DOC_TXT, EXTRA_ACTS, ORGANS_TXT, TEXT_1315_CURRENT, TEXT_1315_FUTURE, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
@@ -131,4 +134,101 @@ test('check_amendments: у звіті «Перевірте, чи це той е�
   assert.match(t, /Перевірте, чи це той елемент \(зміна виконується, але сервер не певен/);
   assert.match(t, /• № 1 \(рядок \d+\) — .*\n {2}Чому: нова редакція значно ближча до абзацу 2.*\n {2}Чинний текст: чинний текст\n {2}Нова редакція: нова редакція/);
   assert.doesNotMatch(t, /майже не схожа на чинну/);
+});
+
+// ─── Задача 130: рядки змін, яких розбір не показав, — «не розібрано», а не мовчки ─────────────────────────────
+
+const REGISTER_ACT = 'Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376';
+// Рядки 6 і 8 — зміни без номера після нової редакції в лапках; 9 і 11 — «визнати таким, що втратив чинність»; 10 — «вилучити».
+const UNPARSED = [
+  `1. Внести до ${REGISTER_ACT}, такі зміни:`,
+  '1) у пункті 6 слова «закони Республіки» виключити;',
+  '2) пункт 4 викласти в такій редакції:',
+  '«4. Перше речення нової редакції.',
+  'Друге речення нової редакції.»;',
+  'пункт 5 викласти в такій редакції:',
+  '«5. Нова редакція пункту.»;',
+  'пункт 9 виключити;',
+  '3) визнати пункт 10 таким, що втратив чинність;',
+  '4) вилучити пункт 11.',
+  `2. Визнати таким, що втратив чинність, пункт 12 ${REGISTER_ACT}.`,
+];
+const UNPARSED_LINES = [6, 8, 9, 10, 11];
+
+test('check_amendments: «визнати таким, що втратив чинність», «вилучити», зміна без номера після нової редакції — «не розібрано» з номером рядка', async () => {
+  const v = reportView(await checkAmendments({ text: UNPARSED.join('\n'), client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  const said = v.unrecognized.filter((x) => UNPARSED_LINES.includes(x.line));
+  assert.deepEqual(said.map((x) => x.line), UNPARSED_LINES);
+  for (const x of said) {
+    assert.ok(['unrecognized', 'unsupported'].includes(x.status), `рядок ${x.line}: ${x.status}`);
+    assert.match(x.problems.join('; '), /(?:не розбирає|не розібрав).*не перевірено$/u, `рядок ${x.line}`);
+    assert.equal(x.nreg, null);
+  }
+  assert.match(said.find((x) => x.line === 9).problems[0], /визнати таким, що втратив чинність/u);
+  assert.match(said.find((x) => x.line === 6).instruction, /^пункт 5 викласти в такій редакції/u);
+  // Розібрані зміни — як і були; нерозібрані рахуються в підсумку.
+  assert.deepEqual(v.items.map((x) => x.line), [2, 3]);
+  assert.equal(v.total, 2 + UNPARSED_LINES.length);
+  assert.equal(v.unrecognizedCount, UNPARSED_LINES.length);
+  const t = reportText(v);
+  assert.match(t, /не розпізнано або не перевіряється автоматично: 5\./u);
+  const manual = t.split('Не розпізнано або не перевіряється автоматично (перевірте вручну):')[1] || '';
+  for (const line of UNPARSED_LINES) assert.match(manual, new RegExp(`• рядок ${line} — \\S`, 'u'), `рядок ${line}\n${t}`);
+  assert.doesNotMatch(t, /У тексті не знайдено інструкцій змін/u);
+});
+
+test('check_amendments: нерозібрані рядки не змінюють статусів розібраних інструкцій', async () => {
+  // Розбір того самого тексту: з рядками «не розібрано» і без них — розібрані інструкції ті самі, змінилися лише номери.
+  const text = UNPARSED.join('\n');
+  const strip = (xs) => xs.map(({ n, ...x }) => x);
+  const plain = parseInstructions(text).instructions;
+  const all = parseInstructions(text, { missed: true }).instructions;
+  assert.deepEqual(strip(all.filter((x) => !x.missed)), strip(plain));
+  assert.deepEqual(all.filter((x) => x.missed).map((x) => x.line), UNPARSED_LINES);
+  assert.deepEqual(all.map((x) => x.n), all.map((_, k) => k + 1), 'номери — по порядку рядків');
+  assert.deepEqual(all.map((x) => x.line), [...all.map((x) => x.line)].sort((a, b) => a - b));
+
+  // Перевірка: ті самі зміни з нерозібраними рядками між ними й після них — статуси, елементи, застереження ті самі.
+  const lines = PROJECT.split('\n');
+  const at = lines.indexOf('3) пункт 4 переставити.');
+  const more = [...lines.slice(0, at + 1), '4) визнати пункт 10 таким, що втратив чинність;', ...lines.slice(at + 1), `4. Вилучити пункт 11 ${REGISTER_ACT}.`].join('\n');
+  const keep = ({ instruction, op, nreg, element, eId, status, label, problems, edition, link, future }) => ({ op, nreg, element, eId, status, label, problems, edition, link, future, instruction });
+  const view = async (t) => reportView(await checkAmendments({ text: t, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  const before = await view(PROJECT);
+  const after = await view(more);
+  const byText = (v) => new Map([...v.items, ...v.unrecognized].map((x) => [x.instruction, keep(x)]));
+  const was = byText(before);
+  const now = byText(after);
+  assert.equal(was.size, before.total);
+  for (const [k, x] of was) assert.deepEqual(now.get(k), x, k);
+  assert.equal(after.total, before.total + 2);
+  assert.deepEqual([after.ok, after.warnings, after.errors], [before.ok, before.warnings, before.errors]);
+});
+
+test('записи «не розібрано» передано далі (check_project): missedChanges тих самих рядків удруге не називає', () => {
+  const kmu = 'постанову Кабінету Міністрів України від 12 березня 2024 р. № 9102';
+  const start = `2. У пункті 5 ${REGISTER_ACT}, слова «за заявою» вилучити`;
+  for (const text of [
+    UNPARSED.join('\n'),
+    `1. Скасувати наказ Міністерства зразків України від 5 травня 2020 р. № 5; визнати такою, що втратила чинність, ${kmu}.`,
+    `${start}, а пункт 6 визнати таким, що втратив чинність.`,
+    `2. Визнати такою, що втратила\nчинність, ${kmu}.`,
+    `1. Визнати такими, що втратили чинність:\n${kmu};\nпункт 3 ${REGISTER_ACT}.`,
+    `1. Внести до ${REGISTER_ACT}, такі зміни:\n1) перенести пункт 5 до розділу II;\n2) пункт 6 виключити.`,
+    `Призупинити дію пункту 5 ${REGISTER_ACT}. Пункт 7 ${REGISTER_ACT}, вилучити; скасувати пункт 8 ${REGISTER_ACT}.`,
+  ]) {
+    const lines = (xs) => xs.filter((x) => !x.head && !x.rest).map((x) => x.line);
+    const before = lines(missedChanges(text, parseInstructions(text).instructions));
+    const all = parseInstructions(text, { missed: true }).instructions;
+    assert.ok(before.length, `передумова: є що називати — ${text}`);
+    assert.deepEqual(all.filter((x) => x.missed).map((x) => x.line), before, text);
+    assert.deepEqual(lines(missedChanges(text, all)), [], text);
+  }
+});
+
+test('порівняльна таблиця (make_comparison_table): нерозібрані рядки — у «До таблиці не увійшли», а не мовчки', async () => {
+  const v = tableReportView(await makeComparisonTable({ text: UNPARSED.join('\n'), client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  assert.deepEqual(v.unplaced.map((x) => x.line), UNPARSED_LINES);
+  const t = tableReportText(v);
+  for (const line of UNPARSED_LINES) assert.match(t, new RegExp(`• рядок ${line} — [^\\n]*не перевірено`, 'u'), `рядок ${line}`);
 });
