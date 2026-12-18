@@ -786,6 +786,68 @@ test('таблиця про акт, якого проєкт не змінює: �
   assert.match(section(t, 'За якими текстами перевірено'), /9106.*редакція від 01\.01\.2024: https:\/\/zakon\.rada\.gov\.ua\/laws\/show\/9106-2022-п\/ed20240101/);
 });
 
+// Задача 144: акт названо лише в таблиці — його стан і реквізити звіт каже так само, як окрема перевірка змін.
+const ONLY_ORDER = [ORDER_HEAD, '1) у пункті 3 слова «за заявою» виключити.'].join('\n');
+const TABLE_ORDER = [...TABLE_HEAD, '4. Заява розглядається безоплатно.\t4. Заява розглядається безоплатно.'];
+const RULE_3 = '3. Доступ до сховища обмежено.';
+const tableOnly = (heading, row) => [...TABLE_ORDER, heading, `${row}\t${row}`].join('\n');
+const blockLine = (table, heading) => table.split('\n').indexOf(heading) + 1;
+const noJunk = (t) => assert.ok(!t.includes('undefined') && !t.includes('NaN') && !t.includes('[object'), t);
+
+test('акт лише в таблиці втратив чинність — «Виправити», як в окремій перевірці змін', async () => {
+  const heading = 'Закон України «Про тимчасовий облік зразків»';
+  const table = tableOnly(heading, OLD_LAW[3]);
+  const { v, t } = await check(SAMPLES, ONLY_ORDER, { table });
+  const s = await separately(SAMPLES, ONLY_ORDER, table);
+  assert.match(s.amendments.acts.find((a) => a.nreg === '9104-20').status, /втратив чинність/iu, 'передумова: окрема перевірка про це каже');
+  const row = v.fix.find((x) => x.acts.includes('9104-20'));
+  assert.ok(row, t);
+  assert.match(row.wrong, /^Акт втратив чинність/u);
+  assert.deepEqual([row.tableLines, row.lines], [[blockLine(table, heading)], []]);
+  assert.match(row.where, new RegExp(`рядок ${blockLine(table, heading)} таблиці`, 'u'));
+  assert.match(section(t, 'Виправити'), /Акт втратив чинність/u);
+  // «Без зауважень» не суперечить: цього акта там як «чинного» немає.
+  assert.doesNotMatch(cleanOf(t), /тимчасовий облік зразків[^\n]*чинн/u);
+  noJunk(t);
+});
+
+test('акт лише в таблиці: реквізити не збігаються з базою — «Виправити дату або номер акта»', async () => {
+  const heading = 'Правила зберігання зразків, затверджені постановою Кабінету Міністрів України від 4 квітня 2022 р. № 9106';
+  const table = tableOnly(heading, RULE_3);
+  const s = await separately(SAMPLES, ONLY_ORDER, table);
+  assert.ok(s.amendments.acts.find((a) => a.nreg === '9106-2022-п')?.issues.some((x) => /^реквізити не збігаються/u.test(x)), 'передумова: окрема перевірка про це каже');
+  const { v, t } = await check(SAMPLES, ONLY_ORDER, { table });
+  const row = v.fix.find((x) => x.acts.includes('9106-2022-п') && /^Реквізити не збігаються/u.test(x.wrong));
+  assert.ok(row, t);
+  assert.equal(row.todo, 'Виправити дату або номер акта');
+  assert.deepEqual(row.tableLines, [blockLine(table, heading)]);
+  noJunk(t);
+});
+
+test('акт лише в таблиці: стан у базі не визначено — «Чинність акта» з рядком таблиці', async () => {
+  const w = world(ACTS.map((a) => (a.nreg === '9106-2022-п' ? { ...a, status: 0 } : a)), ['202,201,p,6', '203,201,p,6']);
+  const heading = 'Правила зберігання зразків, затверджені постановою Кабінету Міністрів України від 3 квітня 2022 р. № 9106';
+  const table = tableOnly(heading, RULE_3);
+  const { v, t } = await check(w, ONLY_ORDER, { table });
+  const item = v.self.find((x) => x.kind === 'status');
+  assert.ok(item, t);
+  assert.ok(item.acts.includes('9106-2022-п'));
+  assert.match(item.text, /Не визначено/u);
+  assert.deepEqual(item.tableLines, [blockLine(table, heading)]);
+  noJunk(t);
+});
+
+test('акт і в тексті, і в таблиці втратив чинність — один пункт, і в ньому рядок таблиці', async () => {
+  const heading = 'Закон України «Про тимчасовий облік зразків»';
+  const text = [ONLY_ORDER, 'Відповідно до статті 1 Закону України «Про тимчасовий облік зразків».'].join('\n');
+  const table = tableOnly(heading, OLD_LAW[3]);
+  const { v, t } = await check(SAMPLES, text, { table });
+  const rows = v.fix.filter((x) => x.acts.includes('9104-20') && /^Акт втратив чинність/u.test(x.wrong));
+  assert.equal(rows.length, 1, t);
+  assert.deepEqual([rows[0].lines, rows[0].tableLines], [[3], [blockLine(table, heading)]]);
+  noJunk(t);
+});
+
 test('довгі пункти: нерозібрані зміни однієї причини й майбутні редакції — п’ять прикладів словами, далі рядки', async () => {
   const many = (h, n, say) => [h, ...Array.from({ length: n }, (_, k) => `${k + 1}) ${say(k + 1)};`)].join('\n');
   const a = await check(SAMPLES, many(ORDER_HEAD, 12, (k) => `пункт ${k} переставити`));
