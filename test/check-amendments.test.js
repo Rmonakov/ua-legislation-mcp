@@ -10,6 +10,8 @@ import { parseInstructions } from '../src/amendments.js';
 import { missedChanges } from '../src/missed-changes.js';
 import { checkAmendments, reportText, reportView } from '../src/check-amendments.js';
 import { makeComparisonTable, tableReportText, tableReportView } from '../src/make-table.js';
+import { checkAmendmentEffects, effectsView } from '../src/amendment-effects.js';
+import { parseLinks } from '../src/links.js';
 import { RadaError } from '../src/rada-client.js';
 import { CARD_1315, DOC_TXT, EXTRA_ACTS, ORGANS_TXT, TEXT_1315_CURRENT, TEXT_1315_FUTURE, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
@@ -234,4 +236,16 @@ test('порівняльна таблиця (make_comparison_table): нероз�
   assert.deepEqual(v.unplaced.map((x) => x.line), UNPARSED_LINES);
   const t = tableReportText(v);
   for (const line of UNPARSED_LINES) assert.match(t, new RegExp(`• рядок ${line} — [^\\n]*не перевірено`, 'u'), `рядок ${line}`);
+});
+
+test('нерозібраний рядок вище за розібрану зміну — у переліках на своєму місці: check_amendments, таблиця, наслідки змін', async () => {
+  // Рядок 2 — запис «не розібрано» (номер після розібраних), рядок 3 — розібрана зміна, якої сервер не розпізнав.
+  const text = [`1. Внести до ${REGISTER_ACT}, такі зміни:`, '1) визнати пункт 10 таким, що втратив чинність;', '2) пункт 4 переставити;', '3) пункт 9 виключити.'].join('\n');
+  const rep = await checkAmendments({ text, client: stubClient(), index: makeIndex(), dicts: DICTS });
+  assert.deepEqual(rep.results.map((x) => [x.ins.line, x.ins.n]), [[2, 3], [3, 1], [4, 2]], 'номери розібраних — як були, порядок — за рядками');
+  assert.deepEqual(reportView(rep).unrecognized.map((x) => x.line), [2, 3]);
+  const table = tableReportView(await makeComparisonTable({ text, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  assert.deepEqual(table.unplaced.map((x) => x.line), [2, 3]);
+  const effects = effectsView(await checkAmendmentEffects({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, links: { table: parseLinks(Buffer.from('from,to,typ,vid\n')) }, linksState: 'ready' }));
+  assert.deepEqual(effects.unverified.map((x) => x.line).filter((l) => l < 4), [2, 3]);
 });

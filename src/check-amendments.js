@@ -149,7 +149,10 @@ export async function checkAmendments({ text, table = null, date = null, client,
     done++;
   }
   onProgress(order.length, order.length, 'Готово');
-  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: [...results.values()].sort((x, y) => x.ins.n - y.ins.n), acts, unresolvedActs, indexDate: index.loadedFrom || null };
+  // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
+  // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
+  const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
+  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null };
 }
 
 /**
@@ -230,8 +233,6 @@ export function reportView(rep) {
     if (r.status === 'unrecognized' || r.status === 'unsupported') unrecognized.push(it);
     else items.push(it);
   }
-  // Рядки, схожі на зміни, яких розбір не показав, мають номери після розібраних (parseInstructions, missed) — людині — за порядком рядків.
-  unrecognized.sort((a, b) => a.line - b.line || a.n - b.n);
   const acts = [...rep.acts.values()].map((a) => ({
     nreg: a.nreg,
     title: a.summary?.title || a.doc.title,
