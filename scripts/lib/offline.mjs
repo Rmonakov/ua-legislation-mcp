@@ -1,5 +1,5 @@
-// Спільне для офлайн-оцінювання (eval-amendments.mjs, eval-references.mjs, gate.mjs): код сервера з будь-якої теки,
-// клієнт порталу, що не робить жодного запиту, читання прикладів і список справ.
+// Спільне для офлайн-оцінювання (eval-amendments.mjs, eval-references.mjs, eval-effects.mjs, eval-project.mjs, gate.mjs): код сервера
+// з будь-якої теки, клієнт порталу, що не робить жодного запиту, набір зв'язків з кешу, читання прикладів і список справ.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -106,6 +106,27 @@ export async function openForCases(src) {
   const code = await openOffline(src ? path.resolve(src) : undefined);
   if (!code.dicts) throw Object.assign(new Error('У кеші немає довідників (typ.txt, organs.txt). Спершу запустіть сервер і виконайте пошук (search_acts).'), { kind: 'no_index' });
   return code;
+}
+
+/** Набір зв'язків з кешу (index/links.csv), без перевірки свіжості: оновлює його лише сервер. */
+export async function openLinks({ mod, client }) {
+  const { LinksStore } = await mod('links.js');
+  const links = new LinksStore(null, client.cfg);
+  if (!fs.existsSync(links.file)) throw Object.assign(new Error('У кеші немає набору зв\'язків (index/links.csv). Спершу запустіть сервер і викличте get_act_links.'), { kind: 'no_index' });
+  links._load();
+  if (!links.table?.count) throw Object.assign(new Error('Набір зв\'язків у кеші (index/links.csv) порожній або пошкоджений.'), { kind: 'no_index' });
+  links.loadedAt = fs.statSync(links.file).mtimeMs;
+  return links;
+}
+
+/** Сервер питає про картку кожного з десятків тисяч пов'язаних актів; кеш під час прогону не змінюється, тож читаємо її раз. */
+export function rememberCards(client) {
+  const peek = client.peekCard.bind(client);
+  const seen = new Map();
+  client.peekCard = (nreg) => {
+    if (!seen.has(nreg)) seen.set(nreg, peek(nreg));
+    return seen.get(nreg);
+  };
 }
 
 /** Короткий відбиток тексту: видно, що елемент той самий чи інший, а самого тексту в результатах немає. */
