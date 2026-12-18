@@ -426,8 +426,6 @@ npm test            # модульні тести та повні тести ч�
 npm run check       # перевірка доступу до справжнього порталу
 npm run start:http  # HTTP-режим локально
 npx @anthropic-ai/mcpb pack . dist/ua-legislation-mcp.mcpb   # пакет для Claude Desktop
-node scripts/eval-references.mjs приклад.docx               # (.txt, .docx або .rtf) як check_references розпізнає згадки (без мережі, з локального переліку документів)
-node scripts/eval-amendments.mjs зміни.txt --table таблиця.docx   # як check_amendments перевіряє зміни й порівняльну таблицю (без мережі, лише кеш; формат *.expected.txt — у шапці скрипта)
 ```
 
 Випуск нової версії: номер версії зберігається лише в `package.json`. Команда `npm version X.Y.Z --no-git-tag-version` оновить його разом із `manifest.json` (скрипт `scripts/sync-version.mjs`; окремо — `npm run version:sync`). Допишіть `CHANGELOG.md`, а потім на GitHub створіть реліз (**Releases → Draft a new release**, тег `vX.Y.Z`, **Publish release**). GitHub Actions перевірить, що тег збігається з версією в `package.json`, прожене тести й додасть до релізу файли `ua-legislation-mcp-X.Y.Z.mcpb`, `npa-ofitsiini-dzherela.zip`, `npa-perevirka-proektu.zip` і `npa-vysnovok.zip`.

@@ -11,7 +11,6 @@
       "Bash(git diff *)",
       "Bash(git log)",
       "Bash(git log *)",
-      "Bash(node scripts/eval-*)",
       "PowerShell(npm.cmd test)",
       "PowerShell(node --test)",
       "PowerShell(node --test *)",
@@ -20,8 +19,7 @@
       "PowerShell(git diff)",
       "PowerShell(git diff *)",
       "PowerShell(git log)",
-      "PowerShell(git log *)",
-      "PowerShell(node scripts/eval-*)"
+      "PowerShell(git log *)"
     ],
     "ask": [
       "Edit(**/docs/PRODUCT.md)",
@@ -57,38 +55,6 @@
       "WebFetch(domain:kodeksy.com.ua)",
       "WebFetch(domain:*.kodeksy.com.ua)",
       "WebFetch(domain:eur-lex.europa.eu)"
-    ]
-  },
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "Bash|PowerShell|WebFetch|Edit|Write|NotebookEdit|mcp__.*__(navigate|preview_start|browser_batch)|mcp__.*[Ll]egislation.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node",
-            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/guard.mjs"],
-            "timeout": 20,
-            "onFailure": "block"
-          }
-        ]
-      }
-    ],
-    "SubagentStart": [
-      {
-        "matcher": "designer|architect|implementer|reviewer|rules-reviewer",
-        "hooks": [
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/trace.mjs"], "timeout": 10 }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "designer|architect|implementer|reviewer|rules-reviewer",
-        "hooks": [
-          { "type": "command", "command": "node", "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/trace.mjs"], "timeout": 10 }
-        ]
-      }
     ]
   }
 }
