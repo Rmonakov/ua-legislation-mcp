@@ -126,31 +126,11 @@ test('ролі: reviewer лише читає, implementer не комітить;
   allowed('Bash', ['git switch -c y', 'git stash', 'git push origin factory-stage1', 'gh pr merge 4']);
 });
 
-test('стратег пише лише рамку, рішення і службовий контекст; не зливає і не випускає', () => {
-  const COPY = path.join(HOME, '.claude', 'worktrees', 'rishennia-x'); // окрема робоча копія: .git у ній — файл
-  fs.mkdirSync(path.join(COPY, 'src'), { recursive: true });
-  fs.writeFileSync(path.join(COPY, '.git'), 'gitdir: ../../../.git/worktrees/rishennia-x\n');
-  const edit = (root, p, x = { agent_type: 'strategist' }) => check({ tool_name: 'Edit', tool_input: { file_path: path.join(root, p) }, cwd: HOME, ...x }, NO_CONFIG);
-  const docs = ['docs/PRODUCT.md', 'docs/decisions/2026-12-16-x.md'];
-  const priv = ['private/STRATEGY.md', 'private/strateg/zadacha.md'];
-  for (const p of docs) { assert.equal(edit(COPY, p), null, p); assert.match(String(edit(HOME, p)), /в окремій робочій копії/, p); }
-  for (const p of priv) { assert.equal(edit(HOME, p), null, p); assert.match(String(edit(COPY, p)), /лише в основній теці/, p); }
-  for (const p of ['src/server.js', 'CLAUDE.md', 'ROADMAP.md', 'NEXT.md', 'docs/FACTORY.md', 'docs/decisions/a/b.md', '.claude/settings.json', 'private/notes.md', 'docs/PRODUCT.md.bak']) {
-    for (const root of [HOME, COPY]) { assert.match(String(edit(root, p)), /стратег-межі/, p); assert.equal(edit(root, p, {}), null, `головна сесія: ${p}`); }
+test('designer (план задачі), як і reviewer, лише читає; давня назва architect — теж', () => {
+  for (const agent_type of ['designer', 'architect']) {
+    allowed('Bash', ['git diff origin/main...HEAD', 'cat src/server.js | wc -l', 'git grep -n x'], { agent_type });
+    blocked('Bash', ['npm test', 'git commit -m x', 'rm x', 'sed -i s/a/b/ x', 'gh pr create'], /reviewer-лише-читає/, { agent_type });
   }
-  const s = { agent_type: 'strategist', cwd: COPY };
-  blocked('Bash', [
-    'gh pr merge 4', 'gh pr merge 4 --squash', 'gh pr -R o/r merge 4', 'gh -R o/r pr merge 4', 'gh pr ready 4', 'gh pr close 4', 'gh pr create --title x --body-file f', 'gh api -X PUT repos/o/r/pulls/4/merge', 'gh api repos/o/r/issues -f title=x',
-    'gh release create v1', 'gh issue close 3', 'gh workflow run x', 'git push', 'git push origin main', 'git push origin HEAD:main', 'git push -u origin rishennia-x:main', 'git push --force origin rishennia-x', 'git merge x', 'git reset --hard',
-    'git rebase main', 'echo x > src/a.js', 'rm src/a.js', 'cp docs/decisions/a.md README.md', 'cp -t src docs/decisions/a.md', 'npm version 9.9.9', `node -e "require('fs').writeFileSync('src/a.js','')"`,
-  ], /стратег-межі/, s);
-  blocked('Bash', ['sed -i s/a/b/ CLAUDE.md'], /не змінює цей файл: CLAUDE\.md/, s);
-  blocked('Bash', ['echo x > docs/PRODUCT.md', 'cp docs/decisions/a.md docs/PRODUCT.md', 'sed -i s/a/b/ docs/PRODUCT.md', 'cd docs && cat a > PRODUCT.md'], /лише інструментом Edit/, s);
-  allowed('Bash', [
-    'gh issue list --state open', 'gh issue view 3 --json body', 'gh issue edit 3 --remove-label потрібна-людина', 'gh pr list', 'gh release list', 'git log --oneline -5', 'git fetch origin', 'git add docs/decisions', 'git push -u origin rishennia-2026-12-16-x',
-    "sed -i 's/погоджено/замінено/' docs/decisions/2026-12-16-x.md", 'ls -t ../../../private/night-reports', 'echo x > ../../../private/strateg/a.md', 'cp .github/ISSUE_TEMPLATE/zadacha.md ../../../private/strateg/z.md',
-    'git worktree add .claude/worktrees/rishennia-y -b rishennia-y --no-track origin/main',
-  ], s);
 });
 
 test('нічна зміна: лише чернетка PR з гілки night/*, яка пройшла ворота і не чіпає правил', () => {

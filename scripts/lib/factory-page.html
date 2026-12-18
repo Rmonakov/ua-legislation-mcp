@@ -148,12 +148,13 @@
       <div class="scroll"><table>
         <thead><tr><th scope="col">Що ви хочете</th><th scope="col">Куди йти</th><th scope="col">Що написати</th></tr></thead>
         <tbody>
-          <tr><td>Обговорити ідею чи пріоритети, відповісти на питання</td><td>новий чат</td><td class="say">/strateg і ваша думка</td></tr>
-          <tr><td>Прочитати, що зроблено</td><td>чат «Нічна зміна» у списку ліворуч</td><td class="soft">лише прочитати</td></tr>
-          <tr><td>Прийняти зроблене або відхилити</td><td>новий чат</td><td class="say">Злий збірку / Злий збірку без №… / Злий PR №… / Не зливай PR №…</td></tr>
-          <tr><td>Зробити щось конкретне зараз</td><td>новий чат</td><td class="say">Візьми задачу …</td></tr>
-          <tr><td>Запустити зміну вдень</td><td>новий чат</td><td class="say">/nichna-zmina</td></tr>
-          <tr><td>Подивитися, чого заводик навчився</td><td>новий чат</td><td class="say">/retro</td></tr>
+          <tr><td>Обговорити ідею чи пріоритети, відповісти на питання</td><td>чат архітектора</td><td class="say">ваша думка (перший раз — <b>/arkhitektor</b>)</td></tr>
+          <tr><td>Дізнатися, що зроблено й що чекає на вас</td><td>чат архітектора</td><td class="say">Що нового?</td></tr>
+          <tr><td>Прийняти зроблене або відхилити</td><td>чат архітектора</td><td class="say">Зливай (або Злий збірку / Злий PR №…) / Зливай без №… / Не зливай №…</td></tr>
+          <tr><td>Зробити щось конкретне зараз</td><td>чат архітектора</td><td class="say">Візьми задачу …</td></tr>
+          <tr><td>Випустити нову версію</td><td>чат архітектора</td><td class="say">Реліз</td></tr>
+          <tr><td>Запустити зміну вдень</td><td>чат архітектора</td><td class="say">Запусти зміну</td></tr>
+          <tr><td>Подивитися, чого заводик навчився</td><td>чат архітектора</td><td class="say">Що пропонує ретроспектива?</td></tr>
           <tr><td>Зупинити</td><td>чат зміни, що йде</td><td class="soft">кнопка зупинки; щоб не запускалася вночі — вимкнути «Нічна зміна» в розділі Scheduled</td></tr>
         </tbody>
       </table></div>
@@ -202,13 +203,14 @@ const NIGHT = [1, 30];
 
 const STAGES = [
   ['1', 'Ворота, черга задач, агенти, запобіжник, зміна за розкладом, захист main', 'ok', 'працює'],
-  ['2а', 'Рамка продукту, журнал рішень, стратег', 'ok', 'працює'],
+  ['2а', 'Рамка продукту, журнал рішень; з 17.12 — архітектор: один чат власника', 'ok', 'працює; команда /arkhitektor'],
   ['4', 'Ретроспектива: пропонує, як не повторювати тих самих вад', 'ok', 'збудовано; запуск — /retro, розкладу ще немає'],
   ['3а', 'Інтегратор: готові задачі перевіряються разом, у гілці nightly', 'ok', 'збудовано; вмикає власник'],
-  ['2б', 'Планувальник, перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'після 5 чистих змін, з них 2 нічні; 60 % узятих задач — до PR'],
+  ['2б', 'Планувальник: задачі з погоджених рішень пише архітектор, власник може сказати «ні»', 'ok', 'почато 17.12.2026'],
+  ['2б', 'Перевірка задач скриптом, доказ «тест падає на старому коді»', '', 'окреме «так» власника: це зміна воріт'],
   ['3б', 'Два виконавці одночасно', '', 'лише якщо бракуватиме часу, а не ліміту'],
 ];
-const ROLE = { architect: 'план', implementer: 'код', reviewer: 'рецензент', 'rules-reviewer': 'перевірка правил' };
+const ROLE = { designer: 'план', architect: 'план', implementer: 'код', reviewer: 'рецензент', 'rules-reviewer': 'перевірка правил' };
 
 const $ = (id) => document.getElementById(id);
 /** Вузол: рядки — лише текстом, тож чужа назва задачі не стане розміткою. */
@@ -514,7 +516,7 @@ function linesOf(z, issues, now) {
       ? { ...ran, ...(old ? { review: { ...ran.review, text: 'бачив попередній код' } } : {}), gate: gate.ok && ran.gate?.cls === 'ok' ? ran.gate : { cls: gate.ok ? 'ok' : gate.ok === null ? '' : 'fail', fill: gate.ok === null ? 0 : 1, text: gate.text } } : {};
     const asks = /чекає вашої відповіді$/.test(why || '');
     out.you.push({ key: `pr-${i.number}`, box: isBuild(i) ? 'Збірка' : n ? `№${n}` : `PR ${i.number}`, title: i.title, url: link(i), at: 'you', tone: 'you', marks: path,
-      say: asks ? 'Є питання до вас: /strateg' : why ? `PR ${i.number}: зливати рано` : isBuild(i) ? 'Злий збірку' : `Злий PR №${i.number}`, ask: !why,
+      say: asks ? 'Є питання до вас: чат архітектора' : why ? `PR ${i.number}: зливати рано` : isBuild(i) ? 'Злий збірку' : `Злий PR №${i.number}`, ask: !why,
       note: asks ? `Є PR ${i.number}, але зливати його рано` : why || (isBuild(i) ? 'Ворота: пройдено. Перед злиттям її ще звірять із main' : steps.some((s) => s.stage === 'review') ? null : 'Ворота: пройдено. Чи дивився рецензент, журнал не знає') });
   }
 
@@ -522,7 +524,7 @@ function linesOf(z, issues, now) {
   const open = (label) => sortTasks(issues.filter((i) => !i.pr && i.labels.includes(label) && !seen.has(i.number) && !openPr(i.number, issues)));
   for (const i of open('потрібна-людина')) {
     const steps = [...z.trail].filter(([b]) => taskOf(b) === i.number).map(([, s]) => s).sort((a, b) => ms(a.at(-1).start) - ms(b.at(-1).start)).at(-1) || [];
-    out.you.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: steps.findLast((s) => s.stage)?.stage || 'queue', tone: 'you', marks: marks(steps), say: 'Є питання до вас: /strateg' });
+    out.you.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: steps.findLast((s) => s.stage)?.stage || 'queue', tone: 'you', marks: marks(steps), say: 'Є питання до вас: чат архітектора' });
   }
   for (const i of open('можна-вночі').filter((x) => !x.labels.includes('потрібна-людина'))) out.queue.push({ key: i.number, box: `№${i.number}`, title: i.title, url: link(i), at: 'queue', marks: {} });
   return out;
@@ -636,7 +638,7 @@ function renderBoard(z, now) {
     ...(rows.lost.length ? group('Зв’язок втрачено', rows.lost) : []),
     ...(rows.work.length ? group('У роботі', rows.work) : []),
     ...(known.note ? [el('p', { class: 'none' }, known.note)] : []),
-    ...(known.issues ? [...group('Чекає на вас', rows.you, 'Нічого: відкритих пропозицій і питань немає.'), ...group('У черзі', rows.queue, 'Порожня. Нові задачі дає розмова: /strateg')] : []),
+    ...(known.issues ? [...group('Чекає на вас', rows.you, 'Нічого: відкритих пропозицій і питань немає.'), ...group('У черзі', rows.queue, 'Порожня. Нові задачі пише архітектор з погоджених рішень')] : []),
   );
   $('stats').replaceChildren(...stats.map(([n, what, cls]) => el('div', { class: `stat ${cls}` }, el('b', {}, String(n)), el('span', {}, what))));
 

@@ -3,7 +3,8 @@
 
 import { branchOf, note } from '../../scripts/lib/factory-log.mjs';
 
-const ROLES = new Set(['architect', 'implementer', 'reviewer', 'rules-reviewer']);
+// architect — давня назва designer (до 17.12.2026): її ще можуть запустити копії зі старими інструкціями.
+const ROLES = new Set(['designer', 'architect', 'implementer', 'reviewer', 'rules-reviewer']);
 
 try {
   let text = '';

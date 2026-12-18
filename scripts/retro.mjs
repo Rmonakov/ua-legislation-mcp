@@ -21,7 +21,7 @@ export const RETRO = {
   maxProposals: 5,
   maxLength: { title: 90, what: 220 }, // довше обрізалося б у звіті на півслові
   repeatedIn: 2, // у стількох різних задачах те саме зауваження — уже не випадок
-  clean: { shifts: 5, nights: 2, share: 60 }, // умови планувальника: docs/decisions/2026-12-16-zavodyk.md
+  clean: { shifts: 5, nights: 2, share: 60 }, // чиста зміна — з docs/decisions/2026-12-16-zavodyk.md; етап 2б почато раніше за цю умову (рішення 17.12.2026), лічба лишилася мірою якості
 };
 /** Мітка задачі про ваду, яку ворота й рецензент пропустили: після неї лічба чистих змін починається знову. */
 export const MISSED = 'пропустили-ворота';
@@ -198,7 +198,7 @@ export function reportText(list, d, date) {
     const k = d.findings.find((x) => x.kind === kind);
     out.push(`Повторюється: ${k.what} — задач ${k.tasks.length}${k.tasksBefore === null ? '' : ` (попередні ${d.days} днів — ${k.tasksBefore})`}.`);
   }
-  for (const x of d.followUp.slice(-2)) out.push(`Після пропозиції ${ua(x.date)} «${line(x.title, 60)}»: задач із цією вадою було ${x.then}, ${x.now === null ? 'скільки тепер — не видно' : `стало ${x.now}`} (чи її виконано — знає стратег).`);
+  for (const x of d.followUp.slice(-2)) out.push(`Після пропозиції ${ua(x.date)} «${line(x.title, 60)}»: задач із цією вадою було ${x.then}, ${x.now === null ? 'скільки тепер — не видно' : `стало ${x.now}`} (чи її виконано — знає архітектор).`);
   const dark = unknowns(d);
   if (dark.length) out.push(`Чого не видно: ${dark.join('; ')}.`);
   out.push('');
@@ -207,7 +207,7 @@ export function reportText(list, d, date) {
     const proof = p.evidence.map((e) => (e.issue ? `вада №${e.issue}` : e.pr ? `відхилений PR №${e.pr}` : e.task ? `№${e.task}` : `зміна ${e.shift}`));
     out.push(`${n + 1}. ${line(p.title, RETRO.maxLength.title)}. ${line(p.what, RETRO.maxLength.what)} Доказ: ${[...new Set(proof)].join(', ')}. ${whoDoes(p) === 'зі-мною' ? 'Робити разом із вами.' : 'Заводик зробить сам.'}`);
   });
-  if (list.length) out.push('', 'Обговорити й погодити — новий чат: /strateg');
+  if (list.length) out.push('', 'Обговорити й погодити — у чаті архітектора (/arkhitektor)');
   return `${out.join('\n')}\n`;
 }
 
