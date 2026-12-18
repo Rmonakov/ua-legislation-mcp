@@ -9,10 +9,9 @@
 // наслідків яких не перевірено. Формат списку — у scripts/lib/offline.mjs (поле "amendments").
 // У результаті є уривки текстів справ, тож зберігайте його поза репозиторієм.
 
-import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { actFailure, openForCases, option, readCases, readInput, shorten as short, textHash } from './lib/offline.mjs';
+import { actFailure, openForCases, openLinks, option, readCases, readInput, rememberCards, shorten as short, textHash } from './lib/offline.mjs';
 
 /**
  * Скільки пов'язаних актів переглядати на один змінюваний (акти з кешу — першими). Людині сервер переглядає до 15, але це довго,
@@ -73,27 +72,6 @@ export async function evaluateCases(cases, { mod, client, index, dicts, links })
     }
   }
   return { tool: 'check_amendment_effects', indexDate: index.loadedFrom || null, indexFile: index.file, linksDate: links.loadedAt, cases: out };
-}
-
-/** Набір зв'язків з кешу (index/links.csv), без перевірки свіжості: оновлює його лише сервер. */
-async function openLinks({ mod, client }) {
-  const { LinksStore } = await mod('links.js');
-  const links = new LinksStore(null, client.cfg);
-  if (!fs.existsSync(links.file)) throw Object.assign(new Error('У кеші немає набору зв\'язків (index/links.csv). Спершу запустіть сервер і викличте get_act_links.'), { kind: 'no_index' });
-  links._load();
-  if (!links.table?.count) throw Object.assign(new Error('Набір зв\'язків у кеші (index/links.csv) порожній або пошкоджений.'), { kind: 'no_index' });
-  links.loadedAt = fs.statSync(links.file).mtimeMs;
-  return links;
-}
-
-/** Сервер питає про картку кожного з десятків тисяч пов'язаних актів; кеш під час прогону не змінюється, тож читаємо її раз. */
-function rememberCards(client) {
-  const peek = client.peekCard.bind(client);
-  const seen = new Map();
-  client.peekCard = (nreg) => {
-    if (!seen.has(nreg)) seen.set(nreg, peek(nreg));
-    return seen.get(nreg);
-  };
 }
 
 async function main(argv) {
