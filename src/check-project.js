@@ -1103,7 +1103,7 @@ export function projectView(res) {
     const item = refItem(row);
     for (const issue of item?.issues || []) {
       if (/^(?:елемент «|не вдалося перевірити|на дату перевірки)/u.test(issue)) continue;
-      const rec = { nreg: row.r.doc.nreg, issue, mention: row.m.raw, lines: [] };
+      const rec = { nreg: row.r.doc.nreg, issue, mention: row.m.raw, lines: [], tableLines: [] };
       if (/^у базі немає відомостей/u.test(issue)) {
         regMissing.push({ ...rec, line: row.m.line });
         continue;
@@ -1117,20 +1117,43 @@ export function projectView(res) {
       actRows.get(key).lines = uniq([...actRows.get(key).lines, row.m.line]);
     }
   }
-  // Змінюваний акт, якого перевірка посилань не побачила: його стан і реквізити — з перевірки змін.
+  // Акт, названий лише в порівняльній таблиці: змін до нього в тексті немає, тож місце зауваження — рядок таблиці з його назвою.
+  const tableOnly = new Map(); // акт → { tableLines, heading }
+  for (const b of rep.table?.blocks || []) {
+    if (!b.nreg || rep.acts.get(b.nreg)?.list.length) continue;
+    if (!tableOnly.has(b.nreg)) tableOnly.set(b.nreg, { tableLines: [], heading: b.heading });
+    tableOnly.get(b.nreg).tableLines.push(b.line);
+  }
+  const tableWhere = (tableLines, heading) => `${atLines(tableLines)} таблиці: ${inQuotes(heading, 130)}`;
+  // Змінюваний акт (чи акт лише з таблиці), якого перевірка посилань не побачила: його стан і реквізити — з перевірки змін.
   for (const a of rep.acts.values()) {
-    if (!a.list.length) continue;
-    const seen = [...actRows.values()].filter((x) => x.nreg === a.nreg).map((x) => x.issue);
+    const only = a.list.length ? null : tableOnly.get(a.nreg);
+    if (!a.list.length && !only) continue;
+    const seen = [...actRows.values()].filter((x) => x.nreg === a.nreg);
     const status = { 1: 'акт втратив чинність', 3: 'дію акта зупинено', 6: 'акт не набрав чинності' }[a.summary?.status?.code ?? a.doc.status];
     for (const issue of [...(a.issues || []), ...(status ? [status] : [])]) {
-      if (seen.includes(issue) || /^у базі немає відомостей/u.test(issue)) continue;
-      if (!ACT_ISSUE.some(([re]) => re.test(issue))) {
-        if (!oddIssues.some((x) => x.nreg === a.nreg && x.issue === issue)) oddIssues.push({ nreg: a.nreg, issue, mention: a.list[0].act?.raw || a.doc.title, line: a.list[0].line });
+      const had = seen.find((x) => x.issue === issue);
+      if (had) {
+        // Те саме вже сказала перевірка посилань: не дублюємо, лише дописуємо рядки таблиці.
+        if (only) had.tableLines = uniq([...had.tableLines, ...only.tableLines]);
         continue;
       }
-      actRows.set(`${a.nreg}|${issue}`, { nreg: a.nreg, issue, mention: a.list[0].act?.raw || a.doc.title, lines: uniq(a.list.map((ins) => ins.line)) });
+      if (/^у базі немає відомостей/u.test(issue)) {
+        if (only && !regMissing.some((x) => x.nreg === a.nreg)) regMissing.push({ nreg: a.nreg, issue, mention: only.heading, line: only.tableLines[0], table: true });
+        continue;
+      }
+      if (!ACT_ISSUE.some(([re]) => re.test(issue))) {
+        if (!oddIssues.some((x) => x.nreg === a.nreg && x.issue === issue)) {
+          oddIssues.push(only ? { nreg: a.nreg, issue, mention: only.heading, line: only.tableLines[0], table: true } : { nreg: a.nreg, issue, mention: a.list[0].act?.raw || a.doc.title, line: a.list[0].line });
+        }
+        continue;
+      }
+      actRows.set(`${a.nreg}|${issue}`, only
+        ? { nreg: a.nreg, issue, mention: only.heading, lines: [], tableLines: only.tableLines }
+        : { nreg: a.nreg, issue, mention: a.list[0].act?.raw || a.doc.title, lines: uniq(a.list.map((ins) => ins.line)), tableLines: [] });
     }
   }
+  const lineWord = (x) => `рядок ${x.line}${x.table ? ' таблиці' : ''}`;
   const badActs = new Set();
   for (const x of actRows.values()) {
     badActs.add(x.nreg);
@@ -1142,8 +1165,9 @@ export function projectView(res) {
       const near = found.filter((row) => row.r.doc.nreg === x.nreg && row.m.line <= c.line).map((row) => row.m.line);
       return !near.length || x.lines.includes(Math.max(...near));
     });
+    const where = x.lines.length ? `${refWhere(x.lines, x.mention)}${x.tableLines.length ? ` і ${atLines(x.tableLines)} таблиці` : ''}` : tableWhere(x.tableLines, x.mention);
     addFix({
-      group: GROUP.reference, lines: x.lines, acts: [x.nreg], changes: hang.map((c) => c.n), references: [x.mention], where: refWhere(x.lines, x.mention),
+      group: GROUP.reference, lines: x.lines, tableLines: x.tableLines, acts: [x.nreg], changes: hang.map((c) => c.n), references: [x.mention], where,
       wrong: `${wrong}${hang.length ? `. Від цього залежать і зміни до нього (${atLines(hang.map((c) => c.line))})` : ''}`, todo,
     });
   }
@@ -1226,8 +1250,9 @@ export function projectView(res) {
   }
   if (oddIssues.length) {
     addSelf({
-      kind: 'other', lines: uniq(oddIssues.map((x) => x.line)), acts: uniq(oddIssues.map((x) => x.nreg)), title: 'Зауваження до згаданих актів', all: oddIssues,
-      text: listed(oddIssues, (x) => `рядок ${x.line} — ${actIn(x.nreg, 0, 60)}: ${human(x.issue)}`),
+      kind: 'other', lines: uniq(oddIssues.filter((x) => !x.table).map((x) => x.line)), tableLines: uniq(oddIssues.filter((x) => x.table).map((x) => x.line)),
+      acts: uniq(oddIssues.map((x) => x.nreg)), title: 'Зауваження до згаданих актів', all: oddIssues,
+      text: listed(oddIssues, (x) => `${lineWord(x)} — ${actIn(x.nreg, 0, 60)}: ${human(x.issue)}`),
     });
   }
   // Застереження до самого акта, якого звіт не знає.
@@ -1263,8 +1288,9 @@ export function projectView(res) {
   }
   if (regMissing.length) {
     addSelf({
-      kind: 'registration', lines: uniq(regMissing.map((x) => x.line)), acts: uniq(regMissing.map((x) => x.nreg)), title: "Реєстрація в Мін'юсті",
-      text: `${listed(regMissing, (x) => `рядок ${x.line} — ${actIn(x.nreg, 0, 60)}`)}: у базі немає відомостей про неї, звірити дату й номер реєстрації нема з чим`,
+      kind: 'registration', lines: uniq(regMissing.filter((x) => !x.table).map((x) => x.line)), tableLines: uniq(regMissing.filter((x) => x.table).map((x) => x.line)),
+      acts: uniq(regMissing.map((x) => x.nreg)), title: "Реєстрація в Мін'юсті",
+      text: `${listed(regMissing, (x) => `${lineWord(x)} — ${actIn(x.nreg, 0, 60)}`)}: у базі немає відомостей про неї, звірити дату й номер реєстрації нема з чим`,
     });
   }
   const viaOther = found.filter((row) => row.r.via === 'alias' || row.r.via === 'context');
@@ -1300,11 +1326,12 @@ export function projectView(res) {
     });
   }
   // Стан акта, який не означає ні «чинний», ні «втратив чинність».
-  const odd = uniq([...refs.acts.keys(), ...[...rep.acts.values()].filter((a) => a.list.length).map((a) => a.nreg)]).filter((n) => statusOf(n) && !IN_FORCE.has(statusOf(n).code) && ![1, 3, 6].includes(statusOf(n).code));
+  const odd = uniq([...refs.acts.keys(), ...[...rep.acts.values()].filter((a) => a.list.length).map((a) => a.nreg), ...tableOnly.keys()]).filter((n) => statusOf(n) && !IN_FORCE.has(statusOf(n).code) && ![1, 3, 6].includes(statusOf(n).code));
   if (odd.length) {
     addSelf({
-      kind: 'status', acts: odd, changes: odd.flatMap((n) => of(n).map((c) => c.n)), lines: uniq(found.filter((x) => odd.includes(x.r.doc.nreg)).map((x) => x.m.line)), title: 'Чинність акта',
-      text: `${listed(odd, (n) => `${actIn(n)} — у базі стан «${statusOf(n).label}»`, (n) => linesOf(n)[0] ?? of(n)[0]?.line)}. Звірте, чи діють згадані норми`,
+      kind: 'status', acts: odd, changes: odd.flatMap((n) => of(n).map((c) => c.n)), lines: uniq(found.filter((x) => odd.includes(x.r.doc.nreg)).map((x) => x.m.line)),
+      tableLines: uniq(odd.flatMap((n) => tableOnly.get(n)?.tableLines || [])), title: 'Чинність акта',
+      text: `${listed(odd, (n) => `${actIn(n)} — у базі стан «${statusOf(n).label}»`, (n) => linesOf(n)[0] ?? of(n)[0]?.line ?? tableOnly.get(n)?.tableLines[0])}. Звірте, чи діють згадані норми`,
     });
   }
   // Змінюваний акт тут не повторюємо, лише якщо про нього вже сказано вище (а елементів, згаданих поза змінами, немає).
