@@ -180,13 +180,16 @@ test('check_amendments: «визнати таким, що втратив чин�
 test('check_amendments: нерозібрані рядки не змінюють статусів розібраних інструкцій', async () => {
   // Розбір того самого тексту: з рядками «не розібрано» і без них — розібрані інструкції ті самі, змінилися лише номери.
   const text = UNPARSED.join('\n');
-  const strip = (xs) => xs.map(({ n, ...x }) => x);
+  // Номери теж ті самі: на них посилаються перенумерації («вважати відповідно …» — renumber.after). Нові записи — після них.
   const plain = parseInstructions(text).instructions;
   const all = parseInstructions(text, { missed: true }).instructions;
-  assert.deepEqual(strip(all.filter((x) => !x.missed)), strip(plain));
-  assert.deepEqual(all.filter((x) => x.missed).map((x) => x.line), UNPARSED_LINES);
-  assert.deepEqual(all.map((x) => x.n), all.map((_, k) => k + 1), 'номери — по порядку рядків');
-  assert.deepEqual(all.map((x) => x.line), [...all.map((x) => x.line)].sort((a, b) => a - b));
+  assert.deepEqual(all.slice(0, plain.length), plain);
+  assert.deepEqual(all.slice(plain.length).map((x) => [x.n, x.line, x.missed]), UNPARSED_LINES.map((l, k) => [plain.length + k + 1, l, true]));
+  const renumbered = `1. Внести до ${REGISTER_ACT}, такі зміни:\n1) визнати пункт 10 таким, що втратив чинність;\n2) пункт 4 виключити.\nУ зв'язку з цим пункти 5–9 вважати відповідно пунктами 4–8;\n3) доповнити пунктом 19 такого змісту:\n«19. Новий пункт.».`;
+  const [a, b] = [parseInstructions(renumbered).instructions, parseInstructions(renumbered, { missed: true }).instructions];
+  assert.ok(a.some((x) => x.op === 'renumber' && x.renumber.after === 1), 'передумова: перенумерація посилається на зміну № 1');
+  assert.deepEqual(b.slice(0, a.length), a);
+  assert.deepEqual(b.slice(a.length).map((x) => x.line), [2]);
 
   // Перевірка: ті самі зміни з нерозібраними рядками між ними й після них — статуси, елементи, застереження ті самі.
   const lines = PROJECT.split('\n');

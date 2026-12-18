@@ -731,11 +731,6 @@ function annexedNotes(out, srcLines, { codes, docAct }) {
     }
     added.push({ n: 0, line, raw: l.length > 300 ? `${l.slice(0, 299)}…` : l, act: actView(act), attachment: null, status: 'unsupported', reason, op: null, annexed: true });
   }
-  insertNotes(out, added);
-}
-
-/** Нові записи (n: 0) — серед інструкцій за порядком рядків; номери всіх — наново, посилання на номер (renumber.after) — теж. */
-function insertNotes(out, added) {
   if (!added.length) return;
   out.push(...added);
   out.sort((a, b) => a.line - b.line || (a.n || Infinity) - (b.n || Infinity));
@@ -753,13 +748,15 @@ const MISSED_BLOCK_REASON = 'схоже на зміну, але сервер ї�
  * автоматично» чи «не розпізнано»: інакше check_amendments про них мовчав би, і людина вважала б перевіреним усе (правило 8).
  * Самої зміни не розбираємо. check_project передає ці записи в missedChanges, тож удруге той самий рядок він не називає.
  * Заголовок «Внести … такі зміни:» без жодної розібраної зміни й непереглянутий кінець задовгого тексту називає лише check_project.
+ * Номерів розібраних інструкцій не змінюємо (на них посилається renumber.after): нові записи — у кінці, за порядком рядків.
  */
 function missedNotes(out, src) {
-  const added = missedChanges(src, out).filter((x) => !x.head && !x.rest).map((x) => ({
-    n: 0, line: x.line, raw: x.text.replace(/[\s:;,]+$/u, ''), act: null, attachment: null, op: null, missed: true,
-    status: x.block ? 'unrecognized' : 'unsupported', reason: x.block ? MISSED_BLOCK_REASON : MISSED_REASON,
-  }));
-  insertNotes(out, added);
+  for (const x of missedChanges(src, out).filter((y) => !y.head && !y.rest)) {
+    out.push({
+      n: out.length + 1, line: x.line, raw: x.text.replace(/[\s:;,]+$/u, ''), act: null, attachment: null, op: null, missed: true,
+      status: x.block ? 'unrecognized' : 'unsupported', reason: x.block ? MISSED_BLOCK_REASON : MISSED_REASON,
+    });
+  }
 }
 
 /**

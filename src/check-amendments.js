@@ -230,6 +230,8 @@ export function reportView(rep) {
     if (r.status === 'unrecognized' || r.status === 'unsupported') unrecognized.push(it);
     else items.push(it);
   }
+  // Рядки, схожі на зміни, яких розбір не показав, мають номери після розібраних (parseInstructions, missed) — людині — за порядком рядків.
+  unrecognized.sort((a, b) => a.line - b.line || a.n - b.n);
   const acts = [...rep.acts.values()].map((a) => ({
     nreg: a.nreg,
     title: a.summary?.title || a.doc.title,
