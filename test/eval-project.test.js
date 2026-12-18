@@ -46,13 +46,17 @@ const PROJECT = [
   'КАБІНЕТ МІНІСТРІВ УКРАЇНИ',
   'ПОСТАНОВА',
   'Про внесення змін до Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним',
-  'Відповідно до статті 99 Закону України «Про доступ до публічної інформації» Кабінет Міністрів України постановляє:',
+  // Дата закону — не та, і статті 99 немає: два різні рядки «Виправити» про той самий рядок проєкту.
+  'Відповідно до статті 99 Закону України від 14 січня 2011 р. № 2939-VI «Про доступ до публічної інформації» Кабінет Міністрів України постановляє:',
   `Внести до ${ORDER}, такі зміни:`,
   '1) у пункті 3 слова «методологічні принципи» замінити словами «методичні засади»;',
   '2) абзац другий пункту 6 виключити;',
   '3) пункт 7 викласти в такій редакції:',
   '«7. Реєстр ведеться державною мовою.»;',
-  '4) у тексті Порядку слово «Мін’юст» в усіх відмінках замінити словом «Міністерство юстиції» у відповідному відмінку.',
+  '4) у тексті Порядку слово «Мін’юст» в усіх відмінках замінити словом «Міністерство юстиції» у відповідному відмінку;',
+  '5) у пункті 10 слова «скріплена печаткою органу» замінити словами «підписана керівником органу»;',
+  '6) доповнити пунктом 18 такого змісту:',
+  '«18. Доступ до Реєстру є безоплатним.».',
   'Врахувати Регламент (ЄС) 2016/679 та постанову Кабінету Міністрів України від 7 липня 2021 р. № 9199.',
 ].join('\n');
 const TABLE = [
@@ -77,6 +81,9 @@ test('справжній звіт: знахідки всіх трьох інст
     'check_references: згадка', 'check_references: нерозпізнана згадка', 'check_references: акт ЄС',
     'check_amendment_effects: посилання на змінюваний елемент', 'check_amendment_effects: переглянуто не всі акти',
   ]) assert.ok(what.has(w), w);
+  // Помилки змін усіх видів: елемента немає, слів немає, номер зайнятий; і зміна, якої сервер не розбирає.
+  const statuses = new Set(s.amendments.items.concat(s.amendments.unrecognized).map((x) => x.status));
+  for (const st of ['no_element', 'no_words', 'numbering', 'unsupported']) assert.ok(statuses.has(st), st);
   assert.deepEqual(r.lost, []);
   assert.deepEqual(r.conflicts, []);
   assert.deepEqual(r.stray, []);
@@ -102,6 +109,16 @@ test('звіт без розділу «Виправити» — зниклі п�
     assert.ok(lost.has(w), w);
   }
   assert.ok(r.lost.some((x) => x.what === 'згадка' && x.line === 4), 'стаття 99, якої немає');
+});
+
+test('пункт, що перелічує всі зміни до акта («є ще пізніші редакції»), не заміняє рядків «Виправити» про помилки змін', async () => {
+  const { v, s } = await run();
+  const all = [...s.amendments.items, ...s.amendments.unrecognized].map((x) => x.n);
+  const future = { kind: 'future', changes: all, lines: [], tableLines: [], acts: ['376-2001-п'], title: 'Майбутня редакція', text: 'є ще пізніші редакції' };
+  const r = projectLosses({ ...v, fix: [], self: [...v.self, future] }, s);
+  const errors = v.fix.filter((f) => f.group >= 2 && f.group <= 4).flatMap((f) => f.changes);
+  assert.equal(errors.length, 3);
+  assert.deepEqual(r.lost.filter((x) => x.what === 'зміна').map((x) => x.n).sort(), errors.sort());
 });
 
 test('зміна із зауваженням у «Без зауважень» — суперечність, а не лише втрата', async () => {
@@ -145,8 +162,12 @@ test('зауваження до згадки — кожне окремо: пун
   };
   const note = (x) => ({ lines: [5], acts: ['9105-20'], changes: [], tableLines: [], ...x });
   const report = (fix, self) => ({ fix, self, clean: { changes: [], acts: [], text: [] }, notCompared: { selfRefs: 0, drafts: 0 } });
-  // Лише рядок «Виправити» про цю згадку: статті немає, назва інша — названо; скорочена назва й зупинена дія — ні.
-  const fix = [note({ references: ['Закону «Про облік»'] })];
+  // Рядки «Виправити» про посилання (група 5): «статті немає» і «назва інша» — різні рядки, і один не покриває іншого.
+  const elementRow = note({ group: 5, references: ['Закону «Про облік»'], todo: 'Виправити посилання' });
+  const actRow = note({ group: 5, references: ['Закону «Про облік»'], todo: 'Виправити назву' });
+  assert.deepEqual(projectLosses(report([elementRow], []), s).lost.map((x) => x.remark), ['act', 'suspended', 'alias']);
+  assert.deepEqual(projectLosses(report([actRow], []), s).lost.map((x) => x.remark), ['element-missing', 'suspended', 'alias']);
+  const fix = [elementRow, actRow];
   assert.deepEqual(projectLosses(report(fix, []), s).lost.map((x) => x.remark), ['suspended', 'alias']);
   assert.deepEqual(projectLosses(report(fix, [note({ kind: 'suspended' }), note({ kind: 'alias' })]), s).lost, []);
   // Пункт того самого виду, але про інший акт чи інший рядок, — не те саме.
@@ -174,11 +195,77 @@ test('акт у «Без зауважень» («чинний, назва й р�
   assert.deepEqual(conflicts(tools(act, { ...mention, issues: ['назва інша: в базі «Про облік зразків»'] })), ['check_references: назва інша: в базі «Про облік зразків»']);
 });
 
+/** Відповіді окремих інструментів для синтетичних прикладів: лише те, що задано. */
+const toolsOf = ({ items = [], acts = [], mentions = [] } = {}) => ({
+  amendments: { items, unrecognized: [], acts, table: null },
+  references: {
+    items: mentions, unresolved: [], euActs: [], quotes: [], skipped: [], future: [], selfRefs: 0, drafts: 0,
+    summary: { elements: { total: 0, missing: 0, unchecked: 0, recount: 0, suspended: 0 }, quotes: { exact: 0 } },
+  },
+  effects: { acts: [], unverified: [] },
+});
+const reportOf = ({ clean = [], text = [] } = {}) => ({ fix: [], self: [], clean: { changes: clean, acts: [], text }, notCompared: { selfRefs: 0, drafts: 0 } });
+const change = (x) => ({ n: 1, line: 7, nreg: '9101-2023-п', status: 'ok', label: 'можна застосувати', problems: [], future: [], instruction: 'у пункті 3 слова …', ...x });
+
+test('правила «зведено» — кожне лише на своєму випадку, решта не названого — втрата', () => {
+  const verdict = (s, v, pick = () => true) => {
+    const found = projectLosses(v, s).findings.filter(pick);
+    assert.equal(found.length, 1);
+    return found[0].explained || (found[0].place ? 'у звіті' : 'втрата');
+  };
+  // Елемента немає в чинній редакції, але його додає сам проєкт: звіт називає це посилання в «Без зауважень».
+  const added = toolsOf({ mentions: [{ nreg: '376-2001-п', lines: [5], via: 'number', elements: 'пункту 18: НЕМАЄ', issues: ['елемент «пункту 18» — у тексті немає: Пункт 18.'] }] });
+  const newLine = (l) => reportOf({ text: [`Посилання на нові елементи, які додає сам проєкт: пункт 18 (рядок ${l}).`] });
+  assert.match(verdict(added, newLine(5)), /^новий елемент/u);
+  assert.equal(verdict(added, newLine(6)), 'втрата');
+  // Елемент, який перевірка посилань не визначила, знайшла перевірка зміни на тому самому рядку (зміну можна внести).
+  const twin = (x) => toolsOf({ items: [change(x)], mentions: [{ nreg: '9101-2023-п', lines: [7], via: 'number', elements: 'пункту 3: не перевірено', issues: ['елемент «пункту 3» не перевірено: неоднозначно'] }] });
+  const mention = (x) => x.tool === 'check_references';
+  assert.match(verdict(twin(), reportOf({ clean: [1] }), mention), /^елемент знайдено/u);
+  assert.match(verdict(twin({ future: ['07.02.2026: ЗМІНЮЄТЬСЯ'] }), reportOf(), mention), /^елемент знайдено/u, 'зміна не без зауважень, але елемент знайдено');
+  assert.equal(verdict(twin({ status: 'no_element', label: 'немає такого елемента' }), reportOf(), mention), 'втрата', 'перевірка зміни елемента не знайшла');
+  assert.equal(verdict(twin({ nreg: '9106-2022-п' }), reportOf({ clean: [1] }), mention), 'втрата', 'зміна до іншого акта — не та сама ціль');
+  // Майбутні редакції понад п'ять — у акта, якого проєкт не змінює (лише в таблиці): порівнювати нічого.
+  const act = { nreg: '9102-2024-п', status: 'Чинний', issues: [], error: null, skipped: false, future: [{ more: 6 }] };
+  assert.match(verdict(toolsOf({ acts: [act] }), reportOf()), /^майбутні редакції акта/u);
+  assert.equal(verdict(toolsOf({ acts: [act], items: [change({ nreg: '9102-2024-п' })] }), reportOf({ clean: [1] })), 'втрата', 'акт зі змінами — правило не діє');
+  // Майбутні редакції змінюваного акта, з якими перевірка змін порівняла всі зміни й нічого не знайшла, звіт не повторює.
+  const changed = (future, elements = '—') => {
+    const t = toolsOf({ acts: [{ ...act, future }], items: [change({ nreg: '9102-2024-п' })], mentions: [{ nreg: '9102-2024-п', lines: [2], via: 'number', elements, issues: [] }] });
+    t.references.future = [{ nreg: '9102-2024-п', editions: ['01.01.2027'] }];
+    return t;
+  };
+  const one = [{ edition: '01.01.2027', changed: 0, missing: 0, error: null }];
+  const ref = (x) => x.tool === 'check_references';
+  assert.match(verdict(changed(one), reportOf({ clean: [1] }), ref), /^майбутні редакції змінюваного акта/u);
+  assert.equal(verdict(changed(one, 'пункту 2: є'), reportOf({ clean: [1] }), ref), 'втрата', 'згадано й інші елементи акта — звіт мав сказати');
+  assert.equal(verdict(changed([{ more: 6 }]), reportOf({ clean: [1] }), ref), 'втрата', 'не всі редакції порівняно');
+});
+
+test('зміна до акта, що втратив чинність, у «Без зауважень» — суперечність', () => {
+  const act = { nreg: '9101-2023-п', status: 'Втратив чинність', issues: [], error: null, skipped: false, future: [] };
+  const r = projectLosses(reportOf({ clean: [1] }), toolsOf({ items: [change()], acts: [act] }));
+  assert.deepEqual(r.conflicts.map((x) => x.note), ['check_amendments: акт — Втратив чинність']);
+  assert.equal(r.lost.length, 1, 'і сам стан акта — не названо');
+});
+
+test('цитату до елемента, якого немає, названо в рядку про цей елемент — не втрата', () => {
+  const s = toolsOf();
+  s.references.quotes = [{ line: 9, nreg: '376-2001-п', status: 'not_checked', label: 'не перевірено' }];
+  const row = (wrong) => ({ group: 5, references: ['Порядку'], todo: 'Виправити посилання', lines: [8], acts: ['376-2001-п'], changes: [], tableLines: [], wrong });
+  const v = (wrong) => ({ ...reportOf(), fix: [row(wrong)] });
+  assert.deepEqual(projectLosses(v('Пункту 99 немає. Цитату (рядок 9) через це не звірено'), s).lost, []);
+  assert.equal(projectLosses(v('Пункту 99 немає'), s).lost.length, 1);
+});
+
 test('частки: без розмірів корпусу, мала частка не зникає в округленні', () => {
   assert.equal(share(0, 10), '0 %');
   assert.equal(share(1, 3), '33,33 %');
   assert.equal(share(1, 1e6), 'менше 0,01 %');
   assert.equal(share(0, 0), '—');
+  // Частки справ — до цілого відсотка: з точної частки однієї справи видно, скільки їх усього.
+  assert.equal(share(1, 3, 0), '33 %');
+  assert.equal(share(1, 400, 0), 'менше 1 %');
 });
 
 test('підсумок для людини — лише частки: жодного числа без «%»', () => {
