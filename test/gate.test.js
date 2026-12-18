@@ -11,7 +11,7 @@ import { effectsItems } from '../scripts/eval-effects.mjs';
 import { buildSets } from '../scripts/eval-search.mjs';
 import { LIMITS as REAL_LIMITS, compare as realCompare, confirmKey, effectsCases } from '../scripts/lib/gate-compare.mjs';
 import { readCases } from '../scripts/lib/offline.mjs';
-import { snapshotCache } from '../scripts/gate.mjs';
+import { publicNumbersText, snapshotCache } from '../scripts/gate.mjs';
 import { loadConfig } from '../src/config.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
@@ -171,7 +171,7 @@ test('ворота: інша відповідь про акт — за меже�
   atLimit(N, (n) => [all(0), acts(range(40 - n, (i) => act(i, gone)))], why);
   atLimit(N, (n) => [all(0), acts(range(40 + n, (i) => act(i, gone)))], why); // досі не розпізнана згадка — тепер «визначено»
   assert.equal(compare(all(0), all(40, { ...gone, notes: ['цей акт уже не чинний'] }), LIST).code, 0); // ті самі зауваження іншими словами
-  assert.match(compare(all(0), all(1, { ...gone, failed: true }), LIST).worse.join(), /збої, яких немає в main: справ 1/);
+  assert.match(compare(all(0), all(1, { ...gone, failed: true }), LIST).worse.join(), /збої, яких немає в main: у \d+ % справ/);
 });
 
 test('ворота: зникли застереження при «так»; у порівняльних таблицях збігається більше чи менше, ніж було', () => {
@@ -206,8 +206,8 @@ test('ворота: нову помилку чи «НЕМАЄ» можна пі�
   const said = claims.map(({ key }) => ({ key, verdict: 'правильно' }));
   assert.deepEqual(compare(base, head, LIST, said).worse, []); // і «так», яке зникло через справжню помилку, — не втрата
   // Одна лишилася непідтвердженою — не пройдено: видно, скільки вже звірено.
-  assert.match(compare(base, head, LIST, said.slice(1)).worse.join(), /помилок у перевірці змін більше, ніж у main: 0 → 41, з них підтверджено 40/);
-  assert.match(compare(base, head, LIST, said.slice(0, -1)).worse.join(), /«НЕМАЄ» більше, ніж у main: 0 → 41, з них підтверджено 40/);
+  assert.match(compare(base, head, LIST, said.slice(1)).worse.join(), /помилок у перевірці змін більше, ніж у main: \+41, з них підтверджено 40/);
+  assert.match(compare(base, head, LIST, said.slice(0, -1)).worse.join(), /«НЕМАЄ» більше, ніж у main: \+41, з них підтверджено 40/);
   const bad = compare(base, head, LIST, [{ ...said[0], verdict: 'хибно' }, ...said.slice(1)]);
   assert.match(bad.worse.join(), /визнала хибними: помилка — 1/);
 
@@ -232,8 +232,8 @@ test('ворота: відмінність у будь-якій частині �
 
 test('ворота: більше помилок чи «НЕМАЄ», зникла справжня помилка, збій — 1', () => {
   const same = BASE.references.cases[0].items;
-  assert.match(compare(BASE, run([ins(1, 'no_element'), ins(2, 'no_words'), ins(3, 'unrecognized')], same), LIST).worse.join(), /помилок у перевірці змін більше, ніж у main: 1 → 2/);
-  assert.match(compare(BASE, run(BASE.amendments.cases[0].items, [ref(1, 'missing'), ref(2, 'missing'), ref(3, 'unchecked')]), LIST).worse.join(), /«НЕМАЄ» більше, ніж у main: 1 → 2/);
+  assert.match(compare(BASE, run([ins(1, 'no_element'), ins(2, 'no_words'), ins(3, 'unrecognized')], same), LIST).worse.join(), /помилок у перевірці змін більше, ніж у main: \+1/);
+  assert.match(compare(BASE, run(BASE.amendments.cases[0].items, [ref(1, 'missing'), ref(2, 'missing'), ref(3, 'unchecked')]), LIST).worse.join(), /«НЕМАЄ» більше, ніж у main: \+1/);
 
   const labelled = { ...LIST, amendments: [{ id: 'A', labels: [{ line: 2, verdict: 'справжня' }] }] };
   const softer = run([ins(1, 'ok'), ins(2, 'unrecognized'), ins(3, 'unrecognized')], same);
@@ -244,8 +244,8 @@ test('ворота: більше помилок чи «НЕМАЄ», зникл�
   crash.amendments.cases[0] = { id: 'A', error: 'x is not a function' };
   const c = compare(BASE, crash, LIST);
   assert.equal(c.code, 1);
-  assert.match(c.worse.join(), /збої, яких немає в main: справ 1/);
-  assert.match(compare(BASE, run([ins(1, 'ok'), ins(2, 'no_words'), ins(3, 'failed')], same), LIST).worse.join(), /збої, яких немає в main: справ 1/);
+  assert.match(c.worse.join(), /збої, яких немає в main: у \d+ % справ/);
+  assert.match(compare(BASE, run([ins(1, 'ok'), ins(2, 'no_words'), ins(3, 'failed')], same), LIST).worse.join(), /збої, яких немає в main: у \d+ % справ/);
 });
 
 test('ворота: зникло більше «так», ніж дозволяє межа, — 1', () => {
@@ -277,7 +277,7 @@ test('ворота: нема з чим порівняти — 2, і це не «
   const strangeRef = run(BASE.amendments.cases[0].items, [ref(1, 'found'), ref(2, 'missing'), ref(3, 'новий_стан')]);
   assert.match(compare(BASE, strangeRef, LIST).unverifiable.join(), /перевірка посилань: 1 відповідей зі статусом/);
   const noTexts = run([ins(1, 'offline'), ins(2, 'ok')], BASE.references.cases[0].items);
-  assert.match(compare(noTexts, noTexts, LIST).unverifiable.join(), /перевірка змін: у main не перевірено 1 з 2/);
+  assert.match(compare(noTexts, noTexts, LIST).unverifiable.join(), /перевірка змін: у main не перевірено 50,0 %/);
   // І гірше, і не все перевірено — 1: погіршення вже доведено.
   const both = run([ins(1, 'offline'), ins(2, 'no_words'), ins(3, 'no_element')], BASE.references.cases[0].items);
   assert.equal(compare(BASE, both, LIST).code, 1);
@@ -395,10 +395,10 @@ test('ворота, наслідки: менше переглянутих акт
   const act1 = effect().acts[0];
   const acts = (x) => effects({ acts: [{ ...act1, ...x }] });
   atLimit(LIMITS.effects.fewerActs, (n) => [acts(), acts({ reviewed: reviewed(20 - n) })], /яких гілка більше не переглядає/);
-  assert.match(why(compare(acts(), acts({ failed: 1 }), LIST)), /збої, яких немає в main: справ 1/);
+  assert.match(why(compare(acts(), acts({ failed: 1 }), LIST)), /збої, яких немає в main: у \d+ % справ/);
   const crash = effects();
   crash.effects.cases[0] = { id: 'A', error: 'x is not a function' };
-  assert.match(why(compare(acts(), crash, LIST)), /збої, яких немає в main: справ 1/);
+  assert.match(why(compare(acts(), crash, LIST)), /збої, яких немає в main: у \d+ % справ/);
   assert.equal(compare(crash, acts(), LIST).code, 2);
 
   const offline = compare(acts(), acts({ offline: 1 }), LIST);
@@ -413,13 +413,13 @@ test('ворота, наслідки: менше переглянутих акт
   };
   bad((e) => (e.linksDate = 2), /різними наборами зв'язків/);
   bad((e) => (e.indexDate = 2), /наслідки змін: main і гілка перевірялися за різними переліками/);
-  bad((e) => (e.cases = []), /наслідки змін: немає результату для 1 справ/);
+  bad((e) => (e.cases = []), /наслідки змін: немає результату для \d+ % справ/);
   const share = REAL_LIMITS.offlineShare.effects;
   const part = (k) => acts({ reviewed: reviewed(100 - k), offline: k });
   assert.equal(compare(part(share * 100), part(share * 100), LIST).code, 0);
   assert.match(compare(part(share * 100 + 1), part(share * 100 + 1), LIST).unverifiable.join(), /наслідки змін: у main не перевірено .* бракує кешу/);
   // Main нічого не знаходить — порівнювати нема чого, і це не «пройдено».
-  assert.match(compare(effects(), effects(), LIST, [], REAL_LIMITS).unverifiable.join(), /у main знайдено лише 1 посилань/);
+  assert.match(compare(effects(), effects(), LIST, [], REAL_LIMITS).unverifiable.join(), /у main знайдено менше посилань, ніж задає поріг minHits/);
   assert.match(compare(effects(), effects(), { ...LIST, effects: [] }).unverifiable.join(), /наслідки змін: у списку немає жодної справи/);
 });
 
@@ -454,7 +454,7 @@ test('ворота, пошук: нема з чим порівняти — 2; м�
   assert.match(compare(BASE, s({}, [asked('звичні', 2, 0)]), LIST).unverifiable.join(), /відповідали на різні запити/);
   assert.match(compare(BASE, s({}, []), LIST).unverifiable.join(), /відповідали на різні запити/);
   assert.match(compare(BASE, s({ indexDate: 2 }), LIST).unverifiable.join(), /в різних переліках документів/);
-  assert.match(compare(BASE, BASE, LIST, [], REAL_LIMITS).unverifiable.join(), /main знаходить потрібний акт лише для 1 запитів/);
+  assert.match(compare(BASE, BASE, LIST, [], REAL_LIMITS).unverifiable.join(), /main знаходить потрібний акт у меншій кількості запитів, ніж задає поріг minFound/);
   atLimit(LIMITS.search.fewerDocs, (n) => [s({ docs: 100 }), s({ docs: 100 - n })], /у переліку менше документів/);
 });
 
@@ -616,13 +616,13 @@ test('gate: той самий код — 0; корпус не запускаєт
   const progress = mine.filter((e) => e.done);
   assert.ok(progress.length > 1 && progress.at(-1).done === progress.at(-1).total, JSON.stringify(progress.at(-1)));
   assert.ok(!trail.includes(SECRET));
-  assert.match(full.out, /можна застосувати: 1 → 1/);
-  assert.match(full.out, /помилки: 1 → 1/);
-  assert.match(full.out, /є: 1 → 1/);
-  assert.match(full.out, /НЕМАЄ: 1 → 1/);
-  assert.match(full.out, /посилань знайдено: 1 → 1/);
-  assert.match(full.out, /потрібний акт перший: [1-9]\d* → /);
-  assert.match(full.out, /наслідки змін перевірено частково: на всіх справах, де розпізнано .* \(1\), але пов'язаних актів — до 3 .*; пошук — на \d+ запитах/);
+  // У stdout (він іде в опис PR) — «як у main» чи зміна, без розмірів корпусу прикладів; абсолютні числа — у звіті поза git.
+  for (const s of ['Перевірка змін \\(check_amendments\\)', 'Перевірка посилань \\(check_references\\)', 'Наслідки змін \\(check_amendment_effects\\)', 'Пошук \\(search_acts\\)']) assert.match(full.out, new RegExp(`${s}: усі числа як у main`));
+  assert.doesNotMatch(full.out, /\d+ → \d+|справ зі змінами|текстів із посиланнями|справ: \d|запитів: \d/);
+  const numbers = fs.readFileSync(path.join(tmp, 'reports', reports().at(-1)), 'utf8');
+  for (const row of [/можна застосувати: 1 → 1/, /помилки: 1 → 1/, /є: 1 → 1/, /НЕМАЄ: 1 → 1/, /посилань знайдено: 1 → 1/, /потрібний акт перший: [1-9]\d* → /]) assert.match(numbers, row);
+  assert.match(full.out, /наслідки змін перевірено частково: на всіх справах, де розпізнано .*, але пов'язаних актів — до 3 .*; пошук — на наборі запитів/);
+  assert.doesNotMatch(full.out, /частково[^\n]*\(\d+\)/);
   assert.match(full.out, /Підсумок: ПРОЙДЕНО, код 0/);
 });
 
@@ -634,7 +634,7 @@ test('gate: закомічене погіршення порівнюється �
   try {
     const r = gate();
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /«НЕМАЄ» більше, ніж у main: 1 → 2/);
+    assert.match(r.out, /«НЕМАЄ» більше, ніж у main: \+1/);
     assert.match(r.out, /Увага: у тестах вилучено чи змінено рядків: 1/);
     assert.doesNotMatch(r.out, /змінює самі ворота|незакомічені/);
   } finally {
@@ -651,7 +651,7 @@ test('gate: не вдалося прибрати тимчасову теку (Wi
   try {
     const held = { NODE_OPTIONS: `--require "${busy.replace(/\\/g, '/')}"` };
     const r = gate(['--full'], held);
-    assert.match(r.out, /можна застосувати: 1 → 1/);
+    assert.match(r.out, /Перевірка змін \(check_amendments\): усі числа як у main/);
     assert.match(r.out, /тимчасову теку .*не вдалося прибрати/);
     assert.match(r.out, /залишок давнього прогону .*не вдалося прибрати/);
     assert.equal(r.code, 0, r.out);
@@ -683,6 +683,21 @@ test('gate: попереджає, коли гілка змінює самі во
     fs.writeFileSync(pkg, was);
     for (const d of [path.join(repo, 'scripts'), fresh]) fs.rmSync(d, { recursive: true, force: true });
   }
+});
+
+test('текст воріт для опису PR: «як у main» або зміна, без розмірів корпусу прикладів', () => {
+  const text = publicNumbersText({
+    amendments: { справ: [120, 120], інструкцій: [450, 450], 'можна застосувати': [200, 203], помилки: [40, 37] },
+    references: { 'текстів': [300, 300], є: [210, 210] },
+  });
+  assert.deepEqual(text, [
+    'Перевірка змін (check_amendments): зміни відносно main',
+    '  можна застосувати: +3',
+    '  помилки: −3',
+    'Перевірка посилань (check_references): усі числа як у main',
+  ]);
+  // Жодного абсолютного числа: ні розміру корпусу, ні значень до й після.
+  assert.doesNotMatch(text.join('\n'), /\b(120|450|200|203|40|37|300|210)\b|→/);
 });
 
 test('знімок кешу: стара версія файла лишається, хоч кеш тим часом переписали; недописаних файлів немає; без посилань — копія', () => {
@@ -815,7 +830,7 @@ test('gate: хибне «можна застосувати» і зайве «Н�
   degraded(FALSE_MISSING, () => {
     const r = gate();
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /«НЕМАЄ» більше, ніж у main: 1 → 2/);
+    assert.match(r.out, /«НЕМАЄ» більше, ніж у main: \+1/);
     const rows = pending();
     assert.deepEqual(rows.map((x) => [x.kind, x.after.state]), [['missing', 'missing']]);
     confirming(rows, () => assert.equal(gate().code, 0));
@@ -826,7 +841,7 @@ test('gate: наслідки змін — зникле чи нове посил�
   degraded(NO_HITS, () => {
     const r = gate();
     assert.equal(r.code, 1, r.out);
-    assert.match(r.out, /посилань знайдено: 1 → 0/);
+    assert.match(r.out, /посилань знайдено: −1/);
     assert.match(r.out, /Гірше: наслідки змін: зникло посилань, які знаходить main: 1/);
     assert.doesNotMatch(r.out, /77-КТ|Тестові відомості/);
     assert.match(fs.readFileSync(path.join(tmp, 'reports', reports().at(-1)), 'utf8'), /зниклі посилання: 1[\s\S]*show\/2939-17\/ed20240601[\s\S]*Тестові відомості оприлюднюються[\s\S]*гілка: —/);
@@ -858,7 +873,7 @@ test('gate: код 2 — немає набору зв’язків у кеші �
   }
   const conf = JSON.parse(fs.readFileSync(path.join(tmp, 'gate.json'), 'utf8'));
   const alt = path.join(tmp, 'alt.json');
-  for (const [x, text] of [[{ minHits: undefined, minFound: undefined }, /у main знайдено лише 1 посилань[\s\S]*main знаходить потрібний акт лише для \d+ запитів[\s\S]*код 2/], [{ minHits: 0 }, /«minHits» має бути числом[\s\S]*код 2/]]) {
+  for (const [x, text] of [[{ minHits: undefined, minFound: undefined }, /у main знайдено менше посилань, ніж задає поріг minHits[\s\S]*main знаходить потрібний акт у меншій кількості запитів[\s\S]*код 2/], [{ minHits: 0 }, /«minHits» має бути числом[\s\S]*код 2/]]) {
     fs.writeFileSync(alt, JSON.stringify({ ...conf, ...x }));
     assert.match(gate(['--full'], { RADA_GATE_CONFIG: alt }).out, text);
   }
@@ -876,9 +891,13 @@ test('gate: код 2 — немає конфігурації, файлів ко�
     return gate(['--full'], { RADA_GATE_CONFIG: alt });
   };
   assert.match(withConf({ cases: 'cases.json' }).out, /«cases» має бути абсолютним шляхом[\s\S]*код 2/);
-  assert.match(withConf({ minAmendments: 5 }).out, /має бути не менше 5[\s\S]*код 2/);
+  // Розмір списку — лише в подробицях поза git: stdout іде в опис PR.
+  const few = withConf({ minAmendments: 5 });
+  assert.match(few.out, /менше, ніж задає поле «minAmendments»[\s\S]*код 2/);
+  assert.doesNotMatch(few.out, /не менше 5/);
+  assert.match(fs.readFileSync(path.join(tmp, 'reports', 'last-error.log'), 'utf8'), /має бути не менше 5/);
   fs.writeFileSync(path.join(tmp, 'broken.json'), JSON.stringify({ amendments: [{ id: 'x', changes: ['немає.txt'] }], references: [{ id: 'y', file: 'немає.txt' }] }));
-  assert.match(withConf({ cases: path.join(tmp, 'broken.json') }).out, /немає 2 файлів зі списку справ[\s\S]*код 2/);
+  assert.match(withConf({ cases: path.join(tmp, 'broken.json') }).out, /немає жодного файла зі списку справ[\s\S]*код 2/);
 
   assert.match(withConf({ minReferences: undefined }).out, /«minReferences» має бути числом[\s\S]*код 2/);
 
