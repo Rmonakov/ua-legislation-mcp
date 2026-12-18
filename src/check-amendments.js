@@ -27,7 +27,8 @@ const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, 
  */
 export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
-  const { instructions } = parseInstructions(text, { codes: index.codes() });
+  // missed — і рядки, схожі на зміни, яких розбір не показав: «не розібрано», а не мовчки (правило 8 CLAUDE.md).
+  const { instructions } = parseInstructions(text, { codes: index.codes(), missed: true });
   const acts = new Map(); // nreg → {nreg, doc, list}
   const unresolvedActs = new Map(); // ключ акта → {act, reason, candidates, list}
   const results = new Map(); // n → {ins, r, nreg?}
@@ -148,7 +149,10 @@ export async function checkAmendments({ text, table = null, date = null, client,
     done++;
   }
   onProgress(order.length, order.length, 'Готово');
-  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: [...results.values()].sort((x, y) => x.ins.n - y.ins.n), acts, unresolvedActs, indexDate: index.loadedFrom || null };
+  // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
+  // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
+  const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
+  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null };
 }
 
 /**
