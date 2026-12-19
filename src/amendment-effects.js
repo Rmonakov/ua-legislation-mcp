@@ -775,7 +775,7 @@ function notReviewed(a, limits) {
   if (!l || l.state !== 'ready') return [];
   const out = [];
   if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}. Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.`);
-  if (l.stopped) out.push(`• після зупинки на ліміті порталу: ${l.stopped} — повторіть виклик пізніше (після скидання добового ліміту).`);
+  if (l.notReviewedStopped) out.push(`• після зупинки на ліміті порталу: ${l.notReviewedStopped} — повторіть виклик пізніше (після скидання добового ліміту).`);
   if (l.overLimit.length) {
     const shown = l.overLimit.slice(0, 10).map((d) => `${d.nreg} (${d.status.toLowerCase()})`).join(', ');
     out.push(`• понад межу перегляду: ${l.overLimit.length} (${limits.perAct} актів на змінюваний акт, ${limits.total} — на весь текст змін); перевірте вручну: ${shown}${l.overLimit.length > 10 ? ` і ще ${l.overLimit.length - 10}` : ''}.`);
