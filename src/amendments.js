@@ -4,7 +4,7 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { missedChanges } from './missed-changes.js';
-import { findReferences, prepareText, readQuoted, stems } from './references.js';
+import { findReferences, prepareText, quoteMatcher, readQuoted, stems } from './references.js';
 import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, ordinalValue } from './structure.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -337,6 +337,38 @@ const LOST_SUP = 'у тексті з PDF загубилися надрядков
 const CONTENT_HEAD = /(?:такого\s+змісту|(?:такій|новій)\s+редакції)\s*:?\s*$/iu;
 const CLOSES_LINE = /[»”"“][\s.;,]*$/u;
 
+/**
+ * Кінець речення, що складається (cur у splitLine), — щоб перевіряти, чим cur закінчується, не переглядаючи його цілком:
+ * на рядку з тисячами лапок, «.» чи «:» такі перевірки повторюються тисячі разів, і час ріс квадратично.
+ * tail — останні знаки cur, кожен проміжок пробілів стиснуто до одного (у ньому щонайменше 24 непробільні знаки або весь cur);
+ * state — чи cur закінчується на ⟦число⟧ (стан 3).
+ */
+function curEnd() {
+  let tail = '';
+  let state = 0; // 0 — інше, 1 — після «⟦», 2 — після «⟦» і цифр, 3 — після «⟦цифри⟧»
+  return {
+    add(x) {
+      for (const ch of x) {
+        if (/\s/.test(ch)) {
+          if (!tail.endsWith(' ')) tail += ' ';
+        } else tail += ch;
+        if (ch === '⟦') state = 1;
+        else if (ch >= '0' && ch <= '9' && (state === 1 || state === 2)) state = 2;
+        else state = ch === '⟧' && state === 2 ? 3 : 0;
+      }
+      if (tail.length > 96) tail = tail.slice(-64);
+    },
+    reset() {
+      tail = '';
+      state = 0;
+    },
+    /** CONTENT_HEAD.test(cur): збіг займає не більше 15 непробільних знаків, а стиснуті пробіли на нього не впливають. */
+    contentHead: () => CONTENT_HEAD.test(tail),
+    /** /(?:\p{Ll}{4,}|⟦\d+⟧)$/u.test(cur). */
+    wordOrMark: () => state === 3 || /\p{Ll}{4}$/u.test(tail),
+  };
+}
+
 /** Чи відкриває лапка в позиції k (як у readQuoted: перед нею пробіл/початок/дужка, після — не пробіл). */
 function opensAt(s, k) {
   const c = s[k];
@@ -357,17 +389,29 @@ function splitLine(line, quotes) {
   let curStart = 0;
   let paren = 0;
   let k = 0;
+  let quoted = null; // лапки рядка розбираються один раз, на першій відкривній
+  const end = curEnd();
+  let verbFixed = false; // у cur є дієслово VERB_RE, і дописаний текст цього не змінить
+  const hasVerb = () => {
+    if (verbFixed) return true;
+    const m = VERB_RE.exec(cur);
+    // Збіг, після якого в cur ще є знак, лишається збігом, хоч би що дописали далі.
+    verbFixed = !!m && m.index + m[0].length < cur.length;
+    return !!m;
+  };
   while (k < line.length) {
     const c = line[k];
     if (OPEN_RE.test(c) && opensAt(line, k)) {
-      const q = readQuoted(line, k, 100000);
+      quoted ??= quoteMatcher(line, 100000);
+      const q = quoted(k);
       if (q) {
         quotes.push(line.slice(k + 1, q.end - 1));
         cur += `⟦${quotes.length - 1}⟧`;
+        end.add(`⟦${quotes.length - 1}⟧`);
         k = q.end;
         continue;
       }
-      if (CONTENT_HEAD.test(cur)) {
+      if (end.contentHead()) {
         // Текст нового змісту без закривної лапки в цьому рядку.
         clauses.push({ text: cur, start: curStart, open: line.slice(k + 1) });
         return clauses;
@@ -378,11 +422,14 @@ function splitLine(line, quotes) {
     if (c === ')' && paren > 0) paren--;
     // «;» і «. » перед великою літерою після звичайного слова («виключити. У зв'язку з цим …») — межі речень;
     // «:» після заголовка без дієслова («у пункті 9: абзац перший …» — PDF зшив рядки) — теж.
-    const sentenceEnd = c === '.' && /^\s+\p{Lu}/u.test(line.slice(k + 1, k + 4)) && /(?:\p{Ll}{4,}|⟦\d+⟧)$/u.test(cur);
-    const headerEnd = c === ':' && !VERB_RE.test(cur) && /\S/.test(line.slice(k + 1)) && !OPEN_RE.test(line.slice(k + 1).trim()[0]);
+    // Обидві перевірки потрібні лише поза дужками: у дужках їх не рахуємо (на тисячах «:» чи «.» у дужках це було б квадратично).
+    const sentenceEnd = paren === 0 && c === '.' && /^\s+\p{Lu}/u.test(line.slice(k + 1, k + 4)) && end.wordOrMark();
+    const headerEnd = paren === 0 && c === ':' && /\S/.test(line.slice(k + 1)) && !OPEN_RE.test(line.slice(k + 1).trim()[0]) && !hasVerb();
     if (headerEnd && paren === 0) {
       clauses.push({ text: `${cur}:`, start: curStart });
       cur = '';
+      end.reset();
+      verbFixed = false;
       k++;
       curStart = k;
       continue;
@@ -390,11 +437,14 @@ function splitLine(line, quotes) {
     if (paren === 0 && (c === ';' || sentenceEnd)) {
       clauses.push({ text: cur, start: curStart });
       cur = '';
+      end.reset();
+      verbFixed = false;
       k++;
       curStart = k;
       continue;
     }
     cur += c;
+    end.add(c);
     k++;
   }
   if (cur.trim()) clauses.push({ text: cur, start: curStart });
