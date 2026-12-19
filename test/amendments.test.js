@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Draft, applyAll, compose, findWords, parseInstructions, parseTargets, sentenceSpans, toRef } from '../src/amendments.js';
 import { locate, parseStructure } from '../src/structure.js';
-import { stripStamps } from '../src/references.js';
+import { quoteMatcher, readQuoted, stripStamps } from '../src/references.js';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 
@@ -919,4 +919,54 @@ test('зміни до прикінцевих положень статтею: н
   const [rep] = one('1) пункти 3 і 4 статті 17 замінити пунктом 3 такого змісту:\n«3. Вигаданий орган подає звіт, а Кабінет Міністрів України приводить акти у відповідність.»;');
   assert.equal(rep.status, 'ok', rep.problems.join('; '));
   assert.doesNotMatch(rep.newText, /\n4\. /);
+});
+
+// ─── Лапки за один прохід (#150) ────────────────────────────────────────────
+
+test('quoteMatcher дає те саме, що readQuoted, для кожної позиції (псевдовипадкові рядки)', () => {
+  let seed = 150;
+  const rnd = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed / 2147483648;
+  };
+  const alphabet = ['«', '»', '„', '“', '”', '"', '‟', 'а', 'Б', 'в', '1', '7', ' ', ' ', '(', ':', '\n'];
+  for (let n = 0; n < 400; n++) {
+    const len = 1 + Math.floor(rnd() * 40);
+    let t = '';
+    for (let i = 0; i < len; i++) t += alphabet[Math.floor(rnd() * alphabet.length)];
+    for (const maxLen of [3, 10, 1000]) {
+      const m = quoteMatcher(t, maxLen);
+      for (let i = 0; i <= t.length; i++) assert.deepEqual(m(i), readQuoted(t, i, maxLen), `${JSON.stringify(t)}, i=${i}, maxLen=${maxLen}`);
+    }
+  }
+});
+
+test('quoteMatcher: закривна лапка рівно на межі maxLen і за нею — як у readQuoted', () => {
+  for (const len of [99_999, 100_000, 100_001]) {
+    const t = `«${'а'.repeat(len - 1)}» далі`;
+    const expected = readQuoted(t, 0, 100_000);
+    assert.deepEqual(quoteMatcher(t, 100_000)(0), expected);
+    assert.equal(expected === null, len > 100_000, `закривна на відстані ${len}`);
+  }
+});
+
+test('розбір змін не сповільнюється квадратично на тисячах вкладених чи незакритих лапок', () => {
+  const cpu = (text) => {
+    const t0 = process.cpuUsage();
+    parseInstructions(text);
+    const d = process.cpuUsage(t0);
+    return (d.user + d.system) / 1000;
+  };
+  const n = 33_000;
+  const cases = {
+    'вкладені лапки': ['«а '.repeat(n) + 'б» '.repeat(n), 'ва '.repeat(n) + 'бг '.repeat(n)],
+    'незакриті лапки': ['«'.repeat(n), 'а'.repeat(n)],
+    'незакриті лапки зі словами': [`Пункт 2 доповнити словами ${'«а '.repeat(n)}`, `Пункт 2 доповнити словами ${'ва '.repeat(n)}`],
+  };
+  for (const [name, [hard, plain]] of Object.entries(cases)) {
+    assert.equal(hard.length, plain.length);
+    const base = cpu(plain);
+    const spent = cpu(hard);
+    assert.ok(spent <= Math.max(1500, 5 * base), `${name}: ${Math.round(spent)} мс процесора проти ${Math.round(base)} мс на звичайному тексті тієї самої довжини`);
+  }
 });
