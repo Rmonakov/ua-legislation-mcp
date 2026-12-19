@@ -141,10 +141,10 @@ export function stems(s) {
 const KIND_WORDS = [
   ['law', 'закон', ['', 'у', 'ом', 'і', 'и', 'ів', 'ам', 'ами', 'ах']],
   ['resolution', 'постанов', ['а', 'и', 'і', 'у', 'ою', '', 'ам', 'ами', 'ах']],
-  ['kmu_order', 'розпорядженн', ['я', 'ям', 'ю', 'ями', 'ях']],
+  ['kmu_order', 'розпорядженн', ['я', 'ям', 'ю', 'і', 'ями', 'ях']],
   ['decree', 'указ', ['', 'у', 'ом', 'і', 'и', 'ів', 'ами']],
   ['order', 'наказ', ['', 'у', 'ом', 'і', 'и', 'ів', 'ами', 'ах']],
-  ['decision', 'рішенн', ['я', 'ям', 'ю', 'ями', 'ях']],
+  ['decision', 'рішенн', ['я', 'ям', 'ю', 'і', 'ями', 'ях']],
 ];
 export const KIND_LABEL = {
   law: 'Закон', resolution: 'Постанова', kmu_order: 'Розпорядження', decree: 'Указ', order: 'Наказ',
@@ -451,13 +451,25 @@ const TITLE_LIKE = /^\s*(?:Про|Деякі|Питання|Щодо|Окрем�
  * Видавець після виду акта: «Кабінету Міністрів України», «Міністерства освіти і науки України», «Мінцифри».
  * Починається з великої літери і закінчується словом з великої літери; не переходить на інший рядок.
  */
+// «…, зареєстрованим у Міністерстві юстиції …», «…, затвердженого …» після коми — уже не назва видавця.
+const ISSUER_COMMA_END = /^[ \t]*,[ \t]*(?:зареєстрован|затверджен|прийнят|погоджен|видан|внесен)/iu;
+const REQUISITES_NEXT = /^[\s,]*(?:від\s|№|N\s|[«"„“])/u;
+// Кома всередині назви буває лише в назві органу, і така назва закінчується «України».
+const ORGAN_START = /^(?:Міністерств|Державн|Національн|Агентств)/u;
+const MAX_AFTER_COMMA = 8;
+
 function readIssuer(t) {
-  // Кілька видавців через кому («Міністерства юстиції України, Міністерства охорони здоров'я») — кома лише перед великою літерою.
+  // Кілька видавців через кому («Міністерства юстиції України, Міністерства охорони здоров'я») — кома перед великою літерою.
+  // Кома перед малою — або кінець назви («Міністерства фінансів України, зареєстрованим …»), або кома всередині назви органу
+  // («Міністерства …, … та … України від …»): читаємо далі, але приймаємо лише назву органу, що закінчується «України» і після якої
+  // йдуть реквізити; інакше назва закінчується перед комою, як і раніше («законів України виконують …, визначені Законом № …» —
+  // не назва видавця).
   const re = /[ \t]*(,[ \t]*)?([\p{L}’'ʼ-]+)/uy;
   let pos = 0;
   let lastCapEnd = -1;
   let capCount = 0;
   let allEnd = -1;
+  let beforeComma = null; // що було прочитано до коми перед малою літерою
   const words = [];
   for (let k = 0; k < 25; k++) {
     re.lastIndex = pos;
@@ -466,7 +478,11 @@ function readIssuer(t) {
     const w = m[2];
     const cap = /^\p{Lu}/u.test(w);
     if (k === 0 && (m[1] || !cap)) break;
-    if (m[1] && !cap) break;
+    if (m[1] && !cap) {
+      if (beforeComma || !ORGAN_START.test(words[0] || '') || ISSUER_COMMA_END.test(t.slice(pos))) break;
+      beforeComma = { lastCapEnd, capCount, words: words.length };
+    }
+    if (beforeComma && words.length - beforeComma.words >= MAX_AFTER_COMMA) break;
     if (!cap && ISSUER_STOP.test(w) && !ISSUER_SMALL.test(w)) break;
     words.push(w);
     pos = re.lastIndex;
@@ -478,7 +494,9 @@ function readIssuer(t) {
   }
   if (lastCapEnd < 0) return null;
   // Далі реквізити — видавець усі слова («Міністерства охорони здоров'я від …»); інакше — до останнього слова з великої літери.
-  if (/^[\s,]*(?:від\s|№|N\s|[«"„“])/u.test(t.slice(allEnd))) return { issuer: words.join(' '), len: allEnd };
+  const organEnd = !beforeComma || /^Україн/u.test(words[words.length - 1] || '');
+  if (organEnd && REQUISITES_NEXT.test(t.slice(allEnd))) return { issuer: words.join(' '), len: allEnd };
+  if (beforeComma) ({ lastCapEnd, capCount } = beforeComma);
   return { issuer: words.slice(0, capCount).join(' '), len: lastCapEnd };
 }
 
