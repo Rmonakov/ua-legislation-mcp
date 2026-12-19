@@ -42,26 +42,76 @@ const isWordChar = (c) => c != null && /[\p{L}\d]/u.test(c);
  * @returns {{title, end} | null}
  */
 export function readQuoted(text, i, maxLen = 600) {
-  if (!isQuote(text[i]) || text[i] === '»' || text[i] === '”') return null;
+  if (!canStartQuote(text, i)) return null;
   let depth = 0;
   for (let k = i; k < text.length && k - i <= maxLen; k++) {
     const c = text[k];
     if (c === '\n') return null;
     if (!isQuote(c)) continue;
-    const prev = text[k - 1];
-    const next = text[k + 1];
-    let opener;
-    if (c === '«' || c === '„') opener = true;
-    else if (c === '»' || c === '”') opener = false;
-    else opener = (k === i || prev == null || /[\s(«„“"]/.test(prev)) && (isWordChar(next) || isQuote(next));
-    if (k === i) opener = true;
-    depth += opener ? 1 : -1;
-    if (depth === 0) {
-      const title = text.slice(i + 1, k).replace(/\s+/g, ' ').trim();
-      return title ? { title, end: k + 1 } : null;
-    }
+    depth += k === i || quoteOpens(text, k) ? 1 : -1;
+    if (depth === 0) return quotedTitle(text, i, k);
   }
   return null;
+}
+
+const canStartQuote = (text, i) => isQuote(text[i]) && text[i] !== '»' && text[i] !== '”';
+
+/** Чи відкриває лапка в позиції k, що стоїть не на початку назви (правило readQuoted). */
+function quoteOpens(text, k) {
+  const c = text[k];
+  if (c === '«' || c === '„') return true;
+  if (c === '»' || c === '”') return false;
+  const prev = text[k - 1];
+  const next = text[k + 1];
+  return (prev == null || /[\s(«„“"]/.test(prev)) && (isWordChar(next) || isQuote(next));
+}
+
+function quotedTitle(text, i, k) {
+  const title = text.slice(i + 1, k).replace(/\s+/g, ' ').trim();
+  return title ? { title, end: k + 1 } : null;
+}
+
+/**
+ * Те саме, що readQuoted(text, i, maxLen), для будь-якої позиції i, але лапки рядка розбираються один раз:
+ * без цього рядок із тисячами незакритих лапок переглядався б від кожної з них (час ріс квадратично).
+ * Лапка, що відкриває в i, закривається першою лапкою k > i, на якій сума «+1 відкриває / −1 закриває» лапок
+ * у (i, k] стає −1 — тобто першою k, де накопичена сума від початку рядка менша на 1, ніж у i.
+ * @returns {(i:number) => ({title, end} | null)}
+ */
+export function quoteMatcher(text, maxLen = 600) {
+  const s = String(text ?? '');
+  let close = null; // позиція лапки → позиція її закривної (або -1)
+  let nextNl = null; // позиція лапки → найближчий \n після неї (або Infinity)
+  const build = () => {
+    const pos = [];
+    const sum = [];
+    let acc = 0;
+    for (let k = 0; k < s.length; k++) {
+      if (!isQuote(s[k])) continue;
+      acc += quoteOpens(s, k) ? 1 : -1;
+      pos.push(k);
+      sum.push(acc);
+    }
+    close = new Map();
+    nextNl = new Map();
+    const nearest = new Map(); // накопичена сума → найближча праворуч позиція лапки з такою сумою
+    let nl = Infinity;
+    for (let k = s.length - 1, p = pos.length - 1; k >= 0; k--) {
+      if (s[k] === '\n') nl = k;
+      if (p < 0 || pos[p] !== k) continue;
+      close.set(k, nearest.get(sum[p] - 1) ?? -1);
+      nextNl.set(k, nl);
+      nearest.set(sum[p], k);
+      p--;
+    }
+  };
+  return (i) => {
+    if (!canStartQuote(s, i)) return null;
+    if (!close) build();
+    const k = close.get(i);
+    if (k < 0 || k - i > maxLen || nextNl.get(i) < k) return null;
+    return quotedTitle(s, i, k);
+  };
 }
 
 // ─── Основи слів (для назв кодексів і видавців у відмінках) ────────────────
