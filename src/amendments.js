@@ -873,6 +873,12 @@ export function sameDocName(a, b, bRaw = '') {
   return 'near';
 }
 
+// Слова перед назвою документа в заголовку змін — область з кількох елементів (headNameCut).
+const SCOPE_WORD = /^(?:(?:під)?пункт|абзац|(?:під)?розділ|глав|стат(?:т|ей)|частин)/u;
+const scopeWords = (w) => w.length > 0
+  && (SCOPE_WORD.test(w[0]) || (/^(?:деяких|окремих)$/u.test(w[0]) && SCOPE_WORD.test(w[1] || '')))
+  && (SCOPE_WORD.test(w.at(-1)) || /^(?:\d+|[ivxlc]+)$/u.test(w.at(-1)));
+
 /**
  * Заголовок документа змін з реквізитами (#172): чи прочитав parseHeader назву документа (h.attachment.name) не всю. Він бере за реквізити
  * перше «затверджен…» і в самій назві («Порядку погодження та затвердження …» → «Порядку погодження та», «… коригування затверджених
@@ -880,6 +886,9 @@ export function sameDocName(a, b, bRaw = '') {
  * Повна назва — текст заголовка без реквізитів (DOC_NAME_END; і без «, затвердженого …» з комою — так починаються реквізити, навіть якщо
  * акт після них названо інакше: «…, затвердженого Національним банком …»); перед прочитаною назвою може стояти лише область, яку
  * розібрано (h.scope: «пункту 6»). Порівнюємо слова (малі літери й цифри), а не рядки: лапки, пробіли й коми не важать.
+ * Кілька елементів («до пунктів 3 і 5 Порядку …», «до деяких пунктів Порядку …») розбір у h.scope не бере, але це теж область, а не
+ * обрізана назва: починається словом елемента (чи «деяких»/«окремих» і словом елемента) і закінчується номером чи словом елемента
+ * («пунктів 3 і 5 додаткового переліку …» — прикметник з малої, назву прочитано не всю).
  */
 function headNameCut(name, h) {
   const words = (s) => String(s || '').toLowerCase().split(/[^\p{L}\d]+/u).filter(Boolean);
@@ -887,7 +896,7 @@ function headNameCut(name, h) {
   const got = words(h.attachment.name);
   if (!got.length) return false;
   for (let p = 0; p + got.length <= full.length; p++) {
-    if (got.every((w, k) => full[p + k] === w)) return p + got.length < full.length || (p > 0 && !h.scope?.length);
+    if (got.every((w, k) => full[p + k] === w)) return p + got.length < full.length || (p > 0 && !h.scope?.length && !scopeWords(full.slice(0, p)));
   }
   return false;
 }
@@ -3392,11 +3401,32 @@ const docUnsureNote = (u) => (u.truncated && u.inAct
 const SUBTITLE_END = /\s+загальні\s+положення\s*$/iu;
 
 /**
+ * Та сама назва в іншому відмінку (#172): у заголовку змін — «до Ліцензійних умов …», «до плану заходів …», у тексті акта — «ЛІЦЕНЗІЙНІ
+ * УМОВИ …», «ПЛАН заходів …». sameDocName (#168: обидві назви в родовому) порівнює перші п'ять літер слова, і «умов» / «умови» для неї
+ * різні. Тут — та сама кількість слів (без реквізитів і номера виноски, як у sameDocName; перенос з дефісом — одне слово), і кожна пара
+ * слів однакова або має спільний початок щонайменше з чотирьох літер, від якого кожне слово відрізняється не більше ніж трьома
+ * літерами: «реєстру» / «реєстрації», «план» / «плата» — різні слова.
+ */
+function sameNameAnyCase(head, name) {
+  const bare = (s) => String(s || '').replace(DOC_NAME_END, '');
+  const words = (s) => s.toLowerCase().replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
+  const x = words(FOOTNOTE_END.test(bare(name)) ? bare(head) : bare(head).replace(FOOTNOTE_END, ''));
+  const y = words(bare(name));
+  const same = (p, q) => {
+    let k = 0;
+    while (k < p.length && p[k] === q[k]) k++;
+    return p === q || (k >= 4 && p.length - k <= 3 && q.length - k <= 3);
+  };
+  return x.length > 0 && x.length === y.length && x.every((w, i) => same(w, y[i]));
+}
+
+/**
  * Документ, якого постанова не назвала (ins.docNameCheck = {attachment, truncated}, #172): назва із заголовка документа змін і назва
- * знайденого документа в офіційному тексті акта (titleText || heading, як pickByTitle; без підзаголовка «Загальні положення»). Точний
- * збіг (sameDocName → 'exact') — сумніву немає; інакше {head, doc, truncated, inAct: true}. Назву в заголовку прочитано не всю
- * (truncated) — сумнів завжди. Документа за назвою однозначно не знайдено: зміна до нього й так не перевірена, а зміна до його додатка
- * (own — додаток, знайдений за номером) — звіряємо з назвою документа в заголовку додатка («Додаток 1 / до Порядку …»).
+ * знайденого документа в офіційному тексті акта (titleText || heading, як pickByTitle; без підзаголовка «Загальні положення» — і для
+ * людини). Точний збіг (sameDocName → 'exact' чи та сама назва в іншому відмінку) — сумніву немає; інакше {head, doc, truncated, inAct:
+ * true}. Назву в заголовку прочитано не всю (truncated) — сумнів завжди. Документа за назвою однозначно не знайдено: зміна до нього й
+ * так не перевірена, а зміна до його додатка (own — додаток, знайдений за номером) — звіряємо з назвою документа в заголовку додатка
+ * («Додаток 1 / до Порядку …»).
  */
 function docNameDoubt(doc, check, own) {
   const head = String(check.attachment.name || '').replace(/\s+/gu, ' ').replace(/[\s,.;:]+$/u, '').trim();
@@ -3407,8 +3437,8 @@ function docNameDoubt(doc, check, own) {
   const name = String(att ? att.titleText || att.heading || '' : annex.annexTo || '').replace(/\s+/gu, ' ').trim();
   if (!name) return { head, doc: 'без назви', truncated: Boolean(check.truncated), inAct: true };
   const bare = name.replace(SUBTITLE_END, '');
-  const exact = [name, bare].some((n) => n && sameDocName(head, n, n) === 'exact');
-  return exact && !check.truncated ? null : { head, doc: name, truncated: Boolean(check.truncated), inAct: true };
+  const exact = [name, bare].some((n) => n && (sameDocName(head, n, n) === 'exact' || sameNameAnyCase(head, n)));
+  return exact && !check.truncated ? null : { head, doc: bare || name, truncated: Boolean(check.truncated), inAct: true };
 }
 
 /** Копія чернетки з тими самими внесеними змінами й номерами доданих елементів; далі зміни вносяться окремо. */
