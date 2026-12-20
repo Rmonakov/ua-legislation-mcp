@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { startFakeRada } from './fake-rada.js';
+import { startHttp as startHttpServer } from './http-server.js';
 import { addKey, listKeys, disableKey, readKeysFile, sha256Hex, KeyStore } from '../src/keys.js';
 import { createAccess } from '../src/access.js';
 
@@ -45,29 +46,7 @@ function runCli(args, extraEnv) {
 }
 
 async function startHttp(extraEnv, extraArgs = []) {
-  const port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port), ...extraArgs], { env: env(newDir(), extraEnv), stdio: ['ignore', 'pipe', 'pipe'] });
-  const out = { stdout: '', stderr: '' };
-  child.stdout.on('data', (d) => (out.stdout += d));
-  await new Promise((resolve, reject) => {
-    // На завантаженому комп'ютері запуск триває довго; покинутий процес не дав би файлу тестів завершитися.
-    const t = setTimeout(() => {
-      child.kill();
-      reject(new Error(`HTTP server did not start: ${out.stderr}`));
-    }, 60000);
-    child.stderr.on('data', (d) => {
-      out.stderr += d;
-      if (out.stderr.includes('HTTP-сервер запущено') && out.stderr.includes('Стан:')) {
-        clearTimeout(t);
-        resolve();
-      }
-    });
-    child.on('exit', (c) => {
-      clearTimeout(t);
-      reject(new Error(`exited ${c}: ${out.stderr}`));
-    });
-  });
-  return { port, child, out, base: `http://127.0.0.1:${port}` };
+  return startHttpServer({ args: extraArgs, env: env(newDir(), extraEnv) });
 }
 
 const post = (url, headers = {}) =>
