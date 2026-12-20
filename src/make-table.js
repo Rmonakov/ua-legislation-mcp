@@ -402,6 +402,11 @@ export function buildRows(doc, list, results) {
 function notMadeReason(r) {
   const p = (r.problems || [])[0];
   const label = r.label || r.status;
+  // Причина вже містить підпис («перевірте, чи це той документ: у заголовку … — «…», у постанові — «…»», #168): без повтору, і назви —
+  // повністю, бо відрізнятися вони можуть саме в кінці.
+  if (p && String(p).includes(label)) return p.replace(/\s+/g, ' ').slice(0, 700);
+  // Помилка в документі «перевірте, чи це той документ»: застереження — наприкінці (у problems воно останнє).
+  if (p && r.docNote && p !== r.docNote) return `${label} (${p.replace(/\s+/g, ' ').slice(0, 200)}); ${r.docNote}`.slice(0, 900);
   return p && !String(label).includes(p) ? `${label} (${p.replace(/\s+/g, ' ').slice(0, 200)})` : label;
 }
 
@@ -622,7 +627,14 @@ export function tableReportText(v) {
   out.push('', `Змін у тексті: ${v.total}; застосовано й показано в таблиці: ${v.applied}.`);
   if (v.notMade.length) {
     out.push('', `${NOT_MADE} (у таблиці позначено — заповніть ці рядки вручну):`);
-    for (const x of v.notMade) out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${x.label}${x.problems.length ? ` — ${short(x.problems.join('; '), 240)}` : ''}`);
+    // Причина, що вже містить підпис («перевірте, чи це той документ: …», #168), — без повтору і з назвами повністю.
+    for (const x of v.notMade) {
+      const own = x.problems.length && String(x.problems[0]).includes(x.label);
+      // Помилка в документі «перевірте, чи це той документ»: застереження (останнє) — повністю, після обрізаної причини.
+      const note = !own ? x.problems.find((p) => /^(?:назву прочитано не повністю; )?перевірте, чи це той документ:/u.test(p)) : null;
+      const rest = note ? x.problems.filter((p) => p !== note) : x.problems;
+      out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${own ? short(x.problems.join('; '), 700) : `${x.label}${rest.length ? ` — ${short(rest.join('; '), 240)}` : ''}${note ? `; ${short(note, 700)}` : ''}`}`);
+    }
   }
   if (v.remarks?.length) {
     out.push('', 'Застосовано, але перевірте (зауваження сервера до цих змін):');

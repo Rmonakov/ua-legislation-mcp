@@ -55,6 +55,7 @@ export const REPORT_FIELDS = {
   change: {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
     edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', remap: '—',
+    docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', shadowApplied: '«їх уже змінює попередня зміна»',
   },
   amendAct: {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
@@ -73,7 +74,7 @@ export const REPORT_FIELDS = {
   },
   amendments: { date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
   amendmentsView: {
-    date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
+    date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
     unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»',
   },
   table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', pdfLike: '«скопійована з PDF»' },
@@ -531,7 +532,8 @@ export function projectView(res) {
   const within = (a, b) => a === b || a.startsWith(`${b}__`);
   const earlier = (c, official) => {
     if (!c.r.eId || c.r.oldText == null || flat(official) === flat(c.r.oldText)) return [];
-    return changes.filter((x) => x.n < c.n && x.nreg === c.nreg && x.r.status === 'ok' && x.r.eId && (within(x.r.eId, c.r.eId) || within(c.r.eId, x.r.eId)));
+    // Зміну з документа «перевірте, чи це той документ» (#168) теж: сервер рахує наступні зміни того самого документа разом з нею.
+    return changes.filter((x) => x.n < c.n && x.nreg === c.nreg && (x.r.status === 'ok' || (c.r.docNote && x.r.shadowApplied)) && x.r.eId && (within(x.r.eId, c.r.eId) || within(c.r.eId, x.r.eId)));
   };
   /** Після перенумерації в проєкті «пункт 5» — це чинний пункт 6: інакше людина шукатиме не там. */
   const asNow = (c) => {
@@ -543,7 +545,13 @@ export function projectView(res) {
 
   /** Тексти перевірок — словами для людини: без кодів, номерів змін і шляху з повною назвою документа. */
   const human = (s, c = null) => {
-    let t = noTools(s).replace(/(змін[ау]) № (\d+)/gu, (m, w, n) => (byN.get(Number(n)) ? `${w} в рядку ${byN.get(Number(n)).line}` : m.replace(/ №.*/u, '')));
+    // «змін № 1, 3», «змінами № 1» (#168) — рядками, як і «зміна № N»: номерів змін звіт не показує.
+    let t = noTools(s).replace(/(змін(?:ами)?) № (\d+(?:, \d+)*)/gu, (m, w, list) => {
+      const ls = list.split(', ').map((n) => byN.get(Number(n))?.line);
+      if (ls.some((x) => x == null)) return w;
+      const u = [...new Set(ls)];
+      return `${w} ${w === 'змінами' ? 'в' : 'у'} ${u.length > 1 ? 'рядках' : 'рядку'} ${u.join(', ')}`;
+    }).replace(/(змін[ау]) № (\d+)/gu, (m, w, n) => (byN.get(Number(n)) ? `${w} в рядку ${byN.get(Number(n)).line}` : m.replace(/ №.*/u, '')));
     const heads = (c?.a?.structure?.attachments || []).map((x) => x.heading).filter(Boolean);
     for (const h of heads) {
       const f = docForms(h);
@@ -712,12 +720,14 @@ export function projectView(res) {
   for (const c of changes) {
     const { r, ins } = c;
     const base = { changes: [c.n], lines: [c.line], acts: [c.nreg], where: c.where };
-    const problems = (r.problems || []).map((p) => human(p, c));
+    // Застереження «перевірте, чи це той документ» (#168) — окремо, наприкінці пункту: інакше воно губилося б серед підказок.
+    const problems = (r.problems || []).filter((p) => p !== r.docNote).map((p) => human(p, c));
+    const docTail = r.docNote ? `. ${cap(r.docNote)}` : '';
     if (r.status === 'no_element') {
       const m = missing(r.problems?.[0], c);
       addFix({
         ...base, group: GROUP.element,
-        wrong: `${m ? `${m.head}${m.have ? `: ${m.have}` : ''}${problems.length > 1 ? `; ${problems.slice(1).join('; ')}` : ''}` : cap(problems.join('; '))}${alsoUnseen(c)}`,
+        wrong: `${m ? `${m.head}${m.have ? `: ${m.have}` : ''}${problems.length > 1 ? `; ${problems.slice(1).join('; ')}` : ''}` : cap(problems.join('; '))}${alsoUnseen(c)}${docTail}`,
         todo: ins.op === 'restate' && m && NOUN[m.type] ? `Уточнити номер або доповнити ${NOUN[m.type][5] === 'f' ? 'новою' : 'новим'} ${NOUN[m.type][3]}` : 'Уточнити номер',
       });
     } else if (r.status === 'no_words') {
@@ -759,13 +769,13 @@ export function projectView(res) {
           if (!ph) todo = 'Звірити номер: можливо, ідеться про інше місце';
         } else if (hint) wrong = `${wrong}; ${hint}`;
       }
-      addFix({ ...base, group: GROUP.words, wrong: `${wrong}${alsoUnseen(c)}`, todo });
+      addFix({ ...base, group: GROUP.words, wrong: `${wrong}${alsoUnseen(c)}${docTail}`, todo });
     } else if (r.status === 'many_words') {
       const words = (ins.op === 'insert_after_words' ? ins.words?.after : ins.words?.old) ?? '';
       const k = Number((r.problems?.[0]?.match(/(\d+) рази$/u) || [])[1]) || 2;
       addFix({
         ...base, group: GROUP.words,
-        wrong: `Слова ${inQuotes(words, 160)} трапляються ${k} ${plural(k, 'раз', 'рази', 'разів')} ${inElement(c)}${alsoUnseen(c)}`,
+        wrong: `Слова ${inQuotes(words, 160)} трапляються ${k} ${plural(k, 'раз', 'рази', 'разів')} ${inElement(c)}${alsoUnseen(c)}${docTail}`,
         todo: 'Уточнити, у якому саме абзаці чи реченні їх змінити',
       });
     } else if (r.status === 'numbering') {
@@ -779,7 +789,7 @@ export function projectView(res) {
       } else if (next) todo = `Дати новому елементу номер ${next[1]}`;
       else if (ins.op === 'restate') todo = 'Виправити номер елемента або номер на початку нової редакції';
       else if (ins.op === 'renumber') todo = 'Виправити перенумерацію';
-      addFix({ ...base, group: GROUP.numbering, wrong: `${wrong}${alsoUnseen(c)}`, todo });
+      addFix({ ...base, group: GROUP.numbering, wrong: `${wrong}${alsoUnseen(c)}${docTail}`, todo });
     }
   }
 
@@ -789,12 +799,41 @@ export function projectView(res) {
     if (!xs.length) return '';
     return `. Чи посилаються на ${list.length > 1 ? 'ці елементи' : 'цей елемент'} інші норми, теж не перевірено${xs.length < list.length ? ` (${atLines(xs.map((c) => c.line))})` : ''}`;
   };
+  // Заголовок документа змін назвав документ лише схоже на назву з постанови (ins.docUnsure, #168) — одним пунктом на документ.
+  const docUnsure = new Map();
   for (const c of changes.filter((x) => x.r.status === 'check_element')) {
+    const u = c.ins.docUnsure;
+    if (u) {
+      const key = JSON.stringify([c.nreg, u.head, u.doc, Boolean(u.truncated)]);
+      if (!docUnsure.has(key)) docUnsure.set(key, { u, list: [] });
+      docUnsure.get(key).list.push(c);
+      continue;
+    }
     addSelf({
       kind: 'check_element', changes: [c.n], lines: [c.line], acts: [c.nreg], title: cap(c.where),
       text: [
         `зміну можна внести, але сервер не певен, що це той елемент: ${(c.r.problems || []).map((p) => human(p, c)).join('; ')}`,
         c.it.currentText ? `. Чинний текст: ${inQuotes(c.it.currentText, 350)}` : '', c.it.newText ? `. Після зміни: ${inQuotes(c.it.newText, 350)}` : '', unseenTail([c]),
+      ].join(''),
+    });
+  }
+  for (const { u, list } of docUnsure.values()) {
+    const [first] = list;
+    const one = list.length === 1;
+    const names = u.truncated
+      ? `назву документа в постанові прочитано не повністю: у заголовку документа змін — ${inQuotes(u.head, 300)}, а в постанові сервер прочитав лише ${inQuotes(u.doc, 300)}`
+      : `у заголовку документа змін — ${inQuotes(u.head, 300)}, у постанові — ${inQuotes(u.doc, 300)}`;
+    // Інші застереження до цих змін (перша причина кожної — сам сумнів щодо документа).
+    const other = list.flatMap((c) => (c.r.problems || []).slice(1).map((p) => `${one ? '' : `${c.place}: `}${human(p, c)}`));
+    addSelf({
+      kind: 'check_element', changes: list.map((c) => c.n), lines: list.map((c) => c.line), acts: uniq(list.map((c) => c.nreg)),
+      title: one ? cap(first.where) : cap(changesWord(list.length)),
+      after: one ? '' : ` (${listed(list, (c) => `${c.place} — ${inQuotes(wording(c.ins), 60)}`)})`,
+      text: [
+        `у документі, названому в постанові, ${one ? 'ця зміна виконується' : 'ці зміни виконуються'}, але сервер не певен, що це той документ: ${names}`,
+        other.length ? `. Крім того: ${other.join('; ')}` : '',
+        one && first.it.currentText ? `. Чинний текст: ${inQuotes(first.it.currentText, 350)}` : '', one && first.it.newText ? `. Після зміни: ${inQuotes(first.it.newText, 350)}` : '',
+        unseenTail(list),
       ].join(''),
     });
   }

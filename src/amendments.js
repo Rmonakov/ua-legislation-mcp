@@ -797,32 +797,80 @@ const shortName = (s) => {
   return t.length > 90 ? `${t.slice(0, 89)}…` : t;
 };
 
+// Кінець назви документа: далі — реквізити («…, затвердженого постановою …», «…, утвореної …»). «затвердження», «утворення» —
+// іменники в самій назві («Порядку погодження та затвердження …»), а не реквізити.
+// Реквізити — лише дієприкметник, після якого названо акт («затвердженого постановою …», «утвореної наказом …», «затвердженого цією
+// постановою», «затвердженого Кабінетом Міністрів …»): «затверджених» усередині назви («Порядку коригування затверджених тарифів …»)
+// чи «утвореної при Міністерстві …» — частина назви.
+const REQUISITES = /^,?\s+(?:затверджен|утворен|схвален|створен)\p{L}*\s+(?:(?:цією|цим|даною|даним|зазначен\p{L}*|вказан\p{L}*|наведен\p{L}*|тією|тим|спільн\p{L}*)\s+)?(?:постанов|розпорядженн|наказ|указ|рішенн|закон|Кабінет|Президент|Верховн)/iu;
+const DOC_NAME_END = new RegExp(`${REQUISITES.source.replace(/^\^/u, '')}[\\s\\S]*$`, 'iu');
+// Номер виноски після назви в заголовку документа змін («… вигаданого реєстру 1») — не частина назви, якщо назва з постанови не
+// закінчується числом («… категорії 1» / «… категорії 2» — різні документи).
+const FOOTNOTE_END = /\s+\d{1,2}\s*$/u;
+
 /**
- * Назва документа в заголовку документа змін і в постанові — той самий документ: перше слово за основою, далі — ті самі літери
- * (PDF розриває слова: «зд ійснення») або ті самі основи перших слів («посвідчень» / «посвідчення»). Коротша назва («до Порядку»)
- * збігається з будь-якою довшою того самого виду.
+ * Назва документа в заголовку документа змін (a) і в постанові (b) — той самий документ? Схожими вважаються: перше слово за основою,
+ * далі — ті самі літери на довжину коротшої назви (PDF розриває слова: «зд ійснення») або ті самі основи перших шести слів; пропуск до
+ * двох перших слів з одного боку («додаткового переліку» / «переліку»). Із схожих точним збігом ('exact') є лише: ті самі літери
+ * повністю; та сама кількість слів, що відрізняються лише формою («посвідчень» / «посвідчення»); у заголовку лише слово виду («до Порядку»);
+ * пропущене в заголовку слово, яке в реченні постанови bRaw стоїть перед назвою (розбір постанови відкидає прикметник з малої
+ * літери: «додаткового переліку» → «переліку»). Решта — 'near': довша чи коротша назва («… реєстру» / «… реєстру боржників»), збіг
+ * лише перших шести слів, «Типового положення» / «Положення», у постанові лише слово виду. Реквізити після назви не порівнюються.
+ * @returns {'exact'|'near'|null}
  */
-function sameDocName(a, b) {
+export function sameDocName(a, b, bRaw = '') {
   const words = (s) => String(s || '').toLowerCase().split(/[^\p{L}\d]+/u).filter(Boolean);
   const st = (w) => w.slice(0, 5);
   let x = words(a);
   let y = words(b);
-  if (!x.length || !y.length) return false;
+  if (!x.length || !y.length) return null;
   // «додаткового переліку …» у заголовку змін і «переліку …» з постанови: розбір постанови відкидає прикметник перед назвою
   // документа («операційного плану» → «плану»). Пропускаємо до двох таких слів з одного боку.
+  let skipX = 0;
+  let skipY = 0;
   if (st(x[0]) !== st(y[0])) {
     const i = x.slice(1, 3).findIndex((w) => st(w) === st(y[0]));
     const j = y.slice(1, 3).findIndex((w) => st(w) === st(x[0]));
-    if (i >= 0) x = x.slice(i + 1);
-    else if (j >= 0) y = y.slice(j + 1);
-    else return false;
+    if (i >= 0) skipX = i + 1;
+    else if (j >= 0) skipY = j + 1;
+    else return null;
   }
+  const skipped = x.slice(0, skipX);
+  x = x.slice(skipX);
+  y = y.slice(skipY);
   const letters = (w) => w.slice(1).join('');
   const n = Math.min(letters(x).length, letters(y).length, 60);
-  if (letters(x).slice(0, n) === letters(y).slice(0, n)) return true;
-  const k = Math.min(x.length, y.length, 6);
-  for (let i = 1; i < k; i++) if (x[i].slice(0, 5) !== y[i].slice(0, 5)) return false;
-  return true;
+  if (letters(x).slice(0, n) !== letters(y).slice(0, n)) {
+    const k = Math.min(x.length, y.length, 6);
+    for (let i = 1; i < k; i++) if (x[i].slice(0, 5) !== y[i].slice(0, 5)) return null;
+  }
+  // Схожі. Точний збіг — за назвами без реквізитів.
+  if (skipY) return 'near';
+  // Без реквізитів і номера виноски в кінці.
+  const bare = (s) => String(s || '').replace(DOC_NAME_END, '');
+  const x2 = words(FOOTNOTE_END.test(bare(b)) ? bare(a) : bare(a).replace(FOOTNOTE_END, '')).slice(skipX);
+  const y2 = words(bare(b));
+  if (!x2.length || !y2.length || st(x2[0]) !== st(y2[0])) return 'near';
+  if (skipX) {
+    // Пропущене слово стоїть у реченні постанови саме перед назвою документа.
+    const raw = words(String(bRaw || '').replace(DOC_NAME_END, ''));
+    let seen = false;
+    for (let p = 0; !seen && p + skipX + y2.length <= raw.length; p++) {
+      seen = skipped.every((w, k) => st(raw[p + k]) === st(w)) && y2.every((w, k) => raw[p + skipX + k] === w);
+    }
+    if (!seen) return 'near';
+  }
+  if (letters(x2) === letters(y2)) return 'exact';
+  // Та сама основа — інша лише форма слова: спільний початок, від якого обидва слова відрізняються не більше ніж трьома останніми
+  // літерами («посвідчення» / «посвідчень», «вигаданого» / «вигаданих»), а не лише перші п'ять («реєстру» / «реєстрації» — різні слова).
+  const sameStem = (p, q) => {
+    let k = 0;
+    while (k < p.length && p[k] === q[k]) k++;
+    return st(p) === st(q) && k >= Math.max(p.length, q.length) - 3;
+  };
+  if (x2.length === y2.length && x2.every((w, k) => sameStem(w, y2[k]))) return 'exact';
+  if (x2.length === 1 && !skipX) return 'exact';
+  return 'near';
 }
 
 // «ЗМІНИ, що вносяться до постанови …» без реквізитів — той самий вид, що й акт, названий у постанові. Лише однина: «до постанов» —
@@ -836,7 +884,10 @@ const HEAD_ACT_LEAD = /^(?:(?:деяких|окремих|таких)\s+)?(?:п�
  * Акт і документ для заголовка документа змін без реквізитів («ЗМІНИ, що вносяться до [пункту 6] [додатка 2 до] Порядку …» чи «… до
  * постанови …») — серед тих, що постанова вносить «зміни, що додаються» (targets). Лише однозначний збіг: той самий документ (і
  * додаток), а для «до постанови» — єдиний акт цього виду без документа. Елемент із заголовка має збігатися з названим у постанові.
- * @returns {{act, attachment, scope}|{conflict: {head, doc}}|null}
+ * Назва в заголовку лише схожа на назву з постанови (sameDocName → 'near'): документ той самий, що й раніше, але з unsure — сервер не
+ * певен, що це той документ (#168). truncated — назву в постанові розбір обрізав («Порядку погодження та затвердження …» →
+ * «Порядку погодження та»), а заголовок збігається з повною.
+ * @returns {{act, attachment, scope, unsure?: {head, doc, truncated}}|{conflict: {head, doc}}|null}
  */
 function headTarget(name, targets) {
   let rest = name.trim();
@@ -856,13 +907,24 @@ function headTarget(name, targets) {
   // Назва — це акт («постанов …», «деяких постанов …»), а не документ чи частина акта: такі випадки — лише через HEAD_KIND.
   const actLead = (s) => HEAD_ACT_LEAD.test(String(s || '').trim());
   // Без затвердженого документа («до складу комісії …», «до Стратегії …, схваленої …») — назва та сама, що в реченні постанови.
-  const fits = kind
-    ? targets.filter((t) => !t.attachment && t.act.kind === kind)
-    : targets.filter((t) => (t.attachment
-      ? (annex == null
-        ? t.attachment.annex == null && sameDocName(rest, t.attachment.name)
-        : t.attachment.annex === annex && sameDocName(rest, t.attachment.of))
-      : annex == null && !scope.length && Boolean(t.name) && !actLead(t.name) && !actLead(rest) && sameDocName(rest, t.name)));
+  const docName = (t) => (annex == null ? t.attachment.name : t.attachment.of);
+  const level = (t) => (t.attachment
+    ? ((annex == null ? t.attachment.annex == null : t.attachment.annex === annex) ? sameDocName(rest, docName(t), t.name) : null)
+    : annex == null && !scope.length && Boolean(t.name) && !actLead(t.name) && !actLead(rest) ? sameDocName(rest, t.name, t.name) : null);
+  const fits = kind ? targets.filter((t) => !t.attachment && t.act.kind === kind) : targets.filter((t) => level(t));
+  const clean = (s) => String(s || '').replace(/\s+/gu, ' ').replace(/[\s,.;:]+$/u, '').trim();
+  // Назву документа в реченні постанови розбір обрізав (parseHeader бере за реквізити перше «затверджен…» — і іменник
+  // «затвердження» чи дієприкметник «затверджених» у самій назві): далі в реченні (t.name) — «затверджен…», але не реквізити.
+  const truncated = (t) => {
+    if (!t.attachment || !t.name) return false;
+    const raw = String(t.name).replace(/\s+/gu, ' ');
+    const nm = clean(docName(t));
+    const at = nm ? raw.indexOf(nm) : -1;
+    if (at < 0) return false;
+    const after = raw.slice(at + nm.length);
+    return /^,?\s+затверджен\p{L}*\s/iu.test(after) && !REQUISITES.test(after);
+  };
+  const unsureOf = (t, cut) => ({ head: clean(rest), doc: clean(t.attachment ? docName(t) : String(t.name || '').replace(DOC_NAME_END, '')), truncated: cut });
   const key = (t) => JSON.stringify([t.act.kind, t.act.date, t.act.num, t.act.title, t.attachment?.name || '']);
   const uniq = [...new Map(fits.map((t) => [key(t), t])).values()];
   // Постанова вносить «зміни, що додаються» лише до акта цілого («Внести до постанови … № …»: одна ціль, без документа й елемента), а
@@ -873,11 +935,17 @@ function headTarget(name, targets) {
   if (uniq.length === 1) {
     const t = uniq[0];
     if (scope.length && t.scope?.length && toRef(scope) !== toRef(t.scope)) return null;
+    // Назва лише схожа (#168): документ — той самий, що й без цієї перевірки, але «можна застосувати» не стверджуємо. Рівень — найкращий
+    // серед однакових цілей (постанова могла назвати документ двічі). Постанова змінює акт цілий (whole) — назви не порівнювалися.
+    // Назву в постанові прочитано не повністю — так і кажемо, навіть якщо заголовок збігся з прочитаним початком.
+    const cut = !kind && fits.length ? truncated(t) : false;
+    const unsure = !kind && fits.length && (cut || !fits.some((f) => key(f) === key(t) && level(f) === 'exact')) ? unsureOf(t, cut) : null;
+    const extra = unsure ? { unsure } : {};
     // Збіг із ціллю без документа: заголовок називає документ чи частину акта («СКЛАД …», «СТРАТЕГІЯ …», «ПОЛОЖЕННЯ …»). Елементи
     // шукаємо в затвердженому документі з такою назвою, а не в тексті самої постанови, і лише за однозначним збігом назви (strict —
     // без запасних «єдиний документ», «за першим словом»): не знайдено — «не розпізнано».
-    if (!t.attachment && !kind) return { act: t.act, attachment: { name: rest.replace(/[\s,.;:]+$/u, ''), word: word0.toLowerCase(), strict: true }, scope: t.scope || [] };
-    return { act: t.act, attachment: t.attachment, scope: scope.length ? scope : t.scope || [] };
+    if (!t.attachment && !kind) return { act: t.act, attachment: { name: rest.replace(/[\s,.;:]+$/u, ''), word: word0.toLowerCase(), strict: true }, scope: t.scope || [], ...extra };
+    return { act: t.act, attachment: t.attachment, scope: scope.length ? scope : t.scope || [], ...extra };
   }
   // Постанова назвала один документ, а заголовок змін — інший: часто це вада самого проєкту, кажемо людині обидві назви.
   const docs = targets.filter((t) => t.attachment);
@@ -995,6 +1063,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     return new Set(same.map((a) => a.title)).size === 1 ? same[0] : m;
   };
   let docConflict = null;
+  // Заголовок документа змін назвав документ лише схоже на назву з постанови (headTarget → unsure, #168): зміни до docAct
+  // перевіряються в документі з постанови, але не стають «можна застосувати» (applyAll). Скидається разом з docAct.
+  let docUnsure = null;
   let lastAct = null; // останній акт, названий у заголовку блоку, — для «зазначеною постановою»
   let block = null; // {act, attachment, scope} — заголовок рівня акта
   let sub = null; // {scope, level} — заголовок рівня елемента («у пункті 9:»)
@@ -1102,6 +1173,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       const h = parseHeader(dd[1], [], codes, lastAct || docAct);
       if (h?.act) {
         docAct = h.act;
+        docUnsure = null;
         docAttachment = h.attachment;
         docScope = h.scope;
         // name — що саме змінюють, словами постанови («складу комісії …, утвореної постановою …»): для заголовка змін без документа.
@@ -1115,6 +1187,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     if (vn && !dd) {
       const h = vn[1] ? parseHeader(vn[1].replace(/,\s*$/u, ''), [], codes) : null;
       docAct = h?.act || null;
+      docUnsure = null;
       docAttachment = h?.act ? h.attachment : null;
       docScope = [];
       docConflict = null;
@@ -1139,11 +1212,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       if (isHead) docConflict = null;
       if (!inName && refs.length === 1) {
         docAct = fuller(refs[0], docAct, lastAct);
+        docUnsure = null;
         const th = parseHeader(name, [], codes);
         docAttachment = th?.attachment || null;
         docScope = th?.scope || [];
       } else if (!inName && refs.length > 1) {
         docAct = null;
+        docUnsure = null;
         docAttachment = null;
         docScope = [];
       } else if (isHead && !refs.length) {
@@ -1152,6 +1227,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         // постанова нічого не назвала) — акт не визначено: краще «не розпізнано», ніж зміна не до того акта.
         const tg = headTarget(name, docTargets);
         docAct = tg?.act || null;
+        docUnsure = (tg?.act && tg.unsure) || null;
         docAttachment = tg?.act ? tg.attachment : null;
         docScope = tg?.act ? tg.scope : [];
         docConflict = tg?.conflict || null;
@@ -1278,6 +1354,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         act: actView(act),
         attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
         ...(column ? { column } : {}),
+        // Акт — той самий об'єкт, що й docAct (блок «1. У Порядку:», «зазначеної постанови»): сумнів щодо документа — і тут.
+        ...(docUnsure && act && act === docAct ? { docUnsure } : {}),
       };
       const scope = compose(block ? block.scope : act === docAct ? docScope : [], sub?.scope) || [];
       const fail = (status, reason) => {
@@ -3259,6 +3337,25 @@ function excludedAmbiguity(doc, ins, r, draft, renumber) {
   });
 }
 
+// Заголовок документа змін назвав документ лише схоже на назву з постанови (ins.docUnsure, #168).
+const DOC_UNSURE_LABEL = 'перевірте, чи це той документ';
+// Назви — повністю (до 300 знаків): відрізнятися вони можуть саме в кінці («… реєстру» / «… реєстру боржників»).
+const fullName = (s) => {
+  const t = String(s || '').replace(/\s+/gu, ' ').trim();
+  return t.length > 300 ? `${t.slice(0, 299)}…` : t;
+};
+const docUnsureNote = (u) => (u.truncated
+  ? `назву прочитано не повністю; перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», у постанові сервер прочитав лише «${fullName(u.doc)}»`
+  : `перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», у постанові — «${fullName(u.doc)}»`);
+
+/** Копія чернетки з тими самими внесеними змінами й номерами доданих елементів; далі зміни вносяться окремо. */
+function forkDraft(draft) {
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(draft)), draft);
+  copy.work = new Map(draft.work);
+  if (draft.added) copy.added = new Map([...draft.added].map(([k, v]) => [k, [...v]]));
+  return copy;
+}
+
 /**
  * Застосовує інструкції по черзі. excludedCheck — попереджати про лічбу абзаців з виключеними (excludedAmbiguity);
  * draft_amendments вимикає: там абзац називає сама людина, а текст змін складає сервер за своєю лічбою.
@@ -3266,6 +3363,16 @@ function excludedAmbiguity(doc, ins, r, draft, renumber) {
 export function applyAll(doc, instructions, { edition = null, draft = new Draft(doc), excludedCheck = true } = {}) {
   const out = [];
   const byN = new Map();
+  // Зміни, щодо документа яких сервер не певен (ins.docUnsure, #168), — «перевірте, чи це той документ» і до чернетки не йдуть. Щоб
+  // наступні зміни того самого документа перевірялися так само, як без сумніву (друга заміна слів шукає слова, вставлені першою), вони
+  // перевіряються на копії чернетки (shadow), у яку внесено й ці зміни; решта змін вноситься в обидві.
+  let shadow = null;
+  // Нові елементи, які додали такі зміни: у чинному тексті їх немає, тож помилка в них — не вада проєкту.
+  const unsureAdded = [];
+  // Зміни з інших документів змін, які правило копії зробило «не розпізнано» (їх не внесено ніде): наступна зміна того самого елемента
+  // без них може дати іншу відповідь, ніж з ними.
+  const shadowSkipped = [];
+  const sameEl = (p, q) => Boolean(p && q) && (p === q || p.startsWith(`${q}__`) || q.startsWith(`${p}__`));
   // «частини другу і третю вважати відповідно частинами четвертою і п'ятою; у частині четвертій слова …» — далі в тексті
   // змін нові номери: «частина четверта» — це чинна частина друга.
   const renamed = new Map();
@@ -3301,7 +3408,12 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       }
     }
     const renumber = instructions.find((x) => x.op === 'renumber' && x.status === 'parsed' && x.renumber?.after === ins.n) || null;
-    let r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { draft, renumber });
+    // Перенумерація після зміни, щодо документа якої сервер не певен, — так само.
+    const prevOf = ins.op === 'renumber' && ins.renumber?.after != null ? byN.get(ins.renumber.after) : null;
+    const unsure = ins.docUnsure || (prevOf?.unsureOk ? prevOf.ins.docUnsure : null) || null;
+    if (unsure && !shadow) shadow = forkDraft(draft);
+    const work = unsure ? shadow : draft;
+    let r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { draft: work, renumber });
     // Друга перенумерація в тому самому елементі: проєкт рахує номери вже з урахуванням першої, а checkRenumber — від чинного тексту.
     // Перекладаємо номери проєкту в чинну нумерацію (старі — через перейменування, нові — на той самий зсув) і звіряємо ще раз: збіглося —
     // нумерацію узгоджено; ні — лишається відповідь, як без перекладу.
@@ -3342,9 +3454,9 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // Помилка, яка зникає з надрядковим номером («у статті 115» → у статті 115¹ зміна виконується): у PDF загубився
     // надрядковий номер. Не стверджуємо помилку проєкту.
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
-      const alt = supRetry(doc, ins, draft, renumber);
+      const alt = supRetry(doc, ins, work, renumber);
       if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `у «${alt}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер; перевірте номер вручну`] });
-      else r = excludedRetry(doc, ins, draft, renumber) || trailingRetry(doc, ins, draft, renumber) || r;
+      else r = excludedRetry(doc, ins, work, renumber) || trailingRetry(doc, ins, work, renumber) || r;
     }
     // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
     // окремо від рядка таблиці (або його немає зовсім): відсутність цифр у рядку ще не помилка проєкту.
@@ -3367,25 +3479,79 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const dep = unappliedInserts.find((p) => p.target.length <= ins.target.length && pathKey(ins.target.slice(0, p.target.length)) === pathKey(p.target));
       if (dep) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню вставку (зміна № ${dep.n}) не застосовано, а з нею номери в цьому елементі змінюються`] });
     }
-    if (excludedCheck && r.status === 'ok' && ins.op !== 'renumber') r = excludedAmbiguity(doc, ins, r, draft, renumber) || r;
+    // Елемент, який додає попередня зміна, щодо документа якої сервер не певен (її не внесено): «немає такого елемента» не доведено.
+    if (ERROR_STATUS.has(r.status) && ins.target?.length) {
+      const src = unsureAdded.find((p) => p.doc === docOf(ins) && p.path.length <= ins.target.length && pathKey(ins.target.slice(0, p.path.length)) === pathKey(p.path));
+      if (src) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню зміну № ${src.n} до цього елемента не внесено — сервер не певен, що це той документ`] });
+    }
+    // Інша зміна (не з того документа змін), результат якої залежить від тих змін (shadow — чернетка разом з ними): «можна застосувати»
+    // лише без них (з ними — інша відповідь), помилка лише без них, «перевірте» без них і помилка з ними. Ні помилки, ні «можна
+    // застосувати» тут не доведено — «не розпізнано». Однакова відповідь — правку для shadow беремо з shadow (shadowEdit).
+    let shadowEdit;
+    if (!unsure && shadow && !(ins.op === 'renumber' && ins.status === 'parsed') && (ERROR_STATUS.has(r.status) || r.status === 'ok' || r.status === 'check_element')) {
+      const again = applyInstruction(doc, ins, { draft: shadow, renumber });
+      const err = ERROR_STATUS.has(r.status);
+      const differs = r.status === 'ok' ? again.status !== 'ok' : err ? !ERROR_STATUS.has(again.status) : ERROR_STATUS.has(again.status);
+      if (differs) {
+        // Які саме зміни («перевірте, чи це той документ») того самого елемента: людина має їх знайти.
+        const eid = r.eId || again.eId || null;
+        const deps = [...byN.values()].filter((v) => v.unsureOk && sameEl(v.r.eId, eid)).map((v) => v.ins.n);
+        const which = deps.length ? `попередніх змін № ${deps.join(', ')}` : 'попередніх змін';
+        r = result(ins, 'unrecognized', {
+          ref: r.ref,
+          problems: [...(err ? r.problems || [] : []), err
+            ? `не перевірено: зміна виконується лише разом з ${which.replace('попередніх', 'попередніми').replace('змін', 'змінами')}, яких сервер не вніс, бо не певен, що вони до того документа`
+            : `не перевірено: зміна виконується лише без ${which}, яких сервер не вніс, бо не певен, що вони до того документа; разом з ними — «${again.label || STATUS_LABEL[again.status] || again.status}»`],
+        });
+        if (eid) shadowSkipped.push({ n: ins.n, eId: eid });
+      } else if (r.status === 'ok') shadowEdit = again.ok ? again.edit : null;
+    }
+    // Попередню зміну того самого елемента правило копії не внесло ніде (див. вище), а проєкт рахує з нею: ні «можна застосувати», ні
+    // помилки тут не доведено.
+    if (r.status === 'ok' || ERROR_STATUS.has(r.status)) {
+      const skip = shadowSkipped.find((p) => p.n !== ins.n && sameEl(p.eId, r.eId));
+      if (skip) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(ERROR_STATUS.has(r.status) ? r.problems || [] : []), `не перевірено: попередню зміну № ${skip.n} до цього елемента сервер не перевірив, а ця зміна може від неї залежати`] });
+    }
+    if (excludedCheck && r.status === 'ok' && ins.op !== 'renumber') r = excludedAmbiguity(doc, ins, r, work, renumber) || r;
+    // Не певен щодо документа: зміна, яка виконується, — «перевірте, чи це той документ» (причина першою); помилка лишається помилкою,
+    // з тією самою приміткою в кінці.
+    const unsureOk = Boolean(unsure) && r.status === 'ok';
+    const edit = r.ok ? r.edit : null;
+    // docNote — сама примітка, щоб її могли знайти серед problems (check_project показує її окремо).
+    if (unsure && (r.status === 'ok' || r.status === 'check_element')) {
+      const docNote = docUnsureNote(unsure);
+      // shadowApplied — зміну внесено в копію чернетки: наступні зміни того самого документа рахують з нею (check_project — «їх уже змінює
+      // попередня зміна»).
+      r = result(ins, 'check_element', { ...r, status: 'check_element', ok: false, label: DOC_UNSURE_LABEL, warning: true, edit: null, docNote, ...(unsureOk ? { shadowApplied: true } : {}), problems: [docNote, ...(r.problems || [])] });
+    } else if (unsure && ERROR_STATUS.has(r.status)) {
+      const docNote = docUnsureNote(unsure);
+      r = { ...r, docNote, problems: [...(r.problems || []), docNote] };
+    }
     // Лише вставки, яких сервер не зміг перевірити (зокрема за іншою лічбою абзаців — до чернетки вони не йдуть):
     // вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
     if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount) && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
     r.edition = edition;
-    // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила).
-    if (r.ok && r.edit) draft.apply(r.edit);
-    if (r.ok && ins.op === 'insert_element' && r.info?.nums && r.info.parent) {
-      draft.added ||= new Map();
-      const key = `${r.info.parent.eId}|${r.info.type}`;
-      draft.added.set(key, [...(draft.added.get(key) || []), ...r.info.nums]);
+    // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
+    // виконується, але сервер не певен щодо документа, — лише в shadow.
+    for (const dr of r.ok ? [draft, shadow].filter(Boolean) : unsureOk ? [shadow] : []) {
+      const e = dr === shadow && shadowEdit !== undefined ? shadowEdit : edit;
+      if (e) dr.apply(e);
+      if (ins.op === 'insert_element' && r.info?.nums && r.info.parent) {
+        dr.added ||= new Map();
+        const key = `${r.info.parent.eId}|${r.info.type}`;
+        dr.added.set(key, [...(dr.added.get(key) || []), ...r.info.nums]);
+      }
     }
-    byN.set(ins.n, { ins, r });
+    if (unsureOk && ins.op === 'insert_element') {
+      for (const num of ins.insert?.nums || []) unsureAdded.push({ n: ins.n, doc: docOf(ins), path: [...(ins.target || []), { type: ins.insert.type, num }] });
+    }
+    byN.set(ins.n, { ins, r, unsureOk });
     out.push(r);
   }
   // Текст акта після змін (для порівняльної таблиці).
   out.draft = draft;
-  for (const { ins, r } of byN.values()) {
-    if (!r.ok || !r.info) continue;
+  for (const { ins, r, unsureOk } of byN.values()) {
+    if ((!r.ok && !unsureOk) || !r.info) continue;
     if (instructions.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) continue;
     if (ins.op === 'insert_element' && r.info.type === 'subpara' && r.info.pos < r.info.total) {
       r.problems.push(`після вставки абзаци ${span(r.info.pos + 1, r.info.total)} стають ${span(r.info.pos + 1 + r.info.count, r.info.total + r.info.count)}, але в тексті змін про це не сказано`);
@@ -3413,7 +3579,8 @@ function checkRenumber(ins, byN) {
   const countBad = from.length !== to.length ? [`у тексті змін ${from.length} елементів отримують ${to.length} нових номерів — кількість не збігається`] : [];
   const prev = ins.renumber.after != null ? byN.get(ins.renumber.after) : null;
   if (!prev) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, "немає попередньої зміни (вставки чи виключення), з якою пов'язана перенумерація"] });
-  if (!prev.r.ok || !prev.r.info) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `не перевірено: зміна № ${prev.ins.n} не застосовна`] });
+  // Попередню зміну не внесено лише тому, що сервер не певен щодо документа (unsureOk, #168): звіряємо з нею так само.
+  if ((!prev.r.ok && !prev.unsureOk) || !prev.r.info) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `не перевірено: зміна № ${prev.ins.n} не застосовна`] });
   const info = prev.r.info;
   const expFrom = [];
   const expTo = [];
