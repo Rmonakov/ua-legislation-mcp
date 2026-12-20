@@ -249,3 +249,63 @@ test('нерозібраний рядок вище за розібрану зм�
   const effects = effectsView(await checkAmendmentEffects({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, links: { table: parseLinks(Buffer.from('from,to,typ,vid\n')) }, linksState: 'ready' }));
   assert.deepEqual(effects.unverified.map((x) => x.line).filter((l) => l < 4), [2, 3]);
 });
+
+// ─── Задача 155: рядок таблиці до зміни, якої сервер не розібрав, — «не застосовано», а не «не збігається» ─────────
+
+const P3_376 = "3. Держатель Реєстру - Мін'юст, який розробляє організаційні та методологічні принципи ведення Реєстру, приймає рішення про включення нормативно-правових актів до Реєстру, здійснює їх опрацювання, ідентифікацію, класифікацію, відповідає за автентичність та контрольний стан еталонних текстів, забезпечує внесення нормативно-правових актів до еталонного фонду і його збереження та здійснює контроль за наданням інформації з Реєстру.";
+const P5_376 = '5. Користувачі Реєстру - будь-які юридичні і фізичні особи, які мають доступ до інформаційного фонду Реєстру.';
+const P5_NEW = '5. Користувачі Реєстру - будь-які юридичні і фізичні особи, які мають доступ до вигаданого фонду Реєстру.';
+// Рядок 2 сервер не прив'язує до жодного акта («зазначеного Порядку» без реквізитів) — і цієї зміни не застосовує.
+const UNBOUND_PROJECT = [
+  `1. У пункті 3 ${REGISTER_ACT}, слова «методологічні принципи» замінити словами «методичні засади».`,
+  '2. Пункт 5 зазначеного Порядку викласти в такій редакції:',
+  `«${P5_NEW}».`,
+];
+const UNBOUND_TABLE = [
+  'Зміст положення акта законодавства\tЗміст відповідного положення проєкту акта',
+  'Порядок ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затверджений постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376',
+  `${P3_376}\t${P3_376.replace('методологічні принципи', 'методичні засади')}`,
+  `${P5_376}\t${P5_NEW}`,
+].join('\n');
+
+test('таблиця: рядок до зміни, яку сервер не розібрав і не прив\'язав до акта, — «не застосовано», а не «не збігається»; пункт 3 звірено', async () => {
+  const rep = await checkAmendments({ text: UNBOUND_PROJECT.join('\n'), table: UNBOUND_TABLE, client: stubClient(), index: makeIndex(), dicts: DICTS });
+  const v = reportView(rep);
+  assert.deepEqual(v.items.map((x) => [x.line, x.status]), [[1, 'ok']], 'передумова: зміну до п. 3 застосовано');
+  assert.deepEqual(v.unrecognized.map((x) => [x.line, x.nreg]), [[2, null]], 'передумова: рядок 2 не прив\'язано до акта');
+  const [b] = rep.table.blocks;
+  const byLine = new Map(b.result.items.map((x) => [x.line, x.status]));
+  assert.equal(byLine.get(4), 'not_applied', 'права колонка п. 5 — до незастосованої зміни');
+  assert.ok(!byLine.has(3), 'п. 3 збігається');
+  const [tb] = v.table.blocks;
+  assert.equal(tb.notApplied, 1);
+  assert.deepEqual(tb.items, []);
+  const t = reportText(v);
+  assert.doesNotMatch(t, /рядок таблиці 4 [^\n]*не збігається/u);
+  assert.match(t, /Ще 1 абз\. нової редакції з таблиці стосуються змін, які сервер не застосував/u);
+});
+
+test('таблиця: без нерозібраного рядка та сама нова редакція п. 5 — розбіжність, як і досі', async () => {
+  const text = UNBOUND_PROJECT[0];
+  const v = reportView(await checkAmendments({ text, table: UNBOUND_TABLE, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  assert.equal(v.unrecognized.length, 0);
+  const [tb] = v.table.blocks;
+  assert.deepEqual(tb.items.map((x) => [x.line, x.status]), [[4, 'differs']]);
+  assert.equal(tb.notApplied, 0);
+  assert.match(reportText(v), /рядок таблиці 4 \(«[^»]+»\): не збігається з текстом після застосування змін з проєкту/u);
+});
+
+test('таблиця без назви акта, проєкт містить нерозібрані рядки: сказано, з яким актом звірено, і що це треба перевірити', async () => {
+  const table = ['ПОРІВНЯЛЬНА ТАБЛИЦЯ', `${P3_376}\t${P3_376.replace('методологічні принципи', 'методичні засади')}`, `${P5_376}\t${P5_NEW}`].join('\n');
+  const v = reportView(await checkAmendments({ text: UNBOUND_PROJECT.join('\n'), table, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  const [tb] = v.table.blocks;
+  assert.equal(tb.implicit, true);
+  assert.equal(tb.implicitUnsure, true);
+  const t = reportText(v);
+  assert.match(t, /• [^\n]*\(376-2001-п, редакція від 11\.10\.2025[^\n]*\n {2}Назви акта в таблиці не знайдено — таблицю звірено з актом, який змінює проєкт; текст змін містить рядки, які сервер не розібрав чи не прив'язав до акта, — перевірте, чи таблиця стосується саме цього акта\./u);
+  assert.doesNotMatch(t, /інших змінюваних актів у тексті змін немає/u);
+  // Без нерозібраних рядків — як і досі.
+  const plain = reportView(await checkAmendments({ text: UNBOUND_PROJECT[0], table, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  assert.equal(plain.table.blocks[0].implicitUnsure, false);
+  assert.match(reportText(plain), /\(інших змінюваних актів у тексті змін немає\)/u);
+});

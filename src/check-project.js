@@ -58,7 +58,7 @@ export const REPORT_FIELDS = {
   },
   amendAct: {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
-    structure: '—', results: 'зміни', future: '«Майбутня редакція»', error: '«Не перевірено»',
+    structure: '—', results: 'зміни', future: '«Майбутня редакція»', error: '«Не перевірено»', unapplied: '«нову редакцію до змін, яких сервер не вніс, не звірено»',
   },
   future: { edition: '—', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', more: '«є ще пізніші редакції»' },
   tableBlock: { checked: '«збігаються X з Y»', matched: '«збігаються X з Y»', items: 'рядки таблиці', noColumns: '«звірка приблизна»' },
@@ -1401,7 +1401,7 @@ export function projectView(res) {
       const noColumns = parts.some((x) => x.v.noColumns);
       for (const { b, v } of parts) {
         if (v.implicit) {
-          say.push(`назви акта в ній немає — сервер звірив її з єдиним актом, який змінює проєкт (${actIn(nreg)}); перевірте, чи це той акт`);
+          say.push(`назви акта в ній немає — сервер звірив її з єдиним актом, який змінює проєкт (${actIn(nreg)}); перевірте, чи це той акт${v.implicitUnsure ? ": проєкт містить рядки змін, які сервер не розібрав чи не прив'язав до акта" : ''}`);
           lines.push(b.line);
         }
         if (!b.result) {
@@ -1435,7 +1435,8 @@ export function projectView(res) {
       tableOk.matched += sureMatch;
       tableOk.noColumns ||= noColumns;
       tableOk.acts.push(nreg);
-      const unapplied = a.list.some((ins, i) => a.results[i]?.status !== 'ok');
+      // Те саме, що в check_amendments: і нерозібрані рядки, не прив'язані до жодного акта.
+      const unapplied = Boolean(a.unapplied);
       const differs = rest.filter((x) => x.status === 'differs');
       const sure = noColumns ? [] : differs.filter((x) => x.side !== 'unknown' || !unapplied);
       for (const x of sure.slice(0, SHOW_TABLE)) {
