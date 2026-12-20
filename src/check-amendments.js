@@ -231,8 +231,9 @@ export function reportView(rep) {
       link: nreg && (r.edition || a?.edition) ? siteLink(nreg, r.edition || a.edition) : null,
       future,
     };
-    // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168): {head, doc, truncated}.
-    if (ins.docUnsure) it.docUnsure = ins.docUnsure;
+    // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168) чи з офіційного тексту акта (r.docUnsure, inAct,
+    // #172): {head, doc, truncated, inAct?}.
+    if (ins.docUnsure || r.docUnsure) it.docUnsure = ins.docUnsure || r.docUnsure;
     if (r.status === 'check_element') {
       it.currentText = short(r.oldText, SHOW_TEXT);
       it.newText = short(r.newText, SHOW_TEXT);
@@ -257,8 +258,8 @@ export function reportView(rep) {
     total: rep.results.length,
     ok: count('ok'),
     warnings: count('check_element'),
-    // З них — «перевірте, чи це той документ» (#168).
-    docWarnings: rep.results.filter((x) => x.r.status === 'check_element' && x.ins.docUnsure).length,
+    // З них — «перевірте, чи це той документ» (#168, #172).
+    docWarnings: rep.results.filter((x) => x.r.status === 'check_element' && (x.ins.docUnsure || x.r.docUnsure)).length,
     errors: ['no_element', 'no_words', 'many_words', 'numbering'].reduce((s, st) => s + count(st), 0),
     notChecked: count('not_checked'),
     unrecognizedCount: unrecognized.length,
@@ -372,20 +373,23 @@ export function reportText(v) {
     out.push('', 'Потребують уваги:');
     for (const x of errs) out.push(`• № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${x.label} — ${x.problems.join('; ')}`);
   }
-  // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168): одна пара назв — один рядок.
+  // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168) чи з офіційного тексту акта (inAct, #172): одна пара
+  // назв — один рядок.
   const docPairs = new Map();
   for (const x of v.items.filter((y) => y.status === 'check_element' && y.docUnsure)) {
     const u = x.docUnsure;
-    const k = JSON.stringify([u.head, u.doc, Boolean(u.truncated)]);
+    const k = JSON.stringify([u.head, u.doc, Boolean(u.truncated), Boolean(u.inAct)]);
     if (!docPairs.has(k)) docPairs.set(k, { u, list: [] });
     docPairs.get(k).list.push(x);
   }
   if (docPairs.size) {
-    out.push('', 'Перевірте, чи це той документ (зміни виконуються в документі, названому в постанові, але сервер не певен, що заголовок документа змін називає саме його):');
+    const inAct = [...docPairs.values()].some((p) => p.u.inAct);
+    const where = inAct ? 'в документі з офіційного тексту акта' : 'в документі, названому в постанові';
+    out.push('', `Перевірте, чи це той документ (зміни виконуються ${where}, але сервер не певен, що заголовок документа змін називає саме його):`);
     for (const { u, list } of docPairs.values()) {
       const names = u.truncated
         ? `назву прочитано не повністю: у заголовку документа змін — «${short(u.head, 300)}», у постанові сервер прочитав лише «${short(u.doc, 300)}»`
-        : `у заголовку документа змін — «${short(u.head, 300)}», у постанові — «${short(u.doc, 300)}»`;
+        : `у заголовку документа змін — «${short(u.head, 300)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${short(u.doc, 300)}»`;
       const lines = [...new Set(list.map((x) => x.line))];
       out.push(`• ${names}: ${list.length === 1 ? 'зміна' : 'зміни'} № ${list.map((x) => x.n).join(', ')} (${lines.length === 1 ? 'рядок' : 'рядки'} ${lines.join(', ')}).`);
     }

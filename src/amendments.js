@@ -886,8 +886,9 @@ const HEAD_ACT_LEAD = /^(?:(?:деяких|окремих|таких)\s+)?(?:п�
  * додаток), а для «до постанови» — єдиний акт цього виду без документа. Елемент із заголовка має збігатися з названим у постанові.
  * Назва в заголовку лише схожа на назву з постанови (sameDocName → 'near'): документ той самий, що й раніше, але з unsure — сервер не
  * певен, що це той документ (#168). truncated — назву в постанові розбір обрізав («Порядку погодження та затвердження …» →
- * «Порядку погодження та»), а заголовок збігається з повною.
- * @returns {{act, attachment, scope, unsure?: {head, doc, truncated}}|{conflict: {head, doc}}|null}
+ * «Порядку погодження та»), а заголовок збігається з повною. checkDoc — постанова змінює акт цілий, а заголовок називає документ:
+ * назву звіряє applyAll з офіційним текстом акта (#172).
+ * @returns {{act, attachment, scope, unsure?: {head, doc, truncated}, checkDoc?: true}|{conflict: {head, doc}}|null}
  */
 function headTarget(name, targets) {
   let rest = name.trim();
@@ -943,8 +944,9 @@ function headTarget(name, targets) {
     const extra = unsure ? { unsure } : {};
     // Збіг із ціллю без документа: заголовок називає документ чи частину акта («СКЛАД …», «СТРАТЕГІЯ …», «ПОЛОЖЕННЯ …»). Елементи
     // шукаємо в затвердженому документі з такою назвою, а не в тексті самої постанови, і лише за однозначним збігом назви (strict —
-    // без запасних «єдиний документ», «за першим словом»): не знайдено — «не розпізнано».
-    if (!t.attachment && !kind) return { act: t.act, attachment: { name: rest.replace(/[\s,.;:]+$/u, ''), word: word0.toLowerCase(), strict: true }, scope: t.scope || [], ...extra };
+    // без запасних «єдиний документ», «за першим словом»): не знайдено — «не розпізнано». Постанова змінює акт цілий (fits порожній) —
+    // назву ні з чим не звірено: checkDoc — applyAll звірить її з назвою документа в офіційному тексті акта (#172).
+    if (!t.attachment && !kind) return { act: t.act, attachment: { name: rest.replace(/[\s,.;:]+$/u, ''), word: word0.toLowerCase(), strict: true }, scope: t.scope || [], ...extra, ...(fits.length ? {} : { checkDoc: true }) };
     return { act: t.act, attachment: t.attachment, scope: scope.length ? scope : t.scope || [], ...extra };
   }
   // Постанова назвала один документ, а заголовок змін — інший: часто це вада самого проєкту, кажемо людині обидві назви.
@@ -1066,6 +1068,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   // Заголовок документа змін назвав документ лише схоже на назву з постанови (headTarget → unsure, #168): зміни до docAct
   // перевіряються в документі з постанови, але не стають «можна застосувати» (applyAll). Скидається разом з docAct.
   let docUnsure = null;
+  // Документ змін називає документ, якого постанова не назвала (акт цілий — headTarget → checkDoc; заголовок з реквізитами): назву з
+  // заголовка applyAll звіряє з назвою документа в офіційному тексті акта (#172). Скидається разом з docUnsure.
+  let docNameCheck = false;
   let lastAct = null; // останній акт, названий у заголовку блоку, — для «зазначеною постановою»
   let block = null; // {act, attachment, scope} — заголовок рівня акта
   let sub = null; // {scope, level} — заголовок рівня елемента («у пункті 9:»)
@@ -1174,6 +1179,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       if (h?.act) {
         docAct = h.act;
         docUnsure = null;
+        docNameCheck = false;
         docAttachment = h.attachment;
         docScope = h.scope;
         // name — що саме змінюють, словами постанови («складу комісії …, утвореної постановою …»): для заголовка змін без документа.
@@ -1188,6 +1194,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       const h = vn[1] ? parseHeader(vn[1].replace(/,\s*$/u, ''), [], codes) : null;
       docAct = h?.act || null;
       docUnsure = null;
+      docNameCheck = false;
       docAttachment = h?.act ? h.attachment : null;
       docScope = [];
       docConflict = null;
@@ -1216,9 +1223,12 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         const th = parseHeader(name, [], codes);
         docAttachment = th?.attachment || null;
         docScope = th?.scope || [];
+        // Заголовок з реквізитами називає документ (не додаток): його шукають в акті, а назву ні з чим не звірено (#172).
+        docNameCheck = Boolean(isHead && th?.attachment && th.attachment.annex == null);
       } else if (!inName && refs.length > 1) {
         docAct = null;
         docUnsure = null;
+        docNameCheck = false;
         docAttachment = null;
         docScope = [];
       } else if (isHead && !refs.length) {
@@ -1228,6 +1238,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         const tg = headTarget(name, docTargets);
         docAct = tg?.act || null;
         docUnsure = (tg?.act && tg.unsure) || null;
+        docNameCheck = Boolean(tg?.act && tg.checkDoc);
         docAttachment = tg?.act ? tg.attachment : null;
         docScope = tg?.act ? tg.scope : [];
         docConflict = tg?.conflict || null;
@@ -1348,14 +1359,17 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       }
 
       const act = block?.unknown ? null : block?.act || docAct;
+      const attachment = block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null);
       const base = {
         line,
         raw: c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`) + (open ? ` «${open.slice(0, 60)}…` : ''),
         act: actView(act),
-        attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
+        attachment,
         ...(column ? { column } : {}),
         // Акт — той самий об'єкт, що й docAct (блок «1. У Порядку:», «зазначеної постанови»): сумнів щодо документа — і тут.
         ...(docUnsure && act && act === docAct ? { docUnsure } : {}),
+        // Той самий документ, що названо в заголовку документа змін (#172): назву звірить applyAll.
+        ...(docNameCheck && !docUnsure && act && act === docAct && attachment && attachment === docAttachment ? { docNameCheck: true } : {}),
       };
       const scope = compose(block ? block.scope : act === docAct ? docScope : [], sub?.scope) || [];
       const fail = (status, reason) => {
@@ -3344,9 +3358,25 @@ const fullName = (s) => {
   const t = String(s || '').replace(/\s+/gu, ' ').trim();
   return t.length > 300 ? `${t.slice(0, 299)}…` : t;
 };
+// inAct — назву звірено не з постановою, а з назвою документа в офіційному тексті акта (#172).
 const docUnsureNote = (u) => (u.truncated
   ? `назву прочитано не повністю; перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», у постанові сервер прочитав лише «${fullName(u.doc)}»`
-  : `перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», у постанові — «${fullName(u.doc)}»`);
+  : `перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${fullName(u.doc)}»`);
+
+/**
+ * Документ, якого постанова не назвала (ins.docNameCheck, #172): назва із заголовка документа змін і назва знайденого документа в
+ * офіційному тексті акта. Точний збіг (sameDocName → 'exact') — сумніву немає; інакше {head, doc, truncated: false, inAct: true}.
+ * Документа не знайдено — сумніву теж немає: таку зміну й так не перевірено.
+ */
+function docNameDoubt(doc, attachment) {
+  const att = findAttachment(doc, attachment);
+  if (!att) return null;
+  const head = String(attachment.name || '').replace(/\s+/gu, ' ').replace(/[\s,.;:]+$/u, '').trim();
+  // Назва, набрана великими в кількох рядках, — повністю (titleText), як і при виборі документа за назвою (pickByTitle).
+  const name = String(att.titleText || att.heading || '').replace(/\s+/gu, ' ').trim();
+  if (!name) return { head, doc: 'без назви', truncated: false, inAct: true };
+  return sameDocName(head, name, name) === 'exact' ? null : { head, doc: name, truncated: false, inAct: true };
+}
 
 /** Копія чернетки з тими самими внесеними змінами й номерами доданих елементів; далі зміни вносяться окремо. */
 function forkDraft(draft) {
@@ -3363,12 +3393,20 @@ function forkDraft(draft) {
 export function applyAll(doc, instructions, { edition = null, draft = new Draft(doc), excludedCheck = true } = {}) {
   const out = [];
   const byN = new Map();
-  // Зміни, щодо документа яких сервер не певен (ins.docUnsure, #168), — «перевірте, чи це той документ» і до чернетки не йдуть. Щоб
+  // Зміни, щодо документа яких сервер не певен (ins.docUnsure, #168; назва не збіглася з документом в акті — nameDoubt, #172), —
+  // «перевірте, чи це той документ» і до чернетки не йдуть. Щоб
   // наступні зміни того самого документа перевірялися так само, як без сумніву (друга заміна слів шукає слова, вставлені першою), вони
   // перевіряються на копії чернетки (shadow), у яку внесено й ці зміни; решта змін вноситься в обидві.
   let shadow = null;
   // Нові елементи, які додали такі зміни: у чинному тексті їх немає, тож помилка в них — не вада проєкту.
   const unsureAdded = [];
+  // Сумнів щодо назви документа (ins.docNameCheck, #172) — один на документ змін (той самий об'єкт attachment).
+  const nameDoubts = new Map();
+  const nameDoubt = (ins) => {
+    if (!ins.docNameCheck || !ins.attachment) return null;
+    if (!nameDoubts.has(ins.attachment)) nameDoubts.set(ins.attachment, docNameDoubt(doc, ins.attachment));
+    return nameDoubts.get(ins.attachment);
+  };
   // Зміни з інших документів змін, які правило копії зробило «не розпізнано» (їх не внесено ніде): наступна зміна того самого елемента
   // без них може дати іншу відповідь, ніж з ними.
   const shadowSkipped = [];
@@ -3410,7 +3448,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     const renumber = instructions.find((x) => x.op === 'renumber' && x.status === 'parsed' && x.renumber?.after === ins.n) || null;
     // Перенумерація після зміни, щодо документа якої сервер не певен, — так само.
     const prevOf = ins.op === 'renumber' && ins.renumber?.after != null ? byN.get(ins.renumber.after) : null;
-    const unsure = ins.docUnsure || (prevOf?.unsureOk ? prevOf.ins.docUnsure : null) || null;
+    const unsure = ins.docUnsure || nameDoubt(ins) || (prevOf?.unsureOk ? prevOf.unsure : null) || null;
     if (unsure && !shadow) shadow = forkDraft(draft);
     const work = unsure ? shadow : draft;
     let r = ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN) : applyInstruction(doc, ins, { draft: work, renumber });
@@ -3522,10 +3560,11 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const docNote = docUnsureNote(unsure);
       // shadowApplied — зміну внесено в копію чернетки: наступні зміни того самого документа рахують з нею (check_project — «їх уже змінює
       // попередня зміна»).
-      r = result(ins, 'check_element', { ...r, status: 'check_element', ok: false, label: DOC_UNSURE_LABEL, warning: true, edit: null, docNote, ...(unsureOk ? { shadowApplied: true } : {}), problems: [docNote, ...(r.problems || [])] });
+      // docUnsure — сам сумнів ({head, doc, truncated, inAct}): і з розбору (ins.docUnsure, #168), і зі звірки з текстом акта (#172).
+      r = result(ins, 'check_element', { ...r, status: 'check_element', ok: false, label: DOC_UNSURE_LABEL, warning: true, edit: null, docNote, docUnsure: unsure, ...(unsureOk ? { shadowApplied: true } : {}), problems: [docNote, ...(r.problems || [])] });
     } else if (unsure && ERROR_STATUS.has(r.status)) {
       const docNote = docUnsureNote(unsure);
-      r = { ...r, docNote, problems: [...(r.problems || []), docNote] };
+      r = { ...r, docNote, docUnsure: unsure, problems: [...(r.problems || []), docNote] };
     }
     // Лише вставки, яких сервер не зміг перевірити (зокрема за іншою лічбою абзаців — до чернетки вони не йдуть):
     // вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
@@ -3545,7 +3584,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if (unsureOk && ins.op === 'insert_element') {
       for (const num of ins.insert?.nums || []) unsureAdded.push({ n: ins.n, doc: docOf(ins), path: [...(ins.target || []), { type: ins.insert.type, num }] });
     }
-    byN.set(ins.n, { ins, r, unsureOk });
+    byN.set(ins.n, { ins, r, unsureOk, unsure });
     out.push(r);
   }
   // Текст акта після змін (для порівняльної таблиці).
