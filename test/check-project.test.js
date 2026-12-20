@@ -806,8 +806,10 @@ test('акт лише в таблиці втратив чинність — «В
   assert.deepEqual([row.tableLines, row.lines], [[blockLine(table, heading)], []]);
   assert.match(row.where, new RegExp(`рядок ${blockLine(table, heading)} таблиці`, 'u'));
   assert.match(section(t, 'Виправити'), /Акт втратив чинність/u);
-  // «Без зауважень» не суперечить: цього акта там як «чинного» немає.
-  assert.doesNotMatch(cleanOf(t), /тимчасовий облік зразків[^\n]*чинн/u);
+  // Зауваження є, тож підсумок не каже «зауважень немає» (без задачі 144 акт із таблиці мовчки минав би «Виправити»).
+  assert.ok(v.counts.fix >= 1, t);
+  assert.doesNotMatch(head(t), /зауважень у сервера немає/u);
+  assert.match(head(t), /виправити — [1-9]/u);
   noJunk(t);
 });
 
@@ -834,8 +836,48 @@ test('акт лише в таблиці: стан у базі не визнач�
   assert.ok(item.acts.includes('9106-2022-п'));
   assert.match(item.text, /Не визначено/u);
   assert.deepEqual(item.tableLines, [blockLine(table, heading)]);
+  // Стан — той самий, що каже окрема перевірка змін на тих самих даних.
+  const s = await separately(w, ONLY_ORDER, table);
+  const status = s.amendments.acts.find((a) => a.nreg === '9106-2022-п')?.status;
+  assert.ok(status, 'передумова: окрема перевірка називає стан');
+  assert.ok(item.text.toLowerCase().includes(`«${status.toLowerCase()}»`), `${status}\n${item.text}`);
   noJunk(t);
 });
+
+test('акт лише в таблиці: довгий перелік стану — і в згорнутому кінці рядок таблиці названо рядком таблиці', async () => {
+  const laws = Array.from({ length: 6 }, (_, k) => ({ dokid: 400 + k, nreg: `95${10 + k}-20`, title: `Про облік зразків групи ${k + 1}`, date: `202002${10 + k}`, num: `95${10 + k}-IX`, status: 0, law: true, editions: { 20250101: LAW } }));
+  const w = world([...ACTS, ...laws], ['202,201,p,6', '203,201,p,6']);
+  const text = [ONLY_ORDER, ...laws.slice(0, 5).map((a) => `Врахувати Закон України «${a.title}».`)].join('\n');
+  const heading = `Закон України «${laws[5].title}»`;
+  const table = tableOnly(heading, LAW[5]);
+  const { v, t } = await check(w, text, { table });
+  const item = v.self.find((x) => x.kind === 'status');
+  assert.ok(item, t);
+  assert.ok(item.acts.includes(laws[5].nreg), t);
+  assert.deepEqual(item.tableLines, [blockLine(table, heading)]);
+  assert.match(item.text, new RegExp(`; ще 1 — рядок ${blockLine(table, heading)} таблиці\\.`, 'u'), item.text);
+  noJunk(t);
+});
+
+// Той самий акт у таблиці названо двома заголовками: один правильний, другий — з іншим номером.
+const RULES_RIGHT = 'Правила зберігання зразків, затверджені постановою Кабінету Міністрів України від 3 квітня 2022 р. № 9106';
+const RULES_WRONG = 'Правила зберігання зразків, затверджені постановою Кабінету Міністрів України від 3 квітня 2022 р. № 9116';
+for (const [name, first, second] of [['правильний перший', RULES_RIGHT, RULES_WRONG], ['неправильний перший', RULES_WRONG, RULES_RIGHT]]) {
+  test(`акт лише в таблиці під двома заголовками (${name}): зауваження — лише до неправильного, з його рядком`, async () => {
+    const table = [...TABLE_ORDER, first, `${RULE_3}\t${RULE_3}`, second, `${RULE_3}\t${RULE_3}`].join('\n');
+    const { v, t } = await check(SAMPLES, ONLY_ORDER, { table });
+    const rows = v.fix.filter((x) => x.acts.includes('9106-2022-п') && /^Реквізити не збігаються/u.test(x.wrong));
+    assert.equal(rows.length, 1, t);
+    const [right, wrong] = [blockLine(table, RULES_RIGHT), blockLine(table, RULES_WRONG)];
+    assert.deepEqual(rows[0].tableLines, [wrong], t);
+    assert.deepEqual(rows[0].references, [RULES_WRONG]);
+    assert.match(rows[0].where, new RegExp(`^рядок ${wrong} таблиці`, 'u'));
+    assert.ok(!rows[0].where.includes(`рядок ${right} `) && !rows[0].where.includes(`рядки ${right},`), rows[0].where);
+    // Правильний заголовок зауваження не отримує.
+    assert.ok(!v.fix.some((x) => x.tableLines?.includes(right)), t);
+    noJunk(t);
+  });
+}
 
 test('акт і в тексті, і в таблиці втратив чинність — один пункт, і в ньому рядок таблиці', async () => {
   const heading = 'Закон України «Про тимчасовий облік зразків»';
