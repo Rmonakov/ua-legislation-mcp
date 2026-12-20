@@ -1241,3 +1241,39 @@ test('перенумерація: «попереднього пункту» — 
   assert.deepEqual(where(target(2, 3), target(3, 6)), ['пункт 3']);
   assert.deepEqual(where(target(2, 7)), ['пункт 3']);
 });
+
+// ─── Задача 155: таблиця і зміна, яку сервер не прив'язав до акта ──────────────────────────────────────────
+
+const ACT_376 = 'Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376';
+const P3_376 = locate(parseStructure(REGISTER.texts['376-2001-п@20251011']), 'пункт 3 порядку').text;
+const P5_376 = locate(parseStructure(REGISTER.texts['376-2001-п@20251011']), 'пункт 5 порядку').text;
+const P5_NEW = P5_376.replace('інформаційного фонду', 'вигаданого фонду');
+// Рядок 2 («зазначеного Порядку» без реквізитів) сервер не прив'язує до жодного акта і не застосовує.
+const UNBOUND = [
+  `1. У пункті 3 ${ACT_376}, слова «методологічні принципи» замінити словами «методичні засади».`,
+  '2. Пункт 5 зазначеного Порядку викласти в такій редакції:',
+  `«${P5_NEW}».`,
+].join('\n');
+const UNBOUND_ROWS = [`${P3_376}\t${P3_376.replace('методологічні принципи', 'методичні засади')}`, `${P5_376}\t${P5_NEW}`];
+
+test('таблиця: нова редакція до зміни, яку сервер не прив\'язав до акта, — у «Перевірити самостійно», а не «Узгодити таблицю»', async () => {
+  const { v, t } = await check(REGISTER, UNBOUND, { table: [...REGISTER_HEAD, ...UNBOUND_ROWS].join('\n') });
+  assert.ok(v.amendments.unrecognized.some((x) => x.line === 2 && !x.nreg), 'передумова: рядок 2 не прив\'язано');
+  // Рядок 4 таблиці (п. 5) — не розбіжність; рядок 3 (п. 3) збігається.
+  assert.ok(!v.fix.some((x) => x.tableLines.includes(4) || x.tableLines.includes(3)), JSON.stringify(v.fix));
+  assert.doesNotMatch(t, /Узгодити таблицю з текстом змін/u);
+  const table = v.self.find((x) => x.kind === 'table');
+  assert.ok(table?.tableLines.includes(4));
+  assert.match(table.text, /нову редакцію до змін, яких сервер не вніс, не звірено — рядок 4/u);
+  // Без нерозібраного рядка та сама таблиця — розбіжність, як і досі.
+  const plain = await check(REGISTER, UNBOUND.split('\n')[0], { table: [...REGISTER_HEAD, ...UNBOUND_ROWS].join('\n') });
+  assert.ok(plain.v.fix.some((x) => x.tableLines.includes(4) && x.todo === 'Узгодити таблицю з текстом змін'));
+});
+
+test('таблиця без назви акта, проєкт містить неприв\'язані рядки змін: сказано, з яким актом звірено, і чому це треба перевірити', async () => {
+  const { v } = await check(REGISTER, UNBOUND, { table: ['ПОРІВНЯЛЬНА ТАБЛИЦЯ', ...UNBOUND_ROWS].join('\n') });
+  const table = v.self.find((x) => x.kind === 'table');
+  assert.match(table.text, /звірив її з єдиним актом, який змінює проєкт \([^)]*\); перевірте, чи це той акт: проєкт містить рядки змін, які сервер не розібрав чи не прив'язав до акта/u);
+  const plain = await check(REGISTER, UNBOUND.split('\n')[0], { table: ['ПОРІВНЯЛЬНА ТАБЛИЦЯ', ...UNBOUND_ROWS].join('\n') });
+  assert.doesNotMatch(plain.v.self.find((x) => x.kind === 'table')?.text || '', /не розібрав чи не прив'язав/u);
+});
