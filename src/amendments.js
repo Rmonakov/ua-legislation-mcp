@@ -3412,10 +3412,13 @@ function sameNameAnyCase(head, name) {
   const words = (s) => s.toLowerCase().replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
   const x = words(FOOTNOTE_END.test(bare(name)) ? bare(head) : bare(head).replace(FOOTNOTE_END, ''));
   const y = words(bare(name));
+  // Числа («ISO 14001» / «ISO 14004», роки) — лише дослівно.
   const same = (p, q) => {
+    if (p === q) return true;
+    if (/\d/u.test(p) || /\d/u.test(q)) return false;
     let k = 0;
     while (k < p.length && p[k] === q[k]) k++;
-    return p === q || (k >= 4 && p.length - k <= 3 && q.length - k <= 3);
+    return k >= 4 && p.length - k <= 3 && q.length - k <= 3;
   };
   return x.length > 0 && x.length === y.length && x.every((w, i) => same(w, y[i]));
 }
