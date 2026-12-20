@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { startFakeRada } from './fake-rada.js';
+import { startHttp as startHttpServer } from './http-server.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
 let fake;
@@ -336,29 +337,23 @@ test('stdio: інструменти, інструкції й робочі вик
 });
 
 async function startHttp(dir, extraArgs = [], extraEnv = {}) {
-  const port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port), ...extraArgs], { env: { ...env(dir), ...extraEnv }, stdio: ['ignore', 'ignore', 'pipe'] });
-  const out = { stderr: '' };
-  await new Promise((resolve, reject) => {
-    // На завантаженому комп'ютері запуск триває довго; покинутий процес не дав би файлу тестів завершитися.
-    const t = setTimeout(() => {
-      child.kill();
-      reject(new Error(`HTTP server did not start: ${out.stderr}`));
-    }, 60000);
-    child.stderr.on('data', (d) => {
-      out.stderr += d;
-      if (out.stderr.includes('HTTP-сервер запущено') && out.stderr.includes('Стан:')) {
-        clearTimeout(t);
-        resolve();
-      }
-    });
-    child.on('exit', (c) => {
-      clearTimeout(t);
-      reject(new Error(`exited ${c}: ${out.stderr}`));
-    });
-  });
+  const { port, child, out } = await startHttpServer({ args: extraArgs, env: { ...env(dir), ...extraEnv }, stdout: 'ignore' });
   return { port, child, out };
 }
+
+test('HTTP: з --port 0 сервер повідомляє справжній порт', async () => {
+  const { port, child, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')));
+  try {
+    const mcpPort = Number(out.stderr.match(/MCP: http:\/\/127\.0\.0\.1:(\d+)\/mcp/)?.[1]);
+    const healthPort = Number(out.stderr.match(/Стан: http:\/\/127\.0\.0\.1:(\d+)\/health/)?.[1]);
+    assert.ok(mcpPort > 0, `у рядку MCP немає справжнього порту: ${out.stderr}`);
+    assert.equal(mcpPort, healthPort, 'порт у рядках MCP і «Стан:» однаковий');
+    assert.equal(port, healthPort);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
+  } finally {
+    child.kill();
+  }
+});
 
 test('HTTP: секрет не друкується в журналі запуску', async () => {
   const { child, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 'top-s3cr3t-value']);
@@ -384,8 +379,7 @@ test('HTTP: секрет не друкується в журналі запус�
 
 test('HTTP з RADA_REQUIRE_SECRET=1 (як в образі Docker): без секрету не запускається, із секретом — запускається', async () => {
   const dir = fs.mkdtempSync(path.join(tmp, 'h-'));
-  const port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port)], { env: { ...env(dir), RADA_REQUIRE_SECRET: '1' }, stdio: ['ignore', 'ignore', 'pipe'] });
+  const child = spawn(process.execPath, [CLI, '--http', '--port', '0'], { env: { ...env(dir), RADA_REQUIRE_SECRET: '1' }, stdio: ['ignore', 'ignore', 'pipe'] });
   let stderr = '';
   child.stderr.on('data', (d) => (stderr += d));
   const code = await new Promise((resolve) => child.on('exit', resolve));

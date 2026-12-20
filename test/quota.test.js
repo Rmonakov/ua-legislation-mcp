@@ -15,6 +15,7 @@ import { runInBackground, runWithKey, currentKey } from '../src/request-context.
 import { addKey, setKeyLimit } from '../src/keys.js';
 import { createAccess } from '../src/access.js';
 import { startFakeRada } from './fake-rada.js';
+import { startHttp as startHttpServer } from './http-server.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
 let fake;
@@ -120,31 +121,10 @@ test('квота з файлу ключів: власна (daily_limit) пере
 });
 
 async function startHttp(extraEnv) {
-  const port = 20000 + Math.floor(Math.random() * 20000);
   const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_KEYS_FILE: _k, RADA_ACCESS_LOG: _l, RADA_KEY_DAILY_LIMIT: _q, ...rest } = process.env;
   const env = { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: newDir(), ...extraEnv };
-  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port)], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  const out = { stdout: '', stderr: '' };
-  child.stdout.on('data', (d) => (out.stdout += d));
-  await new Promise((resolve, reject) => {
-    // На завантаженому комп'ютері запуск триває довго; покинутий процес не дав би файлу тестів завершитися.
-    const t = setTimeout(() => {
-      child.kill();
-      reject(new Error(`HTTP server did not start: ${out.stderr}`));
-    }, 60000);
-    child.stderr.on('data', (d) => {
-      out.stderr += d;
-      if (out.stderr.includes('Стан:')) {
-        clearTimeout(t);
-        resolve();
-      }
-    });
-    child.on('exit', (c) => {
-      clearTimeout(t);
-      reject(new Error(`exited ${c}: ${out.stderr}`));
-    });
-  });
-  return { child, out, base: `http://127.0.0.1:${port}` };
+  const { child, out, base } = await startHttpServer({ env });
+  return { child, out, base };
 }
 
 test('HTTP: квота ключа — зрозуміла відмова, а не тайм-аут; інший ключ працює; стан показує власну квоту', async () => {
