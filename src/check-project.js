@@ -55,7 +55,8 @@ export const REPORT_FIELDS = {
   change: {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
     edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', remap: '—',
-    docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', shadowApplied: '«їх уже змінює попередня зміна»',
+    docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
+    shadowApplied: '«їх уже змінює попередня зміна»',
   },
   amendAct: {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
@@ -799,12 +800,13 @@ export function projectView(res) {
     if (!xs.length) return '';
     return `. Чи посилаються на ${list.length > 1 ? 'ці елементи' : 'цей елемент'} інші норми, теж не перевірено${xs.length < list.length ? ` (${atLines(xs.map((c) => c.line))})` : ''}`;
   };
-  // Заголовок документа змін назвав документ лише схоже на назву з постанови (ins.docUnsure, #168) — одним пунктом на документ.
+  // Заголовок документа змін назвав документ лише схоже на назву з постанови (ins.docUnsure, #168) чи з офіційного тексту акта
+  // (r.docUnsure, inAct, #172) — одним пунктом на документ.
   const docUnsure = new Map();
   for (const c of changes.filter((x) => x.r.status === 'check_element')) {
-    const u = c.ins.docUnsure;
+    const u = c.ins.docUnsure || c.r.docUnsure;
     if (u) {
-      const key = JSON.stringify([c.nreg, u.head, u.doc, Boolean(u.truncated)]);
+      const key = JSON.stringify([c.nreg, u.head, u.doc, Boolean(u.truncated), Boolean(u.inAct)]);
       if (!docUnsure.has(key)) docUnsure.set(key, { u, list: [] });
       docUnsure.get(key).list.push(c);
       continue;
@@ -820,9 +822,11 @@ export function projectView(res) {
   for (const { u, list } of docUnsure.values()) {
     const [first] = list;
     const one = list.length === 1;
-    const names = u.truncated
-      ? `назву документа в постанові прочитано не повністю: у заголовку документа змін — ${inQuotes(u.head, 300)}, а в постанові сервер прочитав лише ${inQuotes(u.doc, 300)}`
-      : `у заголовку документа змін — ${inQuotes(u.head, 300)}, у постанові — ${inQuotes(u.doc, 300)}`;
+    const names = u.truncated && u.inAct
+      ? `назву прочитано не повністю: у заголовку документа змін сервер прочитав лише ${inQuotes(u.head, 300)}, в офіційному тексті акта — ${inQuotes(u.doc, 300)}`
+      : u.truncated
+        ? `назву документа в постанові прочитано не повністю: у заголовку документа змін — ${inQuotes(u.head, 300)}, а в постанові сервер прочитав лише ${inQuotes(u.doc, 300)}`
+        : `у заголовку документа змін — ${inQuotes(u.head, 300)}, ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — ${inQuotes(u.doc, 300)}`;
     // Інші застереження до цих змін (перша причина кожної — сам сумнів щодо документа).
     const other = list.flatMap((c) => (c.r.problems || []).slice(1).map((p) => `${one ? '' : `${c.place}: `}${human(p, c)}`));
     addSelf({
@@ -830,7 +834,7 @@ export function projectView(res) {
       title: one ? cap(first.where) : cap(changesWord(list.length)),
       after: one ? '' : ` (${listed(list, (c) => `${c.place} — ${inQuotes(wording(c.ins), 60)}`)})`,
       text: [
-        `у документі, названому в постанові, ${one ? 'ця зміна виконується' : 'ці зміни виконуються'}, але сервер не певен, що це той документ: ${names}`,
+        `${u.inAct ? 'у документі з офіційного тексту акта' : 'у документі, названому в постанові,'} ${one ? 'ця зміна виконується' : 'ці зміни виконуються'}, але сервер не певен, що це той документ: ${names}`,
         other.length ? `. Крім того: ${other.join('; ')}` : '',
         one && first.it.currentText ? `. Чинний текст: ${inQuotes(first.it.currentText, 350)}` : '', one && first.it.newText ? `. Після зміни: ${inQuotes(first.it.newText, 350)}` : '',
         unseenTail(list),
