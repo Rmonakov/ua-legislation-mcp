@@ -78,7 +78,7 @@ export const REPORT_FIELDS = {
   },
   table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', pdfLike: '«скопійована з PDF»' },
   tableView: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»' },
-  effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', limits: '—' },
+  effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', stopKind: '«ліміт порталу»', limits: '—' },
   effectsView: {
     date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', limits: '—',
   },

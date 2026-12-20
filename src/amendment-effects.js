@@ -59,6 +59,8 @@ export async function checkAmendmentEffects({
 
   // Пов'язані акти за links.csv: спершу з кешу, далі чинні (новіші першими), ще не чинні; нечинні лише рахуємо.
   let stopReason = null;
+  // Вид зупинки (з err.kind / err.status, не з тексту) — для поради в рядку «після зупинки».
+  let stopKind = null;
   let fetched = 0;
   let total = 0;
   const overBudget = () => now() - started > budgetMs;
@@ -121,11 +123,14 @@ export async function checkAmendmentEffects({
       } catch (err) {
         const msg = err instanceof RadaError ? err.message : String(err?.message || err);
         l.errors.push({ nreg: d.nreg, title: d.title, message: msg });
-        if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = msg;
+        if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) {
+          stopReason = msg;
+          stopKind = err.status === 403 ? 'forbidden' : err.kind;
+        }
       }
     }
   }
-  return { date, rep, acts, stopReason, limits: { perAct: perActLimit, total: totalLimit } };
+  return { date, rep, acts, stopReason, stopKind, limits: { perAct: perActLimit, total: totalLimit } };
 }
 
 /** Поточна редакція документа: з картки (якщо є) або з переліку документів. */
@@ -665,7 +670,8 @@ function unverifiedNote(v) {
 
 const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»`;
 
-export function effectsText(v) {
+/** stopKind — вид зупинки з checkAmendmentEffects (у effectsView його немає): від нього залежить порада в рядку «після зупинки». */
+export function effectsText(v, { stopKind = null } = {}) {
   const out = ['Наслідки змін для інших актів — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)'];
   out.push(v.date ? `Змінювані акти — у редакції, чинній на ${fmtDate(v.date)}; пов'язані акти — у поточній редакції.` : 'Редакції: поточні.');
   if (!v.instructions) {
@@ -729,7 +735,7 @@ export function effectsText(v) {
         out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, 'Це не означає, що посилань немає: переглянуто не все (див. «Не переглянуто»).');
       }
     }
-    out.push(...notReviewed(a, v.limits));
+    out.push(...notReviewed(a, v.limits, stopKind));
   }
   if (v.acts.some((a) => a.notChecked) || v.notChecked) out.push(...notCheckedActs(v));
   if (v.stopReason) out.push('', `Перегляд зупинено: ${v.stopReason}`);
@@ -770,12 +776,21 @@ function completeness(a) {
   return `${parts.join('; ')}.${a.complete ? '' : ' Висновку «інших посилань немає» зробити не можна.'}`;
 }
 
-function notReviewed(a, limits) {
+/** Порада після зупинки — за видом причини; про скидання добового ліміту — лише для добового ліміту. */
+const STOP_ADVICE = {
+  daily_limit: (n) => `після зупинки на добовому ліміті запитів до порталу: ${n} — повторіть виклик завтра, після скидання добового ліміту; уже переглянуте береться з кешу.`,
+  key_quota: (n) => `після зупинки на добовій квоті вашого ключа: ${n} — повторіть виклик завтра; якщо квоти замало, зверніться до адміністратора сервера.`,
+  rate_limited: (n) => `після зупинки, бо портал попросив робити запити рідше: ${n} — повторіть виклик за хвилину-дві; уже переглянуте береться з кешу.`,
+  forbidden: (n) => `після зупинки, бо портал відмовив у доступі (403): ${n} — повторіть виклик за кілька хвилин; що робити, якщо не минає, — у рядку «Перегляд зупинено».`,
+};
+const stopAdvice = (kind, n) => STOP_ADVICE[kind]?.(n) ?? `після зупинки запитів до порталу: ${n} — повторіть виклик пізніше (причина — у рядку «Перегляд зупинено»).`;
+
+function notReviewed(a, limits, stopKind) {
   const l = a.linked;
   if (!l || l.state !== 'ready') return [];
   const out = [];
   if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}. Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.`);
-  if (l.notReviewedStopped) out.push(`• після зупинки на ліміті порталу: ${l.notReviewedStopped} — повторіть виклик пізніше (після скидання добового ліміту).`);
+  if (l.notReviewedStopped) out.push(`• ${stopAdvice(stopKind, l.notReviewedStopped)}`);
   if (l.overLimit.length) {
     const shown = l.overLimit.slice(0, 10).map((d) => `${d.nreg} (${d.status.toLowerCase()})`).join(', ');
     out.push(`• понад межу перегляду: ${l.overLimit.length} (${limits.perAct} актів на змінюваний акт, ${limits.total} — на весь текст змін); перевірте вручну: ${shown}${l.overLimit.length > 10 ? ` і ще ${l.overLimit.length - 10}` : ''}.`);

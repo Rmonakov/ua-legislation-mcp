@@ -916,7 +916,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         };
         const res = await checkAmendmentEffects({ text, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
         const view = effectsView(res);
-        return { content: [{ type: 'text', text: effectsText(view) }], structuredContent: view };
+        return { content: [{ type: 'text', text: effectsText(view, { stopKind: res.stopKind }) }], structuredContent: view };
       } catch (err) {
         return fail(err);
       }
