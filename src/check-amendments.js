@@ -383,13 +383,16 @@ export function reportText(v) {
     docPairs.get(k).list.push(x);
   }
   if (docPairs.size) {
-    const inAct = [...docPairs.values()].some((p) => p.u.inAct);
-    const where = inAct ? 'в документі з офіційного тексту акта' : 'в документі, названому в постанові';
+    const inAct = [...docPairs.values()].map((p) => Boolean(p.u.inAct));
+    const where = !inAct.includes(false) ? 'в документі з офіційного тексту акта'
+      : !inAct.includes(true) ? 'в документі, названому в постанові' : 'в документі, названому в постанові чи знайденому в офіційному тексті акта';
     out.push('', `Перевірте, чи це той документ (зміни виконуються ${where}, але сервер не певен, що заголовок документа змін називає саме його):`);
     for (const { u, list } of docPairs.values()) {
-      const names = u.truncated
-        ? `назву прочитано не повністю: у заголовку документа змін — «${short(u.head, 300)}», у постанові сервер прочитав лише «${short(u.doc, 300)}»`
-        : `у заголовку документа змін — «${short(u.head, 300)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${short(u.doc, 300)}»`;
+      const names = u.truncated && u.inAct
+        ? `назву прочитано не повністю: у заголовку документа змін сервер прочитав лише «${short(u.head, 300)}», в офіційному тексті акта — «${short(u.doc, 300)}»`
+        : u.truncated
+          ? `назву прочитано не повністю: у заголовку документа змін — «${short(u.head, 300)}», у постанові сервер прочитав лише «${short(u.doc, 300)}»`
+          : `у заголовку документа змін — «${short(u.head, 300)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${short(u.doc, 300)}»`;
       const lines = [...new Set(list.map((x) => x.line))];
       out.push(`• ${names}: ${list.length === 1 ? 'зміна' : 'зміни'} № ${list.map((x) => x.n).join(', ')} (${lines.length === 1 ? 'рядок' : 'рядки'} ${lines.join(', ')}).`);
     }

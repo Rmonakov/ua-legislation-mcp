@@ -822,9 +822,11 @@ export function projectView(res) {
   for (const { u, list } of docUnsure.values()) {
     const [first] = list;
     const one = list.length === 1;
-    const names = u.truncated
-      ? `назву документа в постанові прочитано не повністю: у заголовку документа змін — ${inQuotes(u.head, 300)}, а в постанові сервер прочитав лише ${inQuotes(u.doc, 300)}`
-      : `у заголовку документа змін — ${inQuotes(u.head, 300)}, ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — ${inQuotes(u.doc, 300)}`;
+    const names = u.truncated && u.inAct
+      ? `назву прочитано не повністю: у заголовку документа змін сервер прочитав лише ${inQuotes(u.head, 300)}, в офіційному тексті акта — ${inQuotes(u.doc, 300)}`
+      : u.truncated
+        ? `назву документа в постанові прочитано не повністю: у заголовку документа змін — ${inQuotes(u.head, 300)}, а в постанові сервер прочитав лише ${inQuotes(u.doc, 300)}`
+        : `у заголовку документа змін — ${inQuotes(u.head, 300)}, ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — ${inQuotes(u.doc, 300)}`;
     // Інші застереження до цих змін (перша причина кожної — сам сумнів щодо документа).
     const other = list.flatMap((c) => (c.r.problems || []).slice(1).map((p) => `${one ? '' : `${c.place}: `}${human(p, c)}`));
     addSelf({
