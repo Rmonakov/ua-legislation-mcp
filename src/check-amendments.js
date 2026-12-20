@@ -52,6 +52,10 @@ export async function checkAmendments({ text, table = null, date = null, client,
     if (!acts.has(nreg)) acts.set(nreg, { nreg, doc: r.doc, list: [], issues: r.issues });
     acts.get(nreg).list.push(ins);
   }
+  // Рядки змін, яких сервер не розібрав чи не прив'язав до акта: невідомо, якого акта вони стосуються, тож для звірки
+  // таблиці вважаємо їх незастосованими змінами до кожного змінюваного акта (правило 8: не «не збігається», а «не звірено»).
+  // Зміни до названого, але не визначеного акта (unresolvedActs) стосуються іншого акта — їх тут не рахуємо.
+  const unbound = [...results.values()].filter(({ ins }) => !ins.act || ins.annexed);
 
   // Порівняльна таблиця: блоки за назвами актів; акт визначається так само, як для інструкцій.
   const tbl = table ? parseTable(table, { codes: index.codes() }) : null;
@@ -76,7 +80,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   if (tbl && !tbl.blocks.length && tbl.orphanParas.length && changed.length === 1 && !unresolvedActs.size) {
     const a = changed[0];
     const atts = [...new Set(a.list.map((ins) => JSON.stringify(ins.attachment ?? null)))];
-    const b = { heading: a.doc.title, line: tbl.orphanParas[0].line, implicit: true, pdf: tbl.pdfLike, attachment: atts.length === 1 ? JSON.parse(atts[0]) : null, wholeAct: atts.length !== 1, paras: tbl.orphanParas, nreg: a.nreg };
+    const b = { heading: a.doc.title, line: tbl.orphanParas[0].line, implicit: true, pdf: tbl.pdfLike, attachment: atts.length === 1 ? JSON.parse(atts[0]) : null, wholeAct: atts.length !== 1, paras: tbl.orphanParas, nreg: a.nreg, unsure: unbound.length > 0 };
     tbl.blocks.push(b);
     tbl.orphans = 0;
     (a.blocks ||= []).push(b);
@@ -110,6 +114,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
           const doc = parseStructure((await client.getText(a.nreg, a.edition)).text);
           a.structure = doc; // для порівняльної таблиці (make-table.js)
           a.results = applyAll(doc, a.list, { edition: a.edition });
+          // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
+          a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
           a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget() });
           for (const b of a.blocks || []) {
             const scope = b.attachment ? findAttachment(doc, b.attachment) : doc.root;
@@ -118,14 +124,13 @@ export async function checkAmendments({ text, table = null, date = null, client,
               continue;
             }
             const draft = a.results.draft;
-            const unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok');
             // Разом із шапкою затвердженого документа: зміни назви («назву Порядку викласти …») — теж рядки таблиці.
             // Таблиця без назви акта, а інструкції — до різних документів акта: увесь текст (постанова і затверджені документи).
             const ns = b.wholeAct
               ? [...nodeLines(doc.root), ...doc.attachments.flatMap((att) => [...headLines(doc, att), ...nodeLines(att)])]
               : [...headLines(doc, scope), ...nodeLines(scope)];
             const textOf = (work) => ns.flatMap((n) => draft.line(n, work, b.wholeAct ? null : scope)).join('\n');
-            b.result = compareBlock(b, textOf(new Map()), textOf(draft.work), { unapplied });
+            b.result = compareBlock(b, textOf(new Map()), textOf(draft.work), { unapplied: a.unapplied });
           }
         }
       } catch (err) {
@@ -282,6 +287,7 @@ function tableView(rep) {
         notApplied: (b.result?.items || []).filter((x) => x.status === 'not_applied').length,
         noColumns: Boolean(b.result?.noColumns),
         implicit: Boolean(b.implicit),
+        implicitUnsure: Boolean(b.unsure),
         error: b.error || (a?.skipped ? 'не перевірено в цьому виклику — повторіть виклик' : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
       };
     }),
@@ -301,7 +307,11 @@ function tableText(tv) {
   }
   for (const b of tv.blocks) {
     out.push(`• ${b.heading} (${b.nreg}${b.edition ? `, редакція від ${fmtDate(b.edition)}: ${b.link}` : ''})`);
-    if (b.implicit) out.push('  Назви акта в таблиці не знайдено — таблицю звірено з актом, який змінює проєкт (інших змінюваних актів у тексті змін немає).');
+    if (b.implicit) {
+      out.push(b.implicitUnsure
+        ? "  Назви акта в таблиці не знайдено — таблицю звірено з актом, який змінює проєкт; текст змін містить рядки, які сервер не розібрав чи не прив'язав до акта, — перевірте, чи таблиця стосується саме цього акта."
+        : '  Назви акта в таблиці не знайдено — таблицю звірено з актом, який змінює проєкт (інших змінюваних актів у тексті змін немає).');
+    }
     if (b.error) {
       out.push(`  ${b.error}`);
       continue;

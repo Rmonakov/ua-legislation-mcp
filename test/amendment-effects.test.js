@@ -126,7 +126,7 @@ function makeIndex() {
 const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
 const DICTS = { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) };
 
-function stubClient({ clock, perRequestMs = 0, failText = null } = {}) {
+function stubClient({ clock, perRequestMs = 0, failText = null, failErr = null } = {}) {
   const requests = [];
   const got = new Set();
   const hit = (key) => {
@@ -146,7 +146,7 @@ function stubClient({ clock, perRequestMs = 0, failText = null } = {}) {
       return CARDS[n];
     },
     async getText(n, ed) {
-      if (failText === n) throw new RadaError('daily_limit', 'Досягнуто добового ліміту запитів до порталу.');
+      if (failText === n) throw failErr || new RadaError('daily_limit', 'Досягнуто добового ліміту запитів до порталу.');
       hit(`text ${n}@${ed}`);
       const t = TEXTS[`${n}@${ed}`];
       if (!t) throw new RadaError('not_found', `немає тексту ${n}@${ed}`);
@@ -226,7 +226,7 @@ test('наслідки змін: виключення, перенумераці�
   assert.match(t, /нечинних: 1 — не переглядали/);
   assert.match(t, /немає в локальному переліку документів/);
   assert.doesNotMatch(t, /в усіх актах/i);
-  assert.doesNotMatch(t, /після зупинки на ліміті порталу/);
+  assert.doesNotMatch(t, /після зупинки/);
 });
 
 test('наслідки змін: межа кількості актів і ліміт часу — «не переглянуто», без висновку «посилань немає»', async () => {
@@ -277,18 +277,106 @@ test('наслідки змін: повний перелік перегляну�
 });
 
 test('наслідки змін: портал зупинив запити посеред перегляду — скільки актів не переглянуто після зупинки', async () => {
-  // Акти переглядаються від новішого: 9006 — перший; на ньому добовий ліміт, решта три лишаються непереглянутими.
-  const v = effectsView(await run({ client: stubClient({ failText: '9006-2026-п' }) }));
-  const l = v.acts[0].linked;
-  assert.equal(l.errors.length, 1);
-  assert.equal(l.errors[0].nreg, '9006-2026-п');
-  assert.equal(l.notReviewedStopped, 3);
-  assert.equal(v.acts[0].complete, false);
-  const t = effectsText(v);
-  assert.match(t, /після зупинки на ліміті порталу: 3 — повторіть виклик пізніше/);
-  assert.match(t, /Висновку «інших посилань немає» зробити не можна/);
-  assert.match(t, /Це не означає, що посилань немає/);
-  assert.doesNotMatch(t, /в усіх чинних і ще не чинних актах/);
+  // Власна таблиця: лише чотири чинні акти посилаються на 9001, і картка рахує саме їх — без зупинки перелік повний.
+  // Тоді висновок «інших посилань немає» зникає лише через зупинку, а не через неповний перелік.
+  const links = parseLinks(Buffer.from(['from,to,typ,vid', '102,101,p,6', '103,101,p,6', '105,101,p,6', '106,101,p,6'].join('\n')));
+  const saved = CARDS['9001-2023-п'].links;
+  CARDS['9001-2023-п'].links = '1000##6:4#';
+  const go = (client) => checkAmendmentEffects({ text: PROJECT, client, index: makeIndex(), links: { table: links }, dicts: DICTS });
+  try {
+    const full = effectsView(await go(stubClient()));
+    assert.equal(full.acts[0].complete, true);
+    assert.match(effectsText(full), /в усіх чинних і ще не чинних актах \(4\)/);
+
+    // Акти переглядаються від новішого: 9006 — перший; на ньому добовий ліміт, решта три лишаються непереглянутими.
+    const res = await go(stubClient({ failText: '9006-2026-п' }));
+    const v = effectsView(res);
+    const l = v.acts[0].linked;
+    assert.equal(l.errors.length, 1);
+    assert.equal(l.errors[0].nreg, '9006-2026-п');
+    assert.equal(l.notReviewedStopped, 3);
+    assert.equal(v.acts[0].complete, false);
+    const t = effectsText(v, { stopKind: res.stopKind });
+    assert.match(t, /після зупинки на добовому ліміті запитів до порталу: 3 — повторіть виклик завтра, після скидання добового ліміту/);
+    assert.match(t, /Висновку «інших посилань немає» зробити не можна/);
+    assert.match(t, /Це не означає, що посилань немає/);
+    assert.doesNotMatch(t, /в усіх чинних і ще не чинних актах/);
+  } finally {
+    CARDS['9001-2023-п'].links = saved;
+  }
+});
+
+test('наслідки змін: порада після зупинки — за справжньою причиною; «скидання добового ліміту» — лише для добового ліміту', async () => {
+  const cases = [
+    [new RadaError('daily_limit', 'Досягнуто добового ліміту запитів до порталу.'), 'daily_limit', /після зупинки на добовому ліміті запитів до порталу: 3 — повторіть виклик завтра, після скидання добового ліміту/],
+    [new RadaError('key_quota', 'Вичерпано добову квоту вашого ключа.'), 'key_quota', /після зупинки на добовій квоті вашого ключа: 3 — повторіть виклик завтра; якщо квоти замало, зверніться до адміністратора сервера\./],
+    [new RadaError('rate_limited', 'Портал повернув 429 (забагато запитів).', 429), 'rate_limited', /після зупинки, бо портал попросив робити запити рідше: 3 — повторіть виклик за хвилину-дві/],
+    [new RadaError('forbidden', 'Портал повернув 403 (доступ заборонено).', 403), 'forbidden', /після зупинки, бо портал відмовив у доступі \(403\): 3 — повторіть виклик за кілька хвилин/],
+  ];
+  for (const [err, kind, advice] of cases) {
+    const res = await run({ client: stubClient({ failText: '9006-2026-п', failErr: err }) });
+    assert.equal(res.stopKind, kind, kind);
+    const v = effectsView(res);
+    assert.equal(v.acts[0].linked.notReviewedStopped, 3, kind);
+    assert.ok(!Object.hasOwn(v, 'stopKind'), 'структуровані дані без нового поля');
+    const t = effectsText(v, { stopKind: res.stopKind });
+    assert.match(t, advice, kind);
+    assert.match(t, /Перегляд зупинено: /, kind);
+    if (kind !== 'daily_limit') assert.doesNotMatch(t, /скидання добового ліміту/, kind);
+    // Без виду причини — нейтральна порада, без «добового ліміту».
+    const plain = effectsText(v);
+    assert.match(plain, /після зупинки запитів до порталу: 3 — повторіть виклик пізніше \(причина — у рядку «Перегляд зупинено»\)/, kind);
+    assert.doesNotMatch(plain, /скидання добового ліміту/, kind);
+  }
+});
+
+test('наслідки змін: зупинка на другому змінюваному акті — рядок і число для нього, висновку «інших посилань немає» немає', async () => {
+  const text = [
+    '1. У Порядку ведення реєстру зразків, затвердженому постановою Кабінету Міністрів України від 1 березня 2023 р. № 9001:',
+    '1) пункт 5 виключити.',
+    '2. У Методиці оцінювання зразків, затвердженій постановою Кабінету Міністрів України від 12 березня 2024 р. № 9002:',
+    '1) пункт 3 виключити.',
+  ].join('\n');
+  // На Порядок (101) посилається 106; на Методику (102) — 103 і 105.
+  const links = parseLinks(Buffer.from(['from,to,typ,vid', '106,101,p,6', '103,102,p,6', '105,102,p,6'].join('\n')));
+  const saved = [CARDS['9001-2023-п'].links, CARDS['9002-2024-п'].links];
+  CARDS['9001-2023-п'].links = '1000##6:1#';
+  CARDS['9002-2024-п'].links = '1000##6:2#';
+  const go = (client) => checkAmendmentEffects({ text, client, index: makeIndex(), links: { table: links }, dicts: DICTS });
+  const of = (v, nreg) => v.acts.find((a) => a.nreg === nreg);
+  try {
+    // Контроль: без зупинки обидва переліки повні.
+    const full = effectsView(await go(stubClient()));
+    assert.equal(of(full, '9001-2023-п').complete, true);
+    assert.equal(of(full, '9002-2024-п').complete, true);
+    assert.equal(of(full, '9002-2024-п').linked.reviewed.length, 2);
+
+    // Зупинка на першому акті, що посилається на Методику (9003): 9005 лишається непереглянутим; Порядок — повний.
+    const r1 = await go(stubClient({ failText: '9003-2025-п', failErr: new RadaError('rate_limited', 'Портал повернув 429 (забагато запитів).', 429) }));
+    const v1 = effectsView(r1);
+    assert.equal(of(v1, '9001-2023-п').complete, true);
+    assert.equal(of(v1, '9002-2024-п').complete, false);
+    assert.equal(of(v1, '9002-2024-п').linked.notReviewedStopped, 1);
+    const t1 = effectsText(v1, { stopKind: r1.stopKind });
+    assert.match(t1, /після зупинки, бо портал попросив робити запити рідше: 1 — /);
+    assert.match(t1, /Повнота \(9002-2024-п\): .*Висновку «інших посилань немає» зробити не можна/);
+    assert.doesNotMatch(t1, /Повнота \(9001-2023-п\): .*Висновку «інших посилань немає»/);
+    assert.doesNotMatch(t1.slice(t1.indexOf('Змінюваний акт: 9002-2024-п')), /в усіх чинних і ще не чинних актах/);
+
+    // Зупинка ще на Порядку (9006): обидва акти, що посилаються на Методику, не переглянуто.
+    const r2 = await go(stubClient({ failText: '9006-2026-п', failErr: new RadaError('key_quota', 'Вичерпано добову квоту вашого ключа.') }));
+    const v2 = effectsView(r2);
+    assert.equal(of(v2, '9001-2023-п').complete, false);
+    assert.equal(of(v2, '9002-2024-п').complete, false);
+    assert.equal(of(v2, '9002-2024-п').linked.notReviewedStopped, 2);
+    const t2 = effectsText(v2, { stopKind: r2.stopKind });
+    assert.match(t2, /після зупинки на добовій квоті вашого ключа: 2 — /);
+    assert.match(t2, /Повнота \(9002-2024-п\): .*Висновку «інших посилань немає» зробити не можна/);
+    assert.doesNotMatch(t2, /в усіх чинних і ще не чинних актах/);
+    assert.doesNotMatch(t2, /скидання добового ліміту/);
+  } finally {
+    [CARDS['9001-2023-п'].links, CARDS['9002-2024-п'].links] = saved;
+  }
 });
 
 test('наслідки змін: набір зв\'язків ще завантажується — лише сам акт, так і сказано', async () => {
