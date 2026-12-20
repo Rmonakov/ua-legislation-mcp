@@ -231,6 +231,8 @@ export function reportView(rep) {
       link: nreg && (r.edition || a?.edition) ? siteLink(nreg, r.edition || a.edition) : null,
       future,
     };
+    // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168): {head, doc, truncated}.
+    if (ins.docUnsure) it.docUnsure = ins.docUnsure;
     if (r.status === 'check_element') {
       it.currentText = short(r.oldText, SHOW_TEXT);
       it.newText = short(r.newText, SHOW_TEXT);
@@ -255,11 +257,14 @@ export function reportView(rep) {
     total: rep.results.length,
     ok: count('ok'),
     warnings: count('check_element'),
+    // З них — «перевірте, чи це той документ» (#168).
+    docWarnings: rep.results.filter((x) => x.r.status === 'check_element' && x.ins.docUnsure).length,
     errors: ['no_element', 'no_words', 'many_words', 'numbering'].reduce((s, st) => s + count(st), 0),
     notChecked: count('not_checked'),
     unrecognizedCount: unrecognized.length,
     // Виключення, перенумерація, нова редакція: на ці елементи можуть посилатися інші акти (check_amendment_effects).
-    effects: items.filter((x) => x.status === 'ok' && ['delete_element', 'renumber', 'restate'].includes(rep.results.find((y) => y.ins.n === x.n)?.ins.op)).length,
+    // «Перевірте, чи це той документ» (#168) — теж: check_amendment_effects назве їх неперевіреними, а не промовчить.
+    effects: items.filter((x) => (x.status === 'ok' || (x.status === 'check_element' && x.docUnsure)) && ['delete_element', 'renumber', 'restate'].includes(rep.results.find((y) => y.ins.n === x.n)?.ins.op)).length,
     acts,
     items,
     unrecognized,
@@ -349,7 +354,8 @@ export function reportText(v) {
     if (v.table) out.push(...tableText(v.table));
     return out.join('\n');
   }
-  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено в цьому виклику: ${v.notChecked}` : ''}.`);
+  const docWarnings = v.docWarnings || 0;
+  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено в цьому виклику: ${v.notChecked}` : ''}.`);
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {
@@ -366,13 +372,35 @@ export function reportText(v) {
     out.push('', 'Потребують уваги:');
     for (const x of errs) out.push(`• № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${x.label} — ${x.problems.join('; ')}`);
   }
+  // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168): одна пара назв — один рядок.
+  const docPairs = new Map();
+  for (const x of v.items.filter((y) => y.status === 'check_element' && y.docUnsure)) {
+    const u = x.docUnsure;
+    const k = JSON.stringify([u.head, u.doc, Boolean(u.truncated)]);
+    if (!docPairs.has(k)) docPairs.set(k, { u, list: [] });
+    docPairs.get(k).list.push(x);
+  }
+  if (docPairs.size) {
+    out.push('', 'Перевірте, чи це той документ (зміни виконуються в документі, названому в постанові, але сервер не певен, що заголовок документа змін називає саме його):');
+    for (const { u, list } of docPairs.values()) {
+      const names = u.truncated
+        ? `назву прочитано не повністю: у заголовку документа змін — «${short(u.head, 300)}», у постанові сервер прочитав лише «${short(u.doc, 300)}»`
+        : `у заголовку документа змін — «${short(u.head, 300)}», у постанові — «${short(u.doc, 300)}»`;
+      const lines = [...new Set(list.map((x) => x.line))];
+      out.push(`• ${names}: ${list.length === 1 ? 'зміна' : 'зміни'} № ${list.map((x) => x.n).join(', ')} (${lines.length === 1 ? 'рядок' : 'рядки'} ${lines.join(', ')}).`);
+    }
+  }
   const warn = v.items.filter((x) => x.status === 'check_element');
   if (warn.length) {
-    out.push('', 'Перевірте, чи це той елемент (зміна виконується, але сервер не певен, що проєкт мав на увазі саме його):');
+    out.push('', `Перевірте, чи це той елемент (зміна виконується, але сервер не певен, що проєкт мав на увазі саме його${docPairs.size ? ' чи саме цей документ' : ''}):`);
     for (const x of warn) {
-      out.push(`• № ${x.n} (рядок ${x.line}) — ${x.element} (${x.eId}):`);
-      if (x.problems?.length) out.push(`  Чому: ${x.problems.join('; ')}`);
-      out.push(`  Чинний текст: ${x.currentText}`, `  Нова редакція: ${x.newText}`);
+      out.push(`• № ${x.n} (рядок ${x.line}) — ${x.element}${x.eId ? ` (${x.eId})` : ''}:`);
+      // Причину «не той документ» (першу) сказано вище — тут лише посилання на неї.
+      const why = x.docUnsure ? ['сервер не певен, що це той документ — див. вище', ...(x.problems || []).slice(1)] : x.problems || [];
+      if (why.length) out.push(`  Чому: ${why.join('; ')}`);
+      // Перенумерація й лічба абзаців тексту не мають — порожніх рядків не друкуємо.
+      if (x.currentText) out.push(`  Чинний текст: ${x.currentText}`);
+      if (x.newText) out.push(`  Нова редакція: ${x.newText}`);
     }
   }
   const fut = v.items.filter((x) => x.future.length);
