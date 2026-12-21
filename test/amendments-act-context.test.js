@@ -991,12 +991,14 @@ test('зміни до додатка того самого документа �
     ['check_element', 'att_2__point_1', 'перевірте, чи це той документ'],
   ]);
   for (const r of reqs.res) assert.deepEqual(r.docUnsure, { head: 'Порядку ведення вигаданого реєстру', doc: 'Порядок ведення вигаданого реєстру боржників', truncated: false, inAct: true });
-  // Акт цілий: сам документ за назвою із заголовка однозначно не знайдено (і зміна до нього не «можна застосувати»), а додаток знайдено за
-  // номером — назву із заголовка звірено з назвою документа в заголовку додатка («до Порядку …»).
+  // Акт цілий: додаток «Додаток 1 до Порядку …» — не сам Порядок (#183), тож документ за назвою із заголовка знайдено однозначно, як і з
+  // реквізитами: обидві зміни — «перевірте, чи це той документ» з назвою документа в офіційному тексті акта.
   const whole = applied(WITH_ANNEX, WHOLE_RES, 'ЗМІНИ, що вносяться до Порядку ведення вигаданого реєстру', ...ANNEX_CHANGES);
-  assert.notEqual(whole.res[0].status, 'ok');
-  assert.deepEqual([whole.res[1].status, whole.res[1].eId], ['check_element', 'att_2__point_1']);
-  assert.deepEqual(whole.res[1].problems[0].match(IN_ACT_NOTE)?.slice(1), ['Порядку ведення вигаданого реєстру', 'Порядку ведення вигаданого реєстру боржників']);
+  assert.deepEqual(whole.res.map((r) => [r.status, r.eId, r.label]), [
+    ['check_element', 'att_1__point_4', 'перевірте, чи це той документ'],
+    ['check_element', 'att_2__point_1', 'перевірте, чи це той документ'],
+  ]);
+  for (const r of whole.res) assert.deepEqual(r.problems[0].match(IN_ACT_NOTE)?.slice(1), ['Порядку ведення вигаданого реєстру', 'Порядок ведення вигаданого реєстру боржників']);
   // Точна назва — «можна застосувати», як і раніше.
   const exact = applied(WITH_ANNEX, `ЗМІНИ, що вносяться до Порядку ведення вигаданого реєстру боржників${BY_376}`, ...ANNEX_CHANGES);
   assert.deepEqual(exact.res.map((r) => [r.status, r.docUnsure]), [['ok', undefined], ['ok', undefined]]);

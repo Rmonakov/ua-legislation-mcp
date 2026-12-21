@@ -2057,19 +2057,34 @@ export function findAttachment(doc, attachment) {
     // Додаток до документа: за номером; кілька однакових номерів (додатки до різних документів) — за назвою документа.
     const same = list.filter((a) => a.annex === attachment.annex);
     if (same.length <= 1) return same[0] || null;
-    const key = stems(attachment.of || '')[0];
+    const ofStems = stems(attachment.of || '');
+    const key = ofStems[0];
     const byOf = same.filter((a) => stems(a.annexTo || '').includes(key));
-    return byOf.length === 1 ? byOf[0] : null;
+    if (byOf.length === 1) return byOf[0];
+    // Додатки з тим самим номером до документів, назви яких починаються однаково («до Типової інструкції з документування …»
+    // і «до Типової інструкції з діловодства …», 55-2018-п): той, назва якого в рядку «до …» і названа збігаються слово в слово
+    // на всю довжину коротшої (рядок «до …» часто обриває назву, а посилання — скорочує її).
+    const full = (byOf.length ? byOf : same).filter((a) => {
+      const have = stems(a.annexTo || '');
+      const n = Math.min(have.length, ofStems.length);
+      return n >= 3 && have.slice(0, n).every((w, k) => ofStems[k] === w);
+    });
+    return full.length === 1 ? full[0] : null;
   }
+  // «Додаток 1 до Положення …» — додаток до названого документа, а не він сам: якщо самого Положення в тексті не впізнано,
+  // зміни «у пункті 5 Положення» в додатку не шукаємо (#183; інакше — хибне «немає такого елемента»).
+  const lead = stems(attachment.name)[0];
+  const pool = list.filter((a) => a.annex == null || stems(a.annexTo || '')[0] !== lead);
+  if (!pool.length) return null;
   const want = stems(attachment.name).filter((s) => s.length >= 4).slice(0, 10);
   if (attachment.strict) {
     // Документ, названий лише в заголовку змін (#131): тільки однозначний збіг назви.
-    const hits = list.map((a) => ({ a, score: want.filter((w) => new Set(stems(a.heading || '')).has(w)).length }));
+    const hits = pool.map((a) => ({ a, score: want.filter((w) => new Set(stems(a.heading || '')).has(w)).length }));
     const best = Math.max(...hits.map((x) => x.score));
     const top = hits.filter((x) => x.score === best);
     return want.length && best >= Math.min(3, want.length) && top.length === 1 && kindFits(top[0].a, String(attachment.word || '').slice(0, 5)) ? top[0].a : null;
   }
-  const scored = list.map((a) => {
+  const scored = pool.map((a) => {
     const have = new Set(stems(a.heading || ''));
     return { a, score: want.filter((s) => have.has(s)).length };
   });
@@ -2085,9 +2100,9 @@ export function findAttachment(doc, attachment) {
   // надання послуги з постачання теплової енергії», хоч більшість слів назви спільні.
   if (best >= Math.min(3, want.length) && top.length === 1 && kindFits(top[0].a, String(attachment.word || '').slice(0, 5))) return top[0].a;
   const key = String(attachment.word || '').slice(0, 5);
-  const byWord = list.filter((a) => (a.nameKey || '').split(/[\s-]+/u).some((w) => w.startsWith(key)));
+  const byWord = pool.filter((a) => (a.nameKey || '').split(/[\s-]+/u).some((w) => w.startsWith(key)));
   if (byWord.length === 1) return byWord[0];
-  return list.length === 1 && kindFits(list[0], key) ? list[0] : null;
+  return pool.length === 1 && kindFits(pool[0], key) ? pool[0] : null;
 }
 
 /**
@@ -2272,7 +2287,10 @@ function find(doc, ins, steps) {
     const alt = supAlternative(doc, ins, steps);
     if (alt) return { found: false, error: `${loc.error} Такий елемент є в «${alt}» — можливо, у тексті загубився надрядковий номер; перевірте номер вручну.`, ref: r.label, special: true };
   }
-  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle };
+  // У затвердженому документі жодного елемента цього виду не виділено (план таблицею) — «не розпізнано», а не «немає такого
+  // елемента» (structure.locate, noKind). Додаток-таблицю так само позначає applyAll (з порадою про рядки таблиці).
+  const noKind = Boolean(loc.noKind) && ins.attachment?.annex == null;
+  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle || noKind };
 }
 
 /** Абзац n крапкового елемента, якщо рахувати разом із вкладеними крапковими підпунктами (текст рядка), або null. */
@@ -2354,7 +2372,7 @@ function ownLines(node) {
     const walk = (x) => {
       for (const it of x.items) {
         if (it.kind === 'child') walk(it.node);
-        else if (it.kind === 'line') out.push({ n: it.n, text: it.text });
+        else if (it.kind === 'line' && !it.sample) out.push({ n: it.n, text: it.text }); // зразок оформлення — не абзац
       }
     };
     const paras = node.children.filter((c) => c.type === 'para');
@@ -3345,7 +3363,7 @@ function excludedSubparas(host) {
   const out = [];
   let pos = 0;
   for (const it of host.items) {
-    if (it.kind === 'line') pos++;
+    if (it.kind === 'line' && !it.sample) pos++; // зразок оформлення (structure.js, sampleLines) — не абзац
     if (it.kind !== 'note') continue;
     const m = String(it.note?.text || '').match(EXCLUDED_SUBPARA);
     if (!m) continue;

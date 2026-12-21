@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { VERSION } from './config.js';
 import { RadaError } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
-import { changedFragment, diffLines, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
+import { changedFragment, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
@@ -618,7 +618,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(`${head}${a.section ? `\nРозташування: ${a.section}` : ''}\n---\n${p.chunk}${tail}`);
         }
         if (find) {
-          const scopes = parseStructure(text).attachments.map((a) => ({ line: a.lineStart, label: a.heading || `Додаток ${a.num}` }));
+          // Безіменна частина тексту — «невизначений фрагмент, рядки …», а не «Додаток N» (N — лише порядковий номер частини).
+          const scopes = findScopes(parseStructure(text));
           const r = findInText(text, find, { context: context_lines ?? 1, scopes });
           if (!r.total) return ok(`${head}\n---\nФрагмент «${find}» у тексті не знайдено.`);
           const body = r.matches
