@@ -1548,6 +1548,16 @@ export function locate(doc, ref, { title = null } = {}) {
   // визначено словом з посилання чи номером. Тоді й лише тоді, якщо документів два і більше, називаємо його (inDoc): людина
   // бачить, у якому з них знайдено елемент (правило 8).
   const finish = (r, scopeNote, chosen = false) => {
+    // У затвердженому документі сервер не виділив жодного пункту (план чи перелік таблицею: «82.» окремим рядком клітинки) —
+    // він не може сказати, що названого пункту немає: «не перевірено» (правило 8), а не «немає». Розділів, глав, параграфів
+    // у документі може й справді не бути («§ 33» Переліку) — для них, як і раніше, «немає».
+    if (!r.found && r.reason === 'not_found' && r.at?.type === 'attachment' && r.want.type === 'point' && !descendantsOfType(r.at, 'point').length) {
+      const kind = LABEL_PL[r.want.type] || 'елементи';
+      return {
+        found: false, unverifiable: true, noKind: true, at: r.at, ambiguous: false,
+        error: `У «${nodePath(r.at)}» ${kind} тут не виділено: документ, мабуть, подано таблицею чи без нумерації «N. …» — ${stepLabel(r.want)} не перевірено (це не означає, що його немає). Звірте з офіційним текстом або знайдіть місце через find.`,
+      };
+    }
     if (!r.found) {
       const where = r.at.type === 'body' ? (doc.attachments.length ? 'В основному тексті' : 'У тексті') : `У «${nodePath(r.at)}»`;
       const what = r.reason === 'ambiguous' ? `${stepLabel(r.want)} — неоднозначно` : `немає: ${stepLabel(r.want)}`;

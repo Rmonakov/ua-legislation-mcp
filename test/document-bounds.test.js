@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { findScopes, locate, nodeLabel, parseStructure, topLevelSummary } from '../src/structure.js';
-import { findAttachment } from '../src/amendments.js';
+import { applyAll, findAttachment, parseInstructions } from '../src/amendments.js';
 import { findInText } from '../src/text.js';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
@@ -266,6 +266,29 @@ test('пункт є в кількох затверджених документ�
   assert.match(r.error, /Такий елемент є в кількох затверджених документах: Положення про вигаданий реєстр → пункт 3; Порядок вигаданого обліку → пункт 3\. Уточніть посилання — назвіть документ\./);
   assert.doesNotMatch(r.error, /немає/);
   assert.match(found(doc, 'пункт 3 Порядку').text, /^3\. Третя норма Порядку/);
+});
+
+test('документ таблицею (пункти — «82.» окремим рядком клітинки): «не перевірено», а не «немає»; у перевірці змін — «не розпізнано»', () => {
+  // Так подано План законопроектної роботи Верховної Ради (гриф «ЗАТВЕРДЖЕНИЙ»): після #183 документ виділено, а пунктів у
+  // таблиці сервер не розбирає — сказати «пункту 82 немає» він не може.
+  const text = [
+    'ВЕРХОВНА РАДА УКРАЇНИ', 'ПОСТАНОВА', 'Про План вигаданої роботи на 2026 рік', 'Верховна Рада України постановляє:',
+    '1. Затвердити План вигаданої роботи на 2026 рік (додається).', '2. Ця Постанова набирає чинності з дня її прийняття.',
+    'Голова Верховної Ради України', 'І. ПЕТРЕНКО',
+    'ЗАТВЕРДЖЕНИЙ', 'Постановою Верховної Ради України', 'від 10 лютого 2026 року № 1-IX', 'ПЛАН', 'вигаданої роботи на 2026 рік',
+    '№', 'Завдання', 'Строк', '1.', 'Проект Закону про вигадане', 'лютий', '2.', 'Проект Закону про інше вигадане', 'березень',
+  ].join('\n');
+  const doc = parseStructure(text);
+  assert.equal(doc.attachments.length, 1);
+  const r = locate(doc, 'пункт 2 Плану вигаданої роботи на 2026 рік');
+  assert.equal(r.found, false);
+  assert.equal(r.unverifiable, true);
+  assert.match(r.error, /У «План вигаданої роботи на 2026 рік» пункти тут не виділено: документ, мабуть, подано таблицею .* пункт 2 не перевірено \(це не означає, що його немає\)/);
+  assert.doesNotMatch(r.error, /немає: пункт/);
+  assert.match(found(doc, 'пункт 2 постанови').text, /^2\. Ця Постанова набирає чинності/);
+  const [res] = applyAll(doc, parseInstructions('1. У Плані вигаданої роботи на 2026 рік, затвердженому Постановою Верховної Ради України від 10 лютого 2026 року № 1-IX:\n1) пункт 2 виключити;').instructions);
+  assert.equal(res.status, 'unrecognized');
+  assert.match(res.problems.join(' '), /пункти тут не виділено/);
 });
 
 test('у відповіді переліки не суперечать: пункти в розділах документа — і в «Наявні пункти», і в переліку документів', () => {

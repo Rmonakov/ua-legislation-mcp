@@ -2282,7 +2282,10 @@ function find(doc, ins, steps) {
     const alt = supAlternative(doc, ins, steps);
     if (alt) return { found: false, error: `${loc.error} Такий елемент є в «${alt}» — можливо, у тексті загубився надрядковий номер; перевірте номер вручну.`, ref: r.label, special: true };
   }
-  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle };
+  // У затвердженому документі жодного елемента цього виду не виділено (план таблицею) — «не розпізнано», а не «немає такого
+  // елемента» (structure.locate, noKind). Додаток-таблицю так само позначає applyAll (з порадою про рядки таблиці).
+  const noKind = Boolean(loc.noKind) && ins.attachment?.annex == null;
+  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle || noKind };
 }
 
 /** Абзац n крапкового елемента, якщо рахувати разом із вкладеними крапковими підпунктами (текст рядка), або null. */
