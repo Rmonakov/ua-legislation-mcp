@@ -8,7 +8,7 @@ import path from 'node:path';
 import { IndexStore } from '../src/index-store.js';
 import { RadaError } from '../src/rada-client.js';
 import { findReferences } from '../src/references.js';
-import { checkReferences, reportText, reportView } from '../src/check-references.js';
+import { checkReferences, reportText, reportView, summaryText } from '../src/check-references.js';
 import { checkQuote, closestDiff, findQuotes, quoteParts, tokenize } from '../src/quotes.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
@@ -267,7 +267,7 @@ test('довідка: усе збігається — лише ✔; перека
   ].join('\n');
   const v = reportView(await checkReferences({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
   const t = reportText(v);
-  assert.match(t, /\n✔ Акти: 2 згадок — реквізити, назви й чинність збігаються з базою\./);
+  assert.match(t, /\n✔ Акти: 2 згадки — реквізити, назви й чинність збігаються з базою\./);
   assert.match(t, /\n✔ Статті й пункти: 2 — є в редакціях\./);
   assert.match(t, /\n✔ Цитати: 1 — дослівно 1\./);
   assert.match(t, /\nНе перевірено: посилань на статті й пункти без цитати: 1 — зміст переказу сервер не звіряє; актів ЄС: 1; зміст, висновки й оцінки — це робота юриста\./);
@@ -286,7 +286,7 @@ test('довідка: згадки через «(далі – Закон)» — 
   assert.equal(v.summary.alias, 2);
   assert.deepEqual(v.summary.aliasLines, [2, 3]);
   // ✔ для акта і статей лишається (їх звірено з базою), але людина бачить, що акт визначено не за реквізитами.
-  assert.match(t, /\n✔ Статті й пункти: 2 — є в редакціях\.\n• Через скорочену назву \(«\(далі – …\)»\): 2 згадок \(рядки 2, 3\) — акт визначено за скороченням, а не за реквізитами в згадці; звірте, чи це той акт\.\n/);
+  assert.match(t, /\n✔ Статті й пункти: 2 — є в редакціях\.\n• Через скорочену назву \(«\(далі – …\)»\): «Закон» → «Про вигаданий облік кіз» \(9001-20\) — 2 згадки \(рядки 2, 3\)\. Акт визначено за скороченням, а не за реквізитами в згадці; звірте, чи це той акт\.\n/);
   assert.ok(t.indexOf('Через скорочену назву') < t.indexOf('Не перевірено:'));
 });
 
@@ -298,7 +298,7 @@ test('довідка: немає статті, інша назва, нерозп
   ].join('\n');
   const v = reportView(await checkReferences({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
   const t = reportText(v);
-  assert.match(t, /\n⚠ Акти: \d+ згадок — потребують уваги 1 \(рядки 2\): реквізити, назва чи чинність не збігаються з базою або не перевірено\./);
+  assert.match(t, /\n⚠ Акти: 2 згадки — потребують уваги 1 \(рядки 2\): реквізити, назва чи чинність не збігаються з базою або не перевірено\./);
   assert.match(t, /\n⚠ Статті й пункти: 1 — немає в редакції: 1 \(рядки 1\)\./);
   assert.match(t, /нерозпізнаних згадок: 1 \(рядки 3\)/);
   assert.doesNotMatch(t, /✔ Цитати/);
@@ -310,7 +310,7 @@ test('довідка: акти не перевірено в цьому викл�
   const v = reportView(await checkReferences({ text, client: stubClient({ clock, perRequestMs: 30000, estimate: true }), index: makeIndex(), dicts: DICTS, budgetMs: 40000, now: () => clock.t }));
   const t = reportText(v);
   assert.match(t, /Не перевірено: актів у цьому виклику: 1 — викличте check_references ще раз з тим самим текстом; .*статей і пунктів у згадках: 1/);
-  assert.match(t, /\n• Акти: 2 згадок — розбіжностей не знайдено, але 1 з них звірено лише з переліком документів, без картки акта/);
+  assert.match(t, /\n• Акти: 2 згадки — розбіжностей не знайдено, але 1 з них звірено лише з переліком документів, без картки акта/);
   assert.doesNotMatch(t, /✔ Акти|✔ Статті й пункти/);
 });
 
@@ -325,7 +325,7 @@ test('довідка: портал відмовив (добовий ліміт) 
   const text = [`Закон України від 15.03.2023 № 9001-IX «Про вигаданий облік кіз» діє.`, 'Закон України від 16.03.2023 № 9002-IX «Про вигадане утримання овець» діє.', 'Згідно з цим Законом і проєктом постанови «Про вигадане» усе гаразд.'].join('\n');
   const t = reportText(reportView(await checkReferences({ text, client, index: makeIndex(), dicts: DICTS, budgetMs: 40000 })));
   assert.doesNotMatch(t, /✔ Акти/);
-  assert.match(t, /\n⚠ Акти: 2 згадок — потребують уваги 1 \(рядки 2\)/);
+  assert.match(t, /\n⚠ Акти: 2 згадки — потребують уваги 1 \(рядки 2\)/);
   assert.match(t, /згадок, які не вдалося перевірити: 1/);
   // Відмова на першому акті — решту не запитуємо; причина — у «Не перевірено».
   const c2 = stubClient();
@@ -335,4 +335,94 @@ test('довідка: портал відмовив (добовий ліміт) 
   const t2 = reportText(reportView(await checkReferences({ text, client: c2, index: makeIndex(), dicts: DICTS, budgetMs: 40000 })));
   assert.match(t2, /Не перевірено: актів: 1 — Вичерпано добовий ліміт запитів до порталу; згадок, які не вдалося перевірити: 1; статус і назву без картки акта \(лише за переліком документів\): згадок 2/);
   assert.doesNotMatch(t2, /✔ Акти/);
+});
+
+// ─── Довідка: скорочення → акт, лічба рядків, «23 згадки» (задача 180) ─────
+
+const GOATS = 'Закон України від 15.03.2023 № 9001-IX «Про вигаданий облік кіз»';
+const SHEEP = 'Закон України від 16.03.2023 № 9002-IX «Про вигадане утримання овець»';
+const viewOf = async (text) => reportView(await checkReferences({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, budgetMs: 40000 }));
+const aliasLine = (t) => t.split('\n').find((l) => l.includes('Через скорочену назву')) || '';
+
+test('довідка: скорочення названо разом з актом, до якого його прив\'язано, — офіційна назва, nreg, кількість, рядки', async () => {
+  const v = await viewOf([`${GOATS} (далі – Закон) визначає засади обліку.`, 'Статтею 2 Закону врегульовано ведення реєстру.', 'Відповідно до статті 3 Закону довідку видають безоплатно.'].join('\n'));
+  assert.deepEqual(v.summary.aliasPairs, [{ name: 'Закон', nreg: NREG, title: 'Про вигаданий облік кіз', count: 2, lines: [2, 3] }]);
+  assert.equal(
+    aliasLine(v.summaryText),
+    '• Через скорочену назву («(далі – …)»): «Закон» → «Про вигаданий облік кіз» (9001-20) — 2 згадки (рядки 2, 3). Акт визначено за скороченням, а не за реквізитами в згадці; звірте, чи це той акт.',
+  );
+});
+
+test('довідка: два різні скорочення — обидві пари, кожна зі своєю кількістю', async () => {
+  const v = await viewOf([
+    `${GOATS} (далі – Закон) визначає засади обліку.`,
+    `${SHEEP} (далі – Закон № 9002-IX) визначає засади утримання.`,
+    'Статтею 2 Закону врегульовано ведення реєстру.',
+    'Статтею 1 Закону № 9002-IX врегульовано утримання овець.',
+    'Відповідно до статті 3 Закону довідку видають безоплатно.',
+  ].join('\n'));
+  assert.ok(aliasLine(v.summaryText).includes(
+    ': «Закон» → «Про вигаданий облік кіз» (9001-20) — 2 згадки (рядки 3, 5); «Закон № 9002-IX» → «Про вигадане утримання овець» (9002-20) — 1 згадка (рядки 4). Акт визначено',
+  ), aliasLine(v.summaryText));
+});
+
+test('довідка: те саме «Закон», визначене вдруге для іншого акта, — дві окремі пари', async () => {
+  const v = await viewOf([
+    `${GOATS} (далі – Закон) визначає засади обліку.`,
+    'Статтею 2 Закону врегульовано ведення реєстру.',
+    `${SHEEP} (далі – Закон) визначає засади утримання.`,
+    'Статтею 1 Закону врегульовано утримання овець.',
+  ].join('\n'));
+  assert.ok(aliasLine(v.summaryText).includes(
+    ': «Закон» → «Про вигаданий облік кіз» (9001-20) — 1 згадка (рядки 2); «Закон» → «Про вигадане утримання овець» (9002-20) — 1 згадка (рядки 4). Акт',
+  ), aliasLine(v.summaryText));
+});
+
+test('довідка: понад три скорочення — перші три й «ще N» з кількістю згадок і рядками', async () => {
+  const v = await viewOf(`${GOATS} діє.`);
+  const pair = (k, count, lines) => ({ name: `Закон № ${k}`, nreg: `${k}-20`, title: `Про вигадане ${k}`, count, lines });
+  const pairs = [pair(1, 1, [2]), pair(2, 2, [3, 4]), pair(3, 1, [5]), pair(4, 3, [8, 9]), pair(5, 2, [6, 9])];
+  const lineFor = (aliasPairs) => aliasLine(summaryText({ ...v.summary, alias: aliasPairs.reduce((n, p) => n + p.count, 0), aliasPairs }));
+  const five = lineFor(pairs);
+  assert.ok(five.includes('«Закон № 3» → «Про вигадане 3» (3-20) — 1 згадка (рядки 5); ще 2 скорочення — 5 згадок (рядки 6, 8, 9). Акт'), five);
+  assert.doesNotMatch(five, /Закон № [45]/);
+  assert.ok(lineFor(pairs.slice(0, 4)).includes('; ще 1 скорочення — 3 згадки (рядки 8, 9). Акт'));
+  assert.doesNotMatch(lineFor(pairs.slice(0, 3)), /; ще /);
+});
+
+test('довідка: абзаци через порожні рядки — кількість рядків рахується так само, як їхні номери', async () => {
+  const paragraphs = [
+    '', // порожній рядок на початку теж має номер
+    `${GOATS} (далі – Закон) визначає засади обліку.`,
+    '',
+    'Статтею 2 Закону врегульовано ведення реєстру.',
+    '',
+    'Закон України від 01.01.2001 № 1-IX «Про неіснуюче» діє.',
+    '',
+    `Частиною першою статті 2 ${LAW} визначено, що «реєстр веде центральний орган виконавчої влади».`,
+  ];
+  for (const nl of ['\n', '\r\n', '\r']) {
+    const v = await viewOf(`${paragraphs.join(nl)}${nl}${nl}`);
+    const n = v.summary.coverage.lines;
+    assert.equal(n, 8, JSON.stringify(nl));
+    assert.match(v.summaryText, /Передано на перевірку текст: 8 рядків,/);
+    assert.deepEqual(v.items.map((x) => x.line), [2, 4, 8]);
+    assert.deepEqual(v.unresolved.map((x) => x.line), [6]);
+    assert.deepEqual(v.quotes.map((x) => x.line), [8]);
+    for (const x of [...v.items, ...v.unresolved, ...v.quotes]) assert.ok(x.line <= n);
+  }
+});
+
+test('довідка: число узгоджено зі словом «згадка» — у рядку «Акти» і в рядку скорочень', async () => {
+  const { summary } = await viewOf(`${GOATS} діє.`);
+  const forms = { 1: 'згадка', 2: 'згадки', 4: 'згадки', 5: 'згадок', 11: 'згадок', 12: 'згадок', 20: 'згадок', 21: 'згадка', 23: 'згадки' };
+  for (const [k, word] of Object.entries(forms)) {
+    const n = Number(k);
+    const acts = (extra) => summaryText({ ...summary, acts: { ...summary.acts, mentions: n, ...extra } });
+    assert.ok(acts({}).includes(`\n✔ Акти: ${n} ${word} — реквізити`), `✔ ${n}`);
+    assert.ok(acts({ problems: 1, problemLines: [1] }).includes(`\n⚠ Акти: ${n} ${word} — потребують`), `⚠ ${n}`);
+    assert.ok(acts({ indexOnly: 1 }).includes(`\n• Акти: ${n} ${word} — розбіжностей`), `• ${n}`);
+    const t = summaryText({ ...summary, alias: n, aliasPairs: [{ name: 'Закон', nreg: NREG, title: 'Про вигаданий облік кіз', count: n, lines: [2] }] });
+    assert.ok(aliasLine(t).includes(` — ${n} ${word} (рядки 2). Акт`), `скорочення ${n}`);
+  }
 });
