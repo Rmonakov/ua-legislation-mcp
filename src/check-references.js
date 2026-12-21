@@ -448,15 +448,19 @@ export async function checkReferences({ text, date = null, client, index, dicts 
 /**
  * Охоплення: який текст перевірено — рядків, знаків, початок і кінець. Людина бачить, чи асистент передав увесь її текст,
  * а не частину (інакше «✔» стосувалося б лише переданого).
+ * Рядки рахуються разом із порожніми, як і їхні номери в довідці й таблиці (lineCounter у references.js): кількість — це номер
+ * останнього непорожнього рядка, тож жоден названий номер не більший за неї.
  */
 export function coverageOf(text) {
-  const lines = String(text ?? '').split(/\r?\n/).map((l) => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const all = String(text ?? '').split(/\r\n|\n|\r/).map((l) => l.replace(/\s+/g, ' ').trim());
+  while (all.length && !all[all.length - 1]) all.pop();
+  const lines = all.filter(Boolean);
   const edge = (s, head) => {
     const w = s.split(' ');
     if (w.length <= 6) return s;
     return head ? `${w.slice(0, 6).join(' ')} …` : `… ${w.slice(-6).join(' ')}`;
   };
-  return { lines: lines.length, chars: String(text ?? '').replace(/\s+/g, ' ').trim().length, first: lines.length ? edge(lines[0], true) : '', last: lines.length ? edge(lines[lines.length - 1], false) : '' };
+  return { lines: all.length, chars: String(text ?? '').replace(/\s+/g, ' ').trim().length, first: lines.length ? edge(lines[0], true) : '', last: lines.length ? edge(lines[lines.length - 1], false) : '' };
 }
 
 // ─── Подання результату ────────────────────────────────────────────────────
@@ -710,6 +714,17 @@ function summaryOf(rep, items, unresolved) {
   // Акт визначено через «(далі – …)», а не за реквізитами в самій згадці: якщо автор тексту вживає «Закон» для різних законів,
   // стаття знайдеться й не в тому законі — людина має звірити з контекстом.
   const viaAlias = items.filter((x) => x.via === 'alias');
+  // Пари «скорочення → акт» за першою появою; назва — офіційна, а не з тексту. Одне «Закон» для двох актів — дві пари.
+  const pairs = new Map();
+  for (const { m, r } of rep.rows) {
+    if (r.state !== 'found' || r.via !== 'alias') continue;
+    const { nreg } = r.doc;
+    const key = `${m.aliasName}\n${nreg}`;
+    if (!pairs.has(key)) pairs.set(key, { name: m.aliasName, nreg, title: rep.acts.get(nreg)?.summary?.title || r.doc.title, count: 0, lines: [] });
+    const p = pairs.get(key);
+    p.count++;
+    p.lines.push(m.line);
+  }
   return {
     checkedOn: todayYmd(),
     date: rep.date,
@@ -735,6 +750,7 @@ function summaryOf(rep, items, unresolved) {
     drafts: rep.drafts.length,
     alias: viaAlias.length,
     aliasLines: lines(viaAlias.map((x) => x.line)),
+    aliasPairs: [...pairs.values()].map((p) => ({ ...p, lines: lines(p.lines) })),
   };
 }
 
@@ -744,6 +760,19 @@ const plural = (n, one, few, many) => {
   return d === 1 && h !== 11 ? one : d >= 2 && d <= 4 && (h < 12 || h > 14) ? few : many;
 };
 const linesText = (ls) => (ls.length ? ` (рядки ${ls.slice(0, 12).join(', ')}${ls.length > 12 ? ', …' : ''})` : '');
+const mentionsWord = (n) => `${n} ${plural(n, 'згадка', 'згадки', 'згадок')}`;
+
+const SHOW_ALIASES = 3;
+/** «Закон» → «Про …» (nreg) — 2 згадки (рядки 2, 3); … ; ще 2 скорочення — 5 згадок (рядки 8, 9). */
+function aliasPairsText(pairs) {
+  const parts = pairs.slice(0, SHOW_ALIASES).map((p) => `«${p.name}» → «${short(p.title, 100)}» (${p.nreg}) — ${mentionsWord(p.count)}${linesText(p.lines)}`);
+  const rest = pairs.slice(SHOW_ALIASES);
+  if (rest.length) {
+    const restLines = [...new Set(rest.flatMap((p) => p.lines))].sort((a, b) => a - b);
+    parts.push(`ще ${rest.length} ${plural(rest.length, 'скорочення', 'скорочення', 'скорочень')} — ${mentionsWord(rest.reduce((n, p) => n + p.count, 0))}${linesText(restLines)}`);
+  }
+  return parts.join('; ');
+}
 
 /** Довідка про перевірку — першим блоком відповіді check_references і полем summaryText у даних; асистент подає її людині без змін. */
 export function summaryText(sm) {
@@ -752,9 +781,9 @@ export function summaryText(sm) {
   if (c?.lines) out.push(`• Передано на перевірку текст: ${c.lines} ${plural(c.lines, 'рядок', 'рядки', 'рядків')}, ${c.chars} ${plural(c.chars, 'знак', 'знаки', 'знаків')} — від «${c.first}» до «${c.last}». Якщо це не весь текст, решту не перевірено.`);
   const a = sm.acts;
   if (!a.mentions) out.push(sm.unresolved ? '• Акти: розпізнаних згадок немає (нерозпізнані — див. «Не перевірено»).' : '• Акти: згадок актів України з реквізитами чи назвою не знайдено.');
-  else if (a.problems) out.push(`⚠ Акти: ${a.mentions} згадок — потребують уваги ${a.problems}${linesText(a.problemLines)}: реквізити, назва чи чинність не збігаються з базою або не перевірено.`);
-  else if (a.indexOnly) out.push(`• Акти: ${a.mentions} згадок — розбіжностей не знайдено, але ${a.indexOnly} з них звірено лише з переліком документів, без картки акта (див. «Не перевірено»).`);
-  else out.push(`✔ Акти: ${a.mentions} згадок — реквізити, назви й чинність збігаються з базою.`);
+  else if (a.problems) out.push(`⚠ Акти: ${mentionsWord(a.mentions)} — потребують уваги ${a.problems}${linesText(a.problemLines)}: реквізити, назва чи чинність не збігаються з базою або не перевірено.`);
+  else if (a.indexOnly) out.push(`• Акти: ${mentionsWord(a.mentions)} — розбіжностей не знайдено, але ${a.indexOnly} з них звірено лише з переліком документів, без картки акта (див. «Не перевірено»).`);
+  else out.push(`✔ Акти: ${mentionsWord(a.mentions)} — реквізити, назви й чинність збігаються з базою.`);
   const e = sm.elements;
   if (e.total) {
     if (e.missing) out.push(`⚠ Статті й пункти: ${e.total} — немає в редакції: ${e.missing}${linesText(e.missingLines)}.`);
@@ -765,7 +794,7 @@ export function summaryText(sm) {
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
     if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);
   }
-  if (sm.alias) out.push(`• Через скорочену назву («(далі – …)»): ${sm.alias} згадок${linesText(sm.aliasLines)} — акт визначено за скороченням, а не за реквізитами в згадці; звірте, чи це той акт.`);
+  if (sm.alias) out.push(`• Через скорочену назву («(далі – …)»): ${aliasPairsText(sm.aliasPairs)}. Акт визначено за скороченням, а не за реквізитами в згадці; звірте, чи це той акт.`);
   const q = sm.quotes;
   if (q.total) {
     const parts = [q.exact ? `дослівно ${q.exact}` : '', q.forms ? `дослівно, крім форм слів, ${q.forms} — перевірте пари слів` : '', q.problems ? `не збігаються з офіційним текстом ${q.problems}${linesText(q.problemLines)}` : ''].filter(Boolean);
