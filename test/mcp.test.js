@@ -336,6 +336,30 @@ test('stdio: інструменти, інструкції й робочі вик
   }
 });
 
+test('get_act_text: межі затверджених документів — гриф «ЗАТВЕРДЖЕНЕ», зразки грифа в пунктах, підписи find (#183)', async () => {
+  const transport = new StdioClientTransport({ command: process.execPath, args: [CLI], env: env(fs.mkdtempSync(path.join(tmp, 'b-'))) });
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(transport);
+  try {
+    const p12 = text(await client.callTool({ name: 'get_act_text', arguments: { nreg: '731-92-п', element: 'абзац четвертий пункту 12 Положення про державну реєстрацію нормативно-правових актів міністерств, інших органів виконавчої влади' } }));
+    assert.match(p12, /Елемент: Положення про державну реєстрацію нормативно-правових актів міністерств, інших органів виконавчої влади → пункт 12 → абзац четвертий\n/);
+    assert.match(p12, /---\nУ разі подання нормативно-правового акта в електронній формі/);
+    const p2 = text(await client.callTool({ name: 'get_act_text', arguments: { nreg: '731-92-п', element: 'пункт 2 постанови' } }));
+    assert.match(p2, /Елемент: Постанова → пункт 2\n/);
+
+    const f = text(await client.callTool({ name: 'get_act_text', arguments: { nreg: '55-2018-п', find: 'Проект акта, супровідні матеріали' } }));
+    assert.match(f, /• \[Типова інструкція з документування управлінської інформації в електронній формі[^\]]*\] \(рядок 107\)/);
+    assert.doesNotMatch(f, /\[Додаток/);
+    // Елемента немає — переліки поруч не суперечать: пункти Інструкції в розділах є і в «Наявні пункти», і в «У тексті».
+    const none = text(await client.callTool({ name: 'get_act_text', arguments: { nreg: '55-2018-п', element: 'пункт 300 Типової інструкції з документування управлінської інформації в електронній формі' } }));
+    assert.match(none, /Наявні пункти: 1, 77, 78/);
+    assert.match(none, /\(att_1\): пункти 1–217/);
+    assert.doesNotMatch(none, /\(att_1\): пункти немає/);
+  } finally {
+    await client.close();
+  }
+});
+
 async function startHttp(dir, extraArgs = [], extraEnv = {}) {
   const { port, child, out } = await startHttpServer({ args: extraArgs, env: { ...env(dir), ...extraEnv }, stdout: 'ignore' });
   return { port, child, out };

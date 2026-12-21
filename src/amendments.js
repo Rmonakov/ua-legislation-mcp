@@ -2057,9 +2057,19 @@ export function findAttachment(doc, attachment) {
     // Додаток до документа: за номером; кілька однакових номерів (додатки до різних документів) — за назвою документа.
     const same = list.filter((a) => a.annex === attachment.annex);
     if (same.length <= 1) return same[0] || null;
-    const key = stems(attachment.of || '')[0];
+    const ofStems = stems(attachment.of || '');
+    const key = ofStems[0];
     const byOf = same.filter((a) => stems(a.annexTo || '').includes(key));
-    return byOf.length === 1 ? byOf[0] : null;
+    if (byOf.length === 1) return byOf[0];
+    // Додатки з тим самим номером до документів, назви яких починаються однаково («до Типової інструкції з документування …»
+    // і «до Типової інструкції з діловодства …», 55-2018-п): той, назва якого в рядку «до …» і названа збігаються слово в слово
+    // на всю довжину коротшої (рядок «до …» часто обриває назву, а посилання — скорочує її).
+    const full = (byOf.length ? byOf : same).filter((a) => {
+      const have = stems(a.annexTo || '');
+      const n = Math.min(have.length, ofStems.length);
+      return n >= 3 && have.slice(0, n).every((w, k) => ofStems[k] === w);
+    });
+    return full.length === 1 ? full[0] : null;
   }
   const want = stems(attachment.name).filter((s) => s.length >= 4).slice(0, 10);
   if (attachment.strict) {
@@ -2354,7 +2364,7 @@ function ownLines(node) {
     const walk = (x) => {
       for (const it of x.items) {
         if (it.kind === 'child') walk(it.node);
-        else if (it.kind === 'line') out.push({ n: it.n, text: it.text });
+        else if (it.kind === 'line' && !it.sample) out.push({ n: it.n, text: it.text }); // зразок оформлення — не абзац
       }
     };
     const paras = node.children.filter((c) => c.type === 'para');
@@ -3345,7 +3355,7 @@ function excludedSubparas(host) {
   const out = [];
   let pos = 0;
   for (const it of host.items) {
-    if (it.kind === 'line') pos++;
+    if (it.kind === 'line' && !it.sample) pos++; // зразок оформлення (structure.js, sampleLines) — не абзац
     if (it.kind !== 'note') continue;
     const m = String(it.note?.text || '').match(EXCLUDED_SUBPARA);
     if (!m) continue;

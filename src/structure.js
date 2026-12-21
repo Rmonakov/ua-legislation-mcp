@@ -8,7 +8,9 @@
 //   Номер відновлюємо за послідовністю: після 14 номер 141 (а не 15) означає 14-1;
 // - примітки про зміни — у фігурних дужках {…}, не частина норми;
 // - у кінці тексту — підпис (посада, прізвище, місце, дата, номер), він не є нормою;
-// - «ЗАТВЕРДЖЕНО» починає затверджений документ (порядок, положення) зі своєю нумерацією пунктів.
+// - «ЗАТВЕРДЖЕНО» (у старих актах — «ЗАТВЕРДЖЕНЕ», «ЗАТВЕРДЖЕНИЙ», «ЗАТВЕРДЖЕНА», «ЗАТВЕРДЖЕНІ») починає затверджений
+//   документ (порядок, положення) зі своєю нумерацією пунктів; такий самий рядок усередині пункту — зразок оформлення
+//   (sampleLines), а не початок документа.
 
 import { classifyLines, headingOf, normalizeArticleId, splitLeadNotes } from './text.js';
 
@@ -39,7 +41,8 @@ const POINT_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\)\s*/;
 const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
 const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф|§)\s*([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
 const NOTE_RE = /^примітк[аи](?=[\s.:]|$)/i;
-const APPROVED_RE = /^затверджен[оі]$/i;
+// Гриф у будь-якому роді й числі: «ЗАТВЕРДЖЕНО», «ЗАТВЕРДЖЕНЕ» (Положення в 731-92-п), «ЗАТВЕРДЖЕНИЙ», «ЗАТВЕРДЖЕНА», «ЗАТВЕРДЖЕНІ».
+const APPROVED_RE = /^затверджен(?:о|е|і|ий|а)$/iu;
 const ANNEX_RE = /^Додаток\s*(?:№\s*)?(\d+(?:-\d+)?)?$/u;
 const ENDS_LIST = /[;:,]$/;
 const ACT_KIND_RE = /^(ПОСТАНОВА|РОЗПОРЯДЖЕННЯ|НАКАЗ|УКАЗ|РІШЕННЯ|ЗАКОН УКРАЇНИ)$/;
@@ -222,12 +225,12 @@ function makeNode(type, num, rawNum, n, parent, scope) {
   return node;
 }
 
-/** Рядки підпису в кінці кожної частини документа (перед «ЗАТВЕРДЖЕНО» і в кінці тексту). */
-function signatureLines(lines) {
+/** Рядки підпису в кінці кожної частини документа (перед «ЗАТВЕРДЖЕНО» і в кінці тексту). Зразок грифа — не кінець частини. */
+function signatureLines(lines, samples = new Set()) {
   const skip = new Set();
   const ends = [];
   lines.forEach((l, i) => {
-    if (APPROVED_RE.test(l.text.trim())) ends.push(i);
+    if (APPROVED_RE.test(l.text.trim()) && !samples.has(i)) ends.push(i);
   });
   ends.push(lines.length);
   for (const end of ends) {
@@ -237,6 +240,7 @@ function signatureLines(lines) {
       const l = lines[i];
       const t = l.text.trim();
       if (!t || l.kind === 'meta') continue;
+      if (samples.has(i)) break; // зразок у пункті — текст норми, а не підпис
       // Дійшли до «ЗАТВЕРДЖЕНО» — це шапка документа без тексту (типовий договір подано окремим файлом), а не підпис.
       if (APPROVED_RE.test(t) || ANNEX_RE.test(t)) { header = true; break; }
       if (l.kind !== 'text' || ENDS_SENTENCE.test(t) || PARA_RE.test(t) || POINT_RE.test(t) || LETTER_RE.test(t)) break;
@@ -254,6 +258,130 @@ function nextContent(lines, i) {
     if (t && lines[j].kind !== 'meta') return lines[j];
   }
   return null;
+}
+
+// ─── Зразки оформлення всередині пунктів ───
+// Типові інструкції з діловодства (55-2018-п) показують у пунктах, як оформити гриф чи відмітку про додаток:
+// «92. … із зазначенням дати … наприклад:» / «ЗАТВЕРДЖЕНО» / «Наказ Міністерства фінансів» / «12 березня 2017 року № 298» /
+// «Гриф … візуалізується …» / «93. …». Такий «ЗАТВЕРДЖЕНО» чи «Додаток 5» + «до Правил …» — частина пункту, а не початок
+// нового документа: інакше пункти з 93-го потрапляли в безіменний «документ» і «пункт 150 Інструкції» не знаходився.
+const EXAMPLE_RE = /(?:^|[\s,(])наприклад\s*:$/iu;
+// Зразок грифа називає акт у називному відмінку («Наказ Міністерства фінансів»), справжній гриф акта Кабінету Міністрів — в
+// орудному («постановою …»). Але накази міністерств теж мають гриф «ЗАТВЕРДЖЕНО / Наказ Міністерства …» — тому ця ознака
+// діє лише разом з іншими (sampleLines).
+const NOMINATIVE_ACT_RE = /^(?:Наказ|Постанова|Розпорядження|Рішення|Указ)(?=\s|$)/u;
+// Інші грифи («ЗАТВЕРДЖУЮ / Міністр культури / підпис …») документа не починають; після «наприклад:» — теж зразок, а не
+// заголовок, що закривав би пункт (інакше решта пункту 37 Типової інструкції з діловодства випадала з нього).
+const STAMP_WORD_RE = /^(?:ЗАТВЕРДЖУЮ|ПОГОДЖЕНО|СХВАЛЕНО)$/u;
+const ENDS_STOP = /[.;:!?]$/;
+// Рядок з реквізитами («12 березня 2017 року № 298», «12.03.2017 № 298») — кінець шапки зразка, а не підзаголовок.
+const REQUISITES_RE = /№\s*\S|\d{1,2}\.\d{1,2}\.\d{4}|\d{4}\s*(?:р\.|року)/u;
+
+/** Номер next продовжує нумерацію після last: 92 → 93, а також злитий надрядковий 92 → 921 (= 92¹). */
+function continuesNumbering(last, next) {
+  const a = normalizeNum(last);
+  const b = normalizeNum(next);
+  const la = leadingInt(a);
+  const lb = leadingInt(b);
+  if (la == null || lb == null) return false;
+  if (lb === la + 1 || b.startsWith(`${a}-`)) return true;
+  const da = String(la);
+  const db = String(lb);
+  return db.length > da.length && db.startsWith(da) && lb > la + 1;
+}
+
+/** «Додаток 2» / «до Порядку …» — початок додатка (форми) без «ЗАТВЕРДЖЕНО». */
+function isAnnexStart(lines, i) {
+  const l = lines[i];
+  return l.kind === 'text' && ANNEX_RE.test(l.text.trim()) && /^до\s+\p{L}/u.test(nextContent(lines, i)?.text.trim() || '');
+}
+const isDocStart = (lines, i) => APPROVED_RE.test(lines[i].text.trim()) || isAnnexStart(lines, i);
+const isNumbered = (t) => PARA_RE.test(t) || POINT_RE.test(t) || LETTER_RE.test(t) || DOTTED_RE.test(t);
+
+/**
+ * Рядки зразків оформлення (Set індексів у lines): «ЗАТВЕРДЖЕНО» чи «Додаток N» + «до …» усередині пункту і рядки шапки
+ * зразка за ним. Ознаки зразка (досить однієї):
+ *  - рядок перед ним закінчується «наприклад:» (так само — гриф «ЗАТВЕРДЖУЮ», «ПОГОДЖЕНО» після «наприклад:»);
+ *  - після нього нумерація пунктів продовжує попередню (92 → 93), а не починається з 1;
+ *  - після «ЗАТВЕРДЖЕНО» іде акт у називному відмінку («Наказ …»), а нумерація далі не починається з 1.
+ * Дві останні — лише всередині пункту, текст якого стоїть просто перед зразком (а не підпис, за яким іде справжній гриф), і
+ * коли в шапці немає назви документа великими літерами («ПОРЯДОК», «ОПИС»): справжні накази міністерств мають гриф
+ * «ЗАТВЕРДЖЕНО / Наказ Міністерства …», але далі — назва документа і пункти з 1.
+ */
+function sampleLines(lines) {
+  const out = new Set();
+  const content = (j) => (lines[j] && !lines[j].quoted && lines[j].kind !== 'meta' ? lines[j].text.trim() : '');
+  const prevContent = (i) => {
+    for (let j = i - 1; j >= 0; j--) if (content(j)) return j;
+    return -1;
+  };
+  // Назва документа великими літерами в шапці після рядка i (до першого пункту, статті, розділу чи наступного грифа).
+  const hasTitle = (i) => {
+    let seen = 0;
+    for (let j = i + 1; j < lines.length && seen < 12; j++) {
+      const t = content(j);
+      if (!t) continue;
+      if (isDocStart(lines, j) || isNumbered(t) || lines[j].kind === 'article' || lines[j].kind === 'section' || t.length >= 150) return false;
+      if (isTitleLine(t)) return true;
+      seen++;
+    }
+    return false;
+  };
+  // Номер наступного пункту «N.» (до статті чи кінця тексту).
+  const nextNumber = (i) => {
+    for (let j = i + 1; j < lines.length; j++) {
+      const t = content(j);
+      if (!t) continue;
+      if (lines[j].kind === 'article') return null;
+      const m = lines[j].kind === 'text' && t.match(PARA_RE);
+      if (m) return m[1];
+    }
+    return null;
+  };
+  let lastPoint = null; // номер останнього пункту «N.» у поточному документі
+  for (let i = 0; i < lines.length; i++) {
+    const t = content(i);
+    if (!t || out.has(i)) continue;
+    const stamp = !isDocStart(lines, i) && STAMP_WORD_RE.test(t);
+    if (!stamp && !isDocStart(lines, i)) {
+      const m = lines[i].kind === 'text' && t.match(PARA_RE);
+      if (m) lastPoint = m[1];
+      continue;
+    }
+    const prev = prevContent(i);
+    const prevText = prev >= 0 ? content(prev) : '';
+    let sample = EXAMPLE_RE.test(prevText);
+    if (stamp && !sample) continue;
+    const afterText = out.has(prev) || ENDS_SENTENCE.test(prevText) || isNumbered(prevText);
+    if (!sample && lastPoint != null && afterText && !hasTitle(i)) {
+      const next = nextNumber(i);
+      const continues = next != null && continuesNumbering(lastPoint, next);
+      const restarts = next != null && !continues && leadingInt(normalizeNum(next)) === 1;
+      sample = continues || (APPROVED_RE.test(t) && NOMINATIVE_ACT_RE.test(nextContent(lines, i)?.text.trim() || '') && !restarts);
+    }
+    if (!sample) {
+      lastPoint = null; // справжній документ: нумерація своя
+      continue;
+    }
+    out.add(i);
+    // Шапка зразка: короткі рядки без кінцевого розділового знака до тексту норми, пункту чи підзаголовка перед пунктом.
+    let taken = 0;
+    for (let j = i + 1; j < lines.length && taken < 10; j++) {
+      const s = content(j);
+      if (!s) {
+        if (lines[j]?.quoted) break;
+        continue;
+      }
+      if (lines[j].kind !== 'text' || isDocStart(lines, j) || isNumbered(s)) break;
+      if (s.length >= 100 || (ENDS_STOP.test(s) && s.length >= 40)) break;
+      const nx = nextContent(lines, j);
+      const beforePoint = nx && (PARA_RE.test(nx.text.trim()) || nx.kind === 'section' || nx.kind === 'article');
+      if (beforePoint && !REQUISITES_RE.test(s)) break; // підзаголовок перед пунктом («Дані про виконання документів»)
+      out.add(j);
+      taken++;
+    }
+  }
+  return out;
 }
 
 // Стаття без назви: «Стаття 19. Правовий порядок в Україні ґрунтується …» — після номера одразу перше речення норми
@@ -301,7 +429,8 @@ function articleHasNumberedParts(lines, i) {
  */
 export function parseStructure(text) {
   const lines = classifyLines(text);
-  const skip = signatureLines(lines);
+  const samples = sampleLines(lines);
+  const skip = signatureLines(lines, samples);
   const untitled = untitledArticles(lines);
   const root = makeNode('body', '', null, 1, null, null);
   root.eId = '';
@@ -380,6 +509,12 @@ export function parseStructure(text) {
     for (let x = node.parent; x; x = x.parent) x.lastText = t;
     touch(l.n);
   };
+  // Рядок зразка оформлення (sampleLines): текст елемента, але не окремий абзац — у лічбі абзаців зразок належить абзацу перед
+  // ним («…, наприклад:»; так рахують і примітки порталу: «{Абзац другий пункту 87 …}» стоїть після другого зразка).
+  const addSample = (node, l) => {
+    node.items.push({ kind: 'line', n: l.n, text: l.text.trim(), sample: true });
+    touch(l.n);
+  };
 
   // Рядки між пунктами «4)» і «5)» однієї частини («4) підставу …; / У разі … / У разі … / 5) вимоги …») — абзаци пункту 4,
   // а не частини: перелік триває. Переносимо їх у попередній пункт, коли новий пункт іде за ним по порядку. Так само
@@ -397,8 +532,9 @@ export function parseStructure(text) {
     parent.notes = parent.notes.filter((x) => !notes.has(x));
     for (const it of tail) {
       prev.items.push(it);
-      if (it.kind === 'line') prev.own.push({ n: it.n, text: it.text });
-      else prev.notes.push(it.note);
+      if (it.kind === 'line') {
+        if (!it.sample) prev.own.push({ n: it.n, text: it.text }); // зразок оформлення — не абзац
+      } else prev.notes.push(it.note);
       prev.lineEnd = Math.max(prev.lineEnd, it.n ?? it.note?.n ?? prev.lineEnd);
     }
   };
@@ -511,6 +647,11 @@ export function parseStructure(text) {
     // а не стаття чи пункт цього акта.
     if (l.quoted) {
       addLine(top(), l);
+      continue;
+    }
+    // Зразок грифа чи відмітки про додаток усередині пункту — текст пункту, а не новий документ.
+    if (samples.has(i)) {
+      addSample(top(), l);
       continue;
     }
 
@@ -944,6 +1085,25 @@ function absentTextNote(doc) {
   return null;
 }
 
+/**
+ * Названого документа в тексті не виділено, а є лише додатки до нього (посилання «пункт 12 Положення про …», у тексті — лише
+ * «Додаток 1 до Положення про …»): пояснення з порадою, або null. Пункти додатка за пункти самого документа не видаємо.
+ */
+function annexesOf(doc, name) {
+  const want = [...new Set(titleStems(name))];
+  if (!want.length) return null;
+  const list = doc.attachments.filter((a) => {
+    if (a.annex == null) return false;
+    const have = titleStems(a.annexTo);
+    const set = new Set(have);
+    return have[0] === want[0] && want.filter((w) => set.has(w)).length >= Math.min(3, want.length);
+  });
+  if (!list.length) return null;
+  const shown = `${name.charAt(0).toUpperCase()}${name.slice(1)}`;
+  const names = list.slice(0, 5).map((a) => `«${attachmentLabel(a)}»`).join(', ');
+  return `Документ «${shown}» у тексті акта не виділено: є лише ${list.length > 1 ? 'додатки' : 'додаток'} до нього (${names}), а не сам документ. Елемент не перевірено — це не означає, що його немає: знайдіть потрібне місце через find чи outline або звірте з офіційним текстом.`;
+}
+
 /** Скільки основ слів названої назви є в назві документа. */
 function titleScore(a, title) {
   const have = new Set(titleStems(a.titleText || a.heading));
@@ -980,10 +1140,23 @@ export function lineText(doc, n) {
   return doc.lines?.find((l) => l.n === n)?.text?.trim() || '';
 }
 
+/**
+ * Назва затвердженого документа чи додатка для людини. Без назви — «невизначений фрагмент, рядки …»: порядковий номер
+ * частини тексту («Додаток 4», «затверджений документ 4») людина прочитала б як номер справжнього додатка.
+ */
+export function attachmentLabel(a) {
+  return a.heading || `невизначений фрагмент, рядки ${a.lineStart}–${a.lineEnd}`;
+}
+
+/** Початки затверджених документів і додатків з назвами — для підписів збігів find (findInText, scopes). */
+export function findScopes(doc) {
+  return doc.attachments.map((a) => ({ line: a.lineStart, label: attachmentLabel(a) }));
+}
+
 /** «частина перша», «пункт 3», «підпункт «а»», «Стаття 23». */
 export function nodeLabel(node) {
   if (node.type === 'body') return node.kindLabel || 'Основний текст';
-  if (node.type === 'attachment') return node.heading || `затверджений документ ${node.num}`;
+  if (node.type === 'attachment') return attachmentLabel(node);
   const n = displayNum(node.num);
   if (node.type === 'para' && /^\d+$/.test(n) && ORD_FEM[+n]) return `частина ${ORD_FEM[+n]}`;
   if (node.type === 'subpara' && /^\d+$/.test(n) && ORD_MASC[+n]) return `абзац ${ORD_MASC[+n]}`;
@@ -1044,7 +1217,7 @@ export function dottedLines(node) {
   const out = [];
   const walk = (x) => {
     for (const it of x.items) {
-      if (it.kind === 'line') out.push({ it, x });
+      if (it.kind === 'line' && !it.sample) out.push({ it, x });
       else if (it.kind === 'child' && !it.node.dotted) walk(it.node);
     }
   };
@@ -1217,7 +1390,7 @@ function locateIn(scopeNode, steps) {
         const walk = (x) => {
           for (const it of x.items) {
             if (it.kind === 'child') walk(it.node);
-            else if (it.kind === 'line') owners.set(it, x);
+            else if (it.kind === 'line' && !it.sample) owners.set(it, x);
           }
         };
         for (const c of cur.children) if (c.type === 'para' && c.rawNum == null) walk(c);
@@ -1401,13 +1574,15 @@ export function locate(doc, ref, { title = null } = {}) {
       if (!att && docTitle) chosen = !!(att = pickByTitle(hits.length ? hits : doc.attachments, docTitle));
       // «пункт 26⁵ … вимог» — у назві «Обов'язкові вимоги до …» потрібне слово не перше.
       if (!att && !hits.length) {
-        // Лише серед перших трьох слів: у «Зміни, що вносяться до Положення …» положення — інший документ.
-        const inHeading = doc.attachments.filter((a) => (a.heading || '').toLowerCase().split(/[^\p{L}'’]+/u).filter(Boolean).slice(0, 3).some((w) => w.startsWith(key)));
+        // Лише серед перших трьох слів: у «Зміни, що вносяться до Положення …» положення — інший документ. І не додаток:
+        // «Додаток 1 до Положення …» — не саме Положення (раніше «пункт 12 Положення» шукали в додатку).
+        const inHeading = doc.attachments.filter((a) => a.annex == null && (a.heading || '').toLowerCase().split(/[^\p{L}'’]+/u).filter(Boolean).slice(0, 3).some((w) => w.startsWith(key)));
         if (inHeading.length === 1) [att, chosen] = [inHeading[0], true];
       }
       // Єдиний затверджений документ — лише якщо його назви не визначено: «пункт 1 Положення» не має вести в «Перелік …»
-      // (положення втратило чинність або подане окремим файлом, а в тексті лишився інший документ).
-      if (!att && doc.attachments.length === 1 && !doc.attachments[0].nameKey) att = doc.attachments[0];
+      // (положення втратило чинність або подане окремим файлом, а в тексті лишився інший документ). Додаток до документа
+      // ним не є.
+      if (!att && doc.attachments.length === 1 && !doc.attachments[0].nameKey && doc.attachments[0].annex == null) att = doc.attachments[0];
       // Кілька документів з цим словом («Політика …», «Політика винагороди …»), а назву не названо чи вона не розрізняє:
       // елемент є лише в одному з них («пункт 153» — лише в найдовшому) — він. Але не всупереч названій назві: документ має
       // збігатися з нею не гірше за інші.
@@ -1415,17 +1590,19 @@ export function locate(doc, ref, { title = null } = {}) {
         const inHits = hits.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
         const score = (a) => (docTitle ? titleScore(a, docTitle) : 0);
         if (inHits.length === 1 && score(inHits[0].a) >= Math.max(...hits.map(score))) {
-          return finish(inHits[0].r, `Документів «${first.name}» кілька; елемент є лише в «${inHits[0].a.heading || inHits[0].a.eId}».`, true);
+          return finish(inHits[0].r, `Документів «${first.name}» кілька; елемент є лише в «${attachmentLabel(inHits[0].a)}».`, true);
         }
       }
     } else {
       att = doc.attachments.find((a) => a.num === String(first.num)) || null;
     }
     if (!att) {
-      const list = doc.attachments.map((a) => `${a.eId} — ${a.heading || 'без назви'}`).join('; ');
+      const list = doc.attachments.map((a) => `${a.eId} — ${attachmentLabel(a)}`).join('; ');
       // «{Текст Національної програми … додано до Листа …}» — документ затверджено, але його тексту в базі немає.
       const absent = absentTextNote(doc);
       const tail = absent ? ` Примітка бази: «${absent}» — тексту цього документа в базі немає, звірте вручну.` : '';
+      const annexOnly = first.name && annexesOf(doc, docTitle || first.name);
+      if (annexOnly) return { found: false, unverifiable: true, error: `${annexOnly}${tail}` };
       // Документа не визначено (чи його немає в тексті) — елемент не перевірено, а не «немає».
       return { found: false, unverifiable: true, error: `${doc.attachments.length ? `Не вдалося визначити затверджений документ. Наявні: ${list}.` : 'У тексті немає затверджених документів (порядків, положень).'}${tail}` };
     }
@@ -1441,16 +1618,18 @@ export function locate(doc, ref, { title = null } = {}) {
   if (named) {
     // Документ визначено за назвою — шукаємо в ньому («немає» — справді немає в ньому).
     const byTitle = pickByTitle(doc.attachments, docTitle);
-    if (byTitle) return finish(locateIn(byTitle, steps), `Затверджений документ «${byTitle.heading || byTitle.eId}».`, true);
+    if (byTitle) return finish(locateIn(byTitle, steps), `Затверджений документ «${attachmentLabel(byTitle)}».`, true);
     // Назва не розрізняє, але елемент є лише в одному документі, схожому за назвою.
     const tries = doc.attachments.map((a) => ({ a, r: locateIn(a, steps) })).filter((x) => x.r.found);
     const want = new Set(titleStems(docTitle)).size;
     if (tries.length === 1 && titleScore(tries[0].a, docTitle) >= Math.min(2, want) && sameLead(tries[0].a, docTitle)) {
-      return finish(tries[0].r, `Знайдено в затвердженому документі «${tries[0].a.heading || tries[0].a.eId}».`, true);
+      return finish(tries[0].r, `Знайдено в затвердженому документі «${attachmentLabel(tries[0].a)}».`, true);
     }
     // Документа не визначено — це не «елемента немає», а «не перевірено» (правило 8).
     const absent = absentTextNote(doc);
-    const list = doc.attachments.map((a) => `${a.eId} — ${a.heading || 'без назви'}`).join('; ');
+    const annexOnly = annexesOf(doc, docTitle);
+    if (annexOnly) return { found: false, unverifiable: true, error: `${annexOnly}${absent ? ` Примітка бази: «${absent}» — тексту цього документа в базі немає, звірте вручну.` : ''}` };
+    const list = doc.attachments.map((a) => `${a.eId} — ${attachmentLabel(a)}`).join('; ');
     return {
       found: false,
       unverifiable: true,
@@ -1465,13 +1644,22 @@ export function locate(doc, ref, { title = null } = {}) {
   // Елемент є в кількох документах («пункт 2 Політики …») — той, назву якого названо в посиланні.
   if (hits.length > 1 && docTitle) {
     const pick = pickByTitle(hits.map((x) => x.a), docTitle);
-    if (pick) return finish(hits.find((x) => x.a === pick).r, `Знайдено в затвердженому документі «${pick.heading || pick.eId}».`, true);
+    if (pick) return finish(hits.find((x) => x.a === pick).r, `Знайдено в затвердженому документі «${attachmentLabel(pick)}».`, true);
   }
   if (hits.length === 1) {
     // «пункт 5» є лише в Переліку, а в Регламенті — у кількох параграфах: показуємо знайдене, але попереджаємо.
-    const amb = tries.filter((x) => x.r.reason === 'ambiguous').map((x) => `«${x.a.heading || x.a.eId}»`);
+    const amb = tries.filter((x) => x.r.reason === 'ambiguous').map((x) => `«${attachmentLabel(x.a)}»`);
     const warn = amb.length ? ` Увага: у ${amb.join(', ')} таких елементів кілька — якщо йдеться про ${amb.length > 1 ? 'один із цих документів' : 'цей документ'}, уточніть посилання (параграф, розділ чи главу).` : '';
-    return finish(hits[0].r, `Знайдено в затвердженому документі «${hits[0].a.heading || hits[0].a.eId}».${warn}`, true);
+    return finish(hits[0].r, `Знайдено в затвердженому документі «${attachmentLabel(hits[0].a)}».${warn}`, true);
+  }
+  if (hits.length > 1) {
+    // Такий елемент є в кількох затверджених документах («пункт 87» — в обох типових інструкціях), а посилання не каже, у
+    // якому: «неоднозначно» з переліком, а не «в основному тексті немає» (правило 8).
+    const where = hits.slice(0, 10).map((x) => nodePath(x.r.node)).join('; ');
+    return {
+      found: false, ambiguous: true, at: doc.root,
+      error: `Такий елемент є в кількох затверджених документах: ${where}${hits.length > 10 ? ' …' : ''}. Уточніть посилання — назвіть документ.`,
+    };
   }
   if (!hits.length) {
     // Ніде немає — пояснюємо за тим документом, якого посилання стосується: де елемент неоднозначний («пункт 3» є в кількох
@@ -1600,7 +1788,10 @@ export function topLevelSummary(doc) {
     const ap = a.children.filter((c) => c.type === 'point');
     // Регламент Кабінету Міністрів: пункти нумеруються в кожному параграфі заново — показуємо параграфи.
     const pars = ap.length ? [] : descendantsOfType(a, 'paragraph');
-    out.push(`${a.heading || a.eId} (${a.eId}): ${pars.length ? `параграфи ${range(pars)}` : `пункти ${ap.length ? range(ap) : 'немає'}`}`);
+    // Пункти в розділах («I. Загальні положення» / «1. …») — теж пункти документа: інакше поруч з «Наявні пункти: 1, 2, …»
+    // (locate шукає крізь розділи) стояло б «пункти немає» для того самого документа.
+    const deep = ap.length || pars.length ? ap : descendantsOfType(a, 'point');
+    out.push(`${attachmentLabel(a)} (${a.eId}): ${pars.length ? `параграфи ${range(pars)}` : `пункти ${deep.length ? range(deep) : 'немає'}`}`);
   }
   return out.join('; ');
 }
