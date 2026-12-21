@@ -15,6 +15,7 @@ import { loadConfig } from '../src/config.js';
 import { feedbackInstruction } from '../src/feedback.js';
 import { SERVER_INSTRUCTIONS } from '../src/server.js';
 import { startFakeRada } from './fake-rada.js';
+import { startHttp as startHttpServer } from './http-server.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
 let fake;
@@ -141,27 +142,7 @@ test('stdio: методика органу в get_guide, інструкціях 
 
 test('HTTP: нова методика діє з наступного підключення, без перезапуску; при старті — перелік', async () => {
   const dir = guidesDir({});
-  const port = 20000 + Math.floor(Math.random() * 20000);
-  const child = spawn(process.execPath, [CLI, '--http', '--port', String(port)], { env: env({ RADA_GUIDES_DIR: dir }), stdio: ['ignore', 'pipe', 'pipe'] });
-  let stderr = '';
-  await new Promise((resolve, reject) => {
-    // На завантаженому комп'ютері запуск триває довго; покинутий процес не дав би файлу тестів завершитися.
-    const t = setTimeout(() => {
-      child.kill();
-      reject(new Error(`HTTP server did not start: ${stderr}`));
-    }, 60000);
-    child.stderr.on('data', (d) => {
-      stderr += d;
-      if (stderr.includes('Стан:')) {
-        clearTimeout(t);
-        resolve();
-      }
-    });
-    child.on('exit', (c) => {
-      clearTimeout(t);
-      reject(new Error(`exited ${c}: ${stderr}`));
-    });
-  });
+  const { port, child, out } = await startHttpServer({ env: env({ RADA_GUIDES_DIR: dir }) });
   const topics = async () => {
     const c = new Client({ name: 'q', version: '1.0.0' });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)));
@@ -170,7 +151,7 @@ test('HTTP: нова методика діє з наступного підкл�
     return tools.find((t) => t.name === 'get_guide').inputSchema.properties.topic.enum;
   };
   try {
-    assert.match(stderr, /Методики органу \(get_guide\) з теки .+: немає; файли читаються без перезапуску\./);
+    assert.match(out.stderr, /Методики органу \(get_guide\) з теки .+: немає; файли читаються без перезапуску\./);
     assert.deepEqual(await topics(), ['vysnovok', 'perevirka', 'dzherela']);
     fs.mkdirSync(path.join(dir, 'zrazok-forma'));
     fs.writeFileSync(path.join(dir, 'zrazok-forma', 'SKILL.md'), SAMPLE);
