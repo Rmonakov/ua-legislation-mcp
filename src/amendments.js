@@ -617,6 +617,34 @@ function sameAttachment(head, attachment) {
   return rest.every((w) => name.includes(w.replace(/[,.;:]+$/u, '')));
 }
 
+// Римський номер розділу перед назвою документа («до розділу II Порядку …») — не частина назви, хоч і з великої літери (#171).
+const ROMAN_NUM = /^[IVXLCDMІХ]+[-\d¹²³⁴⁵⁶⁷⁸⁹⁰]*$/u;
+
+/**
+ * Реквізити після назви затвердженого документа («…, затвердженого постановою …»): дієприкметник «затверджен…» з комою перед ним чи з
+ * актом після нього (REQUISITES). Іменник у самій назві («Порядку погодження та затвердження …», «… складання, розгляду, затвердження та
+ * …», «затверджень») і дієприкметник усередині назви без коми й без акта після нього («Порядку коригування затверджених тарифів») —
+ * частина назви, а не реквізити (#171).
+ */
+const isRequisites = (s) => /^,?\s+затверджен(?![нь])\p{L}*\s/iu.test(s) && (/^,/u.test(s) || REQUISITES.test(s));
+
+/**
+ * Де в заголовку починаються реквізити затвердженого документа (−1 — «затверджен…» немає). Спершу — справжні реквізити (isRequisites);
+ * немає їх — перший дієприкметник, а немає й його — перше «затверджен…» (як до #171: краще обрізана назва, ніж зміни до самої постанови
+ * замість документа). Назву, обрізану так, сервер називає «прочитано не повністю» (headTarget, headNameCut).
+ */
+function approvalAt(text) {
+  let participle = -1;
+  let first = -1;
+  for (const m of String(text).matchAll(/,?\s+затверджен\p{L}*\s/giu)) {
+    const s = text.slice(m.index);
+    if (isRequisites(s)) return m.index;
+    if (first < 0) first = m.index;
+    if (participle < 0 && !/^,?\s+затверджен[нь]/iu.test(s)) participle = m.index;
+  }
+  return participle >= 0 ? participle : first;
+}
+
 function parseHeader(head, quotes, codes, ctxAct = null) {
   const text = head.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
   const all = findReferences(text, { codes }).mentions;
@@ -630,7 +658,8 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
   let act = refs[0] || null;
   // «Порядку …, вилученими відповідно до Закону України «…», затвердженого постановою … № …» — закон тут частина назви
   // документа, а зміни вносяться до документа, затвердженого постановою.
-  const apprAt = text.search(/,\s*затверджен\p{L}*\s/iu);
+  // Іменник «затвердження» в назві («… складання, розгляду, затвердження та …») — не реквізити (#171).
+  const apprAt = text.search(/,\s*затверджен(?![нь])\p{L}*\s/iu);
   // Лише коли перша згадка вся до «затвердженого»: згадка «абзацу 4 пункту 3 Порядку …, затвердженого Указом … № 10
   // (в редакції Указу … № 20)» сама охоплює «затвердженого», і це вже правильний акт.
   if (act && apprAt >= act.start + act.raw.length && APPROVED_BY.test(text.slice(apprAt))) {
@@ -663,13 +692,13 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
   if (annexBefore) attachment = annexOf(annexBefore[1], act.raw);
   let scopeText = '';
   let scopeRaw = '';
-  const appr = annexBefore ? -1 : text.search(/,?\s+затверджен\p{L}*\s/iu);
+  const appr = annexBefore ? -1 : approvalAt(text);
   const words = text.split(/\s+/).filter(Boolean);
   if (act && appr >= 0) {
     const before = text.slice(0, appr).split(/\s+/).filter(Boolean);
     const at = before.findIndex((w) => ATTACH_WORD.test(w.replace(/[^\p{L}]/gu, '')));
     if (at >= 0) {
-      const start = at > 0 && /^\p{Lu}/u.test(before[at - 1]) && !/^(У|В|До)$/.test(before[at - 1]) ? at - 1 : at;
+      const start = at > 0 && /^\p{Lu}/u.test(before[at - 1]) && !/^(У|В|До)$/.test(before[at - 1]) && !ROMAN_NUM.test(before[at - 1]) ? at - 1 : at;
       attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase() };
       scopeText = before.slice(0, start).join(' ');
       // «Внести у Додаток до Порядку …, затвердженого постановою …» — зміни в додатку до Порядку, а не в самому Порядку.
@@ -880,9 +909,9 @@ const scopeWords = (w) => w.length > 0
   && (SCOPE_WORD.test(w.at(-1)) || /^(?:\d+|[ivxlc]+)$/u.test(w.at(-1)));
 
 /**
- * Заголовок документа змін з реквізитами (#172): чи прочитав parseHeader назву документа (h.attachment.name) не всю. Він бере за реквізити
- * перше «затверджен…» і в самій назві («Порядку погодження та затвердження …» → «Порядку погодження та», «… коригування затверджених
- * тарифів» → «Порядку коригування») і не бере прикметника з малої перед словом документа («додаткового переліку …» → «переліку …»).
+ * Заголовок документа змін з реквізитами (#172): чи прочитав parseHeader назву документа (h.attachment.name) не всю. Без справжніх
+ * реквізитів (approvalAt) він бере за них перше «затверджен…» і в самій назві («… коригування затверджених тарифів затвердженого пунктом 1
+ * …» → «Порядку коригування»), а прикметника з малої перед словом документа не бере («додаткового переліку …» → «переліку …»).
  * Повна назва — текст заголовка без реквізитів (DOC_NAME_END; і без «, затвердженого …» з комою — так починаються реквізити, навіть якщо
  * акт після них названо інакше: «…, затвердженого Національним банком …»); перед прочитаною назвою може стояти лише область, яку
  * розібрано (h.scope: «пункту 6»). Порівнюємо слова (малі літери й цифри), а не рядки: лапки, пробіли й коми не важать.
@@ -892,7 +921,7 @@ const scopeWords = (w) => w.length > 0
  */
 function headNameCut(name, h) {
   const words = (s) => String(s || '').toLowerCase().split(/[^\p{L}\d]+/u).filter(Boolean);
-  const full = words(String(name || '').replace(DOC_NAME_END, '').replace(/\s*,\s*(?:затверджен|утворен|схвален|створен)(?!н)\p{L}*\s[\s\S]*$/iu, ''));
+  const full = words(String(name || '').replace(DOC_NAME_END, '').replace(/\s*,\s*(?:затверджен|утворен|схвален|створен)(?![нь])\p{L}*\s[\s\S]*$/iu, ''));
   const got = words(h.attachment.name);
   if (!got.length) return false;
   for (let p = 0; p + got.length <= full.length; p++) {
@@ -913,8 +942,9 @@ const HEAD_ACT_LEAD = /^(?:(?:деяких|окремих|таких)\s+)?(?:п�
  * постанови …») — серед тих, що постанова вносить «зміни, що додаються» (targets). Лише однозначний збіг: той самий документ (і
  * додаток), а для «до постанови» — єдиний акт цього виду без документа. Елемент із заголовка має збігатися з названим у постанові.
  * Назва в заголовку лише схожа на назву з постанови (sameDocName → 'near'): документ той самий, що й раніше, але з unsure — сервер не
- * певен, що це той документ (#168). truncated — назву в постанові розбір обрізав («Порядку погодження та затвердження …» →
- * «Порядку погодження та»), а заголовок збігається з повною. checkDoc — постанова змінює акт цілий, а заголовок називає документ:
+ * певен, що це той документ (#168). truncated — назву в постанові розбір обрізав (справжніх реквізитів немає: «… коригування
+ * затверджених тарифів затвердженого пунктом 1 …» → «Порядку коригування»), а заголовок збігається з повною. checkDoc — постанова
+ * змінює акт цілий, а заголовок називає документ:
  * назву звіряє applyAll з офіційним текстом акта (#172).
  * @returns {{act, attachment, scope, unsure?: {head, doc, truncated}, checkDoc?: true}|{conflict: {head, doc}}|null}
  */
@@ -942,8 +972,8 @@ function headTarget(name, targets) {
     : annex == null && !scope.length && Boolean(t.name) && !actLead(t.name) && !actLead(rest) ? sameDocName(rest, t.name, t.name) : null);
   const fits = kind ? targets.filter((t) => !t.attachment && t.act.kind === kind) : targets.filter((t) => level(t));
   const clean = (s) => String(s || '').replace(/\s+/gu, ' ').replace(/[\s,.;:]+$/u, '').trim();
-  // Назву документа в реченні постанови розбір обрізав (parseHeader бере за реквізити перше «затверджен…» — і іменник
-  // «затвердження» чи дієприкметник «затверджених» у самій назві): далі в реченні (t.name) — «затверджен…», але не реквізити.
+  // Назву документа в реченні постанови розбір обрізав (справжніх реквізитів немає, і parseHeader бере за них перше «затверджен…» —
+  // approvalAt): далі в реченні (t.name) — «затверджен…», але не реквізити (isRequisites).
   const truncated = (t) => {
     if (!t.attachment || !t.name) return false;
     const raw = String(t.name).replace(/\s+/gu, ' ');
@@ -951,7 +981,7 @@ function headTarget(name, targets) {
     const at = nm ? raw.indexOf(nm) : -1;
     if (at < 0) return false;
     const after = raw.slice(at + nm.length);
-    return /^,?\s+затверджен\p{L}*\s/iu.test(after) && !REQUISITES.test(after);
+    return /^,?\s+затверджен\p{L}*\s/iu.test(after) && !isRequisites(after);
   };
   const unsureOf = (t, cut) => ({ head: clean(rest), doc: clean(t.attachment ? docName(t) : String(t.name || '').replace(DOC_NAME_END, '')), truncated: cut });
   const key = (t) => JSON.stringify([t.act.kind, t.act.date, t.act.num, t.act.title, t.attachment?.name || '']);
