@@ -176,6 +176,19 @@ test('таблиця: незастосовану зміну не вигадан�
   assert.doesNotMatch(text, /щокварталу/);
 });
 
+test('таблиця: цифри «1 000» у статті, де є лише «1 000 000», — «Не складено автоматично», а не застосовано', async () => {
+  const texts = { ...TEXTS, '9001-20@20250101': LAW_TEXT.replace('1. Ветеринарний нагляд здійснюється щороку.', '1. Ветеринарний нагляд коштує 1 000 000 гривень.') };
+  const v = tableReportView(await makeComparisonTable({
+    text: 'Внести до Закону України «Про вигадані пасіки» такі зміни:\n1) у статті 4 цифри «1 000» замінити цифрами «2 000».',
+    client: stubClient(CARDS, texts), index: makeIndex(), dicts: DICTS,
+  }));
+  assert.equal(v.applied, 0);
+  assert.deepEqual(v.notMade.map((x) => x.n), [1]);
+  const art4 = v.blocks[0].rows.find((r) => /Стаття 4$/.test(r.element));
+  assert.match(art4.right[0], /Не складено автоматично: зміна № 1 — немає таких слів/);
+  assert.doesNotMatch(tableReportText(v), /2 000 000/);
+});
+
 // ─── Постанова з Порядком: перенумерація, кілька документів одного акта ────
 
 const RES_CHANGES = [
