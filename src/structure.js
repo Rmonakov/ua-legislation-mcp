@@ -1092,6 +1092,9 @@ function absentTextNote(doc) {
 function annexesOf(doc, name) {
   const want = [...new Set(titleStems(name))];
   if (!want.length) return null;
+  // Документ з таким першим словом у тексті є («Положення про X» і «Положення про Y») — «не виділено» було б неправдою:
+  // тоді, як і раніше, перелік наявних документів.
+  if (doc.attachments.some((a) => a.annex == null && titleStems(a.titleText || a.heading)[0] === want[0])) return null;
   const list = doc.attachments.filter((a) => {
     if (a.annex == null) return false;
     const have = titleStems(a.annexTo);
@@ -1425,7 +1428,9 @@ function locateIn(scopeNode, steps) {
       if (host === cur && host.items.slice(0, Math.max(at, 0)).some((it) => it.kind === 'note' && EXCLUDED_SUBPARA_NOTE.test(String(it.note?.text || '')))) {
         note = [note, `Перед цим абзацом у «${nodePath(cur)}» є виключені абзаци (лишилися примітки). Сервер рахує лише чинні абзаци; примітки порталу й акти про зміни часто рахують і виключені — тоді абзац з цим номером інший. Перевірте, чи це той абзац.`].filter(Boolean).join(' ');
       }
-      for (let j = at + 1; at >= 0 && j < host.items.length && host.items[j].kind === 'note'; j++) items.push(host.items[j]);
+      // Рядки зразка оформлення після абзацу («…, наприклад:» / «Додаток 5» / «до Правил …») — частина цього абзацу; примітка після
+      // них — теж його («{Абзац другий пункту 87 …}» стоїть після зразка).
+      for (let j = at + 1; at >= 0 && j < host.items.length && (host.items[j].kind === 'note' || host.items[j].sample); j++) items.push(host.items[j]);
       const sub = {
         type: 'subpara', num: String(n), rawNum: null, eId: `${cur.eId}__subpara_${n}`, heading: null,
         lineStart: line.n, lineEnd: line.n, own: [line], items, children: [], notes: items.filter((it) => it.kind === 'note').map((it) => it.note), parent: cur,
@@ -1801,7 +1806,11 @@ export function topLevelSummary(doc) {
     // Пункти в розділах («I. Загальні положення» / «1. …») — теж пункти документа: інакше поруч з «Наявні пункти: 1, 2, …»
     // (locate шукає крізь розділи) стояло б «пункти немає» для того самого документа.
     const deep = ap.length || pars.length ? ap : descendantsOfType(a, 'point');
-    out.push(`${attachmentLabel(a)} (${a.eId}): ${pars.length ? `параграфи ${range(pars)}` : `пункти ${deep.length ? range(deep) : 'немає'}`}`);
+    // Нумерація в кожному розділі своя (накази: «I. … 1–5», «II. … 1–12») — діапазон «перший–останній» був би хибним.
+    const own = deep.length && deep.every((p, k) => k === 0 || (leadingInt(normalizeNum(p.num)) ?? 0) >= (leadingInt(normalizeNum(deep[k - 1].num)) ?? 0));
+    // Жодного пункту не виділено — це не «пунктів немає»: документ буває таблицею (план, перелік), і locate тоді каже «не перевірено».
+    const points = !deep.length ? 'пунктів не виділено (можливо, таблиця)' : own ? `пункти ${range(deep)}` : 'пункти (у кожному розділі — своя нумерація)';
+    out.push(`${attachmentLabel(a)} (${a.eId}): ${pars.length ? `параграфи ${range(pars)}` : points}`);
   }
   return out.join('; ');
 }

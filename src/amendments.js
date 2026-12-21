@@ -2071,15 +2071,20 @@ export function findAttachment(doc, attachment) {
     });
     return full.length === 1 ? full[0] : null;
   }
+  // «Додаток 1 до Положення …» — додаток до названого документа, а не він сам: якщо самого Положення в тексті не впізнано,
+  // зміни «у пункті 5 Положення» в додатку не шукаємо (#183; інакше — хибне «немає такого елемента»).
+  const lead = stems(attachment.name)[0];
+  const pool = list.filter((a) => a.annex == null || stems(a.annexTo || '')[0] !== lead);
+  if (!pool.length) return null;
   const want = stems(attachment.name).filter((s) => s.length >= 4).slice(0, 10);
   if (attachment.strict) {
     // Документ, названий лише в заголовку змін (#131): тільки однозначний збіг назви.
-    const hits = list.map((a) => ({ a, score: want.filter((w) => new Set(stems(a.heading || '')).has(w)).length }));
+    const hits = pool.map((a) => ({ a, score: want.filter((w) => new Set(stems(a.heading || '')).has(w)).length }));
     const best = Math.max(...hits.map((x) => x.score));
     const top = hits.filter((x) => x.score === best);
     return want.length && best >= Math.min(3, want.length) && top.length === 1 && kindFits(top[0].a, String(attachment.word || '').slice(0, 5)) ? top[0].a : null;
   }
-  const scored = list.map((a) => {
+  const scored = pool.map((a) => {
     const have = new Set(stems(a.heading || ''));
     return { a, score: want.filter((s) => have.has(s)).length };
   });
@@ -2095,9 +2100,9 @@ export function findAttachment(doc, attachment) {
   // надання послуги з постачання теплової енергії», хоч більшість слів назви спільні.
   if (best >= Math.min(3, want.length) && top.length === 1 && kindFits(top[0].a, String(attachment.word || '').slice(0, 5))) return top[0].a;
   const key = String(attachment.word || '').slice(0, 5);
-  const byWord = list.filter((a) => (a.nameKey || '').split(/[\s-]+/u).some((w) => w.startsWith(key)));
+  const byWord = pool.filter((a) => (a.nameKey || '').split(/[\s-]+/u).some((w) => w.startsWith(key)));
   if (byWord.length === 1) return byWord[0];
-  return list.length === 1 && kindFits(list[0], key) ? list[0] : null;
+  return pool.length === 1 && kindFits(pool[0], key) ? pool[0] : null;
 }
 
 /**
