@@ -1995,10 +1995,15 @@ export function findWords(text, words, { loose = false } = {}) {
   const P = normalizeForMatch(words, { loose, words: true }).t.trim();
   if (!P) return [];
   const hits = [];
+  // Число з пробілами між розрядами — одне ціле: «1 000» чи «000 000» не знаходимо всередині «1 000 000» (пробіл там не
+  // межа слова). Збіг, що покриває все число або виходить за нього, лишається.
+  const numbers = loose ? [] : [...T.t.matchAll(GROUPED_NUMBER)].map((m) => [m.index, m.index + m[0].length]);
+  const insideNumber = (x) => numbers.some(([a, b]) => x > a && x < b);
   for (let i = T.t.indexOf(P); i >= 0; i = T.t.indexOf(P, i + 1)) {
     const end = i + P.length;
     if (isWordCh(P[0]) && isWordCh(T.t[i - 1])) continue;
     if (isWordCh(P[P.length - 1]) && isWordCh(T.t[end])) continue;
+    if (insideNumber(i) || insideNumber(end)) continue;
     hits.push({ start: T.map[i], end: T.map[end - 1] + 1 });
   }
   // Дослівно немає — друга спроба без пробілів біля дефіса між літерами (PDF: «Господарсько- фінансовим»).
@@ -2761,7 +2766,9 @@ function wordsHint(draft, node, look) {
   const P = letters(look).t;
   if (P.length >= 3) {
     const i = L.t.indexOf(P);
-    if (i >= 0 && L.t.indexOf(P, i + 1) < 0) return `в елементі є: «${old.slice(L.map[i], L.map[i + P.length - 1] + 1)}» (інший регістр, розділові знаки чи пробіли)`;
+    // Частина більшого числа — не підказка: «1000» у «1 000 000» (без пробілів «1000000»).
+    const cut = i >= 0 && ((/\d/.test(P[0]) && /\d/.test(L.t[i - 1] || '')) || (/\d/.test(P[P.length - 1]) && /\d/.test(L.t[i + P.length] || '')));
+    if (i >= 0 && !cut && L.t.indexOf(P, i + 1) < 0) return `в елементі є: «${old.slice(L.map[i], L.map[i + P.length - 1] + 1)}» (інший регістр, розділові знаки чи пробіли)`;
   }
   // Шукаємо від найближчого: в інших абзацах того самого пункту, далі в статті, … до всього документа.
   const inside = new Set(nodeLines(node));
