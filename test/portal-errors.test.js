@@ -358,6 +358,20 @@ test('check_references: повтор — лише в межах часу; не �
   assert.ok(v.items.some((x) => x.issues.includes('не вдалося перевірити: Портал повернув помилку HTTP 500.')), JSON.stringify(v.items.map((x) => x.issues)));
 });
 
+test('документ, згаданий цілком (#184): повтор заради його назви — теж лише в межах часу', async () => {
+  // Картка о 0 с, текст заради назви о 6 с — помилка; повтор о 12 с: у межу 11 с не вміщається, у межу 12 с — так.
+  const text = REFS.split('\n')[1].replace('та пункту 14 Порядку', 'Відповідно до Порядку');
+  const regText = '/laws/show/376-2001-п/ed20251011.txt';
+  for (const [budgetMs, starts] of [[11000, [0, 6000]], [12000, [0, 6000, 12000]]]) {
+    const w = await world();
+    failing(regText);
+    const v = reportView(await checkReferences({ text, ...w, budgetMs, now: () => w.clock.t }));
+    assert.deepEqual(w.clock.starts, starts, `межа ${budgetMs}`);
+    assert.equal(count(regText), starts.length - 1);
+    assert.doesNotMatch(reportText(v), FALSE_ABSENT);
+  }
+});
+
 test('повтор картки не з’їдає часу на текст редакції: разом вони вміщаються в межу', async () => {
   // Картка о 0 с — помилка; повтор о 6 с і текст о 12 с: межа 12 с вміщає все, межа 11 с — уже ні, тож і повтору немає.
   const text = REFS.split('\n')[0];

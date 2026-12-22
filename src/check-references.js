@@ -482,7 +482,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       names--;
     }
     try {
-      nameDocuments(a.rows, parseStructure((await client.getText(a.nreg, a.edition)).text));
+      nameDocuments(a.rows, parseStructure((await client.getText(a.nreg, a.edition, { mayRetry: mayRetry() })).text));
     } catch {
       names = 0;
     }
