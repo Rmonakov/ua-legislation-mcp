@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
-import { changedFragment, countDiffers, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
+import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
@@ -662,9 +662,12 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           const a = extractArticle(text, article);
           if (!a.found) {
             // Номери з надрядковими цифрами портал пише злито («Стаття 141» = 14¹) — їх розпізнає розбір структури.
-            const viaStructure = locate(parseStructure(text), `стаття ${article}`);
+            const doc = parseStructure(text);
+            const viaStructure = locate(doc, `стаття ${article}`);
             if (viaStructure.found) return ok(await elementText(head, text, `стаття ${article}`, offset ?? 0, maxChars, future));
-            const hint = a.suggestions.length ? `Схожі статті:\n${a.suggestions.join('\n')}` : 'Перевірте номер або скористайтеся outline.';
+            const points = ![doc.root, ...doc.attachments].some((s) => descendantsOfType(s, 'article').length) && !viaStructure.at?.children.some((c) => c.bare);
+            const hint = viaStructure.noArticles ? viaStructure.error : a.suggestions.length ? `Схожі статті:\n${a.suggestions.join('\n')}`
+              : points ? `В акті немає рядків «Стаття N»: можливо, це пункт — спробуйте element «пункт ${article}» або «пункт ${article} Порядку».` : 'Перевірте номер або скористайтеся outline.';
             return ok(`${head}\n---\nСтаттю «${article}» не знайдено. ${hint}`);
           }
           const p = page(a.text, offset ?? 0, maxChars);

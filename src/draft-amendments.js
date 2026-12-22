@@ -256,7 +256,7 @@ function linkWord(node, c) {
   const type = lawType(node); // «8.» прикінцевих положень статтею — «пункт 8», а не «частина восьма»
   const forms = NOUN[type];
   if (!forms) return null;
-  const label = nodeLabel({ ...node, type }); // «частина перша», «абзац другий», «пункт «а»», «Стаття 23»
+  const label = nodeLabel({ ...node, type, bare: false }); // «частина перша», «абзац другий», «пункт «а»», «Стаття 23»
   const rest = label.replace(/^\S+\s*/u, '');
   const noun = forms[CASE[c]];
   if ((type === 'para' || type === 'subpara') && /^\p{L}/u.test(rest)) return `${noun} ${ordinal(rest, type === 'para', c)}`;
@@ -526,7 +526,9 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
       it.error = 'не вдалося скласти однозначне посилання на елемент';
       continue;
     }
-    it.scope = scopeOf(loc.node);
+    // Стаття без слова «Стаття» — вузол другого розбору; документ — той самий, що й для решти елементів.
+    const scope = scopeOf(loc.node);
+    it.scope = scope.type === 'attachment' ? doc.attachments.find((a) => a.eId === scope.eId) || scope : doc.root;
     it.oldText = loc.text;
     const plan = planElement(it.oldText, ch.text);
     if (plan.error) {

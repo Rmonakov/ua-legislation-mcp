@@ -405,9 +405,15 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             // lostSup — «немає», а з загубленою маленькою цифрою номера є: «перевірте», а не «немає».
             const lost = !loc.found && !loc.unverifiable && !loc.ambiguous ? lostSupNote(doc, ref, { title, digits: row.m.elementsDigits, error: loc.error }) : null;
             if (lost) return { ref, found: false, error: lost.error, unverifiable: true, lostSup: lost.label };
+            // Стаття без слова «Стаття» є, але поруч стоїть відірвана цифра, і стаття з нею теж є («2.» і «21.», тобто 2¹): котра — не видно.
+            const near = loc.bare && row.m.elementsDigits?.length ? lostSup(doc, ref, { title, digits: row.m.elementsDigits }) : null;
+            if (near?.byDigits.length) {
+              const error = `Біля посилання в тексті окремо стоїть ${near.byDigits.map((d) => `«${d}»`).join(', ')} — схоже, це маленька цифра номера, а в акті є й ${near.label}.`;
+              return { ref, found: false, error, unverifiable: true, lostSup: near.label, lostSupBoth: true };
+            }
             return loc.found
-              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }) }
-              : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }
+              : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous), ...(loc.noArticles && { noArticles: loc.noArticles }) };
           });
         }
         let toks = null;
@@ -560,10 +566,10 @@ function rowView(row, acts) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
       // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.fusedSup ? ` — це ${e.fusedSup}` : ''}${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.fusedSup ? ` — це ${e.fusedSup}` : ''}${e.bareArticle ? ` — у тексті це «${e.bareArticle}.», слова «Стаття» немає` : ''}${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.noArticles ? `${e.ref}: перевірте — ${short(e.noArticles, 160)}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
-        if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
+        if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.noArticles ? '— перевірте: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
         else if (e.countNote) issues.push(`елемент «${e.ref}» — перевірте лічбу: ${low(e.countNote)}`);
       }
     } else if (m.elementsUncertain) {
@@ -760,6 +766,7 @@ function summaryOf(rep, items, unresolved) {
   const elSuspended = [];
   const elRecount = []; // знайдені абзаци, перед якими є виключені
   const elLostSup = []; // «немає», а з маленькою цифрою номера є
+  const elLostBoth = []; // з них — є і за написаним номером, і з маленькою цифрою
   const elFused = []; // «статті 312» знайдено як 31² (у базі номер злитий)
   const quoted = new Set((rep.quotes || []).filter((q) => q.mention).map((q) => q.mention));
   const paraphrase = [];
@@ -774,6 +781,7 @@ function summaryOf(rep, items, unresolved) {
     if (row.elements) {
       for (const e of row.elements) if (!e.found && !e.unverifiable) elMissing.push(row.m.line);
       for (const e of row.elements) if (e.unverifiable) (e.lostSup ? elLostSup : elUnchecked).push(row.m.line);
+      for (const e of row.elements) if (e.lostSupBoth) elLostBoth.push(row.m.line);
       for (const e of row.elements) if (e.suspended) elSuspended.push(row.m.line);
       for (const e of row.elements) if (e.countNote) elRecount.push(row.m.line);
       for (const e of row.elements) if (e.fusedSup) elFused.push(`«${e.ref}» — ${e.fusedSup} (рядок ${row.m.line})`);
@@ -807,7 +815,7 @@ function summaryOf(rep, items, unresolved) {
     date: rep.date,
     coverage: rep.coverage || null,
     acts: { mentions: items.length, problems: actProblems.length, problemLines: lines(actProblems.map((x) => x.line)), unchecked: unchecked.length, indexOnly: indexOnly.length },
-    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended), recount: elRecount.length, recountLines: lines(elRecount), lostSup: elLostSup.length, lostSupLines: lines(elLostSup), fusedSup: elFused },
+    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended), recount: elRecount.length, recountLines: lines(elRecount), lostSup: elLostSup.length, lostSupBoth: elLostBoth.length, lostSupBothLines: lines(elLostBoth), lostSupLines: lines(elLostSup), fusedSup: elFused },
     quotes: {
       total: qs.length,
       exact: qBy('exact').length,
@@ -868,7 +876,14 @@ export function summaryText(sm) {
     else if (e.lostSup) out.push(`• Статті й пункти: ${e.total} — але частину номерів треба перевірити (наступний рядок).`);
     else if (e.recount) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу абзаців (наступний рядок).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
-    if (e.lostSup) out.push(`⚠ Схоже, загублено маленьку цифру номера (17¹ → «17» чи «171»): ${e.lostSup}${linesText(e.lostSupLines)}. За написаним номером такого елемента немає, а з маленькою цифрою він є — перевірте номер за оригіналом документа.`);
+    if (e.lostSup) {
+      const both = e.lostSupBoth || 0;
+      const why = [
+        e.lostSup > both && 'За написаним номером такого елемента немає, а з маленькою цифрою він є',
+        both && `За написаним номером елемент є${e.lostSup > both ? linesText(e.lostSupBothLines) : ''}, але є й такий самий із маленькою цифрою`,
+      ].filter(Boolean).join('. ');
+      out.push(`⚠ Схоже, загублено маленьку цифру номера (17¹ → «17» чи «171»): ${e.lostSup}${linesText(e.lostSupLines)}. ${why} — перевірте номер за оригіналом документа.`);
+    }
     if (e.fusedSup?.length) out.push(`• Номер без маленької цифри, як його пише база: ${e.fusedSup.slice(0, 5).join('; ')}${e.fusedSup.length > 5 ? `; ще ${e.fusedSup.length - 5}` : ''}. Перевірте, чи в документі маленька цифра є: копіювання з Word і PDF її зливає.`);
     if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — в елементі є виключені абзаци чи рядки пунктів («1) …»); перевірте, чи це ті абзаци.`);
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.

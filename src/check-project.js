@@ -12,7 +12,7 @@ import { titleKey } from './index-store.js';
 import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { RadaError } from './rada-client.js';
-import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference } from './structure.js';
+import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
 const SHOW_HITS = 3;
@@ -32,7 +32,7 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', fusedSup: '«Номер без маленької цифри»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
   },
   // check_references: згадка акта
   mention: {
@@ -225,7 +225,7 @@ const TYPE_OF = Object.entries(NOUN).filter(([t]) => t !== 'item' && t !== 'head
 
 /** «Порядок ведення … → пункт 6 → абзац другий» → {doc: 'Порядок ведення …' | null, steps}. */
 function pathSteps(path) {
-  const parts = String(path ?? '').split(' → ').map((x) => x.trim()).filter(Boolean);
+  const parts = plainPath(path).split(' → ').map((x) => x.trim()).filter(Boolean);
   const steps = [];
   let doc = null;
   for (const p of parts) {

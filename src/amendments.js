@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits } from './references.js';
-import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, unsureLetters, excludedRows, wholeLines } from './structure.js';
+import { bareScope, childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, unsureLetters, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -1870,7 +1870,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   // PDF ставить надрядковий номер окремим рядком над інструкцією: «1» / «8. В абзаці шостому … пункту 48 …» (пункт 48¹).
   // Лише підказка для supRetry і supNote, коли загублений номер можна відновити кількома способами.
   for (const ins of out) {
-    // Число рядком вище беремо й після порожнього рядка (хоч то може бути номер сторінки): воно лише вибирає з варіантів, які є в акті.
+    // Число рядком вище беремо й після порожнього рядка (хоч то може бути номер сторінки): воно лише вибирає з варіантів, які є в акті, а
+    // «можна застосувати» змінює на «перевірте номер» (bareSupNote) — теж лише коли в акті є стаття з такою маленькою цифрою.
     const above = String(srcLines[ins.line - 2] ?? '').trim();
     const digits = [...new Set([...tornDigits(srcLines, ins.line), ...(/^[1-9]\d?$/.test(above) ? [above] : [])])];
     if (digits.length) ins.supDigits = digits;
@@ -2269,6 +2270,23 @@ function supNote(doc, ins, { digitsOnly = false } = {}) {
 }
 
 /**
+ * Статтю, записану без слова «Стаття», знайдено, але поруч з інструкцією чи над її заголовком («У статті 2:») стоїть відірвана цифра, і стаття з нею теж є
+ * («1», нижче «статтю 2 викласти», а в законі — «2.» і «21.», тобто 2¹): яку з них змінюють, не видно. Що перевірити, або null.
+ */
+function bareSupNote(doc, ins) {
+  const sets = digitSets(ins);
+  if (!sets.length) return null;
+  let lost = null;
+  for (const target of [ins.target, ...(ins.targets || [])]) {
+    const steps = (target || []).filter((s) => !['heading', 'sentence'].includes(s.type));
+    if (!steps.length || SPECIAL.has(steps[0].type) || !find(doc, ins, steps).bare) continue;
+    const { ref } = refFor(doc, ins, steps);
+    lost ||= sets.map((digits) => lostSup(doc, ref, { digits })).find((x) => x?.byDigits.length);
+  }
+  return lost ? `перевірте номер: в акті є й ${lost.label}, а в тексті могла загубитися маленька цифра номера${tornNote(lost.byDigits)}` : null;
+}
+
+/**
  * Де ще є елемент із маленькою цифрою номера, крім місць, у яких зміна виконується (done — supRetry): « Такий елемент є і за іншим номером:
  * частина 2² статті 166¹⁰» або ''. Чинний текст там може відрізнятися чи новий текст починатися з «2.», бо PDF згубив цифру і в ньому.
  */
@@ -2343,7 +2361,7 @@ function find(doc, ins, steps) {
   // countDoubt — номер абзацу може бути за лічбою з виключеними (від них лишилися примітки): «немає» не доведено (правило 8). applyAll
   // спершу пробує цю лічбу (excludedRetry), а якщо зміна й так не виконується — каже «не розпізнано».
   if (lastStep?.type === 'subpara' && loc.unverifiable && loc.countNote && countDoubt(loc.at, Number(lastStep.num))) return { found: false, error: loc.countNote, ref: r.label, countDoubt: true };
-  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle || noKind };
+  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous || loc.noArticles) || noArticle || noKind };
 }
 
 /** Абзац n крапкового елемента, якщо рахувати разом із вкладеними крапковими підпунктами (текст рядка), або null. */
@@ -2702,12 +2720,16 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     if (want && node.type !== 'subpara' && !isSpecial) {
       // Після «пункти 5–27 вважати 4–26» нова редакція чинного пункту 5 починається з «4.» — це його новий номер.
       const projLast = ins.projectTarget?.[ins.projectTarget.length - 1];
-      const have = [node.num, node.rawNum, projLast?.type === node.type ? projLast.num : null].filter(Boolean);
+      // Частина перша статті без слова «Стаття» починається з номера самої статті: «231. Військовослужбовці …».
+      const owner = node.type === 'para' && node.num === '1' && node.parent?.bare ? node.parent : node;
+      const have = [owner.num, owner.rawNum, projLast?.type === node.type ? projLast.num : null].filter(Boolean);
       const same = /^\d/.test(want) ? have.map(digitsOf).includes(digitsOf(want)) : have.includes(want);
       if (!same) return result(ins, 'numbering', { ...base, newText: content, problems: [`елемент — ${nameOf(node.type, node.num)}, а нова редакція починається з номера «${want}»`] });
     }
     // Абзац перший пункту в новій редакції без номера («Під час …») — номер пункту лишається («9. Під час …»).
-    const prefix = node.type === 'subpara' && node.num === '1' && !want ? oldText.match(/^\s*(\d+(?:-\d+)?(?:\.\d+(?:-\d+)?)*[.)]\s+)/)?.[1] || '' : '';
+    // Так само частина перша статті, записаної без слова «Стаття» («29. Командир …»).
+    const first = node.num === '1' && (node.type === 'subpara' || (node.type === 'para' && node.parent?.bare));
+    const prefix = first && !want ? oldText.match(/^\s*(\d+(?:-\d+)?(?:\.\d+(?:-\d+)?)*[.)]\s+)/)?.[1] || '' : '';
     const newText = prefix + content;
     // Нова редакція зовсім не схожа на чинну — найчастіше проєкт готували до старішої редакції, і номер елемента змістився.
     // Це попередження: людина бачить обидва тексти і вирішує сама. Короткі елементи (до 8 слів) не перевіряємо —
@@ -3083,8 +3105,9 @@ function insertDotted({ ins, parent, type, nums, contents, draft, base }) {
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
   if (p.error) return result(ins, p.special ? 'unrecognized' : 'no_element', { ref: p.ref, problems: [p.error] });
-  const parent = p.node;
   const { type, nums, count, after } = ins.insert;
+  // «Доповнити статтею 5» указ, де статті записано «1. …» без слова «Стаття»: сусідні статті — з другого розбору.
+  const parent = (type === 'article' && bareScope(doc, p.node)) || p.node;
   const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: draft.textOf(parent) };
   // «Після абзацу шостого», а без рядків пунктів абзаців лише один: рахуємо разом із ними (wholeCount каже про це людині).
   const whole = type === 'subpara' ? wholeLines(parent) : null;
@@ -3225,7 +3248,10 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const want = numKey(nums[0]);
   const nextSib = want ? sibs.find((c) => !c.added && numKey(c.num) && cmpKey(numKey(c.num), want) > 0) : null;
   const nextLine = nextSib && nodeLines(nextSib)[0];
-  const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: all[all.length - 1], add: contents }, { type, parent, nums, count });
+  // Указ без слова «Стаття»: після останньої статті, а не в кінці тексту, де може бути гриф і затверджений документ.
+  const lastBare = parent !== p.node && parent.type === 'body' ? sibs.filter((c) => c.bare).at(-1) : null;
+  const end = (lastBare && nodeLines(lastBare).at(-1)) ?? all[all.length - 1];
+  const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: end, add: contents }, { type, parent, nums, count });
   r.problems.push(...notes);
   return r;
 }
@@ -3786,6 +3812,9 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер» — нижче, разом з
     // іншими причинами, чому «немає» не доведено.
     const lostNote = r.status === 'no_element' ? supNote(doc, ins) : null;
+    const bareNote = ['ok', 'check_element'].includes(r.status) ? bareSupNote(doc, ins) : null;
+    // «Перевірте, чи це той елемент» лишається: там людина бачить обидва тексти.
+    if (bareNote) r = r.status === 'ok' ? result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), bareNote] }) : { ...r, problems: [...(r.problems || []), bareNote] };
     // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
     // окремо від рядка таблиці (або його немає зовсім): відсутність цифр у рядку ще не помилка проєкту.
     if (ins.column && r.status === 'no_words') {

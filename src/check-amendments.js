@@ -8,7 +8,7 @@ import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-tabl
 import { editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
 import { RadaError, retryInBudget } from './rada-client.js';
-import { countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
+import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
 const SHOW_TEXT = 700;
@@ -234,6 +234,8 @@ export function reportView(rep) {
       nreg: nreg || null,
       element,
       eId: r.eId || null,
+      // Стаття указу чи статуту, де в тексті «2. …»: людина має знайти її без слова «Стаття».
+      written: bareWritten(r.path),
       status: r.status,
       label: r.label || LABEL[r.status] || r.status,
       problems: r.problems || [],
@@ -376,7 +378,7 @@ export function reportText(v) {
   }
   if (v.items.length) {
     out.push('', '| № | Рядок | Акт | Елемент (eId) | Зміна | Результат |', '|---|---|---|---|---|---|');
-    for (const x of v.items) out.push(`| ${x.n} | ${x.line} | ${x.nreg || '—'} | ${cell(shortElement(x.element))}${x.eId ? ` (${x.eId})` : ''} | ${cell(x.op || '—')} | ${cell(x.label)} |`);
+    for (const x of v.items) out.push(`| ${x.n} | ${x.line} | ${x.nreg || '—'} | ${cell(shortElement(x.element))}${x.eId ? ` (${x.eId})` : ''}${x.written ? `; у тексті — ${x.written}` : ''} | ${cell(x.op || '—')} | ${cell(x.label)} |`);
   }
   const errs = v.items.filter((x) => ['no_element', 'no_words', 'many_words', 'numbering'].includes(x.status) || (x.status === 'ok' && x.problems.length));
   if (errs.length) {
