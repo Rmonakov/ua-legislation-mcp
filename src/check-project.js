@@ -38,7 +38,7 @@ export const REPORT_FIELDS = {
   mention: {
     kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
     elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»',
-    elementsDoc: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
+    elementsDoc: '—', approvedDocs: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
   },
   // check_references: який це акт
   resolved: { state: '«не розпізнав»', doc: '—', via: '«Скорочені назви актів»', candidates: '«можливо: …»', reason: '«не розпізнав»', issues: '«Виправити» або «Реєстрація в Мін’юсті»' },

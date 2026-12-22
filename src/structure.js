@@ -897,7 +897,7 @@ const ATTACHMENT_STEMS = ['порядк', 'положенн', 'перелік', 
 const BODY_STEMS = ['постанов', 'наказ', 'розпорядженн', 'указ', 'рішенн'];
 // Назви затверджених документів, що не мають сталого слова-виду, — лише з великої літери (див. parseReference).
 // Лише відмінкові форми самих іменників: «Стратегічної цілі», «Планування», «Змінено» — не назви документів.
-const DOC_WORD_CAP = /^(?:Змін(?:и|ам|ами|ах)?|Критері(?:ї|їв|ям|ями|ях)|Політи(?:ка|ки|ці|ку|кою)|План(?:у|ом|і)?|Програм(?:а|и|і|у|ою)|Стратегі(?:я|ї|ю|єю)|Концепці(?:я|ї|ю|єю))$/u;
+export const DOC_WORD_CAP = /^(?:Змін(?:и|ам|ами|ах)?|Критері(?:ї|їв|ям|ями|ях)|Політи(?:ка|ки|ці|ку|кою)|План(?:у|ом|і)?|Програм(?:а|и|і|у|ою)|Стратегі(?:я|ї|ю|єю)|Концепці(?:я|ї|ю|єю))$/u;
 // Скорочення з крапкою, як пишуть у документах: «п. 5 § 33», «ч. 2 ст. 23», «абз. 2 пп. 3 п. 5».
 const KIND_ABBR = { ст: 'article', ч: 'para', п: 'point', пп: 'subpoint', підп: 'subpoint', абз: 'subpara', розд: 'section', гл: 'chapter' };
 const ABBR_GLUED = new RegExp(`(?<=^|\\s)(${Object.keys(KIND_ABBR).join('|')})\\.(?=[\\d«"„“])`, 'giu'); // «п.5» → «п. 5»
@@ -1041,12 +1041,47 @@ const titleStems = (s) => (String(s || '').toLowerCase().replace(/[’ʼ`´']/g,
  * той, чия назва починається тим самим словом («Технічний регламент …», а не «План заходів із застосування Технічного
  * регламенту …»). Інакше — null (і пояснення з переліком документів, як раніше).
  */
+// Підзаголовок «Загальні положення» одразу після назви документа в тексті акта (розбір структури бере його в назву) — не частина назви.
+export const SUBTITLE_END = /\s+загальні\s+положення\s*$/iu;
+
+/**
+ * Та сама назва в іншому відмінку: «Порядку передачі …» = «Порядок передачі …», «Ліцензійних умов …» = «ЛІЦЕНЗІЙНІ УМОВИ …» (#172,
+ * #184). Та сама кількість слів (перенос з дефісом — одне слово), і кожна пара слів однакова або має спільний початок щонайменше з
+ * чотирьох літер, від якого кожне слово відрізняється не більше ніж трьома літерами: «реєстру» / «реєстрації», «план» / «плата» —
+ * різні слова. Числа («ISO 14001» / «ISO 14004», роки) — лише дослівно.
+ */
+export function sameNameAnyCase(a, b) {
+  const words = (s) => String(s || '').toLowerCase().replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
+  const x = words(a);
+  const y = words(b);
+  const same = (p, q) => {
+    if (p === q) return true;
+    if (/\d/u.test(p) || /\d/u.test(q)) return false;
+    let k = 0;
+    while (k < p.length && p[k] === q[k]) k++;
+    return k >= 4 && p.length - k <= 3 && q.length - k <= 3;
+  };
+  return x.length > 0 && x.length === y.length && x.every((w, i) => same(w, y[i]));
+}
+
+/** Єдиний затверджений документ (не додаток), назва якого збігається з названою повністю, крім відмінка; інакше — null. */
+export function pickByExactTitle(list, title) {
+  const hits = list.filter((a) => {
+    const name = a.annex == null ? a.titleText || a.heading || '' : '';
+    return name && (sameNameAnyCase(name, title) || sameNameAnyCase(name.replace(SUBTITLE_END, ''), title));
+  });
+  return hits.length === 1 ? hits[0] : null;
+}
+
 /** Назва документа починається тим самим словом, що й названа («Положення …» — «Положенням …»). */
 function sameLead(a, title) {
   return titleStems(a.titleText || a.heading)[0] === titleStems(title)[0];
 }
 
 export function pickByTitle(list, title) {
+  // Точна назва в будь-якому відмінку — він, хоч би скільки схожих («Порядок обліку …» і «Порядок обліку … та …»).
+  const exact = pickByExactTitle(list, title);
+  if (exact) return exact;
   const want = [...new Set(titleStems(title))];
   if (!want.length || !list.length) return null;
   const scored = list.map((a) => {

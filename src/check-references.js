@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { locate, namesNode, parseReference, parseStructure } from './structure.js';
+import { locate, namesNode, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -269,6 +269,17 @@ const titleNote = (written, official) => {
 };
 
 /**
+ * Документ згадано цілком, без елемента («Порядку передачі …, затвердженого постановою …»): row.documents — офіційні назви документів,
+ * які має на увазі згадка. Лише точна назва в будь-якому відмінку; не збіглася — нічого не кажемо: елемента немає, перевіряти нічого.
+ */
+function nameDocuments(rows, doc) {
+  for (const row of rows) {
+    const docs = (row.m.approvedDocs || []).map((name) => pickByExactTitle(doc.attachments, name)).filter(Boolean);
+    if (docs.length) row.documents = docs.map((x) => x.titleText || x.heading);
+  }
+}
+
+/**
  * Головна функція.
  * @param {object} p
  * @param {string} p.text — текст проєкту чи висновку
@@ -349,6 +360,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       if (a.needsText && a.edition) {
         const { text: actText } = await client.getText(a.nreg, a.edition);
         const doc = parseStructure(actText);
+        nameDocuments(a.rows, doc);
         for (const row of a.rows) {
           // «пункту 3 1 § 33» — номер неоднозначний (розірваний надрядковий?): не перевіряємо, щоб не показати «є» для не того пункту.
           if (row.m.elementsUncertain) continue;
@@ -376,6 +388,13 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             toks ??= docTokens(doc);
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
           }
+        }
+      } else if (a.edition && a.rows.some((row) => row.m.approvedDocs) && client.hasText(a.nreg, a.edition)) {
+        // Заради самої назви документа — лише з кешу, без запиту до порталу; не прочиталося — просто не називаємо.
+        try {
+          nameDocuments(a.rows, parseStructure((await client.getText(a.nreg, a.edition)).text));
+        } catch {
+          /* назва — лише підказка, а не результат перевірки */
         }
       }
     } catch (err) {
@@ -503,7 +522,7 @@ function rowView(row, acts) {
       elements += `; ще ${m.elementsMore}: не перевірено`;
       issues.push(`елемент «${m.elementsRaw}» — перевірено перші ${m.elements.length} елементів переліку, ще ${m.elementsMore} не перевірено — звірте вручну`);
     }
-  }
+  } else if (row.documents) elements = `документ ${row.documents.map((x) => `«${short(x, 120)}»`).join(', ')}`;
   // «… статті 3 і додатка до Закону»: чи є в акті додаток, сервер у посиланні не перевіряє — так і пишемо, а не мовчимо.
   if (m.elementsAnnex) elements = `${elements === '—' ? '' : `${elements}; `}${m.elementsAnnex}: не перевірено (додатки в посиланнях сервер не шукає)`;
   let edition = '—';

@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems } from './references.js';
-import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, ordinalValue } from './structure.js';
+import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, ordinalValue, SUBTITLE_END, sameNameAnyCase } from './structure.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
 
@@ -3466,30 +3466,14 @@ const docUnsureNote = (u) => (u.truncated && u.inAct
     ? `назву прочитано не повністю; перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», у постанові сервер прочитав лише «${fullName(u.doc)}»`
     : `перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${fullName(u.doc)}»`);
 
-// Підзаголовок «Загальні положення» одразу після назви документа в тексті акта (розбір структури бере його в назву) — не частина назви.
-const SUBTITLE_END = /\s+загальні\s+положення\s*$/iu;
-
 /**
  * Та сама назва в іншому відмінку (#172): у заголовку змін — «до Ліцензійних умов …», «до плану заходів …», у тексті акта — «ЛІЦЕНЗІЙНІ
  * УМОВИ …», «ПЛАН заходів …». sameDocName (#168: обидві назви в родовому) порівнює перші п'ять літер слова, і «умов» / «умови» для неї
- * різні. Тут — та сама кількість слів (без реквізитів і номера виноски, як у sameDocName; перенос з дефісом — одне слово), і кожна пара
- * слів однакова або має спільний початок щонайменше з чотирьох літер, від якого кожне слово відрізняється не більше ніж трьома
- * літерами: «реєстру» / «реєстрації», «план» / «плата» — різні слова.
+ * різні. Правило — sameNameAnyCase (structure.js); тут — без реквізитів і номера виноски, як у sameDocName.
  */
-function sameNameAnyCase(head, name) {
+function sameHeadAnyCase(head, name) {
   const bare = (s) => String(s || '').replace(DOC_NAME_END, '');
-  const words = (s) => s.toLowerCase().replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
-  const x = words(FOOTNOTE_END.test(bare(name)) ? bare(head) : bare(head).replace(FOOTNOTE_END, ''));
-  const y = words(bare(name));
-  // Числа («ISO 14001» / «ISO 14004», роки) — лише дослівно.
-  const same = (p, q) => {
-    if (p === q) return true;
-    if (/\d/u.test(p) || /\d/u.test(q)) return false;
-    let k = 0;
-    while (k < p.length && p[k] === q[k]) k++;
-    return k >= 4 && p.length - k <= 3 && q.length - k <= 3;
-  };
-  return x.length > 0 && x.length === y.length && x.every((w, i) => same(w, y[i]));
+  return sameNameAnyCase(FOOTNOTE_END.test(bare(name)) ? bare(head) : bare(head).replace(FOOTNOTE_END, ''), bare(name));
 }
 
 /**
@@ -3509,7 +3493,7 @@ function docNameDoubt(doc, check, own) {
   const name = String(att ? att.titleText || att.heading || '' : annex.annexTo || '').replace(/\s+/gu, ' ').trim();
   if (!name) return { head, doc: 'без назви', truncated: Boolean(check.truncated), inAct: true };
   const bare = name.replace(SUBTITLE_END, '');
-  const exact = [name, bare].some((n) => n && (sameDocName(head, n, n) === 'exact' || sameNameAnyCase(head, n)));
+  const exact = [name, bare].some((n) => n && (sameDocName(head, n, n) === 'exact' || sameHeadAnyCase(head, n)));
   return exact && !check.truncated ? null : { head, doc: bare || name, truncated: Boolean(check.truncated), inAct: true };
 }
 
