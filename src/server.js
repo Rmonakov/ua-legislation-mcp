@@ -187,7 +187,7 @@ const FUTURE_LONG_LINE = 200;
  * Тексти майбутніх редакцій портал віддає звичайним шляхом /edРРРРММДД.txt (умовні дати 3000010N для «дата не визначена»);
  * вони незмінні й кешуються назавжди. Якщо текст отримати не вдалося — так і кажемо (не видаємо неперевірене за перевірене).
  */
-async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
+export async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
   const list = editions.slice(0, FUTURE_MAX_EDITIONS);
   const out = ['', '---', 'Майбутні редакції — перевірено порівнянням цього елемента:'];
   const lines = (arr) => arr.slice(0, FUTURE_MAX_LINES).map((l) => `    ${l}`).join('\n') + (arr.length > FUTURE_MAX_LINES ? `\n    … (ще рядків: ${arr.length - FUTURE_MAX_LINES})` : '');
@@ -201,6 +201,11 @@ async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
       if (lost) {
         // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є: не кажемо «немає» (правило 8).
         out.push(`• ${label}: не вдалося перевірити — розбір цієї редакції не виділив елемента, хоча рядок «${lost.length > 120 ? `${lost.slice(0, 119)}…` : lost}» у ній є. Не робіть висновку щодо цієї редакції без перевірки: get_act_text з edition=${e.date} і find; офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      if (!f.found && f.ambiguous) {
+        // Місце елемента в тій редакції неоднозначне — це не «немає» (правило 8).
+        out.push(`• ${label}: не вдалося перевірити — ${f.error.replace(/\.$/, '')}. Не робіть висновку щодо цієї редакції без перевірки; офіційний текст: ${siteLink(nreg, String(e.date))}`);
         continue;
       }
       if (!f.found) {

@@ -12,6 +12,7 @@ import { futureCheck } from '../src/check-amendments.js';
 import { checkReferences, reportText, reportView } from '../src/check-references.js';
 import { draftAmendments, draftText, draftView } from '../src/draft-amendments.js';
 import { IndexStore } from '../src/index-store.js';
+import { futureEditionsCheck } from '../src/server.js';
 import { locate, parseStructure, unparsedHeading } from '../src/structure.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
@@ -72,6 +73,24 @@ test('майбутня редакція зі збитим розбором: «н
   assert.deepEqual(f2.missing, ['art_1__para_2']);
   assert.deepEqual(f2.unparsed, []);
   assert.equal(f2.error, null);
+});
+
+test('майбутня редакція, де місце елемента неоднозначне: «не вдалося перевірити», а не «елемента немає»', async () => {
+  const text = (...tail) => ['ЗАКОН УКРАЇНИ', 'Про вигадані гарантії', 'Стаття 28. Повноваження', 'До відання ради належать:', 'а) власні:', '1) ведення реєстру;', ...tail, 'Стаття 29. Прикінцева', '1. Цей Закон набирає чинності з дня опублікування.'].join('\n');
+  const now = parseStructure(text('2) складання планів.'));
+  // У майбутній редакції після останнього «2) …:» додано «а)», «б)»: де закінчується пункт «а», з тексту не видно.
+  const future = text('2) складання планів:', 'а) річних;', 'б) місячних.');
+  const r = locate(now, 'пункт «а» частини першої статті 28');
+  assert.ok(r.found, r.error);
+  assert.equal(locate(parseStructure(future), r.eId).ambiguous, true, 'передумова: у майбутній редакції межа пункту «а» непевна');
+  const client = { hasText: () => true, getText: async () => ({ text: future }) };
+  const said = await futureEditionsCheck({ client, nreg: '1-20', editions: [{ date: '20270101' }] }, r, now);
+  assert.match(said, /не вдалося перевірити — .*неоднозначно\. З тексту не видно, до чого належить «б\)»/);
+  assert.doesNotMatch(said, /в редакції немає/);
+  const a = { nreg: '1-20', edition: '20260101', summary: { editions: [{ date: '20260101' }, { date: '20270101' }] }, results: [{ eId: r.eId }] };
+  const [f] = await futureCheck({ client, a, doc: now, overBudget: () => false });
+  assert.deepEqual([f.unparsed, f.missing], [[r.eId], []]);
+  assert.match(f.error, /не вдалося перевірити елементів: 1/);
 });
 
 // Пункт 2: чинні абзаци 1–4; за лічбою з виключеними (як у примітках порталу) — 1, 2, [3], 4, [5, 6], 7.

@@ -607,20 +607,22 @@ export function parseStructure(text) {
   const nestedLetter = (i, raw, item, sub) => {
     if (!continuesList(item, raw, new Set())) return 'outer';
     if (!continuesList(sub.parent, raw, new Set())) return 'inner';
-    let near = /:$/.test(lines[i].text.trim()); // «б) …:», і рядок одразу після неї (примітки не рахуємо)
+    let near = true; // рядок одразу після «б)» (примітки не рахуємо)
+    let opens = /:$/.test(lines[i].text.trim()); // попередній рядок — «…:»: перелік після нього може бути його власним
     for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind); j++) {
       const lead = lines[j].kind === 'meta' ? splitLeadNotes(lines[j].text) : null;
       const t = lead ? lead.text : lines[j].kind === 'text' ? lines[j].text.trim() : '';
       if (!t || lines[j].quoted) continue;
       if (NOTE_RE.test(t) || (numberedParts && PARA_RE.test(t))) break;
       const num = t.match(POINT_RE)?.[1];
-      if (num === '1' && near) return 'outer';
-      // «б) …: / {Підпункт 1 … виключено} / 2) …»: «2)» може бути і під «б)».
-      if (num) return Number(num) === Number(sub.rawNum) + 1 && !near ? 'inner' : 'unsure';
+      if (num === '1' && near && opens) return 'outer';
+      // «б) …: / {Підпункт 1 … виключено} / 2) …»: «2)» може бути і під «б)» (чи під «в) …:» після неї).
+      if (num) return Number(num) === Number(sub.rawNum) + 1 && !opens ? 'inner' : 'unsure';
       const letter = latin.get(j) || t.match(LETTER_RE)?.[1];
       if (letter === raw) return 'inner';
       if (letter === 'а') break;
       near = false;
+      opens = /:$/.test(t);
     }
     return 'unsure';
   };

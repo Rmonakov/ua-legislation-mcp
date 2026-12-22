@@ -185,12 +185,13 @@ export async function futureCheck({ client, a, doc, overBudget }) {
         seen.add(r.eId);
         const now = locate(doc, r.eId);
         const fut = locate(fdoc, r.eId);
-        // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є: «не вдалося перевірити», а не «немає» (правило 8).
-        if (!fut.found && unparsedHeading(doc, fdoc, r.eId)) f.unparsed.push(r.eId);
+        // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є, або його місце неоднозначне: «не вдалося перевірити», а не
+        // «немає» (правило 8).
+        if (!fut.found && (fut.ambiguous || unparsedHeading(doc, fdoc, r.eId))) f.unparsed.push(r.eId);
         else if (!fut.found) f.missing.push(r.eId);
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
-      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, хоча рядки з ними в тексті є; перевірте вручну (get_act_text з edition і find)`;
+      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив (або виділив неоднозначно), хоча рядки з ними в тексті є; перевірте вручну (get_act_text з edition і find)`;
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
     }
