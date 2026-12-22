@@ -9,6 +9,7 @@ import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, siteLink, summarizeCard } from './format.js';
 import { buildRows } from './make-table.js';
 import { comparableText, displayNum, lawType, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
+import { cyrillicLook } from './text.js';
 
 export const MAX_CHANGES = 20;
 // Більше окремих змін в одному елементі — «викласти в такій редакції».
@@ -403,7 +404,7 @@ const sameText = (a, b) => comparableText(a).replace(/\s+/g, ' ').trim() === com
 function planElement(oldText, rawNew) {
   let newText = cleanNew(rawNew);
   if (!newText || /^(?:виключити|виключено)\.?$/iu.test(newText)) return { mode: 'delete', newText: '' };
-  const oldNum = oldText.match(NUM_RE)?.[0]?.trim() || '';
+  const oldNum = cyrillicLook(oldText).match(NUM_RE)?.[0]?.trim() || '';
   const newNum = newText.match(NUM_RE)?.[0]?.trim() || '';
   if (oldNum && !newNum) newText = `${oldNum} ${newText}`;
   else if (oldNum && newNum && comparableText(oldNum).replace(/\s+/g, '') !== comparableText(newNum).replace(/\s+/g, '')) {

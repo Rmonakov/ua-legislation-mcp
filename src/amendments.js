@@ -5,7 +5,8 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems } from './references.js';
-import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, ordinalValue, SUBTITLE_END, sameNameAnyCase } from './structure.js';
+import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, noteText, ordinalValue, SUBTITLE_END, sameNameAnyCase } from './structure.js';
+import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
 
@@ -2624,7 +2625,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     const content = (ins.content?.[0] ?? '').replace(/\s+/gu, ' ').trim();
     const own = loc.owner;
     const head = content.match(/^(Стаття|Глава|Розділ|Підрозділ)\s+([^\s.]+)\.?(?:\s|$)/iu);
-    const was = oldText.match(/^((?:Стаття|Глава|Розділ|Підрозділ)\s+[^\s.]+\.?\s*)/iu);
+    const wasLen = cyrillicLook(oldText).match(/^(?:Стаття|Глава|Розділ|Підрозділ)\s+[^\s.]+\.?\s*/iu)?.[0].length;
     if (head) {
       const have = [own.num, own.rawNum].filter(Boolean).map((x) => String(x).toUpperCase());
       const w = head[2].toUpperCase();
@@ -2633,8 +2634,8 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
       }
       return ok(content);
     }
-    if (!was || oldText.includes('\n')) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити, як скласти нову назву з чинним номером'] });
-    return ok(`${was[1].replace(/\s*$/u, ' ')}${content}`);
+    if (!wasLen || oldText.includes('\n')) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити, як скласти нову назву з чинним номером'] });
+    return ok(`${oldText.slice(0, wasLen).replace(/\s*$/u, ' ')}${content}`);
   }
   if (loc.owner && ins.op === 'delete_element') return result(ins, 'unrecognized', { ...base, problems: ['виключення назви сервер не перевіряє'] });
 
@@ -2696,7 +2697,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     let pos = 0;
     for (const line of oldText.split('\n')) {
       // Лише номер із крапкою чи дужкою («12.», «12)», «73.3.1») — абзац «10 відсотків …» починається не з номера.
-      const m = line.match(/^\s*(?:Стаття\s+\d+(?:[-.]\d+)*\.?|\d+(?:\.\d+)+\.?|\d+(?:-\d+)*[.)])\s/u);
+      const m = cyrillicLook(line).match(/^\s*(?:Стаття\s+\d+(?:[-.]\d+)*\.?|\d+(?:\.\d+)+\.?|\d+(?:-\d+)*[.)])\s/u);
       if (m) marks.push([pos, pos + m[0].length]);
       pos += line.length + 1;
     }
@@ -2869,7 +2870,7 @@ function excludedNums(parent, type) {
   const re = new RegExp(`(?:^|[\\s{])(?:${w})\\s+(\\d+(?:\\s*(?:[-–—,]|і|та)\\s*\\d+)*)(?=[\\s,])[^{};]*?виключ`, 'giu');
   const walk = (node) => {
     for (const note of node.notes || []) {
-      for (const m of String(note.text || '').matchAll(re)) {
+      for (const m of noteText(note).matchAll(re)) {
         for (const part of m[1].split(/\s*(?:,|\sі\s|\sта\s)\s*/u)) {
           const r = part.match(/^(\d+)\s*[-–—]\s*(\d+)$/);
           if (r && Number(r[2]) > Number(r[1]) && Number(r[2]) - Number(r[1]) < 200) {
@@ -2890,7 +2891,7 @@ function excludedDotted(node) {
   const re = /(?:^|[\s{])(?:під)?пункт\p{L}*\s+(\d+(?:\.\d+)+(?:\s*(?:[-–—,]|і|та)\s*\d+(?:\.\d+)+)*)(?=[\s,])[^{};]*?виключ/giu;
   const walk = (n) => {
     for (const note of n.notes || []) {
-      for (const m of String(note.text || '').matchAll(re)) {
+      for (const m of noteText(note).matchAll(re)) {
         for (const part of m[1].split(/\s*(?:,|\sі\s|\sта\s)\s*/u)) {
           const r = part.match(/^(\d+(?:\.\d+)*)\.(\d+)\s*[-–—]\s*(\d+(?:\.\d+)*)\.(\d+)$/);
           if (r && r[1] === r[3] && Number(r[4]) > Number(r[2]) && Number(r[4]) - Number(r[2]) < 200) {
@@ -3365,7 +3366,7 @@ function excludedSubparas(host) {
   for (const it of host.items) {
     if (it.kind === 'line' && !it.sample) pos++; // зразок оформлення (structure.js, sampleLines) — не абзац
     if (it.kind !== 'note') continue;
-    const m = String(it.note?.text || '').match(EXCLUDED_SUBPARA);
+    const m = noteText(it.note).match(EXCLUDED_SUBPARA);
     if (!m) continue;
     let nums = [];
     if (!m[2]) nums = m[1] ? [] : [pos + 1];

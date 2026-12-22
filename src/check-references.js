@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { locate, namesNode, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { locate, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -100,7 +100,7 @@ function suspendedNodes(doc) {
   const walk = (x) => {
     for (const note of x.notes || []) {
       const text = String(note.text || '');
-      const steps = SUSPENDED_NOTE.test(text) && suspensionTarget(text);
+      const steps = SUSPENDED_NOTE.test(text) && suspensionTarget(noteText(note));
       if (!steps) continue;
       for (let a = x; a && a.type !== 'body' && a.type !== 'attachment'; a = a.parent) {
         if (!namesNode(steps, a)) continue;
