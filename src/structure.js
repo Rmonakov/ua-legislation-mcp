@@ -12,7 +12,7 @@
 //   документ (порядок, положення) зі своєю нумерацією пунктів; такий самий рядок усередині пункту — зразок оформлення
 //   (sampleLines), а не початок документа.
 
-import { classifyLines, cyrillicLook, headingOf, latinListLetters, normalizeArticleId, splitLeadNotes } from './text.js';
+import { classifyLines, cyrillicLook, cyrillicNum, headingOf, latinListLetters, LIST_LETTERS, normalizeArticleId, splitLeadNotes } from './text.js';
 
 const CONTAINER_RANK = { book: 1, section: 2, subsection: 3, chapter: 4, paragraph: 5 };
 const CONTAINER_WORD = { книга: 'book', розділ: 'section', підрозділ: 'subsection', глава: 'chapter', параграф: 'paragraph', '§': 'paragraph' };
@@ -294,18 +294,25 @@ function continuesNumbering(last, next) {
 }
 
 // ─── Абзац посеред переліку ───
-const ALPHABET = 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя';
 const isLetterNum = (raw) => /^\p{L}/u.test(String(raw ?? ''));
-// «{Пункт 3 частини другої статті 7 виключено …}», «{Пункти 3 - 5 …}», «{Підпункти 3 і 4 …}» → номери.
-const EXCLUDED_POINT_NOTE = /^\{\s*(?:під)?пункти?\s+(\d[\d\s,іта–—-]*?)\s+(?=\p{L})[^}]*?виключ/iu;
-function excludedPoints(text) {
+// «{Пункт 3 частини другої статті 7 виключено …}», «{Пункти 3 - 5 …}», «{Підпункти 3 і 4 … втратили чинність …}», «{Пункт "а" …}» → номери
+// (числа) і літери. «{Пункт 8-1 …}» — надрядковий номер, а не проміжок: такого в переліку не шукаємо.
+const EXCLUDED_POINT_NOTE = /^\{\s*(?:під)?пункт(и)?\s+((?:\d[\d-]*|["«„“]?\p{Ll}["»“”]?)(?:\s*(?:,|[-–—]|\s[ійта]{1,2}\s)\s*(?:\d[\d-]*|["«„“]?\p{Ll}["»“”]?))*)\s+(?=\p{L}|§)[^}]*?(?:виключ|втрати\p{L}+\s+чинн)/iu;
+const letterAt = (c) => LIST_LETTERS.indexOf(cyrillicNum(c).toLowerCase());
+function excludedPoints(note) {
   const out = [];
-  for (const part of (text.match(EXCLUDED_POINT_NOTE)?.[1] ?? '').split(/\s*(?:,|\sі\s|\sта\s)\s*/u)) {
-    const r = part.match(/^(\d+)(?:\s*[-–—]\s*(\d+))?$/u);
-    if (r) for (let k = Number(r[1]); k <= Math.min(Number(r[2] ?? r[1]), Number(r[1]) + 200); k++) out.push(k);
+  const m = cyrillicLook(note.trim()).match(EXCLUDED_POINT_NOTE);
+  if (!m) return out;
+  for (const part of m[2].replace(/["«»„“”]/gu, '').split(/\s*,\s*|\s+(?:і|й|та)\s+/u)) {
+    const [from, to = from, more] = part.split(/\s*[-–—]\s*/u);
+    if (more != null || (to !== from && !m[1])) continue;
+    if (/^\d+$/.test(from) && /^\d+$/.test(to)) for (let k = Number(from); k <= Math.min(Number(to), Number(from) + 200); k++) out.push(k);
+    else if (letterAt(from) >= 0 && letterAt(to) >= 0) out.push(...LIST_LETTERS.slice(letterAt(from), letterAt(to) + 1));
   }
   return out;
 }
+/** Чи був номер з примітки (число чи літера) в переліку, останній елемент якого — node: тоді примітка — про новий перелік. */
+const alreadyListed = (node, k) => (typeof k === 'number' ? k <= leadingInt(normalizeNum(node.rawNum)) : letterAt(k) <= letterAt(normalizeNum(node.rawNum)[0]));
 
 /**
  * Чи продовжує номер raw перелік, останній елемент якого — node: «б» → «в» (літери бувають пропущені), 4 → 5, 54 → 54-1 → 54-2,
@@ -316,7 +323,7 @@ function continuesList(node, raw, excluded) {
   const next = normalizeNum(raw);
   if (isLetterNum(last) !== isLetterNum(next)) return false;
   const sup = (s) => Number(s.split('-')[1] ?? 0);
-  if (isLetterNum(last)) return ALPHABET.indexOf(next[0]) > ALPHABET.indexOf(last[0]) || (next[0] === last[0] && sup(next) > sup(last));
+  if (isLetterNum(last)) return LIST_LETTERS.indexOf(next[0]) > LIST_LETTERS.indexOf(last[0]) || (next[0] === last[0] && sup(next) > sup(last));
   // Номер, після якого рахуємо: сам останній або, якщо він — злитий надрядковий («21» після «2»), його основний.
   const bases = [last];
   const siblings = node.parent.children.filter((x) => x.type === node.type).map((x) => normalizeNum(x.rawNum));
@@ -589,6 +596,15 @@ export function parseStructure(text) {
     }
   };
 
+  /** Номер наступного рядка «N)» після рядка i в межах статті; немає — null. */
+  const nextNumber = (i) => {
+    for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind); j++) {
+      const m = lines[j].kind === 'text' && !lines[j].quoted && lines[j].text.trim().match(POINT_RE);
+      if (m) return m[1];
+    }
+    return null;
+  };
+
   // ─── Абзац посеред переліку ───
   // «2) … . / Дія абзацу першого цього пункту не поширюється … . / 3) …»: рядок без номера належить пункту 2, а не починає нову
   // частину, коли перелік після нього триває. Дивимося вперед (рядок i ще не розібрано): перший номер, що продовжує відкритий пункт чи
@@ -597,16 +613,21 @@ export function parseStructure(text) {
   const listOwner = (i) => {
     let levels = chain.filter((x) => ['point', 'subpoint', 'item'].includes(x.type) && !x.dotted && x.rawNum != null).reverse();
     const excluded = new Set();
+    const readNote = (text) => {
+      for (const k of excludedPoints(text)) {
+        // Виключено пункт з номером (літерою), який у цьому переліку вже був, — це примітка про новий перелік («{Пункт 1 частини третьої …}»).
+        const at = levels.findIndex((x) => isLetterNum(x.rawNum) === (typeof k === 'string'));
+        if (at >= 0 && alreadyListed(levels[at], k)) levels = levels.slice(at + 1);
+        else excluded.add(k);
+      }
+    };
+    // «2) … / {Пункт 3 … виключено} / Абзац … / 4) …»: примітка стоїть перед самим абзацом.
+    for (let j = i - 1; j >= 0 && lines[j].kind === 'meta'; j--) readNote(lines[j].text);
     for (let j = i + 1; j < lines.length && levels.length; j++) {
       const l = lines[j];
       const lead = l.kind === 'meta' ? splitLeadNotes(l.text) : null;
       if (l.kind === 'meta') {
-        for (const k of excludedPoints(cyrillicLook(l.text.trim()))) {
-          // Виключено пункт з номером, який у цьому переліку вже був, — це примітка про новий перелік («{Пункт 1 частини третьої …}»).
-          const at = levels.findIndex((x) => !isLetterNum(x.rawNum));
-          if (at >= 0 && k <= leadingInt(normalizeNum(levels[at].rawNum))) levels = levels.slice(at + 1);
-          else excluded.add(k);
-        }
+        readNote(l.text);
         if (!lead) continue;
       }
       const kind = lead ? lead.kind : l.kind;
@@ -885,6 +906,13 @@ export function parseStructure(text) {
         continue;
       }
       if ((m = letterLine.match(LETTER_RE)) && chain.some((x) => x.type === 'point')) {
+        // «а) …: / 1) …: / а) …; / б) …; / 2) …» — літери під «1)», після яких є «2)», — його підпункти, а не нові пункти.
+        const sub = chain.find((x) => x.type === 'subpoint' && !isLetterNum(x.rawNum) && isLetterNum(x.parent.rawNum) && x.parent.parent?.type === 'para');
+        const item = sub && chain.find((x) => x.type === 'item' && x.parent === sub);
+        if (item ? continuesList(item, m[1], new Set()) && Number(nextNumber(i)) === Number(sub.rawNum) + 1 : sub && m[1] === 'а' && top() === sub && /:$/.test(sub.lastText || '')) {
+          addLine(open('item', m[1], l.n, popTo((x) => x === sub)), l);
+          continue;
+        }
         const parent = popTo((x) => x.type === 'point');
         if (parent.rawNum != null && /^\p{L}/u.test(parent.rawNum) && parent.parent?.type === 'para') {
           // Пункти з літерами в частині («що передбачає: а) …; б) …»): наступна літера — новий пункт, а не підпункт.
@@ -1632,15 +1660,13 @@ function locateIn(scopeNode, steps) {
       continue;
     }
     // «а) власні повноваження: / 1) …; / 2) …»: підпункти пункту «а» закон і примітки порталу часом називають пунктами частини («{Пункт 2
-    // частини першої статті 36 …}» у 280/97-вр). Такий підпункт один — він, з поясненням; кілька — «неоднозначно», а не «немає».
+    // частини першої статті 36 …}» у 280/97-вр). Не «немає», але й не «є»: названо інший вид елемента, під якою він літерою — не сказано.
     const nested = !found.length && step.type === 'point' ? numberedUnderLetters(cur, step) : [];
-    if (nested.length === 1) {
-      cur = nested[0];
-      note = [note, `Пункти тут позначено літерами; ${displayNum(cur.num)}) — ${nodeLabel(cur)} пункту «${displayNum(cur.parent.num)}».`].filter(Boolean).join(' ');
-      continue;
-    }
     if (nested.length) {
-      return { found: false, at: cur, want: step, reason: 'ambiguous', available: `Таких елементів кілька: ${nested.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання` };
+      return {
+        found: false, at: cur, want: step, reason: 'ambiguous',
+        available: `Пункти тут позначено літерами, а «${displayNum(step.num)})» є серед їхніх підпунктів: ${nested.slice(0, 10).map(nodePath).join('; ')}. Уточніть посилання (підпункт якого пункту)`,
+      };
     }
     if (!found.length) return { found: false, at: cur, want: step, reason: 'not_found', available: availableText(step.type, all) };
     // «§ 50 глави 5»: у Регламенті глави нумеруються в кожному розділі заново, а параграфи — наскрізно. Якщо решту посилання

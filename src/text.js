@@ -26,20 +26,30 @@ export function cyrillicLook(s) {
   return String(s).replace(/[\p{L}]+/gu, (w) => (/[A-Za-zÏï]/.test(w) && /[БГҐДЄЖЗИЙЛПУФЦЧШЩЬЮЯбвгґдєжзийклмнптфцчшщьюя]/.test(w) ? [...w].map((c) => LOOKALIKE.get(c) ?? c).join('') : w));
 }
 
+/** Усі схожі латинські літери — українськими: лише для номерів («a)» → «а)»), не для тексту. */
+export const cyrillicNum = (s) => String(s ?? '').replace(/./gu, (c) => LOOKALIKE.get(c) ?? c);
+
+/** Літери підпунктів у порядку абетки. */
+export const LIST_LETTERS = 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя';
+
 /** Літера підпункту на початку рядка: «б) …», «a) …» (латинська) → «б», «a»; інший рядок — null. */
 const listLetter = (t) => t.match(/^([a-zïа-щьюяєіїґ])\)\s/u)?.[1] ?? null;
 
 /**
  * Літерні підпункти, набрані латинською літерою в українському переліку («a) …; б) …; в) …»), → Map(індекс рядка → українська
  * літера). Перелік — рядки з літерами від «а)» до наступного «а)», статті чи розділу. Якщо в ньому є літера, якої в українській
- * абетці немає («b)», «d)»), або немає жодної української, — він латинський, і його не змінюємо.
+ * абетці немає («b)», «d)»), або немає жодної української, — він латинський, і його не змінюємо. Так само літеру, що стоїть не за
+ * абеткою: «i)» між «а)» і «б)» — римський номер, а не підпункт «і».
  */
 export function latinListLetters(lines) {
   const out = new Map();
   let run = [];
   const flush = () => {
     if (run.some((x) => /[а-яєіїґ]/u.test(x.c)) && run.every((x) => /[а-яєіїґ]/u.test(x.c) || LOOKALIKE.has(x.c))) {
-      for (const x of run) if (LOOKALIKE.has(x.c)) out.set(x.i, LOOKALIKE.get(x.c));
+      const at = run.map((x) => LIST_LETTERS.indexOf(LOOKALIKE.get(x.c) ?? x.c));
+      run.forEach((x, k) => {
+        if (LOOKALIKE.has(x.c) && (k === 0 || at[k - 1] < at[k]) && (k === run.length - 1 || at[k] < at[k + 1])) out.set(x.i, LOOKALIKE.get(x.c));
+      });
     }
     run = [];
   };

@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyAll, parseInstructions } from '../src/amendments.js';
 import { suspensionOf } from '../src/check-references.js';
+import { draftAmendments, draftView } from '../src/draft-amendments.js';
 import { locate, parseStructure } from '../src/structure.js';
 import { cyrillicLook, extractArticle, outline } from '../src/text.js';
 
@@ -61,7 +62,7 @@ test('примітки з латинською літерою читаються
   const law = parseStructure([
     'ЗАКОН УКРАЇНИ', 'Про вигадану підтримку',
     'Стаття 1. Мета', '1. Закон визначає мету.', '2. Мету уточнює міністерство.',
-    `{Дію ${C.toLowerCase()}татті 1 зупинено до 1 січня 2027 року згідно із Законом № 1-IX від 01.01.2026}`,
+    `{Дi${'ю'} ${C.toLowerCase()}татті 1 зупинено до 1 січня 2027 року згідно із Законом № 1-IX від 01.01.2026}`, // і «i» в «Дію» — латинська
     `{${C}таттю 2 виключено на підставі Закону № 2-IX від 01.02.2026}`,
     'Стаття 3. Чинність', '1. Закон набирає чинності з дня опублікування.',
   ].join('\n'));
@@ -92,4 +93,56 @@ test('перелік, де всі літери латинські («a), b), c)�
   const p1 = found(doc, 'пункт 1 частини першої статті 1').node;
   assert.equal(p1.children.length, 0);
   assert.equal(p1.own.length, 4);
+});
+
+test('римські «i)», «ii)» між «а)» і «б)» — не підпункт «і»: літера стоїть не за абеткою', () => {
+  const doc = parseStructure(['ЗАКОН УКРАЇНИ', 'Про вигадану підтримку', 'Стаття 1. Умови', '1. Умовами підтримки є:', '1) для підприємств:',
+    'а) вигаданий внесок:', '\u0069) у грошах;', '\u0069\u0069) у майні;', 'б) вигадана звітність.'].join('\n'));
+  assert.equal(locate(doc, 'підпункт «і» пункту 1 частини першої статті 1').found, false);
+  assert.match(found(doc, 'підпункт «а» пункту 1 частини першої статті 1').text, /у грошах;\nii\) у майні;$/);
+});
+
+/** Текст змін за новою редакцією елемента вигаданого закону LAW. */
+async function drafted(element, text, law = LAW) {
+  const card = { nreg: '9000-20', nazva: 'Про вигадану підтримку', status: 5, orgdat: 20200101, orgnum: '9000-IX', poddat: 20200101, types: '1', org: 1, eds: [{ datred: 20200101 }] };
+  const client = { peekCard: () => card, hasText: () => true, getCard: async () => card, getText: async () => ({ text: law, edition: '20200101' }) };
+  return draftView(await draftAmendments({ nreg: '9000-20', changes: [{ element, text }], client }));
+}
+
+test('draft_amendments: стаття, набрана з латинською «C», — номер не подвоюється і сама літера не стає зміною', async () => {
+  for (const first of [C, 'С']) { // скопійовано з порталу (латинська) чи набрано українською
+    const v = await drafted('стаття 22', `${first}таття 22. Державна підтримка\n1. Підтримка надається за договором.\n2. Договір укладається на три роки.`);
+    assert.equal(v.items[0].verified, true, JSON.stringify(v.items[0]));
+    assert.match(v.text, /слово «рік» замінити словами «три роки»/);
+    assert.doesNotMatch(v.text, /таття 22\.|[A-Za-z]таття/u);
+  }
+  // Стаття викладається повністю — з українською літерою.
+  const full = await drafted('стаття 22', `${C}таття 22. Державна підтримка\n1. Підтримка надається за договором на рік.`);
+  assert.match(full.text, /викласти в такій редакції:\n«Стаття 22\. Державна підтримка\n1\. Підтримка надається за договором на рік\.»/);
+  assert.equal(full.items[0].verified, true, JSON.stringify(full.items[0]));
+});
+
+test('draft_amendments: підпункт «a)» з латинською літерою і нова редакція з українською «а)» — той самий номер', async () => {
+  const law = ['ЗАКОН УКРАЇНИ', 'Про вигадану підтримку', 'Стаття 1. Умови', '1. Умовами підтримки є:', '1) для підприємств:', `${a}) реєстрація у вигаданому реєстрі;`, 'б) вигадана звітність.'].join('\n');
+  const v = await drafted('підпункт «а» пункту 1 частини першої статті 1', 'а) реєстрація у вигаданому кадастрі;', law);
+  assert.equal(v.items[0].verified, true, JSON.stringify(v.items[0]));
+  assert.match(v.text, /слово «реєстрі» замінити словом «кадастрі»/);
+});
+
+test('check_amendments: назва статті з латинською «C» — номер у новій назві не подвоюється', () => {
+  const law = parseStructure(LAW);
+  const restate = (name) => applyAll(law, parseInstructions(`1. Внести до Закону України «Про вигадану підтримку» такі зміни:\n1) назву статті 22 викласти в такій редакції:\n«${name}».`).instructions)[0];
+  for (const name of ['Вигадані гранти', 'Стаття 22. Вигадані гранти', `${C}таття 22. Вигадані гранти`]) {
+    const r = restate(name);
+    assert.equal(r.status, 'ok', JSON.stringify(r.problems));
+    assert.match(r.newText, /^.таття 22\. Вигадані гранти$/u);
+  }
+  assert.equal(restate(`${C}таття 23. Вигадані гранти`).status, 'numbering');
+});
+
+test('цифри в номері статті з латинською «C» — не входження цифр у тексті', () => {
+  const law = parseStructure(LAW.replace('на рік.', 'на 22 дні.'));
+  const [r] = applyAll(law, parseInstructions('1. Внести до Закону України «Про вигадану підтримку» такі зміни:\n1) у статті 22 цифри «22» замінити цифрами «30».').instructions);
+  assert.equal(r.status, 'ok', JSON.stringify(r.problems));
+  assert.match(r.newText, /таття 22\. Державна підтримка[^]*на 30 дні\.$/);
 });

@@ -74,7 +74,7 @@ const noteShown = (text) => {
   return t.length > 140 ? `${t.slice(0, 139)}…` : t;
 };
 function suspensionNote(node) {
-  const n = (node?.notes || []).find((x) => SUSPENDED_NOTE.test(String(x.text || '')));
+  const n = (node?.notes || []).find((x) => SUSPENDED_NOTE.test(noteText(x)));
   return n ? noteShown(n.text) : null;
 }
 
@@ -99,8 +99,8 @@ function suspendedNodes(doc) {
   const map = new Map();
   const walk = (x) => {
     for (const note of x.notes || []) {
-      const text = String(note.text || '');
-      const steps = SUSPENDED_NOTE.test(text) && suspensionTarget(noteText(note));
+      const text = noteText(note);
+      const steps = SUSPENDED_NOTE.test(text) && suspensionTarget(text);
       if (!steps) continue;
       for (let a = x; a && a.type !== 'body' && a.type !== 'attachment'; a = a.parent) {
         if (!namesNode(steps, a)) continue;

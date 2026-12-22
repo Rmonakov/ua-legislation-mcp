@@ -2624,7 +2624,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     // без «Стаття 292.» — номер лишається з чинного заголовка.
     const content = (ins.content?.[0] ?? '').replace(/\s+/gu, ' ').trim();
     const own = loc.owner;
-    const head = content.match(/^(Стаття|Глава|Розділ|Підрозділ)\s+([^\s.]+)\.?(?:\s|$)/iu);
+    const head = cyrillicLook(content).match(/^(Стаття|Глава|Розділ|Підрозділ)\s+([^\s.]+)\.?(?:\s|$)/iu);
     const wasLen = cyrillicLook(oldText).match(/^(?:Стаття|Глава|Розділ|Підрозділ)\s+[^\s.]+\.?\s*/iu)?.[0].length;
     if (head) {
       const have = [own.num, own.rawNum].filter(Boolean).map((x) => String(x).toUpperCase());
@@ -3114,6 +3114,10 @@ function applyInsert(doc, ins, draft, renumber = null) {
     if (!consecutive) return result(ins, 'numbering', { ...base, problems: [`номери нових елементів (${nums.join(', ')}) не йдуть підряд`] });
     if (line == null) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
     return done({ kind: 'before', line, add: contents }, { type, parent, nums, count, mid: true });
+  }
+  // «Частину першу … доповнити пунктом 10», а пункти в ній — «а) …», «б) …» з підпунктами «1)», «2)»: до якої літери, не сказано.
+  if (type === 'point' && nums.every(plainInt) && sibs.length && sibs.every((c) => /^\p{L}/u.test(String(c.num)))) {
+    return result(ins, 'unrecognized', { ...base, problems: [`пункти в «${p.path}» позначено літерами (${sibs.map((c) => c.num).join(', ')}) — уточніть, підпункти якого пункту доповнюють`] });
   }
   const problems = [];
   const notes = [];
