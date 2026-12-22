@@ -316,8 +316,32 @@ test('злитий номер у кінці переліку («161.» післ�
   const [ins] = apply(tail, 'постанови Кабінету Міністрів України від 1 березня 2023 р. № 1', '1) в абзаці другому пункту 16 слово «закритий» замінити словом «вільний».');
   assert.equal(ins.status, 'unrecognized', show(ins));
   assert.match(ins.problems.join(' '), /пункт 16¹/);
+  // Пункт 10 виключено (лишилася примітка чи й нічого): «11.» після «9.» — справжній пункт 11, а не 1¹.
+  for (const gone of [['{Пункт 10 виключено на підставі Постанови КМ № 9 від 01.02.2024}'], []]) {
+    const gap = parseStructure([...list(9), ...gone, '11. Архів веде громада.', 'Архів відкритий.'].join('\n'));
+    assert.equal(locate(gap, 'абзац другий пункту 11').found, true);
+    assert.equal(lostSup(gap, 'абзац другий пункту 1'), null, String(gone));
+    assert.equal(lostSup(gap, 'абзац другий пункту 1', { digits: ['1'] }), null, String(gone));
+  }
+  const allGone = parseStructure([...list(1), '{Пункти 2-10 виключено на підставі Постанови КМ № 9 від 01.02.2024}', '11. Архів веде громада.', 'Архів відкритий.'].join('\n'));
+  assert.equal(lostSup(allGone, 'абзац другий пункту 1'), null);
+  // Два злиті номери поспіль: 16¹ і 16².
+  const two = parseStructure([...list(16), '161. Архів веде громада.', '162. Архів веде рада.', 'Архів відкритий.'].join('\n'));
+  assert.equal(lostSup(two, 'абзац другий пункту 16')?.label, 'пункт 16²');
   const real = parseStructure([...list(161), 'Архів відкритий.'].join('\n'));
   assert.equal(lostSup(real, 'абзац другий пункту 16', { digits: ['1'] }), null);
+});
+
+test('справжні пункти 11 і 15 — не 1¹ і 1⁵: сусідній пункт виключено; наскрізна нумерація за розділами', async () => {
+  const two = new Set([15, 17]);
+  const items = Array.from({ length: 20 }, (_, i) => i + 1).flatMap((n) => (n === 14 ? ['{Пункт 14 виключено на підставі Постанови КМ № 9 від 01.02.2024}'] : [`${n}. Журнал ${n} веде рада.`, ...(two.has(n) ? ['Журнал закритий.'] : [])]));
+  const gap = parseStructure([...KMU_TEXT.slice(0, 6), ...items].join('\n'));
+  const [a] = apply(gap, 'постанови Кабінету Міністрів України від 1 березня 2023 р. № 1', '1) в абзаці другому пункту 1 слово «закритий» замінити словом «вільний».');
+  assert.equal(a.status, 'no_element', show(a));
+  const parted = parseStructure([...KMU_TEXT.slice(0, 6), 'I. Облік', ...Array.from({ length: 10 }, (_, i) => `${i + 1}. Журнал ${i + 1} веде рада.`), 'II. Архів', '11. Архів веде громада.', 'Архів відкритий.', '12. Архів звіряють.'].join('\n'));
+  assert.equal(locate(parted, 'пункт 11 розділу II').found, true);
+  for (const digits of [[], ['1']]) for (const absentOnly of [true, false]) assert.equal(lostSup(parted, 'пункт 1 розділу II', { digits, absentOnly }), null);
+  assert.equal(lostSup(parted, 'абзац другий пункту 1'), null);
 });
 
 test('цифри «2 10» складаються у два номери, хоч зміна виконується і в 166¹; елемент є і з одною, і з іншою маленькою цифрою — названо всі', () => {
