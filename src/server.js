@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { VERSION } from './config.js';
 import { RadaError } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
-import { changedFragment, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
+import { changedFragment, countDiffers, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
@@ -187,7 +187,7 @@ const FUTURE_LONG_LINE = 200;
  * Тексти майбутніх редакцій портал віддає звичайним шляхом /edРРРРММДД.txt (умовні дати 3000010N для «дата не визначена»);
  * вони незмінні й кешуються назавжди. Якщо текст отримати не вдалося — так і кажемо (не видаємо неперевірене за перевірене).
  */
-async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
+export async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
   const list = editions.slice(0, FUTURE_MAX_EDITIONS);
   const out = ['', '---', 'Майбутні редакції — перевірено порівнянням цього елемента:'];
   const lines = (arr) => arr.slice(0, FUTURE_MAX_LINES).map((l) => `    ${l}`).join('\n') + (arr.length > FUTURE_MAX_LINES ? `\n    … (ще рядків: ${arr.length - FUTURE_MAX_LINES})` : '');
@@ -201,6 +201,20 @@ async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
       if (lost) {
         // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є: не кажемо «немає» (правило 8).
         out.push(`• ${label}: не вдалося перевірити — розбір цієї редакції не виділив елемента, хоча рядок «${lost.length > 120 ? `${lost.slice(0, 119)}…` : lost}» у ній є. Не робіть висновку щодо цієї редакції без перевірки: get_act_text з edition=${e.date} і find; офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      if (!f.found && f.ambiguous) {
+        // Місце елемента в тій редакції неоднозначне — це не «немає» (правило 8).
+        out.push(`• ${label}: не вдалося перевірити — ${f.error.replace(/\.$/, '')}. Не робіть висновку щодо цієї редакції без перевірки; офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      if (!f.found && f.unverifiable) {
+        // У тій редакції перед ним є виключені (лишилися примітки), тож номер може бути за іншою лічбою, — це не «немає» (правило 8).
+        out.push(`• ${label}: не вдалося перевірити. ${f.countNote || f.error} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      if (countDiffers(r, f)) {
+        out.push(`• ${label}: не вдалося перевірити — абзац з цим номером у ній є лише за іншою лічбою. ${f.countNote || r.countNote} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
         continue;
       }
       if (!f.found) {

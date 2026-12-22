@@ -9,6 +9,7 @@ import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, siteLink, summarizeCard } from './format.js';
 import { buildRows } from './make-table.js';
 import { comparableText, displayNum, lawType, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
+import { cyrillicLook, cyrillicNum } from './text.js';
 
 export const MAX_CHANGES = 20;
 // Більше окремих змін в одному елементі — «викласти в такій редакції».
@@ -397,25 +398,31 @@ function cleanNew(text) {
 const sameText = (a, b) => comparableText(a).replace(/\s+/g, ' ').trim() === comparableText(b).replace(/\s+/g, ' ').trim();
 
 /**
- * План для одного елемента: {mode: 'words'|'restate'|'delete'|'same', edits?, newText, reason?}.
+ * План для одного елемента: {mode: 'words'|'restate'|'delete'|'same', edits?, newText, full, reason?}; full — для «викласти».
  * Номер елемента лишається тим самим: інший номер — перенумерація, яку сервер поки не складає.
  */
 function planElement(oldText, rawNew) {
   let newText = cleanNew(rawNew);
   if (!newText || /^(?:виключити|виключено)\.?$/iu.test(newText)) return { mode: 'delete', newText: '' };
-  const oldNum = oldText.match(NUM_RE)?.[0]?.trim() || '';
-  const newNum = newText.match(NUM_RE)?.[0]?.trim() || '';
-  if (oldNum && !newNum) newText = `${oldNum} ${newText}`;
+  // Номер порівнюємо без різниці між схожими латинськими й українськими літерами: чинний текст людина часто копіює з порталу, а там буває
+  // «Cтаття 22.» чи «a)» з латинською літерою. Слова порівнюємо з чинним записом номера, щоб сама літера не стала зміною.
+  const wasHead = cyrillicLook(oldText).match(NUM_RE)?.[0] || '';
+  const newHead = cyrillicLook(newText).match(NUM_RE)?.[0] || '';
+  const oldNum = wasHead.trim();
+  const newNum = newHead.trim();
+  const full = `${newNum ? '' : `${oldNum} `}${newHead}${newText.slice(newHead.length)}`.trim();
+  if (oldNum && !newNum) newText = full;
+  else if (oldNum && cyrillicNum(oldNum) === cyrillicNum(newNum)) newText = `${oldText.slice(0, wasHead.length)}${newText.slice(newHead.length)}`;
   else if (oldNum && newNum && comparableText(oldNum).replace(/\s+/g, '') !== comparableText(newNum).replace(/\s+/g, '')) {
     return { error: `номер у новій редакції («${newNum}») інший, ніж у чинній («${oldNum}»): перенумерацію сервер поки не складає — подайте текст з тим самим номером` };
   }
   if (sameText(oldText, newText)) return { mode: 'same', newText };
   const w = wordEdits(oldText, newText);
   if (w.same) return { mode: 'same', newText };
-  if (w.restate) return { mode: 'restate', newText, reason: w.restate };
+  if (w.restate) return { mode: 'restate', newText: full, reason: w.restate };
   const list = instructionsFor(w.edits, oldText);
-  if (!list) return { mode: 'restate', newText, reason: 'зміни не вдалося прив\'язати до однозначних слів' };
-  return { mode: 'words', newText, list };
+  if (!list) return { mode: 'restate', newText: full, reason: 'зміни не вдалося прив\'язати до однозначних слів' };
+  return { mode: 'words', newText, full, list };
 }
 
 /** Нова редакція в лапках: «…» навколо всього тексту (абзаци — окремими рядками). */
@@ -494,6 +501,11 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
       it.error = `елемент не знайдено: ${loc.error}`;
       continue;
     }
+    // Абзац, який є лише разом із рядками пунктів: номери для «виключити», «вважати» за такою лічбою сервер не складає.
+    if (loc.count?.kind === 'whole') {
+      it.error = `лічба абзаців непевна: ${loc.countNote} Подайте нову редакцію всього елемента, у якому стоїть цей абзац`;
+      continue;
+    }
     it.node = loc.node;
     it.path = nodePath(loc.node);
     it.eId = loc.eId;
@@ -531,7 +543,7 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     res = verify(rep, doc, ready, index, dicts);
     const retry = ready.filter((x) => !x.verified && x.plan.mode === 'words');
     if (!retry.length) break;
-    for (const x of retry) x.plan = { mode: 'restate', newText: x.plan.newText, reason: `пословні зміни не дали точно нової редакції (${x.verifyError})` };
+    for (const x of retry) x.plan = { mode: 'restate', newText: x.plan.full, reason: `пословні зміни не дали точно нової редакції (${x.verifyError})` };
   }
   // Неперевірене до тексту змін не входить (правило 8): текст — лише з перевірених елементів, і ще раз перевірений.
   const tried = rep.items.filter((x) => x.plan && x.plan.mode !== 'same');

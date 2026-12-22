@@ -325,6 +325,11 @@ test('stdio: інструменти, інструкції й робочі вик
     assert.match(text(upd), /Про стандартизацію — Верховна Рада України; Закон від 05\.06\.2014 № 1315-VII\n   nreg 1315-18 \| Чинний \| редакція від 28\.08\.2025/);
     assert.match(text(upd), /збігів: 1/);
 
+    // #197: абзац після підпунктів «а) …» — «восьмий» разом із ними (офіційний текст Положення, пункт 5).
+    const eighth = text(await client.callTool({ name: 'get_act_text', arguments: { nreg: '731-92-п', element: 'абзац восьмий пункту 5 Положення' } }));
+    assert.match(eighth, /---\n(?!\p{L}\d?\))[^\n]+\n---/u);
+    assert.match(eighth, /рахувати абзаци разом із рядками пунктів .* а без них абзаців тут 2\. Перевірте, чи це той абзац/);
+
     const bad = await client.callTool({ name: 'get_act_card', arguments: { nreg: 'no-such' } });
     assert.equal(bad.isError, true);
     assert.match(text(bad), /не знайдено/);

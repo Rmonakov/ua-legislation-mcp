@@ -14,6 +14,57 @@ export function normalizeArticleId(id) {
   return s;
 }
 
+// Латинські літери, які на око не відрізнити від українських: портал зрідка набирає ними перше слово («Cтаття 22.» у 156-19).
+const LOOKALIKE = new Map([...'ABCEHIKMOPTXÏaceiopxyï'].map((c, i) => [c, 'АВСЕНІКМОРТХЇасеіорхуї'[i]]));
+
+/**
+ * Той самий рядок з українськими літерами замість схожих латинських — лише у словах, де є й суто українська літера («Cтаття»,
+ * «Pозділ», «деcятий»; римські «ІV» і латинські слова не змінюються). Довжина та сама. Тільки для розпізнавання: людині
+ * показуємо рядок так, як його подає портал.
+ */
+export function cyrillicLook(s) {
+  return String(s).replace(/[\p{L}]+/gu, (w) => (/[A-Za-zÏï]/.test(w) && /[БГҐДЄЖЗИЙЛПУФЦЧШЩЬЮЯбвгґдєжзийклмнптфцчшщьюя]/.test(w) ? [...w].map((c) => LOOKALIKE.get(c) ?? c).join('') : w));
+}
+
+/** Усі схожі латинські літери — українськими: лише для номерів («a)» → «а)»), не для тексту. */
+export const cyrillicNum = (s) => String(s ?? '').replace(/./gu, (c) => LOOKALIKE.get(c) ?? c);
+
+/** Літери підпунктів у порядку абетки. */
+export const LIST_LETTERS = 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя';
+
+/** Літера підпункту на початку рядка: «б) …», «a) …» (латинська) → «б», «a»; інший рядок — null. */
+const listLetter = (t) => t.match(/^([a-zïа-щьюяєіїґ])\)\s/u)?.[1] ?? null;
+
+/**
+ * Літерні підпункти, набрані латинською літерою в українському переліку («a) …; б) …; в) …»), → Map(індекс рядка → українська
+ * літера). Перелік — рядки з літерами від «а)» до наступного «а)», статті чи розділу. Якщо в ньому є літера, якої в українській
+ * абетці немає («b)», «d)»), або немає жодної української, — він латинський, і його не змінюємо. Так само літеру, що стоїть не за
+ * абеткою, і «i)», після якої йде «ii)», — це римський номер, а не підпункт «і».
+ */
+export function latinListLetters(lines) {
+  const out = new Map();
+  let run = [];
+  const flush = () => {
+    if (run.some((x) => /[а-яєіїґ]/u.test(x.c)) && run.every((x) => /[а-яєіїґ]/u.test(x.c) || LOOKALIKE.has(x.c))) {
+      const at = run.map((x) => LIST_LETTERS.indexOf(LOOKALIKE.get(x.c) ?? x.c));
+      run.forEach((x, k) => {
+        if (LOOKALIKE.has(x.c) && !x.roman && (k === 0 || at[k - 1] < at[k]) && (k === run.length - 1 || at[k] < at[k + 1])) out.set(x.i, LOOKALIKE.get(x.c));
+      });
+    }
+    run = [];
+  };
+  lines.forEach((l, i) => {
+    if (l.kind === 'article' || l.kind === 'section') flush();
+    const c = l.kind === 'text' && !l.quoted ? listLetter(l.text.trim()) : null;
+    if (/^ii\)/.test(l.text.trim()) && run.at(-1)?.c === 'i') run.at(-1).roman = true;
+    if (!c) return;
+    if (c === 'a' || c === 'а') flush();
+    run.push({ i, c });
+  });
+  flush();
+  return out;
+}
+
 const ARTICLE_RE = /^стаття\s+([^\s.]+(?:\s*[-‐-―]\s*\d+)?)/;
 // «§ 32. Загальні вимоги» (Регламент Кабінету Міністрів) — параграф.
 const SECTION_RE = /^(?:(?:розділ|глава|параграф|підрозділ|книга)(?:\s|$)|§\s*\d)/u;
@@ -31,8 +82,9 @@ const GOES_ON_RE = /^\s+(?:(?!виключен)[а-щьюяєіїґ]|["«“][^"
  * Якщо вважати такий рядок заголовком, елемент, у якому він стоїть, на ньому обривається, і решта тексту зникає.
  */
 export function headingOf(line) {
-  const t = String(line).trim();
-  if (!/^[\p{Lu}§]/u.test(t)) return null;
+  const raw = String(line).trim();
+  if (!/^[\p{Lu}§]/u.test(raw)) return null;
+  const t = raw.replace(/^\p{L}+/u, cyrillicLook); // «Cтаття 22.», «Pозділ II» з латинською літерою
   const low = t.toLowerCase();
   const m = low.match(ARTICLE_RE);
   if (m) return GOES_ON_RE.test(t.slice(m[0].length)) ? null : { kind: 'article', articleId: normalizeArticleId(m[1]) };
