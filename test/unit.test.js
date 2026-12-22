@@ -326,10 +326,38 @@ test('інструкції сервера: головне — у перших 51
   assert.ok(SERVER_INSTRUCTIONS.length + 1 + feedbackInstruction().length < 4096);
   // Правила, що раніше обрізалися на 4096 (наслідки змін, текст змін до власного проєкту, агрегатори), і решта підказок про інструменти.
   for (const s of ['Агрегатори', 'check_amendment_effects', 'draft_amendments', 'get_act_links', 'search_acts']) assert.ok(SERVER_INSTRUCTIONS.includes(s), s);
+  // «НЕМАЄ» від будь-якої перевірки — ще не зауваження: спершу find у тій самій редакції; помилився сервер — блок для розробників.
+  const rule6 = SERVER_INSTRUCTIONS.split('\n').find((l) => l.startsWith('6. '));
+  for (const s of ['НЕМАЄ', 'check_references', 'check_project', 'find', 'у тій самій редакції', 'зауваження не пиши', '«Для розробників сервера»', 'nreg', 'без тексту людини']) assert.ok(rule6.includes(s), s);
   // Навичка: «елемента немає» — лише після перегляду статті цілком.
   const base = fs.readFileSync(new URL('../skills/npa-ofitsiini-dzherela/SKILL.md', import.meta.url), 'utf8');
   assert.match(base, /спершу переглядаємо цілком статтю \(get_act_text з article\)/);
   assert.doesNotMatch(base, /не шукаємо його іншими способами/);
+});
+
+test('методики: «немає» від сервера — спершу перевірка пошуком і блок «Для розробників сервера», однаково в усіх темах', async () => {
+  const { GUIDE_TOPICS, guideText } = await import('../src/guides.js');
+  const sections = [];
+  for (const t of GUIDE_TOPICS) {
+    const text = guideText(t).replace(/\r\n/g, '\n');
+    const m = text.match(/\n## (\d+[а-я])\. («Немає» від сервера — спершу перевірити пошуком\n[\s\S]*?)(?=\n## )/u);
+    assert.ok(m, `${t}: розділ є`);
+    const [whole, num, body] = m;
+    assert.match(body, /get_act_text` з `find`/, t);
+    assert.match(body, /ту саму редакцію/, t);
+    assert.match(body, /зауваження не пишемо/, t);
+    assert.match(body, /«не перевірено», а не «немає» і не «є»/, t);
+    // Зразок блоку: рівно п'ять полів, без тексту людини.
+    const sample = body.match(/```\nДля розробників сервера\n([\s\S]*?)\n```/);
+    assert.ok(sample, `${t}: зразок блоку`);
+    assert.deepEqual(sample[1].split('\n').map((l) => l.split(':')[0]), ['- Інструмент', '- Акт (nreg)', '- Редакція', '- Елемент', '- Що показав find'], t);
+    assert.match(body, /Тексту людини в блоці немає/, t);
+    assert.match(body, /send_feedback/, t);
+    // Крок стоїть у порядку роботи, а не лише в окремому розділі.
+    assert.match(text.replace(whole, ''), new RegExp(`розділ(?:у|ом)? ${num}(?![\\p{L}\\d])`, 'u'), `${t}: посилання на розділ ${num}`);
+    sections.push(body.trim());
+  }
+  for (const s of sections) assert.equal(s, sections[0], 'текст розділу однаковий в усіх навичках');
 });
 
 test('методики в сервері: кожна навичка доступна через get_guide, без заголовка YAML', async () => {
