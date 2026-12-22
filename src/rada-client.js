@@ -4,7 +4,7 @@ import path from 'node:path';
 import { USER_AGENT } from './config.js';
 import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
-import { encodeNregPath, fmtDate, safeName, todayYmd } from './format.js';
+import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
 import { currentKey, currentPortalErrors } from './request-context.js';
 
@@ -33,10 +33,17 @@ function withDoc(err, nreg, edition = null, extra = {}) {
   return err;
 }
 
-/** 404 на текст редакції, яку картка називає, — не «редакції немає»: так і кажемо. Решта помилок — без змін. */
+/** Лічильник відмов порталу для журналу звернень: лише код HTTP. */
+function countPortalError(portalErrors, status) {
+  if (portalErrors) portalErrors[status] = (portalErrors[status] || 0) + 1;
+}
+
+/** 404 на текст редакції, яку картка називає, — не «редакції немає», а відмова: так і кажемо, і в журналі рахуємо. Решта помилок — без змін. */
 function textError(err, nreg, edition, listed) {
   if (!(err instanceof RadaError && err.kind === 'not_found' && edition && listed)) return withDoc(err, nreg, edition);
-  const e = new RadaError('not_found', `Портал не віддав тексту редакції від ${fmtDate(edition)} (HTTP 404), хоча в картці «${nreg}» ця редакція є.`, 404);
+  countPortalError(currentPortalErrors(), 404);
+  const which = isUndeterminedDate(edition) ? 'редакції, дату якої ще не визначено' : `редакції від ${fmtDate(edition)}`;
+  const e = new RadaError('not_found', `Портал не віддав тексту ${which} (HTTP 404), хоча в картці «${nreg}» ця редакція є.`, 404);
   return withDoc(e, nreg, edition, { editionListed: true });
 }
 
@@ -423,8 +430,8 @@ export class RadaClient {
         );
       }
       this._addUsage(1, res.wireBytes || res.body.length);
-      // Для журналу звернень — лише код. 404 не рахуємо: це відповідь «такого документа немає», а не відмова порталу.
-      if (portalErrors && res.status >= 400 && res.status !== 404) portalErrors[res.status] = (portalErrors[res.status] || 0) + 1;
+      // Для журналу звернень — лише код. 404 тут не рахуємо: здебільшого це «такого документа немає», а не відмова (виняток — textError).
+      if (res.status >= 400 && res.status !== 404) countPortalError(portalErrors, res.status);
 
       if (res.status === 429) {
         this._cooldownUntil = Date.now() + 60_000;
@@ -634,7 +641,7 @@ export class RadaClient {
       throw withDoc(err, nreg, edition, edition ? { editionUnknown: true } : {}); // картки немає, але редакцію, про яку питали, у поясненні назвемо
     }
     const ed = edition || (card.poddat ? String(card.poddat) : null);
-    let listed = !edition; // поточну редакцію назвала сама картка (poddat)
+    let listed = !edition || edition === String(card.poddat); // поточну редакцію називає сама картка (poddat)
     if (edition && Array.isArray(card.eds) && card.eds.length) {
       listed = card.eds.some((e) => String(e.datred) === edition);
       if (!listed) {

@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
 import { RadaError, retryInBudget } from './rada-client.js';
-import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
+import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
@@ -108,7 +108,7 @@ function portalErrorText(err) {
     : `пошукайте на офіційному сайті самостійно: ${SITE_BASE}`;
   return [
     `${what} Офіційних даних не отримано.`,
-    `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція від ${fmtDate(edition)}, сервер перевірити не зміг.` : ''}`,
+    `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`}, сервер перевірити не зміг.` : ''}`,
     `Що робити: повторіть запит за кілька хвилин або ${self}`,
     "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
   ].join('\n');

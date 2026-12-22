@@ -249,9 +249,21 @@ test('404 на текст редакції, яку картка називає: 
   // Без дати: поточну редакцію назвала картка.
   const current = textOf(await s.call('get_act_text', { nreg: '1315-18' }));
   assert.match(current, /^Портал не віддав тексту редакції від 28\.08\.2025 \(HTTP 404\)/);
+  // Умовної дати бази (01.01.3000 — «ще не визначено») людині не показуємо.
+  fake.state.fail['/laws/show/1315-18/ed30000101.txt'] = [404];
+  const future = textOf(await s.call('get_act_text', { nreg: '1315-18', edition: '30000101' }));
+  assert.match(future, /^Портал не віддав тексту редакції, дату якої ще не визначено \(HTTP 404\), хоча в картці «1315-18» ця редакція є\./);
+  assert.doesNotMatch(future, /01\.01\.3000/);
   // Редакції, якої в картці немає, це не стосується.
   const none = textOf(await s.call('get_act_text', { nreg: '1315-18', edition: '20200101' }));
   assert.match(none, /^У картці «1315-18» немає редакції 20200101\./);
+  // Картка без переліку редакцій: «є» — лише про поточну (poddat), про іншу дату сервер цього не каже.
+  const client = mk();
+  const card = await client.getCard('1315-18');
+  client.getCard = async () => ({ ...card, eds: [] });
+  fake.state.fail = { [old]: [404], [TEXT]: [404] };
+  await assert.rejects(client.getText('1315-18', '20250828'), /хоча в картці «1315-18» ця редакція є/);
+  await assert.rejects(client.getText('1315-18', '20200419'), (e) => e.message === 'Не знайдено (404).');
   assert.doesNotMatch(none, /Це не означає/);
   await s.close();
 });
@@ -508,18 +520,19 @@ test('--check робить рівно один запит і після 500', as
 
 // ─── Журнал звернень і зведення ────────────────────────────────────────────
 
-test('коди відмов порталу рахуються в контексті звернення: з повторами, без 404, з фоновими завантаженнями', async () => {
+test('коди відмов порталу рахуються в контексті звернення: з повторами й фоновими завантаженнями; 404 — лише на текст редакції з картки', async () => {
   const client = mk();
   const a = {};
   const b = {};
-  fake.state.fail = { [TEXT]: [500, 503], '/laws/main/r.tsv': [502], [REG_CARD]: [403] };
+  fake.state.fail = { [TEXT]: [500, 503], '/laws/show/1315-18/ed20200419.txt': [404], '/laws/main/r.tsv': [502], [REG_CARD]: [403] };
   await runWithKey('k1', async () => {
     await assert.rejects(client.getText('1315-18'));
+    await assert.rejects(client.getText('1315-18', '20200419'), (e) => e.kind === 'not_found');
     await assert.rejects(client.getCard('no-such'), (e) => e.kind === 'not_found');
     await runInBackground(() => client.getUpdates());
   }, { portalErrors: a });
   await runWithKey('k2', () => assert.rejects(client.getCard('376-2001-п')), { portalErrors: b });
-  assert.deepEqual(a, { 500: 1, 502: 1, 503: 1 });
+  assert.deepEqual(a, { 404: 1, 500: 1, 502: 1, 503: 1 });
   assert.deepEqual(b, { 403: 1 }, 'чужі відмови — у чужому записі');
 });
 
