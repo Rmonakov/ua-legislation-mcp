@@ -45,6 +45,8 @@ const NOTE_RE = /^примітк[аи](?=[\s.:]|$)/i;
 const APPROVED_RE = /^затверджен(?:о|е|і|ий|а)$/iu;
 const ANNEX_RE = /^Додаток\s*(?:№\s*)?(\d+(?:-\d+)?)?$/u;
 const ENDS_LIST = /[;:,]$/;
+// «а) …:», «а) …, а саме» — далі може йти його власний перелік; після «;» і «.» — ні.
+const OPENS_LIST = /[^;.]$/;
 const ACT_KIND_RE = /^(ПОСТАНОВА|РОЗПОРЯДЖЕННЯ|НАКАЗ|УКАЗ|РІШЕННЯ|ЗАКОН УКРАЇНИ)$/;
 const ENDS_SENTENCE = /[.;:,!?]$/;
 // Санкція статті окремим рядком: «тягне за собою …», «тягнуть за собою …», «тягне накладення …».
@@ -297,13 +299,17 @@ function continuesNumbering(last, next) {
 const isLetterNum = (raw) => /^\p{L}/u.test(String(raw ?? ''));
 // «{Пункт 3 частини другої статті 7 виключено …}», «{Пункти 3 - 5 …}», «{Підпункти 3 і 4 … втратили чинність …}», «{Пункт "а" …}» → номери
 // (числа) і літери. «{Пункт 8-1 …}» — надрядковий номер, а не проміжок: такого в переліку не шукаємо.
-const EXCLUDED_POINT_NOTE = /^\{\s*(?:під)?пункт(и)?\s+((?:\d[\d-]*|["«„“]?\p{Ll}["»“”]?)(?:\s*(?:,|[-–—]|\s[ійта]{1,2}\s)\s*(?:\d[\d-]*|["«„“]?\p{Ll}["»“”]?))*)\s+(?=\p{L}|§)[^}]*?(?:виключ|(?<!№[^}]*)втрати\p{L}+\s+чинн)/iu;
+const EXCLUDED_POINT_NOTE = /^\{\s*(?:під)?пункт(и)?\s+((?:\d[\d-]*|["«„“]?\p{Ll}(?:-\d+)?["»“”]?)(?:\s*(?:,|[-–—]|\s[ійта]{1,2}\s)\s*(?:\d[\d-]*|["«„“]?\p{Ll}(?:-\d+)?["»“”]?))*)\s+(?=\p{L}|§)[^}]*?(?:виключ|(?<!№[^}]*)втрати\p{L}+\s+чинн)/iu;
 const letterAt = (c) => LIST_LETTERS.indexOf(cyrillicNum(c).toLowerCase());
 function excludedPoints(note) {
   const out = [];
   const m = cyrillicLook(note.trim()).match(EXCLUDED_POINT_NOTE);
   if (!m) return out;
   for (const part of m[2].replace(/["«»„“”]/gu, '').split(/\s*,\s*|\s+(?:і|й|та)\s+/u)) {
+    if (/^\p{L}-\d+$/u.test(part) && letterAt(part[0]) >= 0) {
+      out.push(part); // «а-1»
+      continue;
+    }
     const [from, to = from, more] = part.split(/\s*[-–—]\s*/u);
     if (more != null || (to !== from && !m[1])) continue;
     if (/^\d+$/.test(from) && /^\d+$/.test(to)) for (let k = Number(from); k <= Math.min(Number(to), Number(from) + 200); k++) out.push(k);
@@ -312,7 +318,7 @@ function excludedPoints(note) {
   return out;
 }
 /** Чи був номер з примітки (число чи літера) в переліку, останній елемент якого — node: тоді примітка — про новий перелік. */
-const alreadyListed = (node, k) => (typeof k === 'number' ? k <= Math.min(...listBases(node).map(leadingInt)) : letterAt(k) <= letterAt(normalizeNum(node.rawNum)[0]));
+const alreadyListed = (node, k) => (typeof k === 'number' ? k <= Math.min(...listBases(node).map(leadingInt)) : !continuesList(node, k, new Set()));
 
 /** Номери, після яких рахуємо далі: сам останній номер переліку або, якщо він — злитий надрядковий («21» після «2»), і його основний. */
 function listBases(node) {
@@ -617,7 +623,7 @@ export function parseStructure(text) {
     if (!nested) return 'outer';
     let near = true; // рядок одразу після «б)» (примітки не рахуємо)
     let plain = false; // був рядок без номера
-    let opens = /:$/.test(lines[i].text.trim()); // попередній рядок — «…:»: перелік після нього може бути його власним
+    let opens = OPENS_LIST.test(lines[i].text.trim()); // попередній рядок — «…:»: перелік після нього може бути його власним
     let broken = false; // виключено пункт, який тут уже був («{Підпункт 1 …}» після «1)»), чи після рядка без номера: може бути новий перелік
     for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind); j++) {
       const lead = lines[j].kind === 'meta' ? splitLeadNotes(lines[j].text) : null;
@@ -635,7 +641,7 @@ export function parseStructure(text) {
       if (letter === 'а') break;
       if (!letter) plain = true;
       near = false;
-      opens = /:$/.test(t);
+      opens = OPENS_LIST.test(t);
     }
     return 'unsure';
   };
@@ -652,7 +658,7 @@ export function parseStructure(text) {
       for (const k of excludedPoints(text)) {
         // Виключено пункт з номером (літерою), який у цьому переліку вже був, — це примітка про новий перелік («{Пункт 1 частини третьої …}»).
         const at = levels.findIndex((x) => isLetterNum(x.rawNum) === (typeof k === 'string'));
-        if (at >= 0 && alreadyListed(levels[at], k)) levels = levels.slice(at + 1).filter((x) => typeof k === 'number' || !isLetterNum(x.rawNum));
+        if (at >= 0 && alreadyListed(levels[at], k)) levels = levels.slice(at + 1).filter((x) => isLetterNum(x.rawNum) !== (typeof k === 'string') || !alreadyListed(x, k));
         else excluded.add(k);
       }
     };
@@ -679,7 +685,9 @@ export function parseStructure(text) {
         if (item && levels[at] === item && nestedLetter(j, raw, item, sub) !== 'inner') item.unsure = item.unsureTail = true;
         return levels[at];
       }
-      if (raw !== '1' && raw !== 'а') return null;
+      // «а) …: / 1) …: / а) …; / б) …; / Абзац: / б) …»: «б)» продовжує не найближчий перелік, а старший.
+      const older = levels.slice(at + 1).find((x) => isLetterNum(x.rawNum) === isLetterNum(raw) && continuesList(x, raw, excluded));
+      if (raw !== '1' && raw !== 'а') return older ?? null;
       // «а)» після «а) …: / 1) …: / а) …; / б) … .» — новий перелік: жоден із попередніх літерних уже не продовжуємо.
       levels = levels.slice(at + 1).filter((x) => raw !== 'а' || !isLetterNum(x.rawNum));
     }
@@ -935,8 +943,8 @@ export function parseStructure(text) {
         // «а) власні повноваження: / 1) …; / 2) …; / б) делеговані повноваження: / 1) …» — підпункти пункту «а», а не пункти частини.
         const lettered = chain.find((x) => x.type === 'point' && x.parent?.type === 'para' && isLetterNum(x.rawNum));
         // «б) …: / {Підпункт 1 … виключено} / Рада не може: / 1) …» — «1)» уже не під «б)».
-        const cut = lettered && lettered.own.length > 1 && lettered.notes.some((x) => excludedPoints(noteText(x)).length);
-        if (lettered && (lettered.children.length ? m[1] !== '1' : top() === lettered && !cut && /:$/.test(lettered.lastText || ''))) {
+        const cut = m[1] === '1' && lettered && lettered.own.length > 1 && lettered.notes.some((x) => excludedPoints(noteText(x)).length);
+        if (lettered && (lettered.children.length ? m[1] !== '1' : top() === lettered && !cut && OPENS_LIST.test(lettered.lastText || ''))) {
           popTo((x) => x === lettered);
           adoptBetween(lettered, m[1]);
           addLine(open('subpoint', m[1], l.n, lettered), l);
@@ -952,7 +960,7 @@ export function parseStructure(text) {
         // «а) …: / 1) …: / а) …; / б) …; / 2) …» — літери під «1)» — його підпункти, а не нові пункти (nestedLetter).
         const { sub, item } = nestedIn();
         // «1) …, а саме / {Підпункт «а» підпункту 1 … виключено} / б) …»: про перелік під «1)» каже сама примітка.
-        const opened = sub && !item && top() === sub && (/:$/.test(sub.lastText || '') || sub.notes.some((x) => /^\{\s*Підпункт/iu.test(noteText(x)) && excludedPoints(noteText(x)).some((k) => typeof k === 'string')));
+        const opened = sub && !item && top() === sub && (OPENS_LIST.test(sub.lastText || '') || sub.notes.some((x) => /^\{\s*Підпункт/iu.test(noteText(x)) && excludedPoints(noteText(x)).some((k) => typeof k === 'string')));
         const place = sub && !item && m[1] === 'а' ? 'inner' : item || opened ? nestedLetter(i, m[1], item, sub) : 'outer';
         if (place !== 'outer') {
           const node = open('item', m[1], l.n, popTo((x) => x === sub));
@@ -977,7 +985,7 @@ export function parseStructure(text) {
       // Ненумерований рядок у статті.
       let cur = top();
       // «а) …; / {Пункт «б» … виключено} / Рада не може: / а) …»: «;» лишилася від виключеного останнього пункту, а це — вступ нової частини.
-      const newList = /:$/.test(t) && lines[i - 1]?.kind === 'meta' && excludedPoints(lines[i - 1].text).length > 0;
+      const newList = /:$/.test(t) && /[;,]$/.test(cur.lastText || '') && lines[i - 1]?.kind === 'meta' && excludedPoints(lines[i - 1].text).length > 0;
       if (['point', 'subpoint', 'item'].includes(cur.type) && !newList && ENDS_LIST.test(cur.lastText || '')) {
         addLine(cur, l);
         continue;
@@ -1506,7 +1514,7 @@ export const unsureLetters = (node, step) => descendantsOfType(node, 'point').fl
  * Непевна літера, через яку не видно, де кінчається чи чий сам елемент: він (чи вищий) — така літера; літерний пункт чи підпункт, у якому
  * вона стоїть; підпункт «2)» після неї (може бути й під «б)», і під «а)»).
  */
-export function unsureIn(node) {
+function unsureIn(node) {
   for (let x = node; x?.parent; x = x.parent) {
     if (x.type === 'item' && unsureItems(x.parent).includes(x)) return x;
     if (x.type !== 'subpoint') continue;

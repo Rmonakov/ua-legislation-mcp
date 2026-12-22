@@ -3,7 +3,7 @@
 // і всього акта; пошук у попередніх редакціях робить check-references.js (запити до порталу — у межах ліміту часу).
 // Що вважається цитатою і як звіряється — форму погодив власник 10.12.2026 (docs/DEVELOPMENT.md, етап 0.2д).
 
-import { nodePath, unsureIn } from './structure.js';
+import { nodePath } from './structure.js';
 
 // ─── Слова й розділові знаки ───────────────────────────────────────────────
 
@@ -290,7 +290,7 @@ export function plainTokens(text) {
   return tokenize(String(text ?? '').replace(/\{[^{}]*\}/g, ' '));
 }
 
-const where = (tok) => (tok?.node ? `${nodePath(tok.node) || 'вступна частина акта'}${unsureIn(tok.node) ? ' — місце непевне, перевірте за текстом' : ''}` : null);
+const where = (tok) => (tok?.node ? nodePath(tok.node) || 'вступна частина акта' : null);
 
 function formPairs(parts, hay, spans) {
   const pairs = [];
