@@ -404,8 +404,6 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             toks ??= docTokens(doc);
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
-            // Перелік актів перед цитатою: в останньому її немає — може бути в попередньому, а не «немає в акті».
-            if (q.ofList && !['exact', 'forms'].includes(q.result.status)) q.result = { status: 'not_checked', reason: OF_LIST };
           }
         }
       }
@@ -449,6 +447,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         break;
       }
     }
+  }
+  // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
+  for (const q of quotes) {
+    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: q.result.oldSkipped ? `${OF_LIST}; ${RETRY_OLD}` : OF_LIST };
   }
   // Цитати актів, які не вдалося перевірити (ліміт часу, помилка порталу, немає редакції на дату).
   for (const q of quotes) {
