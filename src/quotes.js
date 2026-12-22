@@ -410,6 +410,19 @@ function sentenceStart(text, pos) {
 }
 
 /**
+ * «Відповідно до частини шостої статті 8 Закону … та Порядку …, затвердженого постановою …, «цитата»»: остання згадка — документ цілком, а
+ * елемент названо в попереднього акта того самого переліку. З якого з них цитата, з речення не видно.
+ */
+function quoteOfList(sorted, k, ss, text) {
+  for (let j = k; j > 0 && sorted[j].approvedDocs && !sorted[j].elements?.length; j--) {
+    const prev = sorted[j - 1];
+    if (prev.end <= ss || !/^\s*(?:\([^()]*\)\s*)?(?:,|(?:та|і|й|або|чи|а\s+також)\s)/iu.test(text.slice(prev.end, sorted[j].start))) return false;
+    if (prev.elements?.length) return true;
+  }
+  return false;
+}
+
+/**
  * Цитати норм у тексті (після prepareText) і згадки, до яких вони належать.
  * @param {string} text
  * @param {Array} mentions — згадки з findReferences (start, end у тих самих координатах)
@@ -445,6 +458,7 @@ export function findQuotes(text, mentions, lineAt) {
     const base = { start, end: q.end, inner: inner.replace(/\s+/g, ' ').trim(), line: lineAt(start), parts };
     // Згадка перед цитатою в тому самому реченні.
     let anchor = null;
+    let ofList = false;
     for (let k = sorted.length - 1; k >= 0; k--) {
       const m = sorted[k];
       if (m.end > start) continue;
@@ -455,7 +469,8 @@ export function findQuotes(text, mentions, lineAt) {
       // одразу після посилання на елемент (між ними кома чи двокрапка; лише пробіл — коли цитата з малої літери: з великої
       // так пишуть назву статті, «статті 298 Кодексу «Незаконне …»»). Не запропонована редакція («запропонованої
       // редакції статті 9 Закону: «…»») — її перевіряє check_amendments.
-      else if ((/^\s*[,:]\s*$/u.test(between) || (/^\s*$/u.test(between) && /^\s*\p{Ll}/u.test(inner))) && m.elements?.length && wordCount(parts) >= 3 && !PROPOSED.test(pre)) anchor = m;
+      else if ((/^\s*[,:]\s*$/u.test(between) || (/^\s*$/u.test(between) && /^\s*\p{Ll}/u.test(inner))) && (m.elements?.length || quoteOfList(sorted, k, ss, text)) && wordCount(parts) >= 3 && !PROPOSED.test(pre)) anchor = m;
+      ofList = Boolean(anchor) && quoteOfList(sorted, k, ss, text);
       break;
     }
     // Або одразу після цитати в дужках: «… «…» (частина перша статті 5 Закону …)».
@@ -463,7 +478,8 @@ export function findQuotes(text, mentions, lineAt) {
       const m = sorted.find((x) => x.start >= q.end && x.start <= q.end + 6 && /^\s*\(\s*$/.test(text.slice(q.end, x.start)));
       if (m) anchor = m;
     }
-    if (anchor) out.push({ ...base, mention: anchor });
+    if (ofList) out.push({ ...base, mention: null, reason: 'у реченні кілька актів — не видно, з якого з них цитата' });
+    else if (anchor) out.push({ ...base, mention: anchor });
     else if (STRONG.test(pre) && LAWISH.test(pre) && !SELF.test(pre) && !DRAFT_OR_EU.test(pre) && wordCount(parts) >= 3) out.push({ ...base, mention: null, reason: 'не названо акт чи статтю' });
   }
   return out;

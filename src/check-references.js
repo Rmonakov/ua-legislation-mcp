@@ -268,6 +268,9 @@ const titleNote = (written, official) => {
   return titleKey(written) === titleKey(official) ? { same: true } : { same: false, official };
 };
 
+/** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
+const NAME_REQUESTS = 2;
+
 /**
  * Документ згадано цілком, без елемента («Порядку передачі …, затвердженого постановою …»): row.documents — офіційні назви документів,
  * які має на увазі згадка. Лише точна назва в будь-якому відмінку; не збіглася — нічого не кажемо: елемента немає, перевіряти нічого.
@@ -364,6 +367,13 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         for (const row of a.rows) {
           // «пункту 3 1 § 33» — номер неоднозначний (розірваний надрядковий?): не перевіряємо, щоб не показати «є» для не того пункту.
           if (row.m.elementsUncertain) continue;
+          // «Пункту 5 Порядку … та Положення …, затвердженого …»: акт напевно затвердив лише Положення. Порядку з такою назвою в ньому
+          // немає — елемент не звідси, і «є» чи «немає» було б про інший документ.
+          if (row.m.elementsDocUnsure && !pickByExactTitle(doc.attachments, row.m.elementsDoc)) {
+            const error = `серед документів, які затвердив цей акт, немає названого «${row.m.elementsDoc}» — звірте, яким актом його затверджено`;
+            row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
+            continue;
+          }
           row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref, { title: row.m.elementsDoc });
             // countNote — в елементі є виключені абзаци, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
@@ -388,13 +398,6 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             toks ??= docTokens(doc);
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
           }
-        }
-      } else if (a.edition && a.rows.some((row) => row.m.approvedDocs) && client.hasText(a.nreg, a.edition)) {
-        // Заради самої назви документа — лише з кешу, без запиту до порталу; не прочиталося — просто не називаємо.
-        try {
-          nameDocuments(a.rows, parseStructure((await client.getText(a.nreg, a.edition)).text));
-        } catch {
-          /* назва — лише підказка, а не результат перевірки */
         }
       }
     } catch (err) {
@@ -447,6 +450,23 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       status: 'not_checked',
       reason: a.skipped === 'time' ? 'не перевірено в цьому виклику' : a.skipped ? String(a.skipped) : a.error ? `не вдалося перевірити: ${a.error}` : a.noEditionAtDate ? 'на дату перевірки акта ще не було' : 'не перевірено',
     };
+  }
+
+  // Документи, згадані цілком, — назвати, якщо текст акта заради елементів чи цитат не читали. Наприкінці, з часу, що лишився: з кешу —
+  // усі, з порталу — не більше NAME_REQUESTS текстів за виклик (у check_project — жодного: час спільний з іншими перевірками). Не
+  // прочиталося — просто не називаємо: назва — підказка, а не результат перевірки.
+  const toName = [...acts.values()].filter((a) => a.edition && !a.needsText && !a.error && a.rows.some((row) => row.m.approvedDocs));
+  let names = mayOverrun === null && !stopReason ? NAME_REQUESTS : 0;
+  for (const a of toName) {
+    if (!client.hasText(a.nreg, a.edition)) {
+      if (!names || now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs) continue;
+      names--;
+    }
+    try {
+      nameDocuments(a.rows, parseStructure((await client.getText(a.nreg, a.edition)).text));
+    } catch {
+      names = 0;
+    }
   }
 
   onProgress(order.length, order.length, 'Готово');
