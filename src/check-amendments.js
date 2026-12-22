@@ -8,7 +8,7 @@ import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-tabl
 import { editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
 import { RadaError } from './rada-client.js';
-import { diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
+import { countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
 const SHOW_TEXT = 700;
@@ -187,11 +187,11 @@ export async function futureCheck({ client, a, doc, overBudget }) {
         const fut = locate(fdoc, r.eId);
         // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є, або його місце неоднозначне: «не вдалося перевірити», а не
         // «немає» (правило 8).
-        if (!fut.found && (fut.ambiguous || unparsedHeading(doc, fdoc, r.eId))) f.unparsed.push(r.eId);
+        if (countDiffers(now, fut) || (!fut.found && (fut.ambiguous || fut.unverifiable || unparsedHeading(doc, fdoc, r.eId)))) f.unparsed.push(r.eId);
         else if (!fut.found) f.missing.push(r.eId);
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
-      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив (або виділив неоднозначно), хоча рядки з ними в тексті є; перевірте вручну (get_act_text з edition і find)`;
+      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, виділив неоднозначно або лічба абзаців у ній непевна; перевірте вручну (get_act_text з edition і find)`;
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
     }

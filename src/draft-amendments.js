@@ -501,6 +501,11 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
       it.error = `елемент не знайдено: ${loc.error}`;
       continue;
     }
+    // Абзац, який є лише разом із рядками пунктів: номери для «виключити», «вважати» за такою лічбою сервер не складає.
+    if (loc.count?.kind === 'whole') {
+      it.error = `лічба абзаців непевна: ${loc.countNote} Подайте нову редакцію всього елемента, у якому стоїть цей абзац`;
+      continue;
+    }
     it.node = loc.node;
     it.path = nodePath(loc.node);
     it.eId = loc.eId;

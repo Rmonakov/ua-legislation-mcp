@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems } from './references.js';
-import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, noteText, ordinalValue, SUBTITLE_END, sameNameAnyCase, unsureLetters } from './structure.js';
+import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, unsureLetters, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -2217,9 +2217,13 @@ export function sentenceSpans(text) {
 }
 
 /** Знаходить елемент за інструкцією: {found, node, eId, path, text, ref, sentence?} або {found:false, error, ref}. */
-/** Єдиний варіант кроків із надрядковим номером («пункт 4» → «пункт 4¹»), за яким елемент знаходиться: його шлях або null. */
+/**
+ * Єдиний варіант кроків із надрядковим номером («пункт 4» → «пункт 4¹»), за яким елемент знаходиться: його шлях або null. Абзац, який там є
+ * лише разом із рядками пунктів (#197), теж може бути тим самим — тоді називаємо всі варіанти.
+ */
 function supAlternative(doc, ins, steps) {
   const found = [];
+  let whole = false;
   for (let i = 0; i < steps.length - 1; i++) {
     if (!/^\d+$/.test(String(steps[i].num))) continue;
     for (let k = 1; k <= 9; k++) {
@@ -2227,10 +2231,12 @@ function supAlternative(doc, ins, steps) {
       const r = refFor(doc, ins, alt);
       if (r.error) return null;
       const loc = locate(doc, r.ref);
+      if (loc.found && loc.count?.kind === 'whole') whole = true;
       if (loc.found) found.push(loc.path);
     }
   }
-  return found.length === 1 ? found[0] : null;
+  if (found.length !== 1 && !whole) return null;
+  return `«${found.slice(0, 3).join('», «')}»${found.length > 3 ? ` і ще в ${found.length - 3}` : ''}`;
 }
 
 /** Елемент інструкції в тексті акта (з урахуванням затвердженого документа з заголовка блоку) — для наслідків змін. */
@@ -2271,9 +2277,10 @@ function find(doc, ins, steps) {
     const heads = new Set(loc.at.items.filter((it) => it.kind === 'heading').map((it) => it.n));
     const all = nodeLines(loc.at).filter((n) => !heads.has(n));
     const n = Number(lastStep.num);
-    if (n > loc.at.own.length && n <= all.length) {
+    // Є виключені абзаци чи пункти: який це рядок за повною лічбою, не кажемо — її не видно (countDoubt нижче).
+    if (n > loc.at.own.length && n <= all.length && !(loc.unverifiable && loc.countNote)) {
       const text = lineText(doc, all[n - 1]);
-      return { found: false, error: `${loc.error} Якщо рахувати абзаци разом із рядками пунктів (1), 2) …), ${nameOf('subpara', lastStep.num)} — це «${text.slice(0, 80)}${text.length > 80 ? '…' : ''}»; сервер так не рахує — перевірте вручну.`, ref: r.label, special: true };
+      return { found: false, error: `${loc.error} Якщо рахувати абзаци разом із рядками пунктів (1), 2) …), ${nameOf('subpara', lastStep.num)} — це «${text.slice(0, 80)}${text.length > 80 ? '…' : ''}»; перевірте вручну.`, ref: r.label, special: true };
     }
   }
   // Крапковий пункт із вкладеними крапковими («44.3» і «44.3.1» …): проєкти іноді рахують абзаци разом із ними.
@@ -2286,11 +2293,14 @@ function find(doc, ins, steps) {
   // надрядковий номер. Не стверджуємо помилку: «не розпізнано» з підказкою.
   if (!loc.ambiguous && !noArticle) {
     const alt = supAlternative(doc, ins, steps);
-    if (alt) return { found: false, error: `${loc.error} Такий елемент є в «${alt}» — можливо, у тексті загубився надрядковий номер; перевірте номер вручну.`, ref: r.label, special: true };
+    if (alt) return { found: false, error: `${loc.error} Такий елемент є в ${alt} — можливо, у тексті загубився надрядковий номер; перевірте номер вручну.`, ref: r.label, special: true };
   }
   // У затвердженому документі жодного елемента цього виду не виділено (план таблицею) — «не розпізнано», а не «немає такого
   // елемента» (structure.locate, noKind). Додаток-таблицю так само позначає applyAll (з порадою про рядки таблиці).
   const noKind = Boolean(loc.noKind) && ins.attachment?.annex == null;
+  // countDoubt — номер абзацу може бути за лічбою з виключеними (від них лишилися примітки): «немає» не доведено (правило 8). applyAll
+  // спершу пробує цю лічбу (excludedRetry), а якщо зміна й так не виконується — каже «не розпізнано».
+  if (lastStep?.type === 'subpara' && loc.unverifiable && loc.countNote && countDoubt(loc.at, Number(lastStep.num))) return { found: false, error: loc.countNote, ref: r.label, countDoubt: true };
   return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle || noKind };
 }
 
@@ -2387,6 +2397,9 @@ function ownLines(node) {
   if (node.dotted) return dottedLines(node).map(({ it }) => ({ n: it.n, text: it.text }));
   return node.own;
 }
+
+/** Стаття з нумерованими частинами: її абзаци рахуємо лише підряд по всіх частинах (wholeLines), перші рядки частин — не її абзаци. */
+const partedArticle = (node) => node.type === 'article' && !node.own.length && node.children.some((c) => c.type === 'para' && c.rawNum != null);
 
 /** Ділить один текст у лапках на кілька абзаців («…; …;» або рядки). */
 function splitContents(contents, count) {
@@ -2581,7 +2594,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   const loc = find(doc, ins, ins.target);
   const ref = loc.ref;
   // Назву чи частину акта не впізнали в тексті — це не помилка проєкту, а межа сервера: «не розпізнано».
-  if (!loc.found) return result(ins, loc.special ? 'unrecognized' : 'no_element', { ref, problems: [loc.error] });
+  if (!loc.found) return result(ins, loc.special ? 'unrecognized' : 'no_element', { ref, problems: [loc.error], ...(loc.countDoubt && { countDoubt: true }) });
   let oldText = draft.textOf(loc.node);
   let lines = nodeLines(loc.node);
   let textNode = loc.node;
@@ -2615,7 +2628,8 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   if (ins.op === 'delete_element') {
     if (isSpecial) return result(ins, 'unrecognized', { ...base, problems: ['виключення назви чи частини акта сервер не перевіряє'] });
     // Абзаци не є вузлами дерева: їх кількість — для перевірки «абзаци п'ятий – шостий вважати …» після виключення.
-    const subparas = loc.node.type === 'subpara' ? ownLines(loc.node.parent).length : null;
+    const own = loc.node.type === 'subpara' ? (partedArticle(loc.node.parent) ? 0 : ownLines(loc.node.parent).length) : null;
+    const subparas = own != null && Number(loc.node.num) > own ? wholeLines(loc.node.parent)?.length ?? own : own;
     return ok('', { info: { type: typeAsNamed(loc.node, ins.target), num: loc.node.num, parent: loc.node.parent, subparas } });
   }
 
@@ -2717,7 +2731,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     const alt = isSpecial ? null : altSubpara(draft, loc.node, look);
     if (alt) {
       return result(ins, 'check_element', {
-        ...base, oldText: alt.text, newText: wordsEdit(alt.text, alt.hit, ins.op, w), warning: true,
+        ...base, label: 'перевірте лічбу абзаців', oldText: alt.text, newText: wordsEdit(alt.text, alt.hit, ins.op, w), warning: true,
         problems: [`якщо рахувати абзаци разом із рядками пунктів (1), 2) …), ${nameOf('subpara', loc.node.num)} — це рядок «${alt.text.slice(0, 80)}${alt.text.length > 80 ? '…' : ''}», і слова є саме там; перевірте, чи це той абзац`],
       });
     }
@@ -3030,6 +3044,8 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const parent = p.node;
   const { type, nums, count, after } = ins.insert;
   const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: draft.textOf(parent) };
+  // «Після абзацу шостого», а без рядків пунктів абзаців лише один: рахуємо разом із ними (wholeCount каже про це людині).
+  const whole = type === 'subpara' ? wholeLines(parent) : null;
   const all = nodeLines(parent);
   // Вставлене належить елементу, який доповнюють (а не сусідньому, біля рядка якого воно стоїть).
   const done = (edit, info) => {
@@ -3043,15 +3059,25 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (contents.length !== count) return result(ins, 'unrecognized', { ...base, problems: [`нових елементів ${count}, а текстів — ${contents.length}`] });
 
   if (type === 'subpara') {
-    const own = ownLines(parent);
+    const own = after && whole && partedArticle(parent) ? [] : ownLines(parent);
     const total = own.length;
     let pos = total;
     if (after) {
       const a = after[after.length - 1];
+      const at0 = a.type === 'subpara' && plainInt(a.num) > total ? locate(doc, `${parent.eId}__subpara_${a.num}`) : null;
+      const byWhole = at0?.found ? whole?.[plainInt(a.num) - 1] : null;
+      if (byWhole) {
+        const at = plainInt(a.num);
+        if (nums.some((x, k) => Number(x) !== at + 1 + k)) return result(ins, 'numbering', { ...base, problems: [`після абзацу ${at} нові абзаци мали б мати номери ${span(at + 1, at + nums.length)}, а в тексті змін — ${nums.join(', ')}`] });
+        return done({ kind: 'after', line: byWhole.n, add: contents }, { type, parent, pos: at, count, total: whole.length });
+      }
       if (a.type !== 'subpara' || !plainInt(a.num) || Number(a.num) > total) {
         const nested = a.type === 'subpara' && plainInt(a.num) && parent.dotted && dottedDescendants(parent).length ? nestedSubparaText(doc, parent, Number(a.num)) : null;
         if (nested != null) return result(ins, 'unrecognized', { ...base, problems: [`у «${p.path}» абзаців: ${total}. ${nestedSubparaHint(a.num, nested)}`] });
-        return result(ins, 'no_element', { ...base, problems: [`у «${p.path}» абзаців: ${total}; немає ${a.type === 'subpara' ? `абзацу ${a.num}` : nameOf(a.type, a.num)}`] });
+        // Абзац з цим номером може бути за лічбою з виключеними (від них лишилися примітки): «немає» не доведено.
+        const lost = at0 && countDoubt(parent, Number(a.num)) ? at0.countNote : null;
+        if (lost) return result(ins, 'no_element', { ...base, countDoubt: true, problems: [`у «${p.path}» ${lost.charAt(0).toLowerCase()}${lost.slice(1)}`] });
+        return result(ins, 'no_element', { ...base, problems: [`у «${p.path}» абзаців: ${total}${whole ? ` (разом із рядками пунктів — ${whole.length})` : ''}; немає ${a.type === 'subpara' ? `абзацу ${a.num}` : nameOf(a.type, a.num)}`] });
       }
       pos = Number(a.num);
     } else if (nums.length && plainInt(nums[0]) >= 2 && plainInt(nums[0]) <= total) {
@@ -3182,7 +3208,7 @@ function applyReplaceElements(doc, ins, draft) {
     return { ref: loc.ref, loc };
   });
   const miss = locs.find((x) => !x.loc.found);
-  if (miss) return result(ins, miss.loc.special ? 'unrecognized' : 'no_element', { ref: miss.ref, problems: [miss.loc.error] });
+  if (miss) return result(ins, miss.loc.special ? 'unrecognized' : 'no_element', { ref: miss.ref, problems: [miss.loc.error], ...(miss.loc.countDoubt && { countDoubt: true }) });
   const nodes = locs.map((x) => x.loc.node);
   const parent = nodes[0].parent;
   const nums = nodes.map((x) => Number(x.num));
@@ -3195,9 +3221,11 @@ function applyReplaceElements(doc, ins, draft) {
   if (contents.length !== ins.count) return result(ins, 'unrecognized', { problems: [`нових абзаців ${ins.count}, а текстів — ${contents.length}`] });
   const oldText = draft.textOf(parent);
   // Перший замінюваний абзац отримує новий текст, решта — виключаються.
-  const lines = nodes.flatMap((x) => nodeLines(x));
+  // Частини з цих абзаців немає без рядків пунктів — усі рахуємо разом із ними, а не кожен за своєю лічбою (wholeCount каже про це людині).
+  const whole = locs.some((x) => x.loc.count?.kind === 'whole') ? wholeLines(parent) : null;
+  const lines = whole ? nums.map((x) => whole[x - 1].n) : nodes.flatMap((x) => nodeLines(x));
   const edit = withNode({ kind: 'replace', lines, text: contents.join('\n') }, 'cover', nodes);
-  const total = ownLines(parent).length;
+  const total = whole ? whole.length : ownLines(parent).length;
   const r = result(ins, 'ok', { ref: locs.map((x) => x.ref).join('; '), eId: parent.eId, path: nodePathOf(locs[0].loc.path), oldText, newText: draft.preview(edit, parent), edit });
   if (nums[nums.length - 1] < total && nums.length !== contents.length) {
     r.problems.push(`після заміни абзаци ${span(nums[nums.length - 1] + 1, total)} змінять номери, але в тексті змін про це не сказано`);
@@ -3392,6 +3420,12 @@ function excludedSubparas(host) {
   return out;
 }
 
+/** Чи може абзац n (чинних менше) бути за лічбою з виключеними: якщо всі виключені видно за примітками — лише до їх загальної кількості. */
+function countDoubt(host, n) {
+  const ex = excludedSubparas(host);
+  return !ex.length || Boolean(wholeLines(host)) || excludedRows(host).length > 0 || n <= host.own.length + ex.length;
+}
+
 /**
  * Помилка, що зникає, якщо рахувати виключені абзаци (як у примітках порталу): «абзац восьмий пункту 12» → чинний абзац 6.
  * Не стверджуємо помилку проєкту: «перевірте, чи це той абзац», текст до і після зміни людина бачить.
@@ -3456,6 +3490,79 @@ function excludedAmbiguity(doc, ins, r, draft, renumber) {
     ...r, status: 'check_element', ok: false, label: 'перевірте лічбу абзаців', warning: true, edit: null, excludedCount: true,
     problems: [...(r.problems || []), `у «${where}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки. Сервер рахує лише чинні абзаци: ${nameOf('subpara', n)}${snip(n) ? ` — «${snip(n)}»` : ''}, і за цією лічбою зміна виконується. Якщо рахувати й виключені, як у примітках порталу й актах про зміни, ${other}. Перевірте, чи це той абзац`],
   });
+}
+
+/**
+ * Абзаци частини чи пункту з рядками «1) …», «а) …» рахують по-різному: сервер — без них, юристи й примітки порталу — підряд, разом із
+ * ними (#197). Якщо за цими двома лічбами «абзац N» — різні рядки або він є лише за другою, «можна застосувати» не доведено:
+ * «перевірте лічбу абзаців» з текстом абзацу; до чернетки така зміна не йде. wholeCount: 'element' — непевно, чи це взагалі той елемент
+ * (абзац є лише за повною лічбою чи стоїть після виключених), 'count' — за обома лічбами абзац є. Помилка в абзаці, що є лише за другою лічбою, — «не розпізнано».
+ */
+function wholeCount(doc, ins, r) {
+  const insert = ins.op === 'insert_element' && ins.insert?.type === 'subpara';
+  const after = insert && ins.insert.after?.at(-1)?.type === 'subpara' ? ins.insert.after.at(-1).num : null;
+  const named = after ?? (insert ? ins.insert.nums?.[0] : null);
+  // «Абзаци другий – восьмий замінити …»: непевний може бути кожен із них, а не лише перший.
+  const paths = ins.op === 'replace_elements' && ins.targets?.length ? ins.targets : [ins.target || []];
+  const asks = named != null ? [{ steps: ins.target || [], num: named }] : paths.flatMap((p) => {
+    const i = p.map((s) => s.type).lastIndexOf('subpara');
+    return i < 1 ? [] : [{ steps: p.slice(0, i), num: p[i].num }];
+  });
+  const n0 = asks.length ? plainInt(asks[0].num) : null;
+  const r0 = n0 && asks[0].steps.length ? refFor(doc, ins, asks[0].steps) : null;
+  const host = r0 && !r0.error ? locate(doc, r0.ref) : null;
+  if (!host?.found) return null;
+  const whole = wholeLines(host.node);
+  const gone = excludedRows(host.node);
+  const own = host.node.own;
+  if (!whole && !gone.length) return null;
+  const nums = asks.map((x) => plainInt(x.num)).filter((n) => n && n <= (whole || own).length);
+  if (nums.length < asks.length) return null;
+  // «Статтю 5 після абзацу другого частини другої доповнити»: абзаци пораховано в статті, а не в названій частині, — свого абзацу не називаємо.
+  const missed = after != null && ins.insert.after.slice(0, -1).find((s) => !(ins.target || []).some((t) => t.type === s.type && String(t.num) === String(s.num)));
+  if (missed) {
+    return r.status === 'unrecognized' ? null : result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [`місце вставки — ${nameOf('subpara', after)}, ${nameOf(missed.type, missed.num)}, а сервер рахує абзаци в «${host.path || r0.label}»; перевірте вручну, куди його вставити`] });
+  }
+  const lost = (line) => gone.some((x) => x <= line.n);
+  // Насамперед — абзац, який є лише за повною лічбою, далі — різні рядки за двома лічбами, далі — той самий рядок після виключених.
+  const rank = (n) => (!own[n - 1] ? 0 : whole && whole[n - 1].n !== own[n - 1].n ? 1 : lost(own[n - 1]) ? 2 : 3);
+  const n = [...nums].sort((x, y) => rank(x) - rank(y))[0];
+  const kind = rank(n);
+  // «Після абзацу першого доповнити …», а одразу після нього — пункти: новий абзац може стояти і перед ними, і після них.
+  const between = kind === 3 && after != null && whole && n < whole.length && whole[n].n !== own[n]?.n ? whole[n] : null;
+  if (kind === 3 && !between) return null;
+  const mine = own[n - 1];
+  const other = (whole || own)[n - 1];
+  const where = host.path || r0.label;
+  const how = `разом із ${rowsLabel(host.node)}, як у примітках порталу`;
+  // Перед рядком є виключені: примітки порталу рахують і їх, тож який саме це рядок, не кажемо.
+  const said = lost(other) ? 'інший рядок (є ще й виключені)' : `«${snippetOf(other.text)}»`;
+  const doubt = (why) => result(ins, 'check_element', { ...r, status: 'check_element', label: 'перевірте лічбу абзаців', ok: false, warning: true, edit: null, wholeCount: kind === 0 || kind === 2 ? 'element' : 'count', problems: [...(r.problems || []), why] });
+  if (kind === 0) {
+    const few = own.length ? `абзаців без рядків пунктів — ${own.length}` : 'окремих абзаців немає';
+    if (insert && after == null) {
+      // «Доповнити абзацом четвертим»: без рядків пунктів це кінець елемента, а разом із ними — місце посередині.
+      const place = `перед ${lost(other) ? 'іншим рядком' : said}`;
+      if (r.status === 'numbering') return result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), `але якщо рахувати ${how}, новий ${nameOf('subpara', n)} стає ${place}; перевірте вручну, куди його вставити`] });
+      if (r.status !== 'ok') return null;
+      return doubt(`у «${where}» ${few}, і за цією лічбою новий ${nameOf('subpara', n)} стає в кінці, а якщо рахувати ${how}, — ${place}; перевірте, куди його вставити`);
+    }
+    const last = nums.at(-1);
+    const why = `у «${where}» ${few}; якщо рахувати їх ${how}, ${nums.length > 1
+      ? `абзаци ${span(nums[0], last)} — це рядки від «${snippetOf(whole[nums[0] - 1].text)}» до «${snippetOf(whole[last - 1].text)}»`
+      : `${nameOf('subpara', n)} — це ${said}`}`;
+    if (r.status === 'ok' || r.status === 'check_element') return doubt(`${why}, і зміна виконується; перевірте, чи ${nums.length > 1 ? 'це ті абзаци' : 'це той абзац'}`);
+    if (ERROR_STATUS.has(r.status) || r.status === 'unrecognized') return result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `${why}; перевірте вручну`] });
+    return null;
+  }
+  if (r.status !== 'ok') return null;
+  if (between) {
+    return doubt(`у «${where}» після абзацу ${n} («${snippetOf(mine.text)}») стоять рядки пунктів: сервер ставить новий абзац після них, а якщо рахувати абзаци ${how}, він має стояти перед «${snippetOf(between.text)}»; перевірте, куди його вставити`);
+  }
+  if (kind === 2) {
+    return doubt(`у «${where}» перед абзацом ${n} («${snippetOf(mine.text)}») є виключені пункти, від яких лишилися примітки; примітки порталу рахують і їх, тоді абзац з цим номером інший; перевірте, чи це той абзац`);
+  }
+  return doubt(`у «${where}» абзаци рахують по-різному: без рядків пунктів ${nameOf('subpara', n)} — «${snippetOf(mine.text)}», і за цією лічбою зміна виконується, а ${how}, — ${said}; перевірте, чи це той абзац`);
 }
 
 // Заголовок документа змін назвав документ лише схоже на назву з постанови (ins.docUnsure, #168).
@@ -3681,7 +3788,10 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const skip = shadowSkipped.find((p) => p.n !== ins.n && sameEl(p.eId, r.eId));
       if (skip) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(ERROR_STATUS.has(r.status) ? r.problems || [] : []), `не перевірено: попередню зміну № ${skip.n} до цього елемента сервер не перевірив, а ця зміна може від неї залежати`] });
     }
+    const { countDoubt: doubt } = r;
+    if (doubt) r = result(ins, 'unrecognized', { ref: r.ref, problems: r.problems });
     if (excludedCheck && r.status === 'ok' && ins.op !== 'renumber') r = excludedAmbiguity(doc, ins, r, work, renumber) || r;
+    if (excludedCheck && !doubt && ins.op !== 'renumber') r = wholeCount(doc, ins, r) || r;
     // Не певен щодо документа: зміна, яка виконується, — «перевірте, чи це той документ» (причина першою); помилка лишається помилкою,
     // з тією самою приміткою в кінці.
     const unsureOk = Boolean(unsure) && r.status === 'ok';
@@ -3699,7 +3809,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     }
     // Лише вставки, яких сервер не зміг перевірити (зокрема за іншою лічбою абзаців — до чернетки вони не йдуть):
     // вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
-    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount) && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
+    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount || r.wholeCount) && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
     // виконується, але сервер не певен щодо документа, — лише в shadow.
@@ -3721,10 +3831,10 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   // Текст акта після змін (для порівняльної таблиці).
   out.draft = draft;
   for (const { ins, r, unsureOk } of byN.values()) {
-    if ((!r.ok && !unsureOk) || !r.info) continue;
+    if ((!r.ok && !unsureOk && !(r.wholeCount && ins.op === 'insert_element')) || !r.info) continue;
     if (instructions.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) continue;
     if (ins.op === 'insert_element' && r.info.type === 'subpara' && r.info.pos < r.info.total) {
-      r.problems.push(`після вставки абзаци ${span(r.info.pos + 1, r.info.total)} стають ${span(r.info.pos + 1 + r.info.count, r.info.total + r.info.count)}, але в тексті змін про це не сказано`);
+      r.problems.push(`${r.wholeCount ? 'за цією лічбою ' : ''}після вставки абзаци ${span(r.info.pos + 1, r.info.total)} стають ${span(r.info.pos + 1 + r.info.count, r.info.total + r.info.count)}, але в тексті змін про це не сказано`);
     }
     if (ins.op === 'replace_elements' && r.info.replaced) {
       const { from, to } = r.info.replaced;
@@ -3750,7 +3860,8 @@ function checkRenumber(ins, byN) {
   const prev = ins.renumber.after != null ? byN.get(ins.renumber.after) : null;
   if (!prev) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, "немає попередньої зміни (вставки чи виключення), з якою пов'язана перенумерація"] });
   // Попередню зміну не внесено лише тому, що сервер не певен щодо документа (unsureOk, #168): звіряємо з нею так само.
-  if ((!prev.r.ok && !prev.unsureOk) || !prev.r.info) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `не перевірено: зміна № ${prev.ins.n} не застосовна`] });
+  // Так само — коли непевна лише лічба абзаців (wholeCount).
+  if ((!prev.r.ok && !prev.unsureOk && !prev.r.wholeCount) || !prev.r.info) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `не перевірено: зміна № ${prev.ins.n} не застосовна`] });
   const info = prev.r.info;
   const expFrom = [];
   const expTo = [];
@@ -3798,6 +3909,9 @@ function checkRenumber(ins, byN) {
       const line = k >= 0 ? nodeLines(c)[0] : null;
       return line == null ? [] : [{ line, from: c.rawNum ?? c.num, to: String(expTo[k]) }];
     });
+    if (prev.r.wholeCount) {
+      return result(ins, 'check_element', { path: prev.r.path, label: 'перевірте лічбу абзаців', warning: true, problems: [`перенумерація узгоджена, якщо абзаци рахувати так само, як у зміні № ${prev.ins.n}; перевірте лічбу абзаців там`] });
+    }
     return result(ins, 'ok', { path: prev.r.path, edit: renum.length ? { kind: 'renum', lines: renum } : null });
   }
   const label = `${NOM[info.type]}и`.replace('абзаци', 'абзаци');
@@ -3834,6 +3948,30 @@ function checkRenumber(ins, byN) {
         problems: [...problems, `але в «${prev.r.path}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки; якщо рахувати їх, як у примітках порталу, перенумерація узгоджена — перевірте, як рахувати абзаци`],
       });
     }
+  }
+  // «Абзаци шостий і сьомий вважати …»: перенумерацію записано за лічбою разом із рядками пунктів (#197).
+  const whole = info.type === 'subpara' && typeOk && !countBad.length ? wholeLines(info.parent) : null;
+  if (whole && ['insert_element', 'delete_element'].includes(prev.ins.op)) {
+    const at = prev.ins.op === 'insert_element' ? info.pos : Number(info.num);
+    const shift = prev.ins.op === 'insert_element' ? info.count : -1;
+    const wFrom = whole.map((_, k) => k + 1).filter((k) => k > at);
+    if (wFrom.length && same(from.map((x) => x.num), wFrom) && same(to.map((x) => x.num), wFrom.map((k) => k + shift))) {
+      return result(ins, 'check_element', {
+        path: prev.r.path, label: 'перевірте лічбу абзаців', warning: true,
+        problems: [...problems, `але якщо рахувати абзаци в «${nodePath(info.parent)}» разом із рядками пунктів («1) …», «а) …») — їх ${whole.length}, перенумерація узгоджена; перевірте, як рахувати абзаци`],
+      });
+    }
+  }
+  // Чи той елемент названо в попередній зміні, не певні («пункт 7» — чи 7¹, де абзаців якраз стільки): незбіг — ще не помилка проєкту.
+  // Але зсув не на стільки, скільки абзаців вставлено чи виключено («абзаци 5 і 6 вважати абзацами 5 і 6»), — помилка за будь-якою лічбою.
+  const moved = prev.ins.op === 'insert_element' ? info.count : prev.ins.op === 'delete_element' ? -1 : null;
+  const shiftOk = moved == null ? !same(from.map((x) => x.num), to.map((x) => x.num)) : from.every((x, k) => Number(to[k]?.num) - Number(x.num) === moved);
+  if (prev.r.wholeCount === 'element' && !countBad.length && shiftOk) {
+    return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але місце зміни № ${prev.ins.n} непевне: можливо, проєкт має на увазі інший елемент (наприклад, загубився надрядковий номер) або рахує абзаци інакше — перевірте вручну`] });
+  }
+  // Пункти, виключені без перенумерації (лишилися примітки): примітки порталу рахують і їх, а скільки їх було рядків — не видно.
+  if (info.type === 'subpara' && typeOk && !countBad.length && excludedRows(info.parent).length && shiftOk) {
+    return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але в «${nodePath(info.parent)}» є виключені пункти, від яких лишилися примітки: примітки порталу рахують і їх — перевірте вручну`] });
   }
   problems.push(...countBad);
   const remap = expFrom.length && prev.ins.op === 'insert_element' ? { type: info.type, from: expFrom, to: expTo } : null;

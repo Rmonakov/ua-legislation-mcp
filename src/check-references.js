@@ -125,7 +125,7 @@ export function suspensionOf(doc, node) {
   const own = suspensionNote(node);
   if (own || !doc?.root || !node) return own;
   const map = suspendedNodes(doc);
-  for (let x = node; x; x = x.parent) if (map.has(x)) return map.get(x);
+  for (let x = node; x; x = x.host || x.parent) if (map.has(x)) return map.get(x);
   return null;
 }
 
@@ -385,10 +385,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           }
           row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref, { title });
-            // countNote — в елементі є виключені абзаци, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
+            // countNote (count) — в елементі є виключені абзаци чи рядки пунктів, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
             return loc.found
-              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
           });
         }
@@ -397,7 +397,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           for (const q of quotesOf.get(row) || []) {
             q.act = a;
             const actOnly = !row.m.elements.length;
-            const targets = (row.elements || []).filter((e) => e.found).map((e) => ({ label: e.path, toks: tokenize(e.text) }));
+            const targets = (row.elements || []).filter((e) => e.found).flatMap((e) => [e.text, e.count?.altText].filter(Boolean).map((t) => ({ label: e.path, toks: tokenize(t) })));
             q.targetLabels = targets.map((t) => t.label);
             if (!actOnly && !targets.length) {
               const unsure = row.elements?.some((e) => e.unverifiable);
@@ -542,7 +542,7 @@ function rowView(row, acts) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
       // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ' (перевірте лічбу: перед ним є виключені абзаци)' : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
         if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
@@ -846,7 +846,7 @@ export function summaryText(sm) {
     else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»).`);
     else if (e.recount) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу абзаців (наступний рядок).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
-    if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — перед ними є виключені; перевірте, чи це ті абзаци.`);
+    if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — в елементі є виключені абзаци чи рядки пунктів («1) …»); перевірте, чи це ті абзаци.`);
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
     if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);
   }

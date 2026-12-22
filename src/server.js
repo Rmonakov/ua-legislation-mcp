@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { VERSION } from './config.js';
 import { RadaError } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
-import { changedFragment, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
+import { changedFragment, countDiffers, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
@@ -206,6 +206,15 @@ export async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
       if (!f.found && f.ambiguous) {
         // Місце елемента в тій редакції неоднозначне — це не «немає» (правило 8).
         out.push(`• ${label}: не вдалося перевірити — ${f.error.replace(/\.$/, '')}. Не робіть висновку щодо цієї редакції без перевірки; офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      if (!f.found && f.unverifiable) {
+        // У тій редакції перед ним є виключені (лишилися примітки), тож номер може бути за іншою лічбою, — це не «немає» (правило 8).
+        out.push(`• ${label}: не вдалося перевірити. ${f.countNote || f.error} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      if (countDiffers(r, f)) {
+        out.push(`• ${label}: не вдалося перевірити — абзац з цим номером у ній є лише за іншою лічбою. ${f.countNote || r.countNote} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
         continue;
       }
       if (!f.found) {
