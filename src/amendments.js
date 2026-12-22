@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems } from './references.js';
-import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, noteText, ordinalValue, SUBTITLE_END, sameNameAnyCase } from './structure.js';
+import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, noteText, ordinalValue, SUBTITLE_END, sameNameAnyCase, unsureLetters } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -3119,6 +3119,8 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (type === 'point' && nums.every((n) => /^\d/.test(String(n))) && sibs.length && sibs.every((c) => /^\p{L}/u.test(String(c.num)))) {
     return result(ins, 'unrecognized', { ...base, problems: [`пункти в «${p.path}» позначено літерами (${sibs.map((c) => c.num).join(', ')}) — уточніть, підпункти якого пункту доповнюють`] });
   }
+  const unsure = type === 'point' ? nums.find((num) => unsureLetters(parent, { num }).length) : null;
+  if (unsure) return result(ins, 'unrecognized', { ...base, problems: [`«${unsure})» у «${p.path}» уже є, але з тексту не видно, пункт це частини чи підпункт глибшого переліку — перевірте за офіційним текстом`] });
   const problems = [];
   const notes = [];
   let excluded = null;
