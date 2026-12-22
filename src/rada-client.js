@@ -4,7 +4,7 @@ import path from 'node:path';
 import { USER_AGENT } from './config.js';
 import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
-import { encodeNregPath, safeName, todayYmd } from './format.js';
+import { encodeNregPath, fmtDate, safeName, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
 import { currentKey, currentPortalErrors } from './request-context.js';
 
@@ -16,7 +16,7 @@ export class RadaError extends Error {
     this.status = status;
     /** Чи сервер уже повторив запит після помилки порталу (і повтор теж не вдався). */
     this.retried = false;
-    /** Якого акта стосувався запит: { nreg, edition, editionUnknown } — для офіційного посилання в поясненні людині. */
+    /** Якого акта стосувався запит: { nreg, edition, … } (див. withDoc) — для офіційного посилання в поясненні людині. */
     this.doc = null;
   }
 }
@@ -25,12 +25,19 @@ export class RadaError extends Error {
 const RETRY_STATUS = new Set([500, 502, 503, 504]);
 
 /**
- * Додає до помилки порталу акт і редакцію, яких стосувався запит. editionUnknown — дату редакції назвала людина, а картки
- * не отримано, тож чи є така редакція, невідомо.
+ * Додає до помилки порталу акт і редакцію, яких стосувався запит. extra: editionUnknown — дату редакції назвала людина, а картки
+ * не отримано, тож чи є така редакція, невідомо; editionListed — картка цю редакцію називає, а її тексту портал не має (404).
  */
-function withDoc(err, nreg, edition = null, { editionUnknown = false } = {}) {
-  if (err instanceof RadaError) err.doc = { nreg, edition: edition || err.doc?.edition || null, ...(editionUnknown && { editionUnknown }) };
+function withDoc(err, nreg, edition = null, extra = {}) {
+  if (err instanceof RadaError) err.doc = { nreg, edition: edition || err.doc?.edition || null, ...extra };
   return err;
+}
+
+/** 404 на текст редакції, яку картка називає, — не «редакції немає»: так і кажемо. Решта помилок — без змін. */
+function textError(err, nreg, edition, listed) {
+  if (!(err instanceof RadaError && err.kind === 'not_found' && edition && listed)) return withDoc(err, nreg, edition);
+  const e = new RadaError('not_found', `Портал не віддав тексту редакції від ${fmtDate(edition)} (HTTP 404), хоча в картці «${nreg}» ця редакція є.`, 404);
+  return withDoc(e, nreg, edition, { editionListed: true });
 }
 
 /**
@@ -624,12 +631,13 @@ export class RadaClient {
     try {
       card = await this.getCard(nreg, { mayRetry });
     } catch (err) {
-      throw withDoc(err, nreg, edition, { editionUnknown: Boolean(edition) }); // картки немає, але редакцію, про яку питали, у поясненні назвемо
+      throw withDoc(err, nreg, edition, edition ? { editionUnknown: true } : {}); // картки немає, але редакцію, про яку питали, у поясненні назвемо
     }
     const ed = edition || (card.poddat ? String(card.poddat) : null);
+    let listed = !edition; // поточну редакцію назвала сама картка (poddat)
     if (edition && Array.isArray(card.eds) && card.eds.length) {
-      const known = card.eds.some((e) => String(e.datred) === edition);
-      if (!known) {
+      listed = card.eds.some((e) => String(e.datred) === edition);
+      if (!listed) {
         const list = card.eds.map((e) => String(e.datred)).slice(-15).join(', ');
         throw new RadaError('not_found', `У картці «${nreg}» немає редакції ${edition}. Відомі редакції (останні): ${list}.`, 404);
       }
@@ -646,14 +654,14 @@ export class RadaClient {
       if (!ed) throw new RadaError('not_found', 'no edition');
       res = await this._get(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry });
     } catch (err) {
-      if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw withDoc(err, nreg, ed);
+      if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw textError(err, nreg, ed, listed);
       // Резерв: поточний текст без дати — тоді беремо свіжу картку, щоб правильно підписати редакцію.
       card = await this.getCard(nreg, { fresh: true, mayRetry });
       usedEd = card.poddat ? String(card.poddat) : null;
       try {
         res = await this._get(`/laws/show/${encodeNregPath(nreg)}.txt`, { mayRetry });
       } catch (e) {
-        throw withDoc(e, nreg, usedEd);
+        throw textError(e, nreg, usedEd, listed);
       }
     }
     const ct = String(res.headers['content-type'] || '');

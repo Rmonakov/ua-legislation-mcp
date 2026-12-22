@@ -87,8 +87,11 @@ function ok(text) {
   return { content: [{ type: 'text', text }] };
 }
 
-/** Портал відмовив (HTTP 4xx чи 5xx). 404 — ні: це відповідь «такого документа немає», вона має власне повідомлення. */
-const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && err.status !== 404;
+/**
+ * Портал відмовив (HTTP 4xx чи 5xx). 404 — ні: це відповідь «такого документа немає», вона має власне повідомлення. Виняток —
+ * 404 на текст редакції, яку картка називає: редакція є, лише тексту не отримано.
+ */
+const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && (err.status !== 404 || Boolean(err.doc?.editionListed));
 
 /**
  * Пояснення, коли портал відмовив: що сталося, що це не доводить відсутності акта, що робити далі (правило 8 CLAUDE.md).

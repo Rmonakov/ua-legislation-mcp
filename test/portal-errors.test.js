@@ -17,7 +17,7 @@ import { LinksStore, parseLinks } from '../src/links.js';
 import { createMcpServer } from '../src/server.js';
 import { checkReferences, reportText, reportView } from '../src/check-references.js';
 import { checkProject, projectText, projectView } from '../src/check-project.js';
-import { checkAmendmentEffects } from '../src/amendment-effects.js';
+import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
 import { draftAmendments } from '../src/draft-amendments.js';
 import { runInBackground, runWithKey } from '../src/request-context.js';
 import { buildReport, parseAccessLog } from '../src/usage-report.js';
@@ -236,6 +236,26 @@ test('інші коди 4xx — те саме пояснення без слів
   await s.close();
 });
 
+test('404 на текст редакції, яку картка називає: «редакція є, тексту не отримано», а не «не знайдено»', async () => {
+  const s = await connect(mk());
+  const old = '/laws/show/1315-18/ed20200419.txt';
+  fake.state.fail = { [old]: [404], [TEXT]: [404], '/laws/show/1315-18.txt': [404] };
+  const byDate = textOf(await s.call('get_act_text', { nreg: '1315-18', edition: '20200419' }));
+  assert.match(byDate, /^Портал не віддав тексту редакції від 19\.04\.2020 \(HTTP 404\), хоча в картці «1315-18» ця редакція є\. Офіційних даних не отримано\.\nЦе не означає/);
+  assert.ok(byDate.includes('https://zakon.rada.gov.ua/laws/show/1315-18/ed20200419\n'), byDate);
+  assert.match(byDate, /Асистентові: не наводьте текст акта з пам'яті/);
+  assert.doesNotMatch(byDate, /Сервер повторив|сервер перевірити не зміг/);
+  assert.equal(count(old), 1, '404 не повторюємо');
+  // Без дати: поточну редакцію назвала картка.
+  const current = textOf(await s.call('get_act_text', { nreg: '1315-18' }));
+  assert.match(current, /^Портал не віддав тексту редакції від 28\.08\.2025 \(HTTP 404\)/);
+  // Редакції, якої в картці немає, це не стосується.
+  const none = textOf(await s.call('get_act_text', { nreg: '1315-18', edition: '20200101' }));
+  assert.match(none, /^У картці «1315-18» немає редакції 20200101\./);
+  assert.doesNotMatch(none, /Це не означає/);
+  await s.close();
+});
+
 test('стрічка оновлень: акта в запиті немає — посилання на сайт бази', async () => {
   const s = await connect(mk());
   fake.state.fail['/laws/main/r.tsv'] = [500, 500];
@@ -413,12 +433,16 @@ test('check_amendment_effects: пов’язаний акт портал не в
     failing(linkedCard);
     const r = await checkAmendmentEffects({ text, ...w, links: { table: parseLinks(Buffer.from(LINKS_CSV)) }, budgetMs, now: () => w.clock.t });
     assert.ok(w.clock.starts.every((t) => t <= budgetMs), `межа ${budgetMs}: запити о ${w.clock.starts}`);
-    return { starts: w.clock.starts, linked: r.acts[0].linked };
+    return { starts: w.clock.starts, linked: r.acts[0].linked, text: effectsText(effectsView(r)) };
   };
   const wide = await run(120000);
   assert.equal(count(linkedCard), 2, 'один повтор');
   assert.equal(wide.linked.errors.length, 1);
   assert.equal(wide.linked.reviewed.length, 0);
+  assert.match(wide.text, /• 2939-17 — не вдалося отримати текст: Портал повернув помилку HTTP 500, повторний запит теж не вдався\./);
+  assert.match(wide.text, /переглянуто 0 з 1 .+ Висновку «інших посилань немає» зробити не можна\./);
+  assert.match(wide.text, /Це не означає, що посилань немає: переглянуто не все/);
+  assert.doesNotMatch(wide.text, /У самому акті і в усіх/);
   // Повторові картки потрібен час ще й на текст: межа на мілісекунду менша — повтору немає.
   const retryAt = wide.starts.at(-1);
   await run(retryAt + PACE);
