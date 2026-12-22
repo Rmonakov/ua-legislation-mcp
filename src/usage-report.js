@@ -148,6 +148,25 @@ function checksSection(calls) {
   return out;
 }
 
+/** Відмови порталу Ради: скільки разів і з якими кодами HTTP (404 «такого документа немає» сервер до них не рахує). */
+function portalSection(entries) {
+  const codes = new Map();
+  const hit = [];
+  for (const e of entries) {
+    const own = Object.entries(e.portalErrors && typeof e.portalErrors === 'object' ? e.portalErrors : {}).filter(([code, n]) => /^\d{3}$/.test(code) && Number.isInteger(n) && n > 0);
+    if (!own.length) continue;
+    hit.push(e);
+    for (const [code, n] of own) codes.set(code, (codes.get(code) || 0) + n);
+  }
+  if (!hit.length) return [];
+  const list = [...codes.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return [
+    `Портал Ради відповідав помилкою: ${sum(list, ([, n]) => n)} (${list.map(([code, n]) => `код ${code} — ${n}`).join(', ')}); ` +
+      `звернень людей, під час яких це сталося, — ${hit.length}, з них закінчилися помилкою чи обривом — ${hit.filter((e) => e.result !== 'ok').length} ` +
+      '(перевірки, у звіті яких через це є «не вдалося перевірити», сюди не входять).',
+  ];
+}
+
 function feedbackSection(feedback, from, to) {
   if (feedback === null) return ['Відгуки: файл відгуків не задано (параметр --feedback або змінна RADA_FEEDBACK_FILE).'];
   const list = feedback.filter((f) => {
@@ -207,6 +226,9 @@ export function buildReport({ entries, feedback = null, days = 7, now = new Date
       const bad = list.filter((c) => c.result !== 'ok').length;
       out.push(`  ${tool}: ${n}; ${bad}; ${secs(sum(list, (c) => c.ms) / n)}`);
     }
+
+    const portal = portalSection(calls);
+    if (portal.length) out.push('', ...portal);
 
     const avgCalls = (calls.length / sessions.length).toFixed(1).replace('.', ',');
     const avgMin = Math.round(sum(sessions, (s) => s.end - s.start) / sessions.length / 60_000);

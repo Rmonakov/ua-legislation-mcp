@@ -208,7 +208,7 @@ test('майбутня редакція: абзац з цим номером т�
   assert.equal(r.text, 'Протокол зберігають три роки.');
   assert.equal(locate(parseStructure(text), r.eId).text, '2) веде облік;', 'передумова: лічби різні');
   const client = { hasText: () => true, getText: async () => ({ text }) };
-  const said = await futureEditionsCheck({ client, nreg: '1-20', editions: [{ date: '20270101' }] }, r, LAW);
+  const said = await futureEditionsCheck({ client, nreg: '1-20', editions: [{ date: '20270101' }], mayRetry: () => () => true }, r, LAW);
   assert.match(said, /не вдалося перевірити — абзац з цим номером у ній є лише за іншою лічбою/);
   assert.doesNotMatch(said, /ЗМІНЮЄТЬСЯ|в редакції немає/);
   const a = { nreg: '1-20', edition: '20260101', summary: { editions: [{ date: '20260101' }, { date: '20270101' }] }, results: [{ eId: r.eId }] };
@@ -220,7 +220,7 @@ test('майбутня редакція: абзац з цим номером т�
   const five = locate(LAW, 'абзац п’ятий частини другої статті 5');
   assert.equal(five.text, '4) оприлюднює звіт.');
   const later = { hasText: () => true, getText: async () => ({ text: cut }) };
-  const told = await futureEditionsCheck({ client: later, nreg: '1-20', editions: [{ date: '20270101' }] }, five, LAW);
+  const told = await futureEditionsCheck({ client: later, nreg: '1-20', editions: [{ date: '20270101' }], mayRetry: () => () => true }, five, LAW);
   assert.match(told, /не вдалося перевірити\. .*є виключені/);
   assert.doesNotMatch(told, /в редакції немає/);
   const [g] = await futureCheck({ client: later, a: { ...a, results: [{ eId: five.eId }] }, doc: LAW, overBudget: () => false });

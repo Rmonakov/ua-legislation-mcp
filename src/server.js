@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { VERSION } from './config.js';
-import { RadaError } from './rada-client.js';
-import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
+import { SITE_BASE, VERSION } from './config.js';
+import { RadaError, retryInBudget } from './rada-client.js';
+import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, countDiffers, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
@@ -87,10 +87,48 @@ function ok(text) {
   return { content: [{ type: 'text', text }] };
 }
 
+/**
+ * Портал відмовив (HTTP 4xx чи 5xx). 404 — ні: це відповідь «такого документа немає», вона має власне повідомлення. Виняток —
+ * 404 на текст редакції, яку картка називає: редакція є, лише тексту не отримано.
+ */
+const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && (err.status !== 404 || Boolean(err.doc?.editionListed));
+
+/**
+ * Пояснення, коли портал відмовив: що сталося, що це не доводить відсутності акта, що робити далі (правило 8 CLAUDE.md).
+ * Посилання — для людини: сам сервер сторінок zakon.rada.gov.ua не відкриває.
+ */
+function portalErrorText(err) {
+  const { nreg, edition, editionUnknown } = err.doc || {};
+  // Для 403 і 429 клієнт порталу вже назвав код, причину і скільки чекати.
+  const what = err.kind === 'http'
+    ? `Портал Ради відповів помилкою HTTP ${err.status}.${err.retried ? ' Сервер повторив запит один раз, але портал знову відповів помилкою.' : ''}`
+    : err.message;
+  const self = nreg
+    ? `відкрийте ${edition ? 'цю редакцію' : 'акт'} на офіційному сайті самостійно: ${siteLink(nreg, edition)}`
+    : `пошукайте на офіційному сайті самостійно: ${SITE_BASE}`;
+  return [
+    `${what} Офіційних даних не отримано.`,
+    `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`}, сервер перевірити не зміг.` : ''}`,
+    `Що робити: повторіть запит за кілька хвилин або ${self}`,
+    "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
+  ].join('\n');
+}
+
 function fail(err) {
-  const msg = err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
+  const msg = portalRefused(err) ? portalErrorText(err) : err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
   return { content: [{ type: 'text', text: msg }], isError: true };
 }
+
+/**
+ * Довідники видів і видавників для перевірок. Очікування порталу (зокрема повтор після його помилки) — у тій самій межі
+ * часу, що й сама перевірка: budgetMs — скільки від неї лишилося.
+ */
+async function dictsInBudget(client) {
+  const started = Date.now();
+  const dicts = await client.getDicts();
+  return { dicts, budgetMs: checkBudget(client) - (Date.now() - started) };
+}
+const checkBudget = (client) => client.cfg?.checkBudgetMs ?? 40000;
 
 function json(obj) {
   return { content: [{ type: 'text', text: JSON.stringify(obj) }], structuredContent: obj };
@@ -186,15 +224,16 @@ const FUTURE_LONG_LINE = 200;
  * Порівнює елемент із тим самим елементом (за eId) у кожній майбутній редакції акта.
  * Тексти майбутніх редакцій портал віддає звичайним шляхом /edРРРРММДД.txt (умовні дати 3000010N для «дата не визначена»);
  * вони незмінні й кешуються назавжди. Якщо текст отримати не вдалося — так і кажемо (не видаємо неперевірене за перевірене).
+ * mayRetry(more) — чи вміщається в межу часу виклику повтор після помилки порталу, коли попереду ще more редакцій.
  */
-export async function futureEditionsCheck({ client, nreg, editions }, r, doc) {
+export async function futureEditionsCheck({ client, nreg, editions, mayRetry }, r, doc) {
   const list = editions.slice(0, FUTURE_MAX_EDITIONS);
   const out = ['', '---', 'Майбутні редакції — перевірено порівнянням цього елемента:'];
   const lines = (arr) => arr.slice(0, FUTURE_MAX_LINES).map((l) => `    ${l}`).join('\n') + (arr.length > FUTURE_MAX_LINES ? `\n    … (ще рядків: ${arr.length - FUTURE_MAX_LINES})` : '');
-  for (const e of list) {
+  for (const [k, e] of list.entries()) {
     const label = `${fmtFutureEdition(e)}${e.basis ? `, підстава ${basisLabel(e.basis)}` : ''}`;
     try {
-      const { text } = await client.getText(nreg, String(e.date));
+      const { text } = await client.getText(nreg, String(e.date), { mayRetry: mayRetry(list.length - k - 1) });
       const fdoc = parseStructure(text);
       const f = locate(fdoc, r.eId);
       const lost = !f.found && unparsedHeading(doc, fdoc, r.eId);
@@ -599,6 +638,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
     },
     async ({ nreg, edition, article, element, future_editions, find, outline: wantOutline, offset, max_chars, context_lines }) => {
       try {
+        const started = Date.now();
         const ref = parseDocRef(nreg);
         const ed = normalizeEdition(edition) || ref.edition;
         const { text, edition: usedEd, card } = await client.getText(ref.nreg, ed);
@@ -615,7 +655,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         // Для поточної редакції елемент порівнюється з майбутніми — модель не мусить вгадувати, чи зміниться норма.
         const future =
           future_editions !== false && usedEd === summary.currentEdition && summary.futureEditions.length
-            ? { client, nreg: ref.nreg, editions: summary.futureEditions }
+            ? { client, nreg: ref.nreg, editions: summary.futureEditions, mayRetry: retryInBudget({ client, started, budgetMs: checkBudget(client) }) }
             : null;
         if (element) return ok(await elementText(head, text, element, offset ?? 0, maxChars, future));
         if (article) {
@@ -674,11 +714,12 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       try {
         const out = [];
         let changed = 0;
-        for (const a of acts) {
+        const mayRetry = retryInBudget({ client, started: Date.now(), budgetMs: checkBudget(client) });
+        for (const [k, a] of acts.entries()) {
           try {
             const ref = parseDocRef(a.nreg);
             const known = normalizeEdition(a.edition) || ref.edition;
-            const card = await client.getCard(ref.nreg, { fresh: true });
+            const card = await client.getCard(ref.nreg, { fresh: true, mayRetry: mayRetry(acts.length - k - 1) });
             const s = summarizeCard(card);
             const lines = [`${s.nreg} — ${s.title}`, `   Статус: ${s.status.label}`];
             if (known) {
@@ -701,7 +742,10 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             lines.push(`   ${s.link}`);
             out.push(lines.join('\n'));
           } catch (err) {
-            out.push(`${a.nreg} — не вдалося перевірити: ${err.message}`);
+            const refused = portalRefused(err)
+              ? `\n   Це не означає, що акта немає: повторіть перевірку за кілька хвилин або відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
+              : '';
+            out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
         return ok([`Перевірено актів: ${acts.length}; змінилось: ${changed}.`, '', ...out].join('\n'));
@@ -763,7 +807,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
         };
         // Очікування переліків — у тому самому ліміті часу, що й перевірка.
-        const budgetMs = (client.cfg?.checkBudgetMs ?? 40000) - (Date.now() - started);
+        const budgetMs = checkBudget(client) - (Date.now() - started);
         const view = projectView(await checkProject({ text, table: table || null, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs, onProgress }));
         const report = projectText(view);
         // reportText першим: деякі асистенти бачать лише дані відповіді й читають їх від початку.
@@ -813,13 +857,13 @@ export function createMcpServer({ client, index, links = null, compat = false, o
               : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього посилання перевірити не можна.`,
           );
         }
-        const dicts = await client.getDicts();
+        const { dicts, budgetMs } = await dictsInBudget(client);
         const token = extra?._meta?.progressToken;
         const onProgress = (done, total, message) => {
           if (token === undefined || !extra?.sendNotification) return;
           extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
         };
-        const rep = await checkReferences({ text, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const rep = await checkReferences({ text, date: ymd, client, index, dicts, budgetMs, onProgress });
         const view = reportView(rep);
         return { content: [{ type: 'text', text: reportText(view) }], structuredContent: view };
       } catch (err) {
@@ -870,13 +914,13 @@ export function createMcpServer({ client, index, links = null, compat = false, o
               : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього зміни перевірити не можна.`,
           );
         }
-        const dicts = await client.getDicts();
+        const { dicts, budgetMs } = await dictsInBudget(client);
         const token = extra?._meta?.progressToken;
         const onProgress = (done, total, message) => {
           if (token === undefined || !extra?.sendNotification) return;
           extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
         };
-        const rep = await amend.checkAmendments({ text, table: table || null, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const rep = await amend.checkAmendments({ text, table: table || null, date: ymd, client, index, dicts, budgetMs, onProgress });
         const view = amend.reportView(rep);
         return { content: [{ type: 'text', text: amend.reportText(view) }], structuredContent: view };
       } catch (err) {
@@ -923,13 +967,13 @@ export function createMcpServer({ client, index, links = null, compat = false, o
               : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього наслідки змін перевірити не можна.`,
           );
         }
-        const dicts = await client.getDicts();
+        const { dicts, budgetMs } = await dictsInBudget(client);
         const token = extra?._meta?.progressToken;
         const onProgress = (done, total, message) => {
           if (token === undefined || !extra?.sendNotification) return;
           extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
         };
-        const res = await checkAmendmentEffects({ text, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const res = await checkAmendmentEffects({ text, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs, onProgress });
         const view = effectsView(res);
         return { content: [{ type: 'text', text: effectsText(view, { stopKind: res.stopKind }) }], structuredContent: view };
       } catch (err) {
@@ -976,13 +1020,13 @@ export function createMcpServer({ client, index, links = null, compat = false, o
               : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього таблицю скласти не можна.`,
           );
         }
-        const dicts = await client.getDicts();
+        const { dicts, budgetMs } = await dictsInBudget(client);
         const token = extra?._meta?.progressToken;
         const onProgress = (done, total, message) => {
           if (token === undefined || !extra?.sendNotification) return;
           extra.sendNotification({ method: 'notifications/progress', params: { progressToken: token, progress: done, total, message } }).catch(() => {});
         };
-        const rep = await makeComparisonTable({ text, title: title || null, date: ymd, client, index, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000, onProgress });
+        const rep = await makeComparisonTable({ text, title: title || null, date: ymd, client, index, dicts, budgetMs, onProgress });
         const view = tableReportView(rep);
         return { content: [{ type: 'text', text: tableReportText(view) }], structuredContent: view };
       } catch (err) {
@@ -1032,8 +1076,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         // Перелік документів — щоб розбір упізнав кодекси за назвою і щоб перевірити, чи впізнає він акт у першому рядку;
         // якщо переліку немає, текст змін однаково складається (кодекси тоді не перевіряються — відповідь про це скаже).
         const idx = (await index.ensure()) === 'ready' ? index : null;
-        const dicts = await client.getDicts().catch(() => null);
-        const rep = await draftAmendments({ nreg: ref.nreg, changes, date: ymd, client, index: idx, dicts, budgetMs: client.cfg?.checkBudgetMs ?? 40000 });
+        const { dicts, budgetMs } = await dictsInBudget(client);
+        const rep = await draftAmendments({ nreg: ref.nreg, changes, date: ymd, client, index: idx, dicts, budgetMs });
         const view = draftView(rep);
         return { content: [{ type: 'text', text: draftText(view) }], structuredContent: view };
       } catch (err) {

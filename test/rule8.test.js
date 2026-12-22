@@ -84,7 +84,7 @@ test('майбутня редакція, де місце елемента нео
   assert.ok(r.found, r.error);
   assert.equal(locate(parseStructure(future), r.eId).ambiguous, true, 'передумова: у майбутній редакції межа пункту «а» непевна');
   const client = { hasText: () => true, getText: async () => ({ text: future }) };
-  const said = await futureEditionsCheck({ client, nreg: '1-20', editions: [{ date: '20270101' }] }, r, now);
+  const said = await futureEditionsCheck({ client, nreg: '1-20', editions: [{ date: '20270101' }], mayRetry: () => () => true }, r, now);
   assert.match(said, /не вдалося перевірити — .*неоднозначно\. З тексту не видно, до чого належить «б\)»/);
   assert.doesNotMatch(said, /в редакції немає/);
   const a = { nreg: '1-20', edition: '20260101', summary: { editions: [{ date: '20260101' }, { date: '20270101' }] }, results: [{ eId: r.eId }] };

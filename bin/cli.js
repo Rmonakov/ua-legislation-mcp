@@ -205,7 +205,8 @@ const compatFor = (mode) => (cfg.compatTools === 'on' ? true : cfg.compatTools =
 async function runCheck() {
   console.log(`Перевірка доступу до ${cfg.baseUrl} (User-Agent: OpenData)…`);
   try {
-    const card = await client.getCard('254к/96-вр', { fresh: true });
+    // Рівно один запит, без повтору: перевірка має показати, що портал відповідає зараз.
+    const card = await client.getCard('254к/96-вр', { fresh: true, mayRetry: () => false });
     console.log(`OK: «${String(card.nazva).trim()}» — ${statusLabel(card.status)}, редакція від ${fmtDate(card.poddat)}.`);
     console.log('Портал доступний з цього комп\'ютера. Сервер готовий до роботи.');
     process.exit(0);
@@ -281,7 +282,8 @@ async function runHttp() {
   const accessLog = accessLogEnv ? ['on', '1', 'stdout', 'true'].includes(accessLogEnv) : !!keysFile;
   // Журнал звернень: один рядок JSON на запит у stdout — номер ключа (не сам ключ), метод, інструмент,
   // тривалість, код відповіді, результат, назва клієнта (initialize) і лічильники відповіді (stats: розмір тексту,
-  // скільки знайдено помилок, не розпізнано тощо — src/usage-stats.js). Шляху запиту (у ньому ключ), аргументів
+  // скільки знайдено помилок, не розпізнано тощо — src/usage-stats.js), а якщо портал Ради відмовляв — коди HTTP його
+  // відповідей (portalErrors: код → скільки разів). Шляху запиту (у ньому ключ), аргументів, адрес порталу (у них номер акта)
   // і текстів у журналі немає. Зведення за тиждень — команда report.
   const writeAccess = (entry) => {
     if (accessLog) process.stdout.write(JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n');
@@ -324,6 +326,7 @@ async function runHttp() {
     const entry = { key: verdict.key, method: req.method, tool: undefined, ms: 0, status: 0, result: 'ok' };
     let toolResult = null;
     let toolStats = null;
+    const portalErrors = {}; // заповнює RadaClient під час звернення
     res.once('close', () => {
       entry.ms = Date.now() - started;
       if (!res.writableFinished) {
@@ -336,6 +339,7 @@ async function runHttp() {
         entry.result = toolResult || (res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
       }
       if (toolStats) entry.stats = toolStats;
+      if (Object.keys(portalErrors).length) entry.portalErrors = portalErrors;
       writeAccess(entry);
     });
     if (req.method !== 'POST') {
@@ -392,7 +396,7 @@ async function runHttp() {
       await runWithKey(verdict.key, async () => {
         await server.connect(transport);
         await transport.handleRequest(req, res, body);
-      });
+      }, { portalErrors });
     } catch (err) {
       logError(`request failed: ${entry.method}${entry.tool ? ` ${entry.tool}` : ''}: ${err.stack || err.message}`);
       if (!res.headersSent) sendJson(res, 500, { jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });

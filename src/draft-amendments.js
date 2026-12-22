@@ -8,6 +8,7 @@ import { futureCheck } from './check-amendments.js';
 import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, siteLink, summarizeCard } from './format.js';
 import { buildRows } from './make-table.js';
+import { retryInBudget } from './rada-client.js';
 import { comparableText, displayNum, lawType, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
 import { cyrillicLook, cyrillicNum } from './text.js';
 
@@ -482,7 +483,8 @@ function groupText(name, items) {
  */
 export async function draftAmendments({ nreg, changes, date = null, client, index = null, dicts = null, budgetMs = 40000, now = () => Date.now() }) {
   const started = now();
-  const card = await client.getCard(nreg);
+  const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — у межах бюджету
+  const card = await client.getCard(nreg, { mayRetry: mayRetry(1) });
   const s = summarizeCard(card, { dicts });
   const edition = date ? editionAt(s.editions, date) : s.currentEdition;
   const rep = { nreg, title: s.title, status: s.status?.label || null, date, edition, link: edition ? siteLink(nreg, edition) : null, items: [], groups: [], text: '', rows: [], future: [] };
@@ -490,7 +492,7 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     rep.error = date ? `на ${fmtDate(date)} акта ще не було` : 'у картці акта немає поточної редакції';
     return rep;
   }
-  const doc = parseStructure((await client.getText(nreg, edition)).text);
+  const doc = parseStructure((await client.getText(nreg, edition, { mayRetry: mayRetry() })).text);
 
   // 1. Елементи і план для кожного.
   for (const ch of changes) {
@@ -580,7 +582,7 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     const { rows } = buildRows(doc, res.list, res.results);
     rep.rows = rows.map((r) => ({ element: r.element, left: r.left.map((p) => p.md), right: r.right.map((p) => p.md), notMade: Boolean(r.notMade) || r.ins.length > 0 }));
     const a = { nreg, summary: s, edition, results: res.results };
-    rep.future = (await futureCheck({ client, a, doc, overBudget: () => now() - started > budgetMs })).filter((f) => !f.more).map((f) => {
+    rep.future = (await futureCheck({ client, a, doc, overBudget: () => now() - started > budgetMs, mayRetry: mayRetry() })).filter((f) => !f.more).map((f) => {
       const ids = new Set(rep.items.filter((x) => x.verified).map((x) => x.eId));
       return { edition: f.label, changed: f.changed.filter((e) => ids.has(e)), missing: f.missing.filter((e) => ids.has(e)), error: f.error };
     });

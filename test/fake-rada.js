@@ -257,6 +257,7 @@ export function startFakeRada({ gzip = true } = {}) {
     rTsvCharset: 'utf-8', // 'utf-8' | 'widows-1251' (так пише портал) | null — без charset
     etag: true,
     lastModified: new Date('2026-07-27T07:57:35Z'),
+    fail: {}, // збої порталу: шлях → коди HTTP для наступних запитів по черзі ([500, 502]); коли вичерпано — звичайна відповідь
   };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -301,6 +302,7 @@ export function startFakeRada({ gzip = true } = {}) {
     };
 
     if (req.headers['user-agent'] !== 'OpenData') return send(403, 'Forbidden');
+    if (state.fail[p]?.length) return send(state.fail[p].shift(), '<html><body>Error</body></html>', 'text/html; charset=utf-8');
 
     if (p === '/laws/card/1315-18.json') return send(200, JSON.stringify(CARD_1315), 'application/json');
     if (p === '/laws/card/254к/96-вр.json') return send(200, JSON.stringify(CARD_CONST), 'application/json');
