@@ -412,7 +412,7 @@ const OP_TEXT = {
   restate: 'викласти', replace_elements: 'замінити', insert_sentence: 'доповнити реченням', delete_element: 'виключити', renumber: 'перенумерувати',
 };
 /** Порядок у «Перевірити самостійно»: спершу зміни, далі їхні наслідки, посилання, таблиця. */
-const SELF_ORDER = ['check_element', 'unrecognized', 'unsupported', 'annexed', 'missed', 'time', 'error', 'date', 'note', 'other', 'future', 'effects', 'effects_relative', 'effects_partial', 'effects_unseen', 'status', 'elements', 'recount', 'suspended', 'unresolved', 'registration', 'alias', 'quotes', 'eu', 'table'];
+const SELF_ORDER = ['check_element', 'unrecognized', 'unsupported', 'annexed', 'missed', 'time', 'error', 'date', 'note', 'other', 'future', 'effects', 'effects_relative', 'effects_partial', 'effects_unseen', 'status', 'elements', 'fused_sup', 'recount', 'suspended', 'unresolved', 'registration', 'alias', 'quotes', 'eu', 'table'];
 /** На ці частини акта не посилаються як на елемент — наслідків для посилань зміна не має. */
 const NOT_REFERENCED = new Set(['sentence', 'heading', 'title', 'preamble']);
 const IN_FORCE = new Set([4, 5]);
@@ -1098,8 +1098,8 @@ export function projectView(res) {
           if (own) own.lines = uniq([...own.lines, m.line]);
           else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци' });
         }
-        if (e.fusedSup) fusedSups.push(`${refWords(e.ref)} — це ${e.fusedSup} (рядок ${m.line})`);
-        if (!unknown && !e.suspended && !e.countNote) elementsOk++;
+        if (e.fusedSup) fusedSups.push({ line: m.line, nreg, element: refWords(e.ref), sup: e.fusedSup });
+        if (!unknown && !e.suspended && !e.countNote && !e.fusedSup) elementsOk++;
         continue;
       }
       if (twin && twin.r.status !== 'ok') {
@@ -1310,6 +1310,12 @@ export function projectView(res) {
     addSelf({
       kind: 'elements', lines: uniq(doubtful.map((x) => x.line)), acts: uniq(doubtful.map((x) => x.nreg)), title: 'Посилання, які сервер не перевірив',
       text: listed(doubtful, (x) => `рядок ${x.line} — ${short(x.element, 90)} (${actIn(x.nreg, 0, 60)}): ${noDot(short(x.why, 260))}`), all: doubtful,
+    });
+  }
+  if (fusedSups.length) {
+    addSelf({
+      kind: 'fused_sup', lines: uniq(fusedSups.map((x) => x.line)), acts: uniq(fusedSups.map((x) => x.nreg)), title: 'Номер без маленької цифри', all: fusedSups,
+      text: `${listed(fusedSups, (x) => `рядок ${x.line} — ${x.element} (${actIn(x.nreg, 0, 60)}): у базі це ${x.sup}`)}. Перевірте, чи в документі маленька цифра є: копіювання з Word і PDF її зливає`,
     });
   }
   if (recount.length) {
@@ -1630,7 +1636,7 @@ export function projectView(res) {
   }
   if (newOk.length) cleanLines.push(`Посилання на нові елементи, які додає сам проєкт: ${firstOf(newOk.map((x) => `${x.element} (рядок ${x.line})`))}.`);
   if (elementsOk) cleanLines.push(`${elementsOk < elementsAll ? 'Інші згадані' : 'Згадані'} статті й пункти в текстах актів є (${elementsOk}).`);
-  if (fusedSups.length) cleanLines.push(`Номер без маленької цифри, як його пише база: ${firstOf(fusedSups)}. Перевірте, чи в документі маленька цифра є: копіювання з Word і PDF її зливає.`);
+
   if (quotesOk) cleanLines.push(`${quotesOk < refs.quotes.length ? 'Інші цитати' : 'Цитати'} збігаються з офіційним текстом (${quotesOk}).`);
   const tableActs = tableOk.acts.filter((n) => !of(n).length).map((n) => actIn(n));
   if (tableOk.matched && !tableOk.noColumns) cleanLines.push(`Порівняльна таблиця${tableActs.length ? ` (у ній є ${firstOf(tableActs, 3, ', ')}, змін до ${tableActs.length > 1 ? 'цих актів' : 'цього акта'} сервер у проєкті не знайшов)` : ''}: ${tableOk.matched < tableOk.checked ? `інші абзаци (${tableOk.matched})` : `усі абзаци (${tableOk.matched})`} збігаються з текстом акта до і після змін.`);

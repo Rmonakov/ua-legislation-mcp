@@ -2268,6 +2268,19 @@ function supNote(doc, ins, { digitsOnly = false } = {}) {
   return notes.length ? [...new Set(notes)].join('; ') : null;
 }
 
+/**
+ * Де ще є елемент із маленькою цифрою номера, крім місць, у яких зміна виконується (done — supRetry): « Такий елемент є і за іншим номером:
+ * частина 2² статті 166¹⁰» або ''. Чинний текст там може відрізнятися чи новий текст починатися з «2.», бо PDF згубив цифру і в ньому.
+ */
+function supOthers(doc, ins, done) {
+  const steps = ins.target.filter((s) => !['heading', 'sentence'].includes(s.type));
+  const r = refFor(doc, ins, steps);
+  const key = (h) => h.changed.map((s) => `${s.type} ${s.num}`).join(' ');
+  const seen = new Set(done.map(key));
+  const others = (r.ref && lostSup(doc, r.ref)?.hits.filter((h) => !seen.has(key(h)))) || [];
+  return others.length ? `. Такий елемент є й за іншим номером: ${supVariantsLabel(others)}` : '';
+}
+
 /** Елемент інструкції в тексті акта (з урахуванням затвердженого документа з заголовка блоку) — для наслідків змін. */
 export function findTarget(doc, ins, steps) {
   return find(doc, ins, steps);
@@ -3404,7 +3417,7 @@ function supRetry(doc, ins, draft, renumber) {
   if (!near.length) return null;
   const digits = digitSets(ins).length ? [...new Set(near.map((h) => h.sup))].filter((d) => digitSets(ins).at(-1).includes(d)) : [];
   const rest = hits.filter((h) => !near.includes(h));
-  return { byDigits: digits.length > 0, text: `у «${near.map((h) => h.path).join('», «')}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер${tornNote(digits)}; перевірте номер вручну${rest.length ? ` (виконується вона і з іншою маленькою цифрою: ${supVariantsLabel(rest)})` : ''}` };
+  return { byDigits: digits.length > 0, hits, text: `у «${near.map((h) => h.path).join('», «')}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер${tornNote(digits)}; перевірте номер вручну${rest.length ? ` (виконується вона і з іншою маленькою цифрою: ${supVariantsLabel(rest)})` : ''}` };
 }
 
 /** «двадцять перший» / «четвертий» → число або null. */
@@ -3767,7 +3780,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const alt = supRetry(doc, ins, work, renumber);
       // Цифри поруч («2 10») складаються у два номери («частина 2² статті 166¹⁰»), а сама зміна виконується десь іще (166¹): названо за цифрами.
       const pair = alt && !alt.byDigits && r.status === 'no_element' ? supNote(doc, ins, { digitsOnly: true }) : null;
-      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), pair || alt.text] });
+      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), pair || `${alt.text}${r.status === 'no_element' ? supOthers(doc, ins, alt.hits) : ''}`] });
       else r = excludedRetry(doc, ins, work, renumber) || trailingRetry(doc, ins, work, renumber) || r;
     }
     // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер» — нижче, разом з

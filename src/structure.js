@@ -2180,13 +2180,17 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
   // Чи є в акті кожен крок посилання з номером, як його написано; gone — перший, якого немає.
   const own = steps.map((_, i) => locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1) }, title));
   const gone = own.findIndex((x) => !x.found);
-  const excluded = gone >= 0 && (isExcludedStep(own[gone].at, steps[gone]) || isDeletedStub(own[gone].at));
+  // Документа не визначено («пункт 4 Порядку», а Порядків два) — at немає: чи виключено елемент, не видно.
+  const lastAt = own[gone]?.at;
+  const excluded = Boolean(lastAt) && (isExcludedStep(lastAt, steps[gone]) || isDeletedStub(lastAt));
   const options = steps.map((s, i) => {
     if (['subpara', 'attachment', 'body'].includes(s.type)) return [];
     // «Частина сьома статті 12», а стаття 12 є: «12» — не злите 1².
     const known = [...(nums.get(String(s.num)) || [])].filter((x) => !own[i].found || x.startsWith(`${s.num}-`));
-    // «161.» останнім у переліку розбір лишає як 161 (чи це 16¹, не видно): за цифрою поруч — 16¹, якщо перед ним немає 160.
-    const byDigit = /^\d+$/.test(String(s.num)) ? digits.map((d) => `${s.num}-${d}`).filter((x) => !known.includes(x) && isFusedTail(doc, parsed, steps, i, x, title)) : [];
+    // «161.» останнім у переліку розбір лишає як 161 (чи це 16¹, не видно): 16¹, якщо перед ним немає 160. Коли сам пункт 16 є, для
+    // посилання (absentOnly) потрібна цифра поруч.
+    const tail = absentOnly && own[i].found ? digits : [...new Set([...digits, ...'123456789'])];
+    const byDigit = /^\d+$/.test(String(s.num)) ? tail.map((d) => `${s.num}-${d}`).filter((x) => !known.includes(x) && isFusedTail(doc, parsed, steps, i, x, title)) : [];
     return [...known, ...byDigit];
   });
   const hits = [];
