@@ -342,6 +342,16 @@ test('справжні пункти 11 і 15 — не 1¹ і 1⁵: сусідн�
   assert.equal(locate(parted, 'пункт 11 розділу II').found, true);
   for (const digits of [[], ['1']]) for (const absentOnly of [true, false]) assert.equal(lostSup(parted, 'пункт 1 розділу II', { digits, absentOnly }), null);
   assert.equal(lostSup(parted, 'абзац другий пункту 1'), null);
+  // А 16¹, з якого починається розділ II після пункту 16 розділу I, — підказка.
+  const start = parseStructure([...KMU_TEXT.slice(0, 6), 'I. Облік', ...Array.from({ length: 16 }, (_, i) => `${i + 1}. Журнал ${i + 1} веде рада.`), 'II. Архів', '161. Архів веде громада.', 'Архів відкритий.', '17. Архів звіряють.'].join('\n'));
+  assert.equal(lostSup(start, 'абзац другий пункту 16', { digits: ['1'], absentOnly: true })?.label, 'пункт 16¹');
+  assert.equal(lostSup(start, 'абзац другий пункту 16')?.label, 'пункт 16¹');
+  // Виключено пункти 2–10 (чи 2–9), далі справжні 11 і 12 (чи 10 і 11).
+  for (const [note, ...rest] of [['{Пункти 2-10 виключено на підставі Постанови КМ № 9 від 01.02.2024}', 11, 12], ['{Пункти 2-9 виключено на підставі Постанови КМ № 9 від 01.02.2024}', 10, 11]]) {
+    const cut = parseStructure([...KMU_TEXT.slice(0, 6), '1. Журнал веде рада.', note, ...rest.map((n) => `${n}. Архів ${n} веде громада.`), 'Архів відкритий.'].join('\n'));
+    assert.equal(locate(cut, `абзац другий пункту ${rest[1]}`).found, true);
+    for (const digits of [[], ['1'], ['2']]) assert.equal(lostSup(cut, 'абзац другий пункту 1', { digits }), null, `${note} ${digits}`);
+  }
 });
 
 test('цифри «2 10» складаються у два номери, хоч зміна виконується і в 166¹; елемент є і з одною, і з іншою маленькою цифрою — названо всі', () => {

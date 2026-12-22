@@ -2140,25 +2140,30 @@ function isExcludedStep(node, step) {
   return Boolean(word && node?.items && walk(node));
 }
 
-/** Чи елемент з номером num (16-1) — останній у переліку «161.», перед яким немає 160: розбір лишає такий номер злитим. */
+/**
+ * Чи елемент з номером num (16-1) розбір лишив злитим — «161.», і це справді 16¹, а не пункт 161. Попередній номер за порядком (перед першим у
+ * розділі — останній попереднього) — сам 16 чи менший; між ними — лише такі самі злиті («161.», «162.»). «11.» після «9.» чи після «{Пункти 2–10
+ * виключено}» — справжній пункт 11; «10.» злитим не буває: маленької цифри 0 немає.
+ */
 function isFusedTail(doc, parsed, steps, i, num, title) {
   const loc = locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1).map((s, j) => (j === i ? { ...s, num } : s)) }, title);
   if (!loc.found) return false;
+  const { type } = loc.node;
   let top = loc.node.parent;
-  while (loc.node.type === 'article' && top.parent) top = top.parent;
-  const list = (loc.node.type === 'article' ? descendantsOfType(top, 'article') : top.children).filter((x) => x.type === loc.node.type);
-  const [base, sup] = num.split('-');
+  while (isContainer(top.type) && top.parent) top = top.parent;
+  const list = descendantsOfType(top, type).filter((x) => {
+    let p = x.parent;
+    while (p !== top && isContainer(p.type)) p = p.parent;
+    return p === top;
+  });
+  const [base] = num.split('-');
   const numOf = (x) => leadingInt(normalizeNum(x.num));
-  if (list.some((x) => numOf(x) === Number(base + sup) - 1 && !isFusedNum(numOf(x), base))) return false;
-  // «11.» після «9.» (пункт 10 виключено) — справжній 11, а не 1¹: злитий номер стоїть одразу після свого основного («16.», «161.», «162.»).
-  let at = list.indexOf(loc.node) - 1;
-  while (at >= 0 && isFusedNum(numOf(list[at]), base)) at--;
-  // Перший у розділі («розділ II»: «11. …» після пунктів 1–10 розділу I) — теж справжній.
-  if (at < 0 || numOf(list[at]) > Number(base)) return false;
-  return !isExcludedStep(top, { type: loc.node.type, num: String(Number(base + sup) - 1) });
+  const fused = (n) => String(n).length > base.length && String(n).startsWith(base) && String(n)[base.length] !== '0';
+  let at = list.indexOf(loc.node);
+  while (at > 0 && fused(numOf(list[at - 1]))) at--;
+  if (at < 1 || numOf(list[at - 1]) > Number(base)) return false;
+  return !isExcludedStep(top, { type, num: String(numOf(list[at]) - 1) });
 }
-/** 161 чи 162 — схоже на злитий 16 з маленькою цифрою. */
-const isFusedNum = (n, base) => String(n).length > base.length && String(n).startsWith(base);
 /** Надрядкові номери елементів акта з основою num: 166 → 166-1, 166-2, 166-10. */
 export const supNumbers = (doc, num) => [...(supNumsOf(doc).get(String(num)) || [])].filter((x) => x.startsWith(`${num}-`));
 /** Елемент знайдено за злитим записом бази («статті 312» — «Стаття 312.», тобто 31²): назва з маленькою цифрою («стаття 31²») або null. */
