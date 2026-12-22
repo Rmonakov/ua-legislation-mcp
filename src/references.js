@@ -204,11 +204,14 @@ const ACT_WORD = /^(?:закон(?:у|ом|і|а|ів|ами|ах)?|консти
 // Міжнародний договір: постановою буває затверджений («Угоди …, затвердженої постановою …»), але в переліку («статті 56 Угоди про
 // асоціацію … та Порядку …, затвердженого постановою …») — інший акт.
 const TREATY_WORD = /^(?:угод|договор|договір|протокол|меморандум)\p{L}*$/iu;
-const KMU_REGULATION_NAME = /^Регламент\p{L}*\s+(?:Кабінету\s+Міністрів(?:\s+України)?|КМУ)(?![\p{L}\d])/u;
+const KMU_REGULATION_NAME = /^Регламент\p{L}*\s+(?:Кабінету\s+Міністрів(?:\s+України)?|КМУ|Кабміну)(?![\p{L}\d])/u;
+// «Пункту 5 Прикінцевих та перехідних положень Закону України …» — частина закону, а не затверджений документ.
+const LAW_PART = /^(?:прикінцев|перехідн)\p{L}*$/iu;
 // Слово, з якого починається назва затвердженого документа, і те саме слово після прикметника («Типового положення», «Ліцензійних
 // умов», «Державних будівельних норм»).
 const DOC_LEAD = /^(?:порядк|порядок|положенн|правил|інструкці|перелік|статут|регламент|методик|вимог|умов|норм|форм)\p{L}*$/iu;
 const DOC_ADJ = /^\p{L}[\p{L}'’ʼ-]+(?:ий|ій|ого|ому|им|ої|ою|их|ими|[внскт](?:а|е|і|у))$/u;
+const IN_NAME = /^(?:передбачен|визначен|встановлен|установлен|зазначен|вказан)(?:ий|ого|ому|им|ої|ою|их|ими|ій|а|е|і|у)$|^(?:реалізаці|виконанн|застосуванн|дотриманн)\p{L}+$/iu;
 const LIST_WORD = new Set(['і', 'та', 'й', 'або', 'чи', 'також']);
 const LIST_PREP = /^(?:до|з|із|зі|у|в|на|за)$/iu;
 const CHANGES_WORD = /^Змін(?:и|ам|ами|ах)?$/u;
@@ -227,6 +230,14 @@ function startsDoc(tokens, k, pre) {
   let ok = DOC_LEAD.test(w) || DOC_WORD_CAP.test(w);
   for (let j = k + 1; !ok && j <= k + 2 && j < tokens.length && DOC_ADJ.test(tokens[j - 1].t); j++) ok = /^\p{Ll}/u.test(tokens[j].t) && DOC_LEAD.test(stripEdge(tokens[j].t));
   return ok && !inQuotes(pre, tokens[k].at);
+}
+
+/** «… реалізації статті 5-1 Закону», «…, передбачених у пункті 1 частини першої статті 4 Закону» — закон (tokens[k]) у назві документа. */
+function actInName(tokens, k) {
+  let j = k - 1;
+  while (j >= 0 && (numToken(tokens[j].t) || ELEM_RE.test(stripEdge(tokens[j].t)) || (CONNECT.has(tokens[j].t.toLowerCase()) && numToken(tokens[j - 1]?.t || '')))) j--;
+  if (/^(?:у|в)$/iu.test(tokens[j]?.t || '')) j--;
+  return IN_NAME.test(tokens[j]?.t || '') && !/^на$/iu.test(tokens[j - 1]?.t || '');
 }
 
 /** Чи стоїть tokens[k] після коми чи сполучника переліку («… та Порядку», «…, Порядку», «… та до Порядку»). */
@@ -262,7 +273,7 @@ const ACT_END = /(?:[»”"]|(?:№|(?<!\p{L})N)\s*[\p{L}\d/-]+|\d{4}\s*(?:р\.|
  * дужкою. Лише коли перед дужкою справді акт: «пункту 5 (абзац другий) Порядку …», «§33 (пункт 5), §34 Регламенту …», «документи
  * (підпункти 1) і 2) пункту 3 Порядку …)» — елементи того самого акта.
  */
-function closesOtherAct(tokens, i, pre) {
+function closesOtherAct(tokens, i, pre, endsAct) {
   const m = tokens[i].t.match(/[)\]][,;]*$/u);
   if (!m) return false;
   const end = tokens[i].at + m.index;
@@ -271,7 +282,14 @@ function closesOtherAct(tokens, i, pre) {
   let depth = 0;
   for (let k = end - 1; k >= 0; k--) {
     if (pre[k] === ')') depth++;
-    else if (pre[k] === '(' && depth-- === 0) return ACT_END.test(pre.slice(0, k)) && !markerGoesOn(tokens, i);
+    else if (pre[k] === '(' && depth-- === 0) {
+      const p = tokens.findIndex((x) => x.at + x.t.length > k) - 1;
+      if (p < 0 || markerGoesOn(tokens, i)) return false;
+      // «Підпункту «а» (абзац другий)», «пункту 5 (…)» — перед дужкою номер елемента, а не акт («№ 5 (…)» — акт).
+      if (numToken(tokens[p].t) && !/^(?:№|N)$/u.test(tokens[p - 1]?.t || '')) return false;
+      const before = pre.slice(0, k).trimEnd();
+      return ACT_END.test(before) || ALIAS_ABBR.test(stripEdge(tokens[p].t)) || Boolean(endsAct?.(before.length));
+    }
   }
   return false;
 }
@@ -311,7 +329,7 @@ function namedInMention(m, alias) {
   return m.elementsDoc?.split(/\s+/u).slice(0, 3).some((w) => sameWord(w.toLowerCase(), lead.toLowerCase())) ? m.elementsDoc : null;
 }
 
-export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, actAt = null } = {}) {
+export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, acts = null } = {}) {
   const none = { refs: [], raw: '', start: null };
   const from = Math.max(0, pos - 500);
   let pre = text.slice(from, pos);
@@ -324,16 +342,20 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     preStart += cut + 1;
   }
   const tokens = [...pre.matchAll(/[«„“"][^«»„“”"\n]{1,200}[»“”"][,]?|\S+/g)].map((m) => ({ t: m[0], at: m.index }));
+  const startsAct = (token) => Boolean(acts?.startsAt(preStart + token.at));
+  const endsAct = (at) => Boolean(acts?.endsAt(preStart + at));
   let i = tokens.length - 1;
   // Анафора між елементом і видом акта («статті 23 зазначеного Закону»).
   if (i >= 0 && ANAPHOR_WORDS.has(tokens[i].t.toLowerCase())) i--;
   let attachment = null;
   let docName = null;
   let docUnsure = false;
+  let docFull = null;
   if (i >= 0 && APPROVED_RE.test(stripEdge(tokens[i].t))) {
     // «… пункту 14 Порядку ведення Реєстру, затвердженого постановою …», «пункту 26⁵ Обов’язкових вимог до …, затверджених …»:
     // назва затвердженого документа починається зі слова з великої літери одразу після номера елемента.
     let nameStart = -1;
+    let inner = -1; // закон усередині назви документа
     const named = []; // назви документів перед «затвердженого», від найближчої
     for (let k = i - 1; k >= Math.max(0, i - 40); k--) {
       // Інше «затверджених …» між назвою й цим актом — то вже чужий документ («пункт 7 Змін, затверджених цією
@@ -344,10 +366,18 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       if (startsDoc(tokens, k, pre)) named.push(k);
       if (k > 0 && /^\p{Lu}/u.test(tokens[k].t) && (numToken(tokens[k - 1].t) || /^§\d/u.test(tokens[k - 1].t)) && !ELEM_RE.test(stripEdge(tokens[k].t))) {
         // «(…, ст. 2204), Порядку …», «Закону … (стаття 8), Порядку …» — номер не цього документа: його згадано цілком.
-        if (!closesOtherAct(tokens, k - 1, pre)) nameStart = k;
+        if (closesOtherAct(tokens, k - 1, pre, endsAct)) break;
+        // «Пункту 3 Порядку реалізації статті 5-1 Закону України «…», затвердженого …»: закон — усередині назви Порядку, шукаємо далі.
+        if (!named.length && inner < 0 && (ACT_WORD.test(stripEdge(tokens[k].t)) || startsAct(tokens[k])) && actInName(tokens, k)) {
+          inner = k;
+          continue;
+        }
+        if (inner < 0 || named.includes(k)) nameStart = k;
         break;
       }
     }
+    // Документа зі своїм елементом перед таким законом немає — елемент закону, як і раніше, до цього акта не належить.
+    if (nameStart < 0 && inner >= 0 && !named.length) nameStart = inner;
     // Документи переліку після першої назви: «… Закону …, Порядку … та Положення …». «Змін до Порядку А та Положення Б,
     // затверджених …» — один документ (Зміни).
     const listed = [];
@@ -359,8 +389,10 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     // скорочення («статті 5 ПКУ та Правил …, затверджених …», «пункту 5 Порядку та Положення про …, затвердженого …»).
     const first = nameStart >= 0 && stripEdge(tokens[nameStart].t);
     const shortName = listed.length > 0 && docNameOf(tokens, nameStart, listed[0]) === first && (one || /^кодекс/iu.test(first) || ALIAS_ABBR.test(first));
+    const lawPart = nameStart >= 0 && LAW_PART.test(first)
+      && tokens.slice(nameStart + 1, listed[0] ?? i).some((x) => (ACT_WORD.test(stripEdge(x.t)) || startsAct(x)) && !inQuotes(pre, x.at));
     const treaty = listed.length > 0 && (TREATY_WORD.test(first) || KMU_REGULATION_NAME.test(pre.slice(tokens[nameStart].at)));
-    const foreign = nameStart >= 0 && (ACT_WORD.test(first) || Boolean(actAt?.(preStart + tokens[nameStart].at)) || shortName || treaty);
+    const foreign = nameStart >= 0 && (ACT_WORD.test(first) || startsAct(tokens[nameStart]) || shortName || treaty || lawPart);
     if (nameStart < 0 || foreign) {
       // Документ згадано цілком, без елемента: його назва — щоб назвати його у звіті.
       const own = nameStart >= 0 ? (one ? listed.slice(-1) : [...listed]) : [];
@@ -373,7 +405,10 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
         }
       }
       const docs = own.map((k, n) => docNameOf(tokens, k, own[n + 1] ?? i));
-      return docs.length ? { ...none, approvedDocs: docs } : none;
+      if (!docs.length) return none;
+      // «Порядку моніторингу виконання Стратегії та Плану заходів, затвердженого …» — може бути й одна назва: від найдовшої.
+      const full = named.length > 1 ? named.map((k) => docNameOf(tokens, k, i)).reverse() : null;
+      return { ...none, approvedDocs: docs, ...(full && { approvedFull: full }) };
     }
     // «Пункту 5 Порядку … та Положення …, затверджених …» — елемент першого документа: шукаємо за його назвою, а не за всім переліком.
     const nameEnd = listed[0] ?? i;
@@ -392,6 +427,9 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     docName = docNameOf(tokens, nameStart, nameEnd);
     // «Пункту 5 Порядку … та Положення …, затвердженого …» (однина): чи затвердив цей акт і Порядок, видно лише з його тексту.
     docUnsure = one && listed.length > 0;
+    // «… Порядку моніторингу виконання Стратегії та Плану заходів, затвердженого …» — може бути й одна назва: check_references звіряє
+    // спершу її.
+    if (listed.length) docFull = docNameOf(tokens, nameStart, i);
     i = nameStart - 1;
   }
   // «… статті 3 і додатка до Закону», «пункту 2 додатка 1 до постанови»: «до» обривало ланцюжок, і елементи мовчки випадали.
@@ -413,7 +451,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   // Ланцюжок справа наліво: номери, сполучники, назви елементів; назви розділів у лапках пропускаємо.
   const chain = [];
   for (; i >= 0; i--) {
-    if (closesOtherAct(tokens, i, pre)) break;
+    if (closesOtherAct(tokens, i, pre, endsAct)) break;
     const tok = tokens[i].t;
     const low = tok.toLowerCase();
     const bare = stripEdge(tok);
@@ -554,6 +592,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   if (annex) res.annex = annex.raw;
   if (docName) res.docName = docName;
   if (docUnsure) res.docUnsure = true;
+  if (docFull) res.docFull = docFull;
   return res;
 }
 
@@ -1002,7 +1041,11 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
   };
 
   const taken = []; // [початок, кінець] назв кодексів і Конституції
-  const codeAt = (pos) => taken.some(([a]) => a === pos);
+  // Кодекси, Конституція й акти ЄС, які вже знайдено: де починаються і де закінчуються їхні назви (elementsBefore).
+  const knownActs = {
+    startsAt: (pos) => taken.some(([a]) => a === pos) || euSpans.some(([a]) => a === pos),
+    endsAt: (pos) => taken.some(([, b]) => b === pos) || euSpans.some(([, b]) => b === pos),
+  };
   const addMention = (m, kindStart) => {
     const pw = nearBefore(kindStart);
     const near = pw ? pw.w.toLowerCase() : '';
@@ -1016,7 +1059,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       return null;
     }
     const anaphor = ANAPHOR_WORDS.has(near) && !m.num && !m.date && !m.title;
-    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit, annexes, actAt: codeAt });
+    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit, annexes, acts: knownActs });
     // Лише додаток без елементів («додатку 2 до постанови …») — згадка, як і раніше, від назви акта: «додаток … до» перед нею
     // читає розбір змін (parseHeader).
     const start = el.refs.length && el.start != null && el.start < kindStart ? el.start : anaphor ? pw.s : kindStart;
@@ -1032,7 +1075,9 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       ...(el.annex ? { elementsAnnex: el.annex } : {}),
       ...(el.docName ? { elementsDoc: el.docName } : {}),
       ...(el.docUnsure ? { elementsDocUnsure: true } : {}),
+      ...(el.docFull ? { elementsDocFull: el.docFull } : {}),
       ...(el.approvedDocs ? { approvedDocs: el.approvedDocs } : {}),
+      ...(el.approvedFull ? { approvedFull: el.approvedFull } : {}),
       anaphor,
     };
     mentions.push(mention);
@@ -1234,7 +1279,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         const e = words[k + a.stems.length - 1].e;
         if (inEu(s) || inTaken(s)) continue;
         aliasSpans.push([s, e]);
-        const el = elementsBefore(text, s, { limit: elementLimit, annexes, actAt: codeAt });
+        const el = elementsBefore(text, s, { limit: elementLimit, annexes, acts: knownActs });
         // Нове скорочення без елемента («відповідно до Закону», «Технічним регламентом») нічого не додає до перевірки — не згадка.
         // «Закону № 771», «постанови № 376» — згадка й без елемента: інакше лишилася б нерозпізнаною згадкою з номером.
         if ((a.single || a.type !== 'kind') && !el.refs.length) {
@@ -1248,7 +1293,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         mentions.push({
           kind: a.target.kind, start, end: e, line: lineOf(text, start), raw: text.slice(start, e).replace(/\s+/g, ' ').trim(),
           issuer: null, date: null, num: null, title: null, minjust: null, elements: refs, elementsRaw: el.raw, elementsUncertain: el.uncertain, elementsMore: el.more, anaphor: false,
-          elementsAnnex: el.annex, ...(a.docName || el.docName ? { elementsDoc: a.docName || el.docName } : {}), ...(el.docUnsure && !a.docName ? { elementsDocUnsure: true } : {}), ...(el.approvedDocs ? { approvedDocs: el.approvedDocs } : {}), aliasOf: a.target, aliasName: a.name,
+          elementsAnnex: el.annex, ...(a.docName || el.docName ? { elementsDoc: a.docName || el.docName } : {}), ...(el.docUnsure && !a.docName ? { elementsDocUnsure: true } : {}), ...(el.docFull && !a.docName ? { elementsDocFull: el.docFull } : {}), ...(el.approvedDocs ? { approvedDocs: el.approvedDocs } : {}), ...(el.approvedFull ? { approvedFull: el.approvedFull } : {}), aliasOf: a.target, aliasName: a.name,
         });
         k += a.stems.length - 1;
         break;

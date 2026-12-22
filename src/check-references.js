@@ -268,6 +268,8 @@ const titleNote = (written, official) => {
   return titleKey(written) === titleKey(official) ? { same: true } : { same: false, official };
 };
 
+const OF_LIST = 'у реченні названо кілька актів, а в останньому такого тексту немає — звірте з іншими';
+
 /** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
 const NAME_REQUESTS = 2;
 
@@ -277,7 +279,10 @@ const NAME_REQUESTS = 2;
  */
 function nameDocuments(rows, doc) {
   for (const row of rows) {
-    const docs = (row.m.approvedDocs || []).map((name) => pickByExactTitle(doc.attachments, name)).filter(Boolean);
+    const pick = (names) => (names || []).map((name) => pickByExactTitle(doc.attachments, name)).filter(Boolean);
+    const one = pick(row.m.approvedFull)[0];
+    const docs = one && row.m.approvedDocs.length < 2 ? [one] : pick(row.m.approvedDocs);
+    if (!docs.length && one) docs.push(one);
     if (docs.length) row.documents = docs.map((x) => x.titleText || x.heading);
   }
 }
@@ -367,15 +372,17 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         for (const row of a.rows) {
           // «пункту 3 1 § 33» — номер неоднозначний (розірваний надрядковий?): не перевіряємо, щоб не показати «є» для не того пункту.
           if (row.m.elementsUncertain) continue;
+          // «Порядку … Стратегії та Плану …, затвердженого …» — одна назва, якщо документ із такою повною назвою є.
+          const title = row.m.elementsDocFull && pickByExactTitle(doc.attachments, row.m.elementsDocFull) ? row.m.elementsDocFull : row.m.elementsDoc;
           // «Пункту 5 Порядку … та Положення …, затвердженого …»: акт напевно затвердив лише Положення. Порядку з такою назвою в ньому
           // немає — елемент не звідси, і «є» чи «немає» було б про інший документ.
-          if (row.m.elementsDocUnsure && !pickByExactTitle(doc.attachments, row.m.elementsDoc)) {
-            const error = `серед документів, які затвердив цей акт, немає названого «${row.m.elementsDoc}» — звірте, яким актом його затверджено`;
+          if (row.m.elementsDocUnsure && !pickByExactTitle(doc.attachments, title)) {
+            const error = `серед документів, які затвердив цей акт, документа з точно такою назвою — «${title}» — не знайдено; звірте, чи цим актом його затверджено`;
             row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
             continue;
           }
           row.elements = row.m.elements.map((ref) => {
-            const loc = locate(doc, ref, { title: row.m.elementsDoc });
+            const loc = locate(doc, ref, { title });
             // countNote — в елементі є виключені абзаци, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
             return loc.found
@@ -397,6 +404,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             toks ??= docTokens(doc);
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
+            // Перелік актів перед цитатою: в останньому її немає — може бути в попередньому, а не «немає в акті».
+            if (q.ofList && !['exact', 'forms'].includes(q.result.status)) q.result = { status: 'not_checked', reason: OF_LIST };
           }
         }
       }
