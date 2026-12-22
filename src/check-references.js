@@ -268,7 +268,7 @@ const titleNote = (written, official) => {
   return titleKey(written) === titleKey(official) ? { same: true } : { same: false, official };
 };
 
-const OF_LIST = 'у реченні названо кілька актів, а в останньому такого тексту немає — звірте з іншими';
+const OF_LIST = 'у реченні названо кілька актів, а в останньому дослівно такого тексту немає — звірте з іншими';
 
 /** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
 const NAME_REQUESTS = 2;
@@ -404,6 +404,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             toks ??= docTokens(doc);
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
+            // «Частини шостої статті 8 Закону … та Порядку …, встановлено, що «…»»: цитата, найімовірніше, зі статті, названої перед Порядком, а
+            // порядки часто переказують закон. Схожий текст у Порядку — не доказ, що цитата неточна.
+            if (q.ofList === 'element' && !['exact', 'forms'].includes(q.result.status)) q.result = { status: 'not_checked', reason: OF_LIST };
           }
         }
       }
@@ -450,7 +453,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   }
   // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
   for (const q of quotes) {
-    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: q.result.oldSkipped ? `${OF_LIST}; ${RETRY_OLD}` : OF_LIST };
+    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST, oldSkipped: q.result.oldSkipped, oldError: q.result.oldError };
   }
   // Цитати актів, які не вдалося перевірити (ліміт часу, помилка порталу, немає редакції на дату).
   for (const q of quotes) {
@@ -620,7 +623,7 @@ function quoteView(q) {
     default:
       notes.push(`не перевірено — ${r.reason}`);
   }
-  if (r.status === 'diff' || r.status === 'absent') {
+  if (['diff', 'absent', 'not_checked'].includes(r.status)) {
     if (r.oldSkipped) notes.push(RETRY_OLD);
     else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError}`);
   }

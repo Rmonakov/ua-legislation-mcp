@@ -486,7 +486,7 @@ export function findQuotes(text, mentions, lineAt) {
       const m = sorted.find((x) => x.start >= q.end && x.start <= q.end + 6 && /^\s*\(\s*$/.test(text.slice(q.end, x.start)));
       if (m) anchor = m;
     }
-    if (anchor) out.push({ ...base, mention: anchor, ...(list && { ofList: true }) });
+    if (anchor) out.push({ ...base, mention: anchor, ...(list && { ofList: list }) });
     else if (STRONG.test(pre) && LAWISH.test(pre) && !SELF.test(pre) && !DRAFT_OR_EU.test(pre) && wordCount(parts) >= 3) out.push({ ...base, mention: null, reason: 'не названо акт чи статтю' });
   }
   return out;
