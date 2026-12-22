@@ -270,6 +270,7 @@ const titleNote = (written, official) => {
 
 const OF_LIST = 'у реченні названо кілька актів, а в останньому дослівно такого тексту немає — звірте з іншими';
 const OF_LIST_NEAR = 'у реченні названо кілька актів, а в останньому є лише схожий текст — звірте з ним і з іншими';
+const NO_OLD = '; попередніх редакцій не переглянуто';
 
 /** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
 const NAME_REQUESTS = 2;
@@ -407,8 +408,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
             // «Частини шостої статті 8 Закону … та Порядку …, встановлено, що «…»»: цитата, найімовірніше, зі статті, названої перед Порядком, а
             // порядки часто переказують закон. Схожий текст у Порядку — не доказ, що цитата неточна, але його показуємо.
-            if (q.ofList === 'element' && q.result.status === 'diff') q.result = { status: 'not_checked', reason: OF_LIST_NEAR, diff: q.result.diff };
-            else if (q.ofList === 'element' && q.result.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST };
+            if (q.ofList === 'element' && q.result.status === 'diff') q.result = { status: 'not_checked', reason: OF_LIST_NEAR + NO_OLD, diff: q.result.diff };
+            else if (q.ofList === 'element' && q.result.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST + NO_OLD };
           }
         }
       }
