@@ -1389,7 +1389,7 @@ export function projectView(res) {
   if (loose.length) {
     addSelf({
       kind: 'quotes', lines: uniq(loose.map((x) => x.q.line)), acts: uniq(loose.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, які сервер не звірив',
-      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}`, (x) => x.q.line),
+      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? '. Попередню редакцію отримати не вдалося' : ''}`, (x) => x.q.line),
     });
   }
   // Стан акта, який не означає ні «чинний», ні «втратив чинність».

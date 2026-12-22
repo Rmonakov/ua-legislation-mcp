@@ -13,6 +13,7 @@ import path from 'node:path';
 import { IndexStore } from '../src/index-store.js';
 import { parseInstructions } from '../src/amendments.js';
 import { checkReferences, reportText, reportView } from '../src/check-references.js';
+import { checkProject, projectText, projectView } from '../src/check-project.js';
 import { findReferences } from '../src/references.js';
 import { locate, parseStructure, pickByTitle, sameNameAnyCase } from '../src/structure.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
@@ -64,18 +65,21 @@ function makeIndex() {
   return idx;
 }
 /** Портал-імітація: cached — тексти вже в кеші (hasText), requests — що довелося б завантажити. */
-async function check(text, { cached = true, ...opts } = {}) {
+async function check(text, { cached = true, noOld = false, project = false, ...opts } = {}) {
   const requests = [];
+  let clock = 0; // noOld: попередньої редакції немає в кеші, а після поточного тексту час вичерпано
   const client = {
     peekCard: () => null,
-    hasText: (n) => cached && Boolean(ACTS[n]),
+    hasText: (n, ed) => cached && Boolean(ACTS[n]) && !(noOld && ACTS[n].old?.[ed]),
     getCard: async (n) => ACTS[n].card,
     getText: async (n, ed) => {
       if (!cached) requests.push(n);
+      if (noOld && ACTS[n].old) clock = 1e9;
       return { text: ACTS[n].old?.[ed] || ACTS[n].text, edition: String(ed), card: ACTS[n].card };
     },
   };
-  const v = reportView(await checkReferences({ text, client, index: makeIndex(), dicts: DICTS, ...opts }));
+  if (project) return projectText(projectView(await checkProject({ text, client, index: makeIndex(), dicts: DICTS })));
+  const v = reportView(await checkReferences({ text, client, index: makeIndex(), dicts: DICTS, ...(noOld && { now: () => clock }), ...opts }));
   return { v, requests, of: (nreg) => v.items.filter((x) => x.nreg === nreg), text: reportText(v) };
 }
 
@@ -242,6 +246,11 @@ test('цитата після переліку актів — «не перев�
   // Дослівно зі статті 8 Закону, а Порядок № 311 переказує її зі вставкою «(далі — Національний центр)» — не «з відмінностями».
   const retold = await check(`Відповідно до частини шостої статті 8 ${LAW} та Порядку ${ORDER}, затвердженого ${KMU_311}, встановлено, що «передають їх на зберігання до Національного центру резервування державних інформаційних ресурсів, крім тих, передача яких обмежена законодавством».`);
   assert.deepEqual(retold.v.quotes.map((q) => q.status), ['not_checked']);
+  // Схожий текст останнього акта людина бачить: цитата могла бути і з нього.
+  assert.match(retold.text, /в останньому є лише схожий текст — звірте з ним і з іншими\.\n  У тексті: «\*\*передають їх\*\* .*»\n  Офіційний: «.*далі — Національний центр.*»/u);
+  const inProject = await check(`Відповідно до частини шостої статті 8 ${LAW} та Порядку ${ORDER}, затвердженого ${KMU_311}, встановлено, що «передають їх на зберігання до Національного центру резервування державних інформаційних ресурсів, крім тих, передача яких обмежена законодавством».`, { project: true });
+  assert.match(inProject, /Цитати, які сервер не звірив.*звірте з ним і з іншими\. В останньому акті: «.*далі — Національний центр.*»/u);
+  assert.doesNotMatch(inProject, /Виправити цитату/u);
   for (const list of [`${LAW} (частина шоста статті 8), Порядку ${ORDER}, затвердженого ${KMU_311}`, `${LAW} та Порядку ${ORDER}, затвердженого ${KMU_311}`, `частини шостої статті 8 ${LAW} та постанови ${KMU_311.replace('постановою ', '')}`]) {
     const r = await check(`Відповідно до ${list}, встановлено, що ${quote}.`);
     assert.deepEqual(r.v.quotes.map((q) => q.status), ['not_checked'], list);
@@ -252,6 +261,10 @@ test('цитата після переліку актів — «не перев�
   // Була в попередній редакції останнього акта — «застаріла».
   const old = await check(`Відповідно до ${LAW} та Порядку моніторингу виконання Стратегії та Плану заходів, затвердженого ${KMU('12')}, встановлено, що «звіт оприлюднюють на вебсайті вигаданої громади щокварталу».`);
   assert.deepEqual(old.v.quotes.map((q) => q.status), ['old']);
+  // На попередні редакції забракло часу — порада повторити лишається.
+  const late = await check(`Відповідно до ${LAW} та Порядку моніторингу виконання Стратегії та Плану заходів, затвердженого ${KMU('12')}, встановлено, що «вигаданий реєстр кіз ведуть лише у високосні роки».`, { noOld: true });
+  assert.deepEqual(late.v.quotes.map((q) => [q.status, q.oldSkipped]), [['not_checked', true]]);
+  assert.match(late.text, /попередні редакції в цьому виклику не перевірено — викличте check_references ще раз/);
   // Цитата справді з останнього акта — знайдено.
   const last = await check(`Відповідно до частини шостої статті 8 ${LAW} та Порядку моніторингу виконання Стратегії та Плану заходів, затвердженого ${KMU('11')}, встановлено, що «моніторинг веде вигадана громада щороку».`);
   assert.deepEqual(last.v.quotes.map((q) => q.status), ['exact']);
