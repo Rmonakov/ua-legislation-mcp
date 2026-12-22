@@ -6,7 +6,7 @@ import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, safeName, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
-import { currentKey } from './request-context.js';
+import { currentKey, currentPortalErrors } from './request-context.js';
 
 export class RadaError extends Error {
   constructor(kind, message, status = 0) {
@@ -14,7 +14,28 @@ export class RadaError extends Error {
     this.name = 'RadaError';
     this.kind = kind;
     this.status = status;
+    /** Чи сервер уже повторив запит після помилки порталу (і повтор теж не вдався). */
+    this.retried = false;
+    /** Якого акта стосувався запит: { nreg, edition } — для офіційного посилання в поясненні людині. */
+    this.doc = null;
   }
+}
+
+/** Тимчасові збої порталу: після них сервер один раз повторює запит. Решту кодів (403, 404, 429 …) не повторює ніколи. */
+const RETRY_STATUS = new Set([500, 502, 503, 504]);
+
+/** Додає до помилки порталу акт і редакцію, яких стосувався запит. */
+function withDoc(err, nreg, edition = null) {
+  if (err instanceof RadaError) err.doc = { nreg, edition: edition || err.doc?.edition || null };
+  return err;
+}
+
+/**
+ * Умова повтору для викликів з межею часу (check_references, check_project тощо): повтор — лише якщо він і ще more потрібних
+ * після нього запитів починаються в межах budgetMs від started. Інакше повтор вивів би перевірку за її межу.
+ */
+export function retryInBudget({ client, started, budgetMs, now = () => Date.now() }) {
+  return (more = 0) => () => now() - started + (client.estimateWaitMs?.(1 + more) ?? 0) <= budgetMs;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -368,8 +389,9 @@ export class RadaClient {
    * дозволені, але User-Agent завжди рівно «OpenData».
    */
   async _fetch(pathname, { followRedirects = true, headers = {} } = {}) {
-    // Ключ беремо тут, у контексті запиту: функцію з черги виконує той, хто саме обслуговує чергу.
+    // Ключ і лічильник відмов беремо тут, у контексті запиту: функцію з черги виконує той, хто саме обслуговує чергу.
     const key = currentKey();
+    const portalErrors = currentPortalErrors();
     return this._enqueue(async () => {
       this._checkLimits(key);
       await this._waitTurn();
@@ -391,6 +413,8 @@ export class RadaClient {
         );
       }
       this._addUsage(1, res.wireBytes || res.body.length);
+      // Для журналу звернень — лише код. 404 не рахуємо: це відповідь «такого документа немає», а не відмова порталу.
+      if (portalErrors && res.status >= 400 && res.status !== 404) portalErrors[res.status] = (portalErrors[res.status] || 0) + 1;
 
       if (res.status === 429) {
         this._cooldownUntil = Date.now() + 60_000;
@@ -418,12 +442,33 @@ export class RadaClient {
     }, key ?? '');
   }
 
-  async _get(pathname, opts = {}) {
+  /**
+   * Запит до порталу з переходом за перенаправленнями. На 500, 502, 503 і 504 — рівно один повтор (рішення власника
+   * 22.12.2026): він стає в кінець звичайної черги, тож пауза, добові ліміти й квота ключа діють для нього, як для
+   * будь-якого запиту, а запити інших людей ідуть попереду. mayRetry — чи дозволяє повтор той, хто викликає (межа часу).
+   */
+  async _get(pathname, { mayRetry = () => true, ...opts } = {}) {
     let p = pathname;
-    for (let i = 0; i < 3; i++) {
-      const res = await this._fetch(p, opts);
+    let retried = false;
+    for (let hops = 0; hops < 3; ) {
+      let res;
+      try {
+        res = await this._fetch(p, opts);
+      } catch (err) {
+        if (!(err instanceof RadaError) || !RETRY_STATUS.has(err.status)) throw err;
+        if (retried) {
+          err.retried = true;
+          err.message = `Портал повернув помилку HTTP ${err.status}, повторний запит теж не вдався.`;
+          throw err;
+        }
+        if (!mayRetry()) throw err;
+        retried = true;
+        this.log(`HTTP ${err.status}: один повтор`);
+        continue;
+      }
       if (res.redirectTo) {
         p = res.redirectTo;
+        hops++;
         continue;
       }
       return res;
@@ -513,8 +558,8 @@ export class RadaClient {
 
   // ---------- кінцеві точки ----------
 
-  /** Картка документа з переліком редакцій: /laws/card/{nreg}.json */
-  async getCard(nreg, { fresh = false } = {}) {
+  /** Картка документа з переліком редакцій: /laws/card/{nreg}.json. mayRetry — див. _get. */
+  async getCard(nreg, { fresh = false, mayRetry } = {}) {
     const file = this._cachePath('cards', `${safeName(nreg)}.json`);
     if (!fresh) {
       const cached = this._readCached(file, this.cfg.cardTtlMs);
@@ -525,12 +570,12 @@ export class RadaClient {
     }
     let res;
     try {
-      res = await this._get(`/laws/card/${encodeNregPath(nreg)}.json`);
+      res = await this._get(`/laws/card/${encodeNregPath(nreg)}.json`, { mayRetry });
     } catch (err) {
       if (err instanceof RadaError && err.kind === 'not_found') {
         throw new RadaError('not_found', `Документ з кодом «${nreg}» не знайдено в базі. Перевірте nreg (див. інструмент search_acts).`, 404);
       }
-      throw err;
+      throw withDoc(err, nreg);
     }
     let card;
     try {
@@ -569,10 +614,15 @@ export class RadaClient {
 
   /**
    * Текст документа. Без edition — поточна редакція (дата береться з картки),
-   * з edition — конкретна редакція. Редакції незмінні, тому кешуються назавжди.
+   * з edition — конкретна редакція. Редакції незмінні, тому кешуються назавжди. mayRetry — див. _get.
    */
-  async getText(nreg, edition = null) {
-    let card = await this.getCard(nreg);
+  async getText(nreg, edition = null, { mayRetry } = {}) {
+    let card;
+    try {
+      card = await this.getCard(nreg, { mayRetry });
+    } catch (err) {
+      throw withDoc(err, nreg, edition); // картки немає, але редакцію, про яку питали, у поясненні назвемо
+    }
     const ed = edition || (card.poddat ? String(card.poddat) : null);
     if (edition && Array.isArray(card.eds) && card.eds.length) {
       const known = card.eds.some((e) => String(e.datred) === edition);
@@ -591,13 +641,17 @@ export class RadaClient {
     let res;
     try {
       if (!ed) throw new RadaError('not_found', 'no edition');
-      res = await this._get(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`);
+      res = await this._get(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry });
     } catch (err) {
-      if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw err;
+      if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw withDoc(err, nreg, ed);
       // Резерв: поточний текст без дати — тоді беремо свіжу картку, щоб правильно підписати редакцію.
-      card = await this.getCard(nreg, { fresh: true });
+      card = await this.getCard(nreg, { fresh: true, mayRetry });
       usedEd = card.poddat ? String(card.poddat) : null;
-      res = await this._get(`/laws/show/${encodeNregPath(nreg)}.txt`);
+      try {
+        res = await this._get(`/laws/show/${encodeNregPath(nreg)}.txt`, { mayRetry });
+      } catch (e) {
+        throw withDoc(e, nreg, usedEd);
+      }
     }
     const ct = String(res.headers['content-type'] || '');
     let text = stripBom(res.body.toString('utf8'));

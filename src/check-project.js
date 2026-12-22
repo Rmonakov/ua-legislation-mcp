@@ -130,8 +130,8 @@ function meter(client) {
     peekCard: (nreg) => client.peekCard(nreg),
     hasText: (nreg, edition) => client.hasText(nreg, edition),
     estimateWaitMs: (requests) => client.estimateWaitMs?.(requests) ?? 0,
-    getCard: (nreg) => guard(hasCard(nreg), () => client.getCard(nreg)),
-    getText: (nreg, edition) => guard(hasCard(nreg) && client.hasText(nreg, edition), () => client.getText(nreg, edition)),
+    getCard: (nreg, opts) => guard(hasCard(nreg), () => client.getCard(nreg, opts)),
+    getText: (nreg, edition, opts) => guard(hasCard(nreg) && client.hasText(nreg, edition), () => client.getText(nreg, edition, opts)),
   };
   return m;
 }

@@ -4,7 +4,7 @@
 
 import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
-import { RadaError } from './rada-client.js';
+import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { locate, namesNode, parseReference, parseStructure } from './structure.js';
@@ -333,6 +333,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   // Бюджет перевіряється з урахуванням того, скільки ще чекати порталу: акт, що не встигне, — у наступний виклик
   // (перший акт виклику — завжди, щоб повторні виклики просувалися навіть при довгій черзі).
   const overBudget = (a) => now() - started + (client.estimateWaitMs?.(need(a)) ?? 0) > budgetMs;
+  // Повтор після помилки порталу (500, 502–504) — теж лише в межах бюджету; не вміщається — «не вдалося перевірити».
+  const mayRetry = retryInBudget({ client, started, budgetMs, now });
   for (const { a, cached } of order) {
     onProgress(done, order.length, `Перевірка: ${a.doc.title.slice(0, 80)}`);
     if (!cached && (stopReason || ((fetched > 0 || mayOverrun === false) && overBudget(a)))) {
@@ -341,13 +343,13 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     }
     if (!cached) fetched++;
     try {
-      const card = await client.getCard(a.nreg);
+      const card = await client.getCard(a.nreg, { mayRetry: mayRetry(a.needsText ? 1 : 0) });
       const s = summarizeCard(card);
       a.summary = s;
       a.edition = date ? editionAt(s.editions, date) : s.currentEdition;
       if (date && !a.edition) a.noEditionAtDate = true;
       if (a.needsText && a.edition) {
-        const { text: actText } = await client.getText(a.nreg, a.edition);
+        const { text: actText } = await client.getText(a.nreg, a.edition, { mayRetry: mayRetry() });
         const doc = parseStructure(actText);
         for (const row of a.rows) {
           // «пункту 3 1 § 33» — номер неоднозначний (розірваний надрядковий?): не перевіряємо, щоб не показати «є» для не того пункту.
@@ -400,7 +402,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         }
         if (!cached) fetched++;
         try {
-          oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date)).text));
+          oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date, { mayRetry: mayRetry() })).text));
         } catch (err) {
           const msg = err instanceof RadaError ? err.message : String(err?.message || err);
           // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе.

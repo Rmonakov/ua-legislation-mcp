@@ -1,0 +1,447 @@
+// Помилка порталу при читанні акта (задача 188): один повтор через звичайну чергу, пояснення людині, код у журналі звернень.
+// Без мережі: імітація порталу (test/fake-rada.js), збої задає fake.state.fail.
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { loadConfig } from '../src/config.js';
+import { RadaClient, RadaError } from '../src/rada-client.js';
+import { IndexStore } from '../src/index-store.js';
+import { LinksStore } from '../src/links.js';
+import { createMcpServer } from '../src/server.js';
+import { checkReferences, reportText, reportView } from '../src/check-references.js';
+import { checkProject, projectText, projectView } from '../src/check-project.js';
+import { runInBackground, runWithKey } from '../src/request-context.js';
+import { buildReport, parseAccessLog } from '../src/usage-report.js';
+import { addKey } from '../src/keys.js';
+import { startFakeRada } from './fake-rada.js';
+import { startHttp } from './http-server.js';
+
+const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+const CARD = '/laws/card/1315-18.json';
+const TEXT = '/laws/show/1315-18/ed20250828.txt';
+const REG_CARD = '/laws/card/376-2001-п.json';
+const LINK = 'https://zakon.rada.gov.ua/laws/show/1315-18/ed20250828';
+let fake;
+let tmp;
+before(async () => {
+  fake = await startFakeRada();
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-errors-'));
+});
+after(async () => {
+  await fake.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+beforeEach(() => {
+  fake.state.fail = {};
+  fake.requests.length = 0;
+});
+
+const newDir = () => fs.mkdtempSync(path.join(tmp, 'd-'));
+const mk = (extra = {}) => new RadaClient(loadConfig({ RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: newDir(), ...extra }));
+const paths = () => fake.requests.map((r) => r.path);
+const count = (p) => paths().filter((x) => x === p).length;
+const textOf = (r) => r.content.map((c) => c.text).join('\n');
+
+/** Моменти, коли клієнт зайняв чергу до порталу (між ними й гарантується пауза), — як у client.test.js. */
+function recordStarts(client) {
+  const starts = [];
+  const waitTurn = client._waitTurn.bind(client);
+  client._waitTurn = async () => {
+    await waitTurn();
+    starts.push(client._lastStart);
+  };
+  return starts;
+}
+
+// ─── Один повтор ───────────────────────────────────────────────────────────
+
+for (const code of [500, 502, 503, 504]) {
+  test(`HTTP ${code}: один повтор через паузу, людина отримує текст, як завжди`, async () => {
+    const client = mk({ RADA_PACE_SECONDS: '0.2' });
+    await client.getCard('1315-18');
+    const starts = recordStarts(client);
+    fake.state.fail[TEXT] = [code];
+    const r = await client.getText('1315-18');
+    assert.match(r.text, /стандартизаці/i);
+    assert.equal(r.edition, '20250828');
+    assert.equal(count(TEXT), 2, 'запит і один повтор');
+    assert.equal(starts.length, 2, 'повтор — через ту саму чергу');
+    assert.ok(starts[1] - starts[0] >= 200, `між запитом і повтором ${starts[1] - starts[0]} мс (потрібно ≥ 200)`);
+    assert.ok(fake.requests.every((x) => x.ua === 'OpenData'));
+    assert.equal(client.usageInfo().requests, 3, 'повтор рахується в добовий ліміт (картка, запит, повтор)');
+    assert.equal((await client.getText('1315-18')).fromCache, true, 'після вдалого повтору текст у кеші');
+    assert.equal(count(TEXT), 2);
+  });
+}
+
+test('другого повтору немає: дві помилки поспіль — відмова з кодом, актом і редакцією', async () => {
+  const client = mk();
+  fake.state.fail[TEXT] = [500, 502, 503];
+  await assert.rejects(client.getText('1315-18'), (e) => {
+    assert.ok(e instanceof RadaError);
+    assert.equal(e.kind, 'http');
+    assert.equal(e.status, 502, 'код останньої відповіді');
+    assert.equal(e.retried, true);
+    assert.deepEqual(e.doc, { nreg: '1315-18', edition: '20250828' });
+    assert.equal(e.message, 'Портал повернув помилку HTTP 502, повторний запит теж не вдався.');
+    return true;
+  });
+  assert.equal(count(TEXT), 2);
+  assert.deepEqual(fake.state.fail[TEXT], [503], 'третього запиту не було');
+  // Картка: редакції ще не знаємо, але про яку питали — у поясненні назвемо.
+  const other = mk();
+  fake.state.fail = { [CARD]: [503, 503, 503] };
+  await assert.rejects(other.getText('1315-18', '20200419'), (e) => e.status === 503 && e.doc.nreg === '1315-18' && e.doc.edition === '20200419');
+  assert.equal(count(CARD), 1 + 2, 'картка першого клієнта і два запити другого');
+});
+
+test('403, 404, 429, інші 4xx, інші 5xx і відсутність зв’язку не повторюються', async () => {
+  for (const [code, kind] of [[400, 'http'], [403, 'forbidden'], [404, 'not_found'], [410, 'http'], [429, 'rate_limited'], [501, 'http']]) {
+    const client = mk();
+    await client.getCard('1315-18');
+    fake.requests.length = 0;
+    fake.state.fail = { [TEXT]: [code, code] };
+    await assert.rejects(client.getText('1315-18', '20250828'), (e) => e.kind === kind && e.status === code && e.retried === false, `HTTP ${code}`);
+    assert.deepEqual(paths(), [TEXT], `HTTP ${code}: один запит`);
+  }
+  // Повтор, на який портал відповів 429: далі — звичайна зупинка, а не ще один запит.
+  const client = mk();
+  await client.getCard('1315-18');
+  fake.requests.length = 0;
+  fake.state.fail = { [TEXT]: [500, 429, 500] };
+  await assert.rejects(client.getText('1315-18'), (e) => e.kind === 'rate_limited');
+  await assert.rejects(client.getText('1315-18'), (e) => e.kind === 'rate_limited' && /через/.test(e.message));
+  assert.equal(count(TEXT), 2);
+  // Немає зв'язку: порту ніхто не слухає.
+  const gone = await startFakeRada();
+  await gone.close();
+  const offline = new RadaClient(loadConfig({ RADA_BASE_URL: gone.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: newDir() }));
+  const starts = recordStarts(offline);
+  await assert.rejects(offline.getCard('1315-18'), (e) => e.kind === 'network');
+  assert.equal(starts.length, 1);
+});
+
+test('повтор не обходить добового ліміту й квоти ключа', async () => {
+  const daily = mk({ RADA_DAILY_LIMIT: '2' });
+  await daily.getCard('1315-18');
+  fake.state.fail[TEXT] = [500];
+  await assert.rejects(daily.getText('1315-18'), (e) => e.kind === 'daily_limit');
+  assert.equal(count(TEXT), 1, 'ліміт вичерпано — повтору до порталу немає');
+
+  const quota = mk();
+  await quota.getCard('1315-18');
+  quota.quotaFor = (k) => (k === 'k1' ? 1 : 0);
+  fake.requests.length = 0;
+  fake.state.fail = { [TEXT]: [500] };
+  await runWithKey('k1', () => assert.rejects(quota.getText('1315-18'), (e) => e.kind === 'key_quota'));
+  assert.equal(count(TEXT), 1);
+
+  const two = mk();
+  await two.getCard('1315-18');
+  two.quotaFor = () => 5;
+  fake.state.fail = { [TEXT]: [500] };
+  await runWithKey('k1', () => two.getText('1315-18'));
+  assert.equal(two.keyUsageInfo('k1').requests, 2, 'повтор рахується до квоти того, чий це запит');
+});
+
+test('поки запит чекає на повтор, запити інших людей ідуть своєю чергою', async () => {
+  const client = mk({ RADA_PACE_SECONDS: '0.05' });
+  await client.getCard('1315-18');
+  fake.requests.length = 0;
+  fake.state.fail[TEXT] = [500];
+  const first = runWithKey('k1', () => client.getText('1315-18'));
+  while (!client._pumping) await new Promise((r) => setImmediate(r)); // запит k1 уже чекає своєї паузи
+  const others = runWithKey('k2', () => Promise.all([client.getCard('254к/96-вр'), client.getCard('376-2001-п'), client.getUpdates()]));
+  assert.match((await first).text, /стандартизаці/i);
+  await others;
+  // Повтор не тримає черги й не лізе поперед інших, але й довга чужа черга його не відсуває в кінець: ключі — по колу.
+  assert.deepEqual(paths(), [TEXT, '/laws/card/254к/96-вр.json', REG_CARD, TEXT, '/laws/main/r.tsv']);
+});
+
+// ─── Що бачить людина ──────────────────────────────────────────────────────
+
+/** Сервер MCP зі справжнім клієнтом порталу (імітація порталу) і клієнт до нього, у пам'яті. */
+async function connect(client, opts = {}) {
+  const index = new IndexStore(client, client.cfg);
+  const links = new LinksStore(client, client.cfg);
+  const server = createMcpServer({ client, index, links, ...opts });
+  const mcp = new Client({ name: 't', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), mcp.connect(b)]);
+  return { index, call: (name, args) => mcp.callTool({ name, arguments: args }), close: () => mcp.close() };
+}
+
+test('get_act_text: повтор не вдався — код, «не означає, що немає», порада, посилання на редакцію, нагадування асистентові', async () => {
+  const s = await connect(mk());
+  fake.state.fail[TEXT] = [500, 500];
+  const r = await s.call('get_act_text', { nreg: '1315-18', article: '23' });
+  assert.equal(r.isError, true);
+  assert.equal(textOf(r), [
+    'Портал Ради відповів помилкою HTTP 500. Сервер повторив запит один раз, але портал знову відповів помилкою. Офіційних даних не отримано.',
+    'Це не означає, що акта чи редакції немає: портал лише не віддав даних.',
+    `Що робити: повторіть запит за кілька хвилин або відкрийте цю редакцію на офіційному сайті самостійно: ${LINK}`,
+    "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
+  ].join('\n'));
+  // Збій минув — той самий виклик дає текст; повтор, що вдався, людина не помічає.
+  fake.state.fail[TEXT] = [503];
+  const ok = await s.call('get_act_text', { nreg: '1315-18' });
+  assert.notEqual(ok.isError, true);
+  assert.match(textOf(ok), /^Про стандартизацію/);
+  assert.doesNotMatch(textOf(ok), /помилк/);
+  await s.close();
+});
+
+test('get_act_text з датою редакції і get_act_card: посилання на ту саму редакцію чи акт', async () => {
+  const s = await connect(mk());
+  fake.state.fail = { [CARD]: [502, 502, 504, 504] };
+  const byDate = textOf(await s.call('get_act_text', { nreg: '1315-18', edition: '19.04.2020' }));
+  assert.match(byDate, /HTTP 502\. Сервер повторив запит один раз/);
+  assert.ok(byDate.includes('відкрийте цю редакцію на офіційному сайті самостійно: https://zakon.rada.gov.ua/laws/show/1315-18/ed20200419\n'), byDate);
+  const card = textOf(await s.call('get_act_card', { nreg: '1315-18' }));
+  assert.match(card, /HTTP 504/);
+  assert.ok(card.includes('відкрийте акт на офіційному сайті самостійно: https://zakon.rada.gov.ua/laws/show/1315-18\n'), card);
+  await s.close();
+});
+
+test('інші коди 4xx — те саме пояснення без слів про повтор; 404 — як раніше, «не знайдено»', async () => {
+  for (const code of [400, 403, 410, 429]) {
+    const s = await connect(mk());
+    fake.state.fail = { [TEXT]: [code] };
+    const r = await s.call('get_act_text', { nreg: '1315-18' });
+    const t = textOf(r);
+    assert.equal(r.isError, true);
+    assert.ok(t.includes(String(code)), t);
+    assert.doesNotMatch(t, /повторив|повторний/, `HTTP ${code}: повтору не було — і не кажемо про нього`);
+    assert.match(t, /Це не означає, що акта чи редакції немає/);
+    assert.match(t, /повторіть запит за кілька хвилин/);
+    assert.ok(t.includes(LINK), t);
+    assert.match(t, /не наводьте текст акта з пам'яті/);
+    await s.close();
+  }
+  const s = await connect(mk());
+  const none = textOf(await s.call('get_act_card', { nreg: 'no-such' }));
+  assert.match(none, /^Документ з кодом «no-such» не знайдено в базі\./);
+  assert.doesNotMatch(none, /Це не означає/);
+  await s.close();
+});
+
+test('стрічка оновлень: акта в запиті немає — посилання на сайт бази', async () => {
+  const s = await connect(mk());
+  fake.state.fail['/laws/main/r.tsv'] = [500, 500];
+  const t = textOf(await s.call('list_recent_updates', {}));
+  assert.match(t, /HTTP 500/);
+  assert.match(t, /пошукайте на офіційному сайті самостійно: https:\/\/zakon\.rada\.gov\.ua\n/);
+  assert.doesNotMatch(t, /undefined|null/);
+  await s.close();
+});
+
+test('get_act_text з element: текст майбутньої редакції портал не віддав — «не вдалося перевірити», а не «немає»', async () => {
+  const s = await connect(mk());
+  const future = '/laws/show/1315-18/ed30000101.txt';
+  fake.state.fail[future] = [500, 500];
+  const t = textOf(await s.call('get_act_text', { nreg: '1315-18', element: 'частина перша статті 23' }));
+  assert.equal(count(future), 2);
+  assert.match(t, /не вдалося перевірити \(Портал повернув помилку HTTP 500, повторний запит теж не вдався\.\)/);
+  assert.doesNotMatch(t, /цього елемента в редакції немає/);
+  await s.close();
+});
+
+// ─── Перевірки: «не вдалося перевірити» і межа часу ────────────────────────
+
+const REFS = [
+  'Відповідно до статті 23 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію»',
+  'та пункту 14 Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376.',
+].join('\n');
+const PACE = 6000;
+
+/**
+ * Справжній клієнт порталу з віртуальним годинником: пауза не чекає, а пересуває час. Так видно, коли починається кожен
+ * запит (starts), і тест не залежить від швидкості комп'ютера.
+ */
+function clocked(client) {
+  const clock = { t: 0, starts: [] };
+  let last = -PACE;
+  client._waitTurn = async () => {
+    clock.t = Math.max(clock.t, last + PACE);
+    last = clock.t;
+    clock.starts.push(clock.t);
+  };
+  client.estimateWaitMs = (n = 1) => (n <= 0 ? 0 : Math.max(0, last + PACE - clock.t) + (client.queueLength() + n - 1) * PACE);
+  return clock;
+}
+async function world() {
+  const client = mk();
+  const index = new IndexStore(client, client.cfg);
+  assert.equal(await index.ensure(), 'ready');
+  const dicts = await client.getDicts();
+  fake.requests.length = 0;
+  return { client, index, dicts, clock: clocked(client) };
+}
+const failing = (...ps) => (fake.state.fail = Object.fromEntries(ps.map((p) => [p, Array(9).fill(500)])));
+/** Хибне «немає»: елемента, картки, тексту чи акта (а не «цитат у тексті не знайдено» чи «відсутніх не знайдено»). */
+const FALSE_ABSENT = /НЕМАЄ|не знайдено в базі|немає редакції|немає картки|(?:Такого|Такої|Пункту \d+|Статті \d+)[^.|]* немає/u;
+
+test('check_references: портал відмовив — «не вдалося перевірити», а не «не знайдено»; решту перевірено', async () => {
+  const w = await world();
+  failing(TEXT);
+  const v = reportView(await checkReferences({ text: REFS, ...w, budgetMs: 40000, now: () => w.clock.t }));
+  const law = v.items.find((x) => x.nreg === '1315-18');
+  assert.match(law.elements, /не вдалося перевірити$/);
+  assert.ok(law.issues.includes('не вдалося перевірити: Портал повернув помилку HTTP 500, повторний запит теж не вдався.'), law.issues.join('\n'));
+  assert.equal(count(TEXT), 2, 'один повтор');
+  assert.equal(v.summary.elements.missing, 0, 'неперевірене не рахується як «немає»');
+  assert.ok(v.summary.elements.unchecked >= 1);
+  assert.match(v.items.find((x) => x.nreg === '376-2001-п').elements, /: є/);
+  const t = reportText(v);
+  assert.doesNotMatch(t, FALSE_ABSENT);
+  assert.match(t, /не вдалося перевірити/);
+});
+
+test('check_references: повтор — лише в межах часу; не вміщається — «не вдалося перевірити» без повтору', async () => {
+  for (const budgetMs of [6000, 11000, 12000, 18000, 23000, 24000, 30000, 40000]) {
+    const w = await world();
+    failing(CARD, TEXT, REG_CARD);
+    const v = reportView(await checkReferences({ text: REFS, ...w, budgetMs, now: () => w.clock.t }));
+    assert.ok(w.clock.starts.every((t) => t <= budgetMs), `межа ${budgetMs}: запити о ${w.clock.starts}`);
+    for (const p of [CARD, REG_CARD]) assert.ok(count(p) <= 2, `${p}: ${count(p)}`);
+    assert.doesNotMatch(reportText(v), FALSE_ABSENT);
+    assert.ok(v.items.every((x) => /не вдалося перевірити|не перевірено/.test(x.elements)), JSON.stringify(v.items.map((x) => x.elements)));
+  }
+  // Найтісніша межа: перший запит був, на повтор часу немає — кажемо про помилку, а не про повтор.
+  const w = await world();
+  failing(CARD, TEXT, REG_CARD);
+  const v = reportView(await checkReferences({ text: REFS, ...w, budgetMs: 5000, now: () => w.clock.t }));
+  assert.equal(w.clock.starts.length, 1);
+  assert.ok(v.items.some((x) => x.issues.includes('не вдалося перевірити: Портал повернув помилку HTTP 500.')), JSON.stringify(v.items.map((x) => x.issues)));
+});
+
+test('повтор картки не з’їдає часу на текст редакції: разом вони вміщаються в межу', async () => {
+  // Картка о 0 с — помилка; повтор о 6 с і текст о 12 с: межа 12 с вміщає все, межа 11 с — уже ні, тож і повтору немає.
+  const text = REFS.split('\n')[0];
+  for (const [budgetMs, starts, elements] of [[12000, [0, 6000, 12000], /: є/], [11000, [0], /не вдалося перевірити$/]]) {
+    const w = await world();
+    fake.state.fail = { [CARD]: [500] };
+    const v = reportView(await checkReferences({ text, ...w, budgetMs, now: () => w.clock.t }));
+    assert.deepEqual(w.clock.starts, starts, `межа ${budgetMs}`);
+    assert.match(v.items[0].elements, elements);
+  }
+});
+
+const PROJECT = [
+  'Внести до Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376, такі зміни:',
+  '1) у пункті 3 слова «методологічні принципи» замінити словами «методичні засади»;',
+  '2) пункт 10 викласти в такій редакції:',
+  '«10. Реєстр ведеться державною мовою відповідно до статті 23 Закону України від 05.06.2014 № 1315-VII «Про стандартизацію».».',
+].join('\n');
+
+test('check_project: портал відмовив — «перевірку не завершено», без «немає»; запити — в межах часу', async () => {
+  for (const budgetMs of [5000, 12000, 18000, 24000, 40000]) {
+    const w = await world();
+    failing(CARD, TEXT, REG_CARD);
+    const v = projectView(await checkProject({ text: PROJECT, ...w, links: null, linksState: 'unavailable', budgetMs, now: () => w.clock.t }));
+    const t = projectText(v);
+    assert.ok(w.clock.starts.every((x) => x <= budgetMs), `межа ${budgetMs}: запити о ${w.clock.starts}`);
+    assert.match(t, /^Перевірку не завершено: /);
+    assert.equal(v.fix.length, 0, t);
+    assert.doesNotMatch(t, FALSE_ABSENT);
+    assert.match(t, /\*\*Не перевірено\*\*: /);
+  }
+  // Повтор урятував перевірку: звіт — як без збою.
+  fake.state.fail = {};
+  const plain = await world();
+  const run = async (w) => projectText(projectView(await checkProject({ text: PROJECT, ...w, links: null, linksState: 'unavailable', budgetMs: 40000, now: () => w.clock.t })));
+  const expected = await run(plain);
+  const w = await world();
+  fake.state.fail = { [REG_CARD]: [500], [TEXT]: [502] };
+  assert.equal(await run(w), expected);
+  assert.equal(count(REG_CARD), 2);
+  assert.equal(count(TEXT), 2);
+});
+
+test('check_act_editions: повтори не розтягують виклик понад межу часу', async () => {
+  const client = mk({ RADA_CHECK_BUDGET_SECONDS: '10' });
+  const s = await connect(client);
+  client.estimateWaitMs = (n = 1) => n * 4000;
+  failing(CARD, REG_CARD);
+  const t = textOf(await s.call('check_act_editions', { acts: [{ nreg: '1315-18' }, { nreg: '254к/96-вр' }, { nreg: '376-2001-п' }] }));
+  // Після першого акта попереду ще два: 3 × 4 с > 10 с — без повтору; останній повторити є час.
+  assert.equal(count(CARD), 1);
+  assert.equal(count(REG_CARD), 2);
+  assert.match(t, /1315-18 — не вдалося перевірити: Портал повернув помилку HTTP 500\./);
+  assert.match(t, /376-2001-п — не вдалося перевірити: Портал повернув помилку HTTP 500, повторний запит теж не вдався\./);
+  await s.close();
+});
+
+// ─── Журнал звернень і зведення ────────────────────────────────────────────
+
+test('коди відмов порталу рахуються в контексті звернення: з повторами, без 404, з фоновими завантаженнями', async () => {
+  const client = mk();
+  const a = {};
+  const b = {};
+  fake.state.fail = { [TEXT]: [500, 503], '/laws/main/r.tsv': [502], [REG_CARD]: [403] };
+  await runWithKey('k1', async () => {
+    await assert.rejects(client.getText('1315-18'));
+    await assert.rejects(client.getCard('no-such'), (e) => e.kind === 'not_found');
+    await runInBackground(() => client.getUpdates());
+  }, { portalErrors: a });
+  await runWithKey('k2', () => assert.rejects(client.getCard('376-2001-п')), { portalErrors: b });
+  assert.deepEqual(a, { 500: 1, 502: 1, 503: 1 });
+  assert.deepEqual(b, { 403: 1 }, 'чужі відмови — у чужому записі');
+});
+
+const waitFor = async (fn, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !fn()) await new Promise((r) => setTimeout(r, 50));
+  return fn();
+};
+
+test('HTTP: у журналі — код помилки порталу, без номера акта, назви й запиту; report показує, скільки разів', async () => {
+  const dir = newDir();
+  const keys = path.join(dir, 'keys.json');
+  const k = addKey(keys, 'A');
+  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_ACCESS_LOG: _l, RADA_FEEDBACK_FILE: _f, ...rest } = process.env;
+  const env = { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: newDir(), RADA_KEYS_FILE: keys };
+  const r = await startHttp({ env });
+  try {
+    const mcp = new Client({ name: 't', version: '1.0.0' });
+    await mcp.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${k.key}`)));
+    const get = (args) => mcp.callTool({ name: 'get_act_text', arguments: args });
+    fake.state.fail = { [TEXT]: [500, 500, 503] };
+    assert.equal((await get({ nreg: '1315-18', find: 'таємний запит' })).isError, true);
+    assert.notEqual((await get({ nreg: '1315-18', find: 'таємний запит' })).isError, true, 'повтор після 503 вдався');
+    await get({ nreg: '1315-18' }); // з кешу
+    await get({ nreg: 'no-such' }); // 404 — не відмова порталу
+    await mcp.close();
+    const calls = () => r.out.stdout.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.tool === 'get_act_text');
+    await waitFor(() => calls().length === 4);
+    assert.deepEqual(calls().map((l) => [l.result, l.portalErrors ?? null]), [['error', { 500: 2 }], ['ok', { 503: 1 }], ['ok', null], ['error', null]]);
+    for (const secret of ['1315', 'стандартизац', 'таємний', 'ed2025', 'laws/', 'no-such', k.key]) assert.ok(!r.out.stdout.includes(secret), `у журналі є «${secret}»`);
+
+    const log = path.join(dir, 'access.log');
+    fs.writeFileSync(log, r.out.stdout);
+    const report = await new Promise((resolve) => {
+      const p = spawn(process.execPath, [CLI, 'report', '--days', '1', log], { env });
+      let out = '';
+      p.stdout.on('data', (d) => (out += d));
+      p.on('exit', () => resolve(out));
+    });
+    assert.match(report, /^Портал Ради відповідав помилкою: 3 \(код 500 — 2, код 503 — 1\); звернень людей, під час яких це сталося, — 2, з них закінчилися помилкою чи обривом — 1\.$/m);
+  } finally {
+    r.child.kill();
+  }
+});
+
+test('report: відмов не було — рядка немає; зіпсовані записи не рахуються', () => {
+  const line = (portalErrors) => JSON.stringify({ time: '2026-12-21T10:00:00Z', key: 'k1', method: 'tools/call', tool: 'get_act_text', ms: 10, result: 'ok', portalErrors });
+  const report = (...l) => buildReport({ entries: parseAccessLog(l.join('\n')), now: new Date('2026-12-22T12:00:00Z') });
+  assert.doesNotMatch(report(line(undefined)), /Портал Ради/);
+  assert.doesNotMatch(report(line('500'), line({ 'x\nКлючів': 5, 500: 'багато', 502: -1 }), line(null)), /Портал Ради/);
+  assert.match(report(line({ 500: 1 }), line({ 500: 2, 504: 1 })), /Портал Ради відповідав помилкою: 4 \(код 500 — 3, код 504 — 1\); звернень людей, під час яких це сталося, — 2, з них закінчилися помилкою чи обривом — 0\./);
+});
