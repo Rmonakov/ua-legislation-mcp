@@ -3116,7 +3116,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
     return done({ kind: 'before', line, add: contents }, { type, parent, nums, count, mid: true });
   }
   // «Частину першу … доповнити пунктом 10», а пункти в ній — «а) …», «б) …» з підпунктами «1)», «2)»: до якої літери, не сказано.
-  if (type === 'point' && nums.every(plainInt) && sibs.length && sibs.every((c) => /^\p{L}/u.test(String(c.num)))) {
+  if (type === 'point' && nums.every((n) => /^\d/.test(String(n))) && sibs.length && sibs.every((c) => /^\p{L}/u.test(String(c.num)))) {
     return result(ins, 'unrecognized', { ...base, problems: [`пункти в «${p.path}» позначено літерами (${sibs.map((c) => c.num).join(', ')}) — уточніть, підпункти якого пункту доповнюють`] });
   }
   const problems = [];
