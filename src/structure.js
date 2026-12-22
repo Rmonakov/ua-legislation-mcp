@@ -2111,11 +2111,56 @@ export function supVariantsLabel(hits) {
   }).join(', ');
 }
 
-/** Чи виключено пункт (підпункт) step: у вузлі node лишилася примітка «{Пункт 1 частини першої статті 1 виключено …}». */
-function isExcludedPoint(node, step) {
-  const word = { point: /^\{\s*пункт/iu, subpoint: /^\{\s*підпункт/iu }[step.type];
-  const walk = (x) => x.items.some((it) => (it.kind === 'child' ? walk(it.node) : it.kind === 'note' && word.test(noteText(it.note).trim()) && excludedPoints(noteText(it.note)).includes(Number(step.num))));
+/** Номери частин, виключених за приміткою: «{Частини другу - четверту і шосту статті 23 виключено …}» → 2, 3, 4, 6. */
+function excludedParts(note) {
+  if (!EXCLUDED_PART_NOTE.test(note)) return [];
+  const out = [];
+  let range = false;
+  for (const w of note.replace(/^\{\s*\S+\s+/u, '').split(/[\s,]+/u)) {
+    if (/^[-–—]$/u.test(w)) range = true;
+    else if (/^(?:і|й|та)$/iu.test(w)) range = false;
+    else {
+      const n = ordinalValue(w);
+      if (!n) break;
+      for (let k = range && out.length ? out[out.length - 1] + 1 : n; k <= n; k++) out.push(k);
+      range = false;
+    }
+  }
+  return out;
+}
+
+/** Номери статей, виключених за приміткою («{Статті 17 - 19 виключено …}»): запис той самий, що й у пунктів. */
+const excludedArticles = (note) => excludedPoints(note.replace(/^\{\s*статтю\s/iu, '{Пункт ').replace(/^\{\s*статті\s/iu, '{Пункти '));
+
+/** Чи виключено статтю, частину, пункт чи підпункт step: у вузлі node лишилася примітка «{Пункт 1 частини першої статті 1 виключено …}». */
+function isExcludedStep(node, step) {
+  const word = { article: /^\{\s*статт/iu, para: /^\{\s*частин/iu, point: /^\{\s*пункт/iu, subpoint: /^\{\s*підпункт/iu }[step.type];
+  const numsOf = { article: excludedArticles, para: excludedParts }[step.type] || excludedPoints;
+  const walk = (x) => x.items.some((it) => (it.kind === 'child' ? walk(it.node) : it.kind === 'note' && word.test(noteText(it.note).trim()) && numsOf(noteText(it.note).trim()).includes(Number(step.num))));
   return Boolean(word && node?.items && walk(node));
+}
+
+/** Чи елемент з номером num (16-1) — останній у переліку «161.», перед яким немає 160: розбір лишає такий номер злитим. */
+function isFusedTail(doc, parsed, steps, i, num, title) {
+  const loc = locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1).map((s, j) => (j === i ? { ...s, num } : s)) }, title);
+  if (!loc.found) return false;
+  let top = loc.node;
+  while (top.parent) top = top.parent;
+  const before = Number(num.replace(/-/g, '')) - 1;
+  return !descendantsOfType(top, loc.node.type).some((x) => x.parent && leadingInt(normalizeNum(x.num)) === before && (x.type === 'article' || x.parent === loc.node.parent));
+}
+/** Надрядкові номери елементів акта з основою num: 166 → 166-1, 166-2, 166-10. */
+export const supNumbers = (doc, num) => [...(supNumsOf(doc).get(String(num)) || [])].filter((x) => x.startsWith(`${num}-`));
+/** Елемент знайдено за злитим записом бази («статті 312» — «Стаття 312.», тобто 31²): назва з маленькою цифрою («стаття 31²») або null. */
+export function fusedSup(ref, node) {
+  const { steps = [] } = parseReference(ref);
+  const out = [];
+  for (let x = node; x; x = x.parent) {
+    const num = normalizeNum(x.num);
+    if (x.rawNum == null || x.dotted || !num.includes('-') || num === normalizeNum(x.rawNum)) continue;
+    if (steps.some((s) => normalizeNum(s.num) === normalizeNum(x.rawNum) && s.type !== 'subpara')) out.push(lowLabel({ type: x.type, num }));
+  }
+  return out.join(', ') || null;
 }
 
 /**
@@ -2123,7 +2168,7 @@ function isExcludedPoint(node, step) {
  * основним номером («статті 171»). Лише номери, які в акті є, і не більше двох у посиланні («частина 2² статті 166¹⁰»). Це підказка, що
  * перевірити, а не «є».
  * digits — цифри, які стоять у тексті окремо біля посилання; підходять до якогось варіанта — він у label, а решта варіантів — у rest.
- * Без такої цифри: пункт, виключений за приміткою, — не загублена цифра; absentOnly — лише коли в акті немає самого номера («стаття 17»,
+ * Без такої цифри: частина чи пункт, виключені за приміткою, — не загублена цифра; absentOnly — лише коли в акті немає самого номера («стаття 17»,
  * а є 17¹), а не чогось усередині («частина сьома статті 4», а стаття 4 є): там частіше помилився автор.
  * @returns {{label, hits: Array<{path, count, changed}>, byDigits: string[], rest: string}|null}
  */
@@ -2132,12 +2177,17 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
   if (!parsed.ok) return null;
   const nums = supNumsOf(doc);
   const { steps } = parsed;
-  // Чи є в акті цей крок посилання з номером, як його написано.
-  const own = steps.map((s, i) => (nums.has(String(s.num)) ? locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1) }, title) : null));
+  // Чи є в акті кожен крок посилання з номером, як його написано; gone — перший, якого немає.
+  const own = steps.map((_, i) => locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1) }, title));
+  const gone = own.findIndex((x) => !x.found);
+  const excluded = gone >= 0 && isExcludedStep(own[gone].at, steps[gone]);
   const options = steps.map((s, i) => {
-    if (!own[i] || ['subpara', 'attachment', 'body'].includes(s.type)) return [];
+    if (['subpara', 'attachment', 'body'].includes(s.type)) return [];
     // «Частина сьома статті 12», а стаття 12 є: «12» — не злите 1².
-    return [...nums.get(String(s.num))].filter((x) => !own[i].found || x.startsWith(`${s.num}-`));
+    const known = [...(nums.get(String(s.num)) || [])].filter((x) => !own[i].found || x.startsWith(`${s.num}-`));
+    // «161.» останнім у переліку розбір лишає як 161 (чи це 16¹, не видно): за цифрою поруч — 16¹, якщо перед ним немає 160.
+    const byDigit = /^\d+$/.test(String(s.num)) ? digits.map((d) => `${s.num}-${d}`).filter((x) => !known.includes(x) && isFusedTail(doc, parsed, steps, i, x, title)) : [];
+    return [...known, ...byDigit];
   });
   const hits = [];
   const attempt = (change) => {
@@ -2146,7 +2196,7 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
     if (!loc.found) return;
     const at = [...change.keys()];
     const sign = at.every((i) => digits.includes(supOf(change.get(i))));
-    if (!sign && (at.some((i) => isExcludedPoint(own[i].at, steps[i])) || (absentOnly && at.some((i) => own[i].found)))) return;
+    if (!sign && (excluded || (absentOnly && at.some((i) => own[i].found)))) return;
     hits.push({ path: loc.path, count: loc.count, sign, changed: at.map((i) => alt[i]) });
   };
   options.forEach((xs, i) => {

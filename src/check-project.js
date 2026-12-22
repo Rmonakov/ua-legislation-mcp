@@ -1109,7 +1109,8 @@ export function projectView(res) {
         }
       }
       if (twin && e.unverifiable) continue; // елемент знайдено, коли перевіряли саму зміну
-      if (e.unverifiable) {
+      // «Пункт 21», який додає сам проєкт, — не загублена цифра номера 2¹.
+      if (e.unverifiable && !(e.lostSup && newElement(nreg, steps))) {
         say(refWords(e.ref), human(low(e.error)));
         continue;
       }

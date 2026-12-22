@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { locate, lostSup, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { fusedSup, locate, lostSup, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -401,11 +401,12 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             const loc = locate(doc, ref, { title });
             // countNote (count) — в елементі є виключені абзаци чи рядки пунктів, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
+            // fusedSup — «статті 312» знайдено за злитим записом бази («Стаття 312.» — це 31²): Word і PDF теж зливають цифри, тож «є», але сказано, яка це стаття.
             // lostSup — «немає», а з загубленою маленькою цифрою номера є: «перевірте», а не «немає».
             const lost = !loc.found && !loc.unverifiable && !loc.ambiguous ? lostSupNote(doc, ref, { title, digits: row.m.elementsDigits, error: loc.error }) : null;
             if (lost) return { ref, found: false, error: lost.error, unverifiable: true, lostSup: lost.label };
             return loc.found
-              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
           });
         }
@@ -559,7 +560,7 @@ function rowView(row, acts) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
       // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.fusedSup ? ` — це ${e.fusedSup}` : ''}${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
         if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);

@@ -11,6 +11,7 @@ import { checkReferences, reportText, reportView } from '../src/check-references
 import { IndexStore } from '../src/index-store.js';
 import { findReferences, tornDigits } from '../src/references.js';
 import { locate, lostSup, parseStructure } from '../src/structure.js';
+import { statsOf } from '../src/usage-stats.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
 const parts = (from, to, word) => Array.from({ length: to - from + 1 }, (_, i) => `${from + i}. ${word} ${from + i}.`);
@@ -184,4 +185,116 @@ test('підказка ніколи не стає «можна застосув�
       assert.ok(['unrecognized', 'no_element'].includes(a.status) && !a.ok, `${digit} ${line}: ${show(a)}`);
     }
   }
+});
+
+// ─── Межі підказки ─────────────────────────────────────────────────────────
+
+test('пункт 21, який додає сам проєкт, — не загублена цифра номера 2¹', async () => {
+  const points = Array.from({ length: 20 }, (_, i) => `${i + 1}. Зразок ${i + 1} зберігає рада.`);
+  const text = ['КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'від 1 квітня 2023 р. № 9203', 'Київ', 'Про вигадані зразки', 'Кабінет Міністрів України постановляє:',
+    ...points.slice(0, 2), '2-1. Додатковий зразок зберігає громада.', ...points.slice(2)].join('\r\n');
+  const card = { nreg: '9203-2023-п', nazva: 'Про вигадані зразки', status: 5, orgdat: 20230401, orgnum: '9203', poddat: 20230401, types: '2', org: 2, eds: [{ datred: 20230401 }] };
+  const d = deps();
+  d.client.getCard = async () => card;
+  d.client.getText = async (n, ed) => ({ text, edition: String(ed), card });
+  d.index._load(encodeCp1251([DOC_TXT, '9000203\t9203-2023-п\tПро вигадані зразки\t5\t2\t2:20230401:9203\t\t1\t20230401'].join('\r\n')));
+  const act = 'постанови Кабінету Міністрів України від 1 квітня 2023 р. № 9203 «Про вигадані зразки»';
+  const project = (n) => ['КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'Про вигадані зміни', 'Кабінет Міністрів України постановляє:',
+    `1. Внести до ${act} такі зміни:`, `1) доповнити постанову пунктом ${n} такого змісту:`, `«${n}. Зразок ${n} зберігає архів.».`,
+    `2. Раді щороку звітувати про виконання пункту 21 ${act}.`, "Прем'єр-міністр України", 'І. ПЕТРЕНКО'].join('\n');
+  const own = projectView(await checkProject({ text: project(21), ...d }));
+  assert.doesNotMatch(projectText(own), /можливо, пункт 2¹/i);
+  // Проєкт додає інший пункт — підказка лишається.
+  assert.match(projectText(projectView(await checkProject({ text: project(22), ...d }))), /можливо, пункт 2¹/i);
+});
+
+test('частину виключено за приміткою, а у статті з маленькою цифрою вона є: без цифри поруч — «немає такого елемента»', () => {
+  const law = (note) => parseStructure(['ЗАКОН УКРАЇНИ', 'Про вигадану раду', 'Стаття 23. Рада', '1. Рада є.', '2. Рада діє.', note, '6. Рада спить.',
+    'Стаття 23-1. Звіт', ...parts(1, 6, 'Звіт подають до дня'), 'Стаття 23-2. Архів', ...parts(1, 6, 'Архів ведуть до дня'), 'Стаття 24. Кінець', 'Кінець.'].join('\n'));
+  const act = 'Закону України «Про вигадану раду»';
+  const change = ['1) частину четверту статті 23 викласти в такій редакції:', '«4. Рада працює щодня.».'];
+  for (const note of ['{Частину четверту статті 23 виключено на підставі Закону № 1-IX від 01.02.2024}', '{Частини третю - п’яту статті 23 виключено на підставі Закону № 1-IX від 01.02.2024}',
+    '{Частини третю, четверту і п’яту статті 23 виключено на підставі Закону № 1-IX від 01.02.2024}']) {
+    assert.equal(apply(law(note), act, ...change)[0].status, 'no_element', note);
+    const [near] = apply(law(note), act, '1', ...change);
+    assert.equal(near.status, 'unrecognized', note);
+    assert.match(near.problems.join(' '), /23¹/);
+  }
+  // Виключено іншу частину — номер міг загубити цифру.
+  assert.equal(apply(law('{Частину третю статті 23 виключено на підставі Закону № 1-IX від 01.02.2024}'), act, ...change)[0].status, 'unrecognized');
+});
+
+test('цифра над інструкцією після порожнього рядка (так PDF ділить абзаци) лише вибирає з варіантів, які є в акті', () => {
+  const [a] = apply(CODE, CODE_ACT, '', '10', '1) статтю 166 доповнити частиною п’ятою такого змісту:', '«5. Архів відкритий.».');
+  assert.notEqual(a.status, 'no_element', show(a));
+  const [b] = apply(CODE, CODE_ACT, '', '10', '1) у частині третій статті 166 слово «звіряють» замінити словом «перевіряють».');
+  assert.equal(b.status, 'unrecognized', show(b));
+  assert.match(b.problems.join(' '), /166¹⁰/);
+});
+
+test('зведення звернень: посилання з можливим номером рахуються як не перевірені, а не зникають', async () => {
+  const view = reportView(await checkReferences({ text: `Звіт подають відповідно до частини другої статті 312 ${LAW}.`, ...deps() }));
+  const s = statsOf('check_references', {}, { structuredContent: view });
+  assert.deepEqual([s.problems, s.unchecked], [0, 1], show(s));
+});
+
+test('база пише номер злито («Стаття 312.» — це 31²): «є», і сказано, яка це стаття; Word теж зливає цифри, тож це не помилка', async () => {
+  const text = LAW_TEXT.map((l) => l.replace(/^Стаття 31-(\d)/, 'Стаття 31$1')).join('\r\n');
+  const d = deps();
+  d.client.getText = async (n, ed) => ({ text, edition: String(ed), card: ACTS[n].card });
+  const run = async (ref) => {
+    const rep = await checkReferences({ text: `Звіт подають відповідно до ${ref} ${LAW}.`, ...d });
+    return { out: reportText(reportView(rep)), el: rep.rows.flatMap((r) => r.elements || []) };
+  };
+  const { out, el } = await run('частини другої статті 312');
+  assert.deepEqual([el[0].found, el[0].eId], [true, 'art_31-2__para_2'], show(el));
+  assert.match(out, /частини другої статті 312: є — це стаття 31²/);
+  for (const ref of ['частини другої статті 31²', 'статті 31']) assert.doesNotMatch((await run(ref)).out, /це стаття/, ref);
+});
+
+test('двоцифрова маленька цифра теж серед варіантів: «статті 166» — і 166¹, і 166¹⁰, жодного не вибрано; цифра поруч — вона перша, решту названо', () => {
+  const [a] = apply(CODE, CODE_ACT, '1) частину третю статті 166 виключити.');
+  assert.equal(a.status, 'unrecognized', show(a));
+  assert.match(a.problems.join(' '), /стаття 166¹, 166¹⁰/);
+  const [b] = apply(CODE, CODE_ACT, '10', '1) частину третю статті 166 виключити.');
+  assert.equal(b.status, 'unrecognized', show(b));
+  assert.match(b.problems.join(' '), /у «Стаття 166¹⁰[^»]*» ця зміна виконується.*поруч окремо стоїть «10».*з іншою маленькою цифрою: стаття 166¹\)/);
+});
+
+test('цифра біля самої інструкції важить більше, ніж цифра над заголовком', () => {
+  const doc = parseStructure([...KMU_TEXT.slice(0, 6), '1. Журнал веде рада.', '2. Рада діє.', '2-1. Записи зберігають на сайті.', '2-2. Записи зберігають на сайті.', '3. Рада звітує.'].join('\n'));
+  const line = '1) у пункті 2 слова «на сайті» замінити словами «в архіві»;';
+  const run = (...l) => applyAll(doc, parseInstructions(l.join('\n')).instructions, { edition: '20260101' })[0];
+  const r = run('1', `1. Внести до ${KMU} такі зміни:`, '2', line);
+  assert.equal(r.status, 'unrecognized', show(r));
+  assert.match(r.problems.join(' '), /у «пункт 2²» ця зміна виконується.*поруч окремо стоїть «2».*з іншою маленькою цифрою: пункт 2¹/);
+  // Цифри вказують на обидва — названо обидва, жодного не вибрано.
+  const both = run(`1. Внести до ${KMU} такі зміни:`, '1 2', line);
+  assert.match(both.problems.join(' '), /у «пункт 2¹», «пункт 2²» ця зміна виконується/);
+});
+
+test('номер, перенесений на новий рядок («… до частини» / «2 статті 5»), — не маленька цифра', async () => {
+  assert.deepEqual(tornDigits(['відповідно до частини', '2 статті 5 Закону'], 2), []);
+  assert.deepEqual(tornDigits(['відповідно до частини', '2', 'статті 5 Закону'], 3), []);
+  assert.deepEqual(tornDigits(['відповідно до частини', '1', 'сьомої статті 4 Закону'], 3), ['1']);
+  assert.deepEqual(tornDigits(['відповідно до Статуту', '1', 'частини сьомої статті 4 Закону'], 3), ['1']);
+  const { el } = await check(`Рада звітує відповідно до частини\n1 статті 77 ${LAW}.`);
+  assert.deepEqual([el[0].found, el[0].unverifiable], [false, false], show(el));
+});
+
+test('статтю виключено за приміткою, а є така сама з маленькою цифрою — «немає»; з цифрою поруч — «перевірте»', () => {
+  for (const note of ['{Статтю 17 виключено на підставі Закону № 1-IX від 01.02.2024}', '{Статті 16 - 18 виключено на підставі Закону № 1-IX від 01.02.2024}']) {
+    const doc = parseStructure(['ЗАКОН УКРАЇНИ', 'Про вигадану раду', 'Стаття 15. Рада', 'Рада є.', note, 'Стаття 17-1. Звіт', 'Звіт є.', 'Стаття 19. Кінець', 'Кінець.'].join('\n'));
+    assert.equal(lostSup(doc, 'стаття 17', { absentOnly: true }), null, note);
+    assert.equal(lostSup(doc, 'стаття 17', { absentOnly: true, digits: ['1'] })?.label, 'стаття 17¹', note);
+  }
+});
+
+test('злитий номер у кінці переліку («161.» після «16.»): з цифрою поруч — 16¹; справжній пункт 161 — ні', () => {
+  const list = (n) => [...KMU_TEXT.slice(0, 6), ...Array.from({ length: n }, (_, i) => `${i + 1}. Журнал ${i + 1} веде рада.`)];
+  const tail = parseStructure([...list(16), '161. Архів веде громада.', 'Архів відкритий.'].join('\n'));
+  assert.equal(lostSup(tail, 'абзац другий пункту 16', { digits: ['1'] })?.label, 'пункт 16¹');
+  assert.equal(lostSup(tail, 'абзац другий пункту 16'), null);
+  const real = parseStructure([...list(161), 'Архів відкритий.'].join('\n'));
+  assert.equal(lostSup(real, 'абзац другий пункту 16', { digits: ['1'] }), null);
 });

@@ -967,18 +967,23 @@ function lineCounter(src) {
   };
 }
 
+// Рядок закінчується словом, після якого має йти номер: «… відповідно до частини».
+const NUMBER_DUE = /(?:^|[^\p{L}])(?:(?:під)?пункт|(?:під)?розділ|частин|статт|статей|абзац|глав|параграф|додат|книг)\p{L}{0,4}$|[§№]$/iu;
+
 /**
  * Маленькі цифри номерів, які PDF відірвав від рядків from–to (номери з 1): окремим рядком вище («1» / «… статті 4 Закону») або на початку
  * самого рядка («1 частини сьомої статті 4 Закону»). Число поруч із порожнім рядком — номер сторінки. «1.», «1)» — нумерація тексту.
  */
 export function tornDigits(srcLines, from, to = from) {
   const line = (n) => String(srcLines[n - 1] ?? '').replace(/[\u00a0\u2007\u202f]/g, ' ');
+  // «… до частини» / «2 статті 5 Закону»: перенесений номер самої частини — не маленька цифра. «… до частини» / «1» / «сьомої статті 4» — вона.
+  const wrapped = (before, rest) => NUMBER_DUE.test(before.trimEnd()) && !/^\d/.test(rest.trim()) && !ordinalValue(rest.trim().match(/^\p{L}[\p{L}'’ʼ]*/u)?.[0] ?? '');
   const out = [];
   for (let n = from; n <= to; n++) {
     const above = line(n - 1).match(/^\s*(\d{1,2}(?:\s+\d{1,2})*)\s*$/u);
-    if (above && (n === 2 || line(n - 2).trim())) out.push(...above[1].split(/\s+/));
+    if (above && (n === 2 || line(n - 2).trim()) && !wrapped(line(n - 2), line(n))) out.push(...above[1].split(/\s+/));
     const lead = line(n).match(/^\s*(\d{1,2}(?:\s+\d{1,2})*)\s+(?=[\p{L}«„“"(])(\p{L}*)/u);
-    if (lead && !MONTHS[lead[2].toLowerCase()]) out.push(...lead[1].split(/\s+/));
+    if (lead && !MONTHS[lead[2].toLowerCase()] && !wrapped(line(n - 1), line(n).slice(lead[0].length - lead[2].length))) out.push(...lead[1].split(/\s+/));
   }
   return [...new Set(out)].filter((d) => !d.startsWith('0'));
 }
