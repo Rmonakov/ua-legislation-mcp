@@ -1471,12 +1471,25 @@ function findChild(node, step) {
 }
 
 const unsureText = (x) => `З тексту не видно, до чого належить «${displayNum(x.num)})»: це підпункт у «${nodePath(x.parent)}» чи пункт у «${nodePath(x.parent.parent.parent)}». Перевірте за офіційним текстом`;
-/** Літери, про які з тексту не видно, пункт це частини чи підпункт глибшого переліку (nestedLetter): шукаємо серед них пункт step. */
-export const unsureLetters = (node, step) => descendantsOfType(node, 'point').flatMap((p) => p.children.flatMap((s) => s.children.filter((x) => x.unsure && normalizeNum(x.num) === normalizeNum(step.num))));
+/** Непевні літери підпункту (nestedLetter): якщо «б)» — може, вже пункт частини, то й «в)» після неї теж. */
+const unsureItems = (sub) => {
+  const at = sub.children.findIndex((x) => x.unsure);
+  return at < 0 ? [] : sub.children.slice(at);
+};
+/** Літери, про які з тексту не видно, пункт це частини чи підпункт глибшого переліку: шукаємо серед них пункт step. */
+export const unsureLetters = (node, step) => descendantsOfType(node, 'point').flatMap((p) => p.children.flatMap((s) => unsureItems(s).filter((x) => normalizeNum(x.num) === normalizeNum(step.num))));
 
-/** Непевна літера (nestedLetter), через яку не видно, де кінчається елемент: він сам чи вищий або літерний пункт і підпункт, де вона стоїть. */
+/**
+ * Непевна літера, через яку не видно, де кінчається чи чий сам елемент: він (чи вищий) — така літера; літерний пункт чи підпункт, у якому
+ * вона стоїть; підпункт «2)» після неї (може бути й під «б)», і під «а)»).
+ */
 function unsureIn(node) {
-  for (let x = node; x; x = x.parent) if (x.unsure) return x;
+  for (let x = node; x?.parent; x = x.parent) {
+    if (x.type === 'item' && unsureItems(x.parent).includes(x)) return x;
+    if (x.type !== 'subpoint') continue;
+    const before = x.parent.children.slice(0, Math.max(0, x.parent.children.indexOf(x))).flatMap(unsureItems);
+    if (before.length) return before[0];
+  }
   const subs = node.type === 'point' ? node.children : node.type === 'subpoint' ? [node] : [];
   return subs.flatMap((s) => s.children).find((x) => x.unsure) || null;
 }
