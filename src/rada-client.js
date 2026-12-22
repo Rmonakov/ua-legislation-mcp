@@ -16,7 +16,7 @@ export class RadaError extends Error {
     this.status = status;
     /** Чи сервер уже повторив запит після помилки порталу (і повтор теж не вдався). */
     this.retried = false;
-    /** Якого акта стосувався запит: { nreg, edition } — для офіційного посилання в поясненні людині. */
+    /** Якого акта стосувався запит: { nreg, edition, editionUnknown } — для офіційного посилання в поясненні людині. */
     this.doc = null;
   }
 }
@@ -24,9 +24,12 @@ export class RadaError extends Error {
 /** Тимчасові збої порталу: після них сервер один раз повторює запит. Решту кодів (403, 404, 429 …) не повторює ніколи. */
 const RETRY_STATUS = new Set([500, 502, 503, 504]);
 
-/** Додає до помилки порталу акт і редакцію, яких стосувався запит. */
-function withDoc(err, nreg, edition = null) {
-  if (err instanceof RadaError) err.doc = { nreg, edition: edition || err.doc?.edition || null };
+/**
+ * Додає до помилки порталу акт і редакцію, яких стосувався запит. editionUnknown — дату редакції назвала людина, а картки
+ * не отримано, тож чи є така редакція, невідомо.
+ */
+function withDoc(err, nreg, edition = null, { editionUnknown = false } = {}) {
+  if (err instanceof RadaError) err.doc = { nreg, edition: edition || err.doc?.edition || null, ...(editionUnknown && { editionUnknown }) };
   return err;
 }
 
@@ -621,7 +624,7 @@ export class RadaClient {
     try {
       card = await this.getCard(nreg, { mayRetry });
     } catch (err) {
-      throw withDoc(err, nreg, edition); // картки немає, але редакцію, про яку питали, у поясненні назвемо
+      throw withDoc(err, nreg, edition, { editionUnknown: Boolean(edition) }); // картки немає, але редакцію, про яку питали, у поясненні назвемо
     }
     const ed = edition || (card.poddat ? String(card.poddat) : null);
     if (edition && Array.isArray(card.eds) && card.eds.length) {

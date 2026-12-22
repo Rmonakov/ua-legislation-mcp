@@ -95,7 +95,7 @@ const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && 
  * Посилання — для людини: сам сервер сторінок zakon.rada.gov.ua не відкриває.
  */
 function portalErrorText(err) {
-  const { nreg, edition } = err.doc || {};
+  const { nreg, edition, editionUnknown } = err.doc || {};
   // Для 403 і 429 клієнт порталу вже назвав код, причину і скільки чекати.
   const what = err.kind === 'http'
     ? `Портал Ради відповів помилкою HTTP ${err.status}.${err.retried ? ' Сервер повторив запит один раз, але портал знову відповів помилкою.' : ''}`
@@ -105,7 +105,7 @@ function portalErrorText(err) {
     : `пошукайте на офіційному сайті самостійно: ${SITE_BASE}`;
   return [
     `${what} Офіційних даних не отримано.`,
-    'Це не означає, що акта чи редакції немає: портал лише не віддав даних.',
+    `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція від ${fmtDate(edition)}, сервер перевірити не зміг.` : ''}`,
     `Що робити: повторіть запит за кілька хвилин або ${self}`,
     "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
   ].join('\n');
@@ -725,7 +725,10 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             lines.push(`   ${s.link}`);
             out.push(lines.join('\n'));
           } catch (err) {
-            out.push(`${a.nreg} — не вдалося перевірити: ${err.message}`);
+            const refused = portalRefused(err)
+              ? `\n   Це не означає, що акта немає: повторіть перевірку за кілька хвилин або відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
+              : '';
+            out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
         return ok([`Перевірено актів: ${acts.length}; змінилось: ${changed}.`, '', ...out].join('\n'));

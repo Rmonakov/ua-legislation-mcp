@@ -162,7 +162,8 @@ function portalSection(entries) {
   const list = [...codes.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   return [
     `Портал Ради відповідав помилкою: ${sum(list, ([, n]) => n)} (${list.map(([code, n]) => `код ${code} — ${n}`).join(', ')}); ` +
-      `звернень людей, під час яких це сталося, — ${hit.length}, з них закінчилися помилкою чи обривом — ${hit.filter((e) => e.result !== 'ok').length}.`,
+      `звернень людей, під час яких це сталося, — ${hit.length}, з них закінчилися помилкою чи обривом — ${hit.filter((e) => e.result !== 'ok').length} ` +
+      '(перевірки, у звіті яких через це є «не вдалося перевірити», сюди не входять).',
   ];
 }
 
