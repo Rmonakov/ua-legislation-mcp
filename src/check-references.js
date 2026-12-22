@@ -104,7 +104,7 @@ function suspendedNodes(doc) {
       if (!steps) continue;
       for (let a = x; a && a.type !== 'body' && a.type !== 'attachment'; a = a.parent) {
         if (!namesNode(steps, a)) continue;
-        if (!map.has(a)) map.set(a, noteShown(text));
+        if (!map.has(a)) map.set(a, noteShown(note.text));
         break;
       }
     }

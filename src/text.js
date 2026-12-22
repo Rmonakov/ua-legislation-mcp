@@ -39,7 +39,7 @@ const listLetter = (t) => t.match(/^([a-zïа-щьюяєіїґ])\)\s/u)?.[1] ?? 
  * Літерні підпункти, набрані латинською літерою в українському переліку («a) …; б) …; в) …»), → Map(індекс рядка → українська
  * літера). Перелік — рядки з літерами від «а)» до наступного «а)», статті чи розділу. Якщо в ньому є літера, якої в українській
  * абетці немає («b)», «d)»), або немає жодної української, — він латинський, і його не змінюємо. Так само літеру, що стоїть не за
- * абеткою: «i)» між «а)» і «б)» — римський номер, а не підпункт «і».
+ * абеткою, і «i)», після якої йде «ii)», — це римський номер, а не підпункт «і».
  */
 export function latinListLetters(lines) {
   const out = new Map();
@@ -48,7 +48,7 @@ export function latinListLetters(lines) {
     if (run.some((x) => /[а-яєіїґ]/u.test(x.c)) && run.every((x) => /[а-яєіїґ]/u.test(x.c) || LOOKALIKE.has(x.c))) {
       const at = run.map((x) => LIST_LETTERS.indexOf(LOOKALIKE.get(x.c) ?? x.c));
       run.forEach((x, k) => {
-        if (LOOKALIKE.has(x.c) && (k === 0 || at[k - 1] < at[k]) && (k === run.length - 1 || at[k] < at[k + 1])) out.set(x.i, LOOKALIKE.get(x.c));
+        if (LOOKALIKE.has(x.c) && !x.roman && (k === 0 || at[k - 1] < at[k]) && (k === run.length - 1 || at[k] < at[k + 1])) out.set(x.i, LOOKALIKE.get(x.c));
       });
     }
     run = [];
@@ -56,6 +56,7 @@ export function latinListLetters(lines) {
   lines.forEach((l, i) => {
     if (l.kind === 'article' || l.kind === 'section') flush();
     const c = l.kind === 'text' && !l.quoted ? listLetter(l.text.trim()) : null;
+    if (/^ii\)/.test(l.text.trim()) && run.at(-1)?.c === 'i') run.at(-1).roman = true;
     if (!c) return;
     if (c === 'a' || c === 'а') flush();
     run.push({ i, c });
