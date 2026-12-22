@@ -446,3 +446,55 @@ test('make_comparison_table: помилка в документі «переві
   const marks = v.blocks.flatMap((b) => b.rows).filter((r) => r.instructions?.includes(4)).flatMap((r) => r.right).map((x) => (typeof x === 'string' ? x : x.plain || x.md));
   assert.match(marks.join(' '), /Не складено автоматично: зміна № 4 — немає такого елемента \(.*\); перевірте, чи це той документ: у заголовку документа змін — «.*у вигаданих органах», у постанові — «.*користування ним»/u);
 });
+
+// ─── Задача 185: пояснення про перенумерацію у звіті — повністю, скорочується лише назва документа ─────────────
+
+const NOTE_185 = ' (у тексті змін — пункт 17, з урахуванням перенумерації)';
+const NAME_185 = 'Порядок ведення Єдиного державного реєстру нормативно-правових актів та користування ним';
+// Третя зміна — до пункту 17 у нових номерах, тобто до чинного пункту 18.
+const renumbered185 = async (words) => {
+  const text = [`Внести до ${REGISTER_ACT}, такі зміни:`, '1) пункт 17 виключити.', "У зв'язку з цим пункт 18 вважати пунктом 17;", `2) у пункті 17 слова «${words}» виключити.`].join('\n');
+  const v = reportView(await checkAmendments({ text, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  // Передумова: задовгі і весь елемент, і частина до пояснення; у структурованих даних елемент повний.
+  const { element } = v.items[2];
+  assert.equal(element, `пункт 18 (${NAME_185})${NOTE_185}`);
+  assert.ok(element.length - NOTE_185.length > 90, 'передумова: частина до пояснення довша за 90 знаків');
+  return v;
+};
+const lineOf = (t, start) => t.split('\n').find((l) => l.startsWith(start)) || '';
+// Назву документа скорочено («…»), а пояснення одразу за нею — повне.
+const assertNote185 = (line, t) => {
+  assert.ok(line.includes(`…${NOTE_185}`), line || t);
+  assert.ok(!line.includes(NAME_185), line);
+};
+
+test('check_amendments: у таблиці пояснення про перенумерацію — повністю, скорочено лише назву документа', async () => {
+  const v = await renumbered185('Верховний Суд');
+  assert.equal(v.items[2].status, 'ok');
+  const t = reportText(v);
+  const row = lineOf(t, '| 3 | 4 |');
+  assertNote185(row, t);
+  assert.ok(row.includes(`${NOTE_185} (att_1__point_18) |`), row);
+});
+
+test('check_amendments: у «Потребують уваги» пояснення про перенумерацію — повністю', async () => {
+  const v = await renumbered185('вигадані слова');
+  assert.equal(v.items[2].status, 'no_words');
+  const t = reportText(v);
+  assertNote185(lineOf(t, '• № 3 (рядок 4) — '), t);
+});
+
+test('check_amendments: у «Майбутні редакції» пояснення про перенумерацію — повністю', async () => {
+  const v = await renumbered185('Верховний Суд');
+  v.items[2].future = ['редакція від 01.01.2030: елемент ЗМІНЮЄТЬСЯ'];
+  const t = reportText(v);
+  assertNote185(lineOf(t, '• № 3 — '), t);
+});
+
+test('check_amendments: без перенумерації задовгий елемент скорочено, як і досі', async () => {
+  const v = await renumbered185('Верховний Суд');
+  const [first] = v.items;
+  assert.ok(first.element.length > 90);
+  const el = lineOf(reportText(v), '| 1 | 2 |').split(' | ')[3].replace(/ \(att_1__point_17\)$/u, '');
+  assert.equal(el, `${first.element.slice(0, 89)}…`);
+});
