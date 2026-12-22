@@ -32,12 +32,12 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)',
   },
   // check_references: згадка акта
   mention: {
     kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
-    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»',
+    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»', elementsDigits: '—',
     elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
   },
   // check_references: який це акт

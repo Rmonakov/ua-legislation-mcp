@@ -1,0 +1,187 @@
+// Загублена маленька цифра номера (#202): PDF відриває її («статті 4¹» → «1» рядком вище і «статті 4») або зливає з номером («статті 312»).
+// Відповідь — «перевірте номер» з можливим номером, ніколи не «є» чи «можна застосувати» і не «немає». Без мережі; усі акти вигадані.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { applyAll, parseInstructions } from '../src/amendments.js';
+import { checkProject, projectText, projectView } from '../src/check-project.js';
+import { checkReferences, reportText, reportView } from '../src/check-references.js';
+import { IndexStore } from '../src/index-store.js';
+import { findReferences, tornDigits } from '../src/references.js';
+import { locate, lostSup, parseStructure } from '../src/structure.js';
+import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
+
+const parts = (from, to, word) => Array.from({ length: to - from + 1 }, (_, i) => `${from + i}. ${word} ${from + i}.`);
+const LAW_TEXT = [
+  'ЗАКОН УКРАЇНИ', 'Про вигаданий облік зразків',
+  'Стаття 4. Облік зразків', ...parts(1, 3, 'Зразок записують до журналу'),
+  'Стаття 4-1. Електронний облік', ...parts(1, 7, 'Електронний запис перевіряє рада'),
+  'Стаття 5. Рада', '1. Рада діє щороку.', '2. Рада звітує.',
+  'Стаття 31. Звіт', '1. Звіт подають щороку.',
+  'Стаття 31-1. Форма звіту', '1. Форму звіту затверджує рада.',
+  'Стаття 31-2. Строк звіту', '1. Звіт подають до 1 березня.', '2. Звіт зберігають рік.',
+  'Стаття 32. Прикінцеве', '1. Закон діє.',
+];
+const KMU_TEXT = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'від 1 березня 2023 р. № 9202', 'Київ', 'Про вигадані журнали', 'Кабінет Міністрів України постановляє:',
+  ...Array.from({ length: 13 }, (_, i) => `${i + 1}. Журнал ${i + 1} веде рада.`),
+  ...[1, 2, 3, 4].map((k) => `13-${k}. Додатковий журнал ${k} веде громада.`),
+  '14. Журнал 14 веде рада.', '15. Журнал 15 веде рада.', '16. Журнал 16 веде рада.', '16-1. Електронний журнал веде громада.', '17. Журнали зберігають.',
+  "Прем'єр-міністр України", 'І. ПЕТРЕНКО',
+];
+const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+const DICTS = { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) };
+const ACTS = {
+  '9201-20': { card: { nreg: '9201-20', nazva: 'Про вигаданий облік зразків', status: 5, orgdat: 20230201, orgnum: '9201-IX', poddat: 20230201, types: '1', org: 1, eds: [{ datred: 20230201 }] }, text: LAW_TEXT.join('\r\n') },
+  '9202-2023-п': { card: { nreg: '9202-2023-п', nazva: 'Про вигадані журнали', status: 5, orgdat: 20230301, orgnum: '9202', poddat: 20230301, types: '2', org: 2, eds: [{ datred: 20230301 }] }, text: KMU_TEXT.join('\r\n') },
+};
+function makeIndex() {
+  const idx = new IndexStore(null, { cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-sup-')), indexMaxAgeMs: 7 * 86400000 });
+  idx._load(encodeCp1251([DOC_TXT, '9000201\t9201-20\tПро вигаданий облік зразків\t5\t1\t1:20230201:9201-IX\t\t1\t20230201',
+    '9000202\t9202-2023-п\tПро вигадані журнали\t5\t2\t2:20230301:9202\t\t1\t20230301'].join('\r\n')));
+  return idx;
+}
+const deps = () => ({ client: { peekCard: () => null, hasText: () => true, getCard: async (n) => ACTS[n].card, getText: async (n, ed) => ({ text: ACTS[n].text, edition: String(ed), card: ACTS[n].card }) }, index: makeIndex(), dicts: DICTS, date: '20260601' });
+const check = async (text) => {
+  const rep = await checkReferences({ text, ...deps() });
+  const view = reportView(rep);
+  return { view, out: reportText(view), el: rep.rows.flatMap((r) => r.elements || []) };
+};
+const LAW = 'Закону України «Про вигаданий облік зразків»';
+const KMU = 'постанови Кабінету Міністрів України від 1 березня 2023 р. № 9202 «Про вигадані журнали»';
+const show = (x) => JSON.stringify(x, null, 1);
+
+test('«1» рядком вище і «частини сьомої статті 4», а частин у статті 4 лише три: «перевірте — можливо, стаття 4¹», а не «немає»', async () => {
+  for (const text of [`Рада звітує про роботу громади відповідно до\n1\nчастини сьомої статті 4 ${LAW}.`, `Рада звітує про роботу громади відповідно до\n1 частини сьомої статті 4 ${LAW}.`]) {
+    const { view, out, el } = await check(text);
+    assert.equal(el.length, 1, out);
+    assert.deepEqual([el[0].found, el[0].unverifiable, el[0].lostSup], [false, true, 'стаття 4¹'], show(el));
+    assert.match(out, /частини сьомої статті 4: перевірте — можливо, стаття 4¹/);
+    assert.match(out, /Можливо, стаття 4¹|можливо, стаття 4¹: біля посилання в тексті окремо стоїть «1»/);
+    assert.match(out, /наявні частини: 1, 2, 3/i);
+    assert.doesNotMatch(out, /НЕМАЄ|статті 4: є|немає в редакції|✔ Статті й пункти/);
+    assert.deepEqual([view.summary.elements.missing, view.summary.elements.unchecked, view.summary.elements.lostSup], [0, 0, 1]);
+  }
+});
+
+test('«статті 312», якої немає, а є 31² — «перевірте: можливо, стаття 31²»; є і 312, і 31² — береться 312', async () => {
+  const { out, el } = await check(`Звіт подають відповідно до частини другої статті 312 ${LAW}.`);
+  assert.deepEqual([el[0].found, el[0].lostSup], [false, 'стаття 31²'], show(el));
+  assert.match(out, /статті 312: перевірте — можливо, стаття 31²/);
+  assert.doesNotMatch(out, /НЕМАЄ/);
+
+  const both = parseStructure(['КОДЕКС УКРАЇНИ', 'Вигаданий кодекс', 'Стаття 31. Рада', 'Рада діє.', 'Стаття 31-2. Звіт ради', 'Рада звітує.', 'Стаття 310. Облік', 'Облік ведуть.', 'Стаття 311. Журнал', 'Журнал ведуть.', 'Стаття 312. Архів', 'Архів зберігають.'].join('\n'));
+  const loc = locate(both, 'стаття 312');
+  assert.deepEqual([loc.found, loc.eId], [true, 'art_312'], show(loc.path));
+  assert.match(loc.text, /Архів/);
+  assert.equal(locate(both, 'стаття 31²').found, true);
+});
+
+test('те саме для пунктів: «пункт 161» → 16¹, «пункт 134» → 13⁴', async () => {
+  const { out, el } = await check(`Журнали ведуть відповідно до пункту 161 ${KMU}. Записи звіряють згідно з пунктом 134 ${KMU}.`);
+  assert.deepEqual(el.map((e) => [e.found, e.lostSup]), [[false, 'пункт 16¹'], [false, 'пункт 13⁴']], show(el));
+  assert.doesNotMatch(out, /НЕМАЄ/);
+  assert.match(out, /загублено маленьку цифру номера[^\n]*: 2 /);
+});
+
+test('без ознак відірваної цифри і без схожого номера — «немає», як і раніше', async () => {
+  // «Частина сьома статті 4» без цифри поруч: стаття 4 є, тож частіше це помилка автора; «стаття 77» — схожого номера в законі немає.
+  for (const ref of ['частини сьомої статті 4', 'статті 77', 'частини п’ятої статті 5', 'частини п’ятої статті 312']) {
+    const { out, el } = await check(`Рада звітує відповідно до ${ref} ${LAW}.`);
+    assert.deepEqual([el[0].found, el[0].unverifiable, el[0].lostSup], [false, false, undefined], `${ref}: ${show(el)}`);
+    assert.match(out, /НЕМАЄ/);
+  }
+  // Цифра є, а такого елемента з нею в законі немає.
+  const { el } = await check(`Рада звітує відповідно до\n3\nчастини сьомої статті 4 ${LAW}.`);
+  assert.deepEqual([el[0].found, el[0].unverifiable], [false, false], show(el));
+});
+
+test('елемент є за написаним номером — «є», хоч поруч і стоїть цифра', async () => {
+  const { el } = await check(`Рада звітує відповідно до\n1\nчастини другої статті 4 ${LAW}.`);
+  assert.deepEqual([el[0].found, el[0].lostSup], [true, undefined], show(el));
+});
+
+test('пункт виключено за приміткою, а є такий самий з маленькою цифрою: підказка лише з цифрою поруч', () => {
+  const doc = parseStructure([...KMU_TEXT.slice(0, 6), '1. Журнал веде рада.', '{Пункт 2 виключено на підставі Постанови КМ № 9 від 01.02.2024}', '2-1. Електронний журнал веде громада.', '3. Журнали зберігають.'].join('\n'));
+  assert.equal(locate(doc, 'пункт 2').found, false);
+  assert.equal(lostSup(doc, 'пункт 2'), null);
+  assert.deepEqual([lostSup(doc, 'пункт 2', { digits: ['1'] })?.label, lostSup(doc, 'пункт 2', { digits: ['1'] })?.byDigits], ['пункт 2¹', ['1']]);
+});
+
+test('цифра біля посилання: рядок вище або початок рядка; номер сторінки, дата й нумерація тексту — не вона', () => {
+  assert.deepEqual(tornDigits(['текст', '1 2', 'статті 4 Закону'], 3), ['1', '2']);
+  assert.deepEqual(tornDigits(['1 статті 4 Закону'], 1), ['1']);
+  assert.deepEqual(tornDigits(['текст', '', '7', 'статті 4 Закону'], 4), []);
+  for (const line of ['1. Статті 4 Закону', '1) статті 4 Закону', '12 лютого 2024 року статті 4', '2024 статті 4', 'статті 4 Закону']) assert.deepEqual(tornDigits([line], 1), [], line);
+  const [m] = findReferences(`відповідно до\n1\nчастини сьомої статті 4 ${LAW}`, { codes: [] }).mentions;
+  assert.deepEqual(m.elementsDigits, ['1']);
+});
+
+test('перевірка проєкту: таке посилання — у «перевірити самостійно» з можливим номером, а не помилка й не «без зауважень»', async () => {
+  const text = ['КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'Про вигадану звітність', `Відповідно до частини другої статті 312 ${LAW} Кабінет Міністрів України постановляє:`, '1. Раді звітувати щороку.', '2. Ця постанова набирає чинності з дня її опублікування.'].join('\n');
+  const out = projectText(projectView(await checkProject({ text, ...deps() })));
+  assert.match(out, /можливо, стаття 31²/i);
+  assert.doesNotMatch(out, /НЕМАЄ/);
+});
+
+// ─── Зміни (check_amendments) ──────────────────────────────────────────────
+
+// Стаття 166 без частин; у 166¹, 166² і 166¹⁰ частини різні: частини другої немає ніде, є лише 2² у статті 166¹⁰.
+const CODE = parseStructure([
+  'КОДЕКС УКРАЇНИ', 'Вигаданий кодекс про облік',
+  'Стаття 166. Облік', 'Облік ведуть безоплатно.',
+  'Стаття 166-1. Журнал', '1. Журнал веде рада.', '3. Журнал зберігають рік.',
+  'Стаття 166-10. Архів', '1. Архів веде громада.', '2-1. Архів відкритий.', '2-2. Архів зберігають довіку.', '3. Архів звіряють.',
+  'Стаття 167. Рада', '1. Рада діє.',
+].join('\n'));
+const apply = (doc, act, ...lines) => applyAll(doc, parseInstructions([`Внести до ${act} такі зміни:`, ...lines].join('\n')).instructions, { edition: '20260101' });
+const CODE_ACT = 'Закону України «Про вигаданий кодекс про облік»';
+
+test('відірвано цифри у двох номерах: «частина 2 статті 166» — названо всі варіанти, жодного не вибрано', () => {
+  const [a] = apply(CODE, CODE_ACT, '1) частину другу статті 166 викласти в такій редакції:', '«2. Архів зберігають сто років.».');
+  assert.equal(a.status, 'unrecognized', show(a));
+  assert.equal(a.ok, false);
+  assert.match(a.problems.join(' '), /частина 2¹ статті 166¹⁰/);
+  assert.match(a.problems.join(' '), /частина 2² статті 166¹⁰/);
+  assert.match(a.problems.join(' '), /перевірте номер за оригіналом/);
+  assert.equal(a.eId ?? null, null);
+});
+
+test('обидві цифри стоять рядком вище — перший варіант за ними, решту теж названо', () => {
+  const [a] = apply(CODE, CODE_ACT, '2 10', '1) частину другу статті 166 викласти в такій редакції:', '«2. Архів зберігають сто років.».');
+  assert.equal(a.status, 'unrecognized', show(a));
+  assert.match(a.problems.join(' '), /номер — частина 2² статті 166¹⁰: .*поруч окремо стоїть «10», «2»|номер — частина 2² статті 166¹⁰: .*поруч окремо стоїть «2», «10»/);
+  assert.match(a.problems.join(' '), /ще тут: частина 2¹ статті 166¹⁰/);
+});
+
+test('цифра рядком вище заголовка «У статті 166:» належить усім змінам під ним', () => {
+  const law = parseStructure(['ЗАКОН УКРАЇНИ', 'Про вигадані гарантії', 'Стаття 7. Рада', 'Рада діє.',
+    ...[1, 2, 3].flatMap((k) => [`Стаття 7-${k}. Звіт ${k}`, '1. Звіт є.', '2. Звіт подають щороку.', '3. Звіт відкритий.']), 'Стаття 8. Закон', 'Закон діє.'].join('\n'));
+  const act = 'Закону України «Про вигадані гарантії»';
+  const body = ['1. У статті 7:', '1) у частині другій слово «щороку» замінити словом «щомісяця»;', '2) у частині третій слово «відкритий» замінити словом «публічний».'];
+  const without = applyAll(law, parseInstructions([`Внести до ${act} такі зміни:`, ...body].join('\n')).instructions, { edition: '20260101' });
+  const rs = applyAll(law, parseInstructions([`Внести до ${act} такі зміни:`, '2', ...body].join('\n')).instructions, { edition: '20260101' });
+  assert.deepEqual(rs.map((r) => r.status), ['unrecognized', 'unrecognized'], show(rs));
+  for (const r of rs) assert.match(r.problems.join(' '), /у «Стаття 7²[^»]*» ця зміна виконується/);
+  // Без цифри зміна виконується в усіх трьох: жодної не вибрано, названо всі.
+  assert.deepEqual(without.map((r) => r.status), ['unrecognized', 'unrecognized'], show(without));
+  for (const r of without) assert.match(r.problems.join(' '), /стаття 7¹, 7², 7³/);
+});
+
+test('зміни: немає ні схожого номера, ні цифри — «немає такого елемента»; пояснено не всі елементи — теж', () => {
+  const [a] = apply(CODE, CODE_ACT, '1) частину п’яту статті 167 виключити.');
+  assert.equal(a.status, 'no_element', show(a));
+  const [b] = apply(CODE, CODE_ACT, '1) статтю 99 виключити.');
+  assert.equal(b.status, 'no_element', show(b));
+});
+
+test('підказка ніколи не стає «можна застосувати»: жодна зміна з нею не ok і не має місця в акті', () => {
+  for (const digit of [[], ['1'], ['10']]) {
+    for (const line of ['1) частину третю статті 166 виключити.', '1) у частині третій статті 166 слово «Архів» замінити словом «Журнал».', '1) частину четверту статті 166 виключити.']) {
+      const [a] = apply(CODE, CODE_ACT, ...digit, line);
+      assert.ok(['unrecognized', 'no_element'].includes(a.status) && !a.ok, `${digit} ${line}: ${show(a)}`);
+    }
+  }
+});

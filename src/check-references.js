@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { locate, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { locate, lostSup, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -272,6 +272,18 @@ const OF_LIST = 'у реченні названо кілька актів, а в
 const OF_LIST_NEAR = 'у реченні названо кілька актів, а в останньому є лише схожий текст — звірте з ним і з іншими';
 const NO_OLD = '; попередніх редакцій не переглянуто';
 
+/**
+ * Елемента немає, а з маленькою цифрою номера він є («статті 4» — 4¹, «статті 312» — 31²): PDF таку цифру відриває чи зливає з номером. Не
+ * «немає», але й не «є»: {label, error} — що перевірити, або null.
+ */
+function lostSupNote(doc, ref, { title, digits = [], error }) {
+  const lost = lostSup(doc, ref, { title, digits, absentOnly: true });
+  if (!lost) return null;
+  const torn = lost.byDigits.map((d) => `«${d}»`).join(', ');
+  const why = torn ? `біля посилання в тексті окремо стоїть ${torn} — схоже, це маленька цифра номера` : 'схоже, у тексті загублено маленьку цифру номера або її злито з номером';
+  return { label: lost.label, error: `Можливо, ${lost.label}: ${why}. За номером, як його написано, — ${error.charAt(0).toLowerCase()}${error.slice(1)}${lost.rest ? ` З іншою маленькою цифрою такий елемент є ще тут: ${lost.rest}.` : ''} Звірте з оригіналом документа` };
+}
+
 /** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
 const NAME_REQUESTS = 2;
 
@@ -389,6 +401,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             const loc = locate(doc, ref, { title });
             // countNote (count) — в елементі є виключені абзаци чи рядки пунктів, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
+            // lostSup — «немає», а з загубленою маленькою цифрою номера є: «перевірте», а не «немає».
+            const lost = !loc.found && !loc.unverifiable && !loc.ambiguous ? lostSupNote(doc, ref, { title, digits: row.m.elementsDigits, error: loc.error }) : null;
+            if (lost) return { ref, found: false, error: lost.error, unverifiable: true, lostSup: lost.label };
             return loc.found
               ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
@@ -544,10 +559,10 @@ function rowView(row, acts) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
       // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
-        if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
+        if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
         else if (e.countNote) issues.push(`елемент «${e.ref}» — перевірте лічбу: ${low(e.countNote)}`);
       }
     } else if (m.elementsUncertain) {
@@ -743,6 +758,7 @@ function summaryOf(rep, items, unresolved) {
   const elUnchecked = [];
   const elSuspended = [];
   const elRecount = []; // знайдені абзаци, перед якими є виключені
+  const elLostSup = []; // «немає», а з маленькою цифрою номера є
   const quoted = new Set((rep.quotes || []).filter((q) => q.mention).map((q) => q.mention));
   const paraphrase = [];
   for (const row of rep.rows) {
@@ -755,7 +771,7 @@ function summaryOf(rep, items, unresolved) {
     elTotal += row.m.elements.length + (row.m.elementsMore || 0);
     if (row.elements) {
       for (const e of row.elements) if (!e.found && !e.unverifiable) elMissing.push(row.m.line);
-      for (const e of row.elements) if (e.unverifiable) elUnchecked.push(row.m.line);
+      for (const e of row.elements) if (e.unverifiable) (e.lostSup ? elLostSup : elUnchecked).push(row.m.line);
       for (const e of row.elements) if (e.suspended) elSuspended.push(row.m.line);
       for (const e of row.elements) if (e.countNote) elRecount.push(row.m.line);
     } else elUnchecked.push(row.m.line);
@@ -788,7 +804,7 @@ function summaryOf(rep, items, unresolved) {
     date: rep.date,
     coverage: rep.coverage || null,
     acts: { mentions: items.length, problems: actProblems.length, problemLines: lines(actProblems.map((x) => x.line)), unchecked: unchecked.length, indexOnly: indexOnly.length },
-    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended), recount: elRecount.length, recountLines: lines(elRecount) },
+    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended), recount: elRecount.length, recountLines: lines(elRecount), lostSup: elLostSup.length, lostSupLines: lines(elLostSup) },
     quotes: {
       total: qs.length,
       exact: qBy('exact').length,
@@ -846,8 +862,10 @@ export function summaryText(sm) {
   if (e.total) {
     if (e.missing) out.push(`⚠ Статті й пункти: ${e.total} — немає в редакції: ${e.missing}${linesText(e.missingLines)}.`);
     else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»).`);
+    else if (e.lostSup) out.push(`• Статті й пункти: ${e.total} — але частину номерів треба перевірити (наступний рядок).`);
     else if (e.recount) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу абзаців (наступний рядок).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
+    if (e.lostSup) out.push(`⚠ Схоже, загублено маленьку цифру номера (17¹ → «17» чи «171»): ${e.lostSup}${linesText(e.lostSupLines)}. За написаним номером такого елемента немає, а з маленькою цифрою він є — перевірте номер за оригіналом документа.`);
     if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — в елементі є виключені абзаци чи рядки пунктів («1) …»); перевірте, чи це ті абзаци.`);
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
     if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);

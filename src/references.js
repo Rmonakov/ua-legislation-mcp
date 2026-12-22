@@ -967,6 +967,22 @@ function lineCounter(src) {
   };
 }
 
+/**
+ * Маленькі цифри номерів, які PDF відірвав від рядків from–to (номери з 1): окремим рядком вище («1» / «… статті 4 Закону») або на початку
+ * самого рядка («1 частини сьомої статті 4 Закону»). Число поруч із порожнім рядком — номер сторінки. «1.», «1)» — нумерація тексту.
+ */
+export function tornDigits(srcLines, from, to = from) {
+  const line = (n) => String(srcLines[n - 1] ?? '').replace(/[\u00a0\u2007\u202f]/g, ' ');
+  const out = [];
+  for (let n = from; n <= to; n++) {
+    const above = line(n - 1).match(/^\s*(\d{1,2}(?:\s+\d{1,2})*)\s*$/u);
+    if (above && (n === 2 || line(n - 2).trim())) out.push(...above[1].split(/\s+/));
+    const lead = line(n).match(/^\s*(\d{1,2}(?:\s+\d{1,2})*)\s+(?=[\p{L}«„“"(])(\p{L}*)/u);
+    if (lead && !MONTHS[lead[2].toLowerCase()]) out.push(...lead[1].split(/\s+/));
+  }
+  return [...new Set(out)].filter((d) => !d.startsWith('0'));
+}
+
 // ─── Головна функція ───────────────────────────────────────────────────────
 
 const DRAFT_WORDS = /^(проєкт|проект)(у|ом|і|и|ів|ах)?$/i;
@@ -1314,5 +1330,11 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
   }
 
   mentions.sort((a, b) => a.start - b.start);
+  const srcLines = src.split(/\r\n|\n|\r/);
+  for (const m of mentions) {
+    if (!m.elements.length) continue;
+    const digits = tornDigits(srcLines, m.line, lineOf(text, m.start + m.elementsRaw.length));
+    if (digits.length) m.elementsDigits = digits;
+  }
   return { mentions, selfRefs, drafts, euActs, text, lineAt: (pos) => lineOf(text, pos) };
 }

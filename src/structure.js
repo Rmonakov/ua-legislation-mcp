@@ -1344,6 +1344,11 @@ const LABEL_PL = {
   para: 'частини', point: 'пункти', subpoint: 'підпункти', item: 'підпункти', note: 'примітки', subpara: 'абзаци',
 };
 
+const LABEL_GEN = {
+  book: 'книги', section: 'розділу', subsection: 'підрозділу', chapter: 'глави', paragraph: 'параграфа', article: 'статті',
+  para: 'частини', point: 'пункту', subpoint: 'підпункту', item: 'підпункту',
+};
+
 const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
 const toSup = (digits) => [...digits].map((d) => SUP_DIGITS[+d]).join('');
 
@@ -1920,7 +1925,10 @@ export function renderNode(node) {
  */
 export function locate(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
-  if (!parsed.ok) return { found: false, error: parsed.error };
+  return parsed.ok ? locateParsed(doc, parsed, title) : { found: false, error: parsed.error };
+}
+
+function locateParsed(doc, parsed, title) {
   // Повна назва затвердженого документа: з посилання або від того, хто викликає (check_references знає її зі згадки).
   const docTitle = title || parsed.title;
   let steps = parsed.steps;
@@ -2064,6 +2072,95 @@ export function locate(doc, ref, { title = null } = {}) {
     if (why.length === 1) return finish(why[0].r);
   }
   return finish(r);
+}
+
+// ─── Загублена маленька цифра номера ───────────────────────────────────────
+
+const supNumsCache = new WeakMap();
+/** Надрядкові номери акта за тим, на що вони перетворюються без маленької цифри: «17» і злите «171» → 17-1. → Map(номер → Set) */
+function supNumsOf(doc) {
+  if (!supNumsCache.has(doc)) {
+    const by = new Map();
+    const walk = (node) => {
+      for (const c of node.children) {
+        const num = c.dotted ? '' : normalizeNum(c.num);
+        const m = num.match(/^(\d+)-\d+(?:-\d+)*$/);
+        for (const key of m ? [m[1], num.replace(/-/g, '')] : []) by.set(key, (by.get(key) || new Set()).add(num));
+        walk(c);
+      }
+    };
+    [doc.root, ...doc.attachments].forEach(walk);
+    supNumsCache.set(doc, by);
+  }
+  return supNumsCache.get(doc);
+}
+
+const supOf = (num) => num.slice(num.indexOf('-') + 1);
+const lowLabel = (step) => stepLabel(step).replace(/^\p{Lu}/u, (c) => c.toLowerCase());
+
+/** «стаття 166¹, 166², частина 2² статті 166¹⁰» — лише змінені номери; варіанти з тим самим зміненим кроком — разом. */
+export function supVariantsLabel(hits) {
+  const groups = new Map();
+  for (const { changed } of hits) {
+    const key = changed.length === 1 ? changed[0].type : JSON.stringify(changed);
+    groups.set(key, [...(groups.get(key) || []), changed]);
+  }
+  return [...groups.values()].map((list) => {
+    if (list[0].length > 1) return [...list[0]].reverse().map((s, k) => (k ? `${LABEL_GEN[s.type] || s.type} ${displayNum(s.num)}` : lowLabel(s))).join(' ');
+    return [lowLabel(list[0][0]), ...list.slice(1).map(([s]) => displayNum(s.num))].join(', ');
+  }).join(', ');
+}
+
+/** Чи виключено пункт (підпункт) step: у вузлі node лишилася примітка «{Пункт 1 частини першої статті 1 виключено …}». */
+function isExcludedPoint(node, step) {
+  const word = { point: /^\{\s*пункт/iu, subpoint: /^\{\s*підпункт/iu }[step.type];
+  const walk = (x) => x.items.some((it) => (it.kind === 'child' ? walk(it.node) : it.kind === 'note' && word.test(noteText(it.note).trim()) && excludedPoints(noteText(it.note)).includes(Number(step.num))));
+  return Boolean(word && node?.items && walk(node));
+}
+
+/**
+ * Елемента ref в акті немає, а з надрядковим номером він є: PDF відриває маленьку цифру («статті 17¹» → «статті 17») або зливає її з
+ * основним номером («статті 171»). Лише номери, які в акті є, і не більше двох у посиланні («частина 2² статті 166¹⁰»). Це підказка, що
+ * перевірити, а не «є».
+ * digits — цифри, які стоять у тексті окремо біля посилання; підходять до якогось варіанта — він у label, а решта варіантів — у rest.
+ * Без такої цифри: пункт, виключений за приміткою, — не загублена цифра; absentOnly — лише коли в акті немає самого номера («стаття 17»,
+ * а є 17¹), а не чогось усередині («частина сьома статті 4», а стаття 4 є): там частіше помилився автор.
+ * @returns {{label, hits: Array<{path, count, changed}>, byDigits: string[], rest: string}|null}
+ */
+export function lostSup(doc, ref, { title = null, digits = [], absentOnly = false } = {}) {
+  const parsed = parseReference(ref);
+  if (!parsed.ok) return null;
+  const nums = supNumsOf(doc);
+  const { steps } = parsed;
+  // Чи є в акті цей крок посилання з номером, як його написано.
+  const own = steps.map((s, i) => (nums.has(String(s.num)) ? locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1) }, title) : null));
+  const options = steps.map((s, i) => {
+    if (!own[i] || ['subpara', 'attachment', 'body'].includes(s.type)) return [];
+    // «Частина сьома статті 12», а стаття 12 є: «12» — не злите 1².
+    return [...nums.get(String(s.num))].filter((x) => !own[i].found || x.startsWith(`${s.num}-`));
+  });
+  const hits = [];
+  const attempt = (change) => {
+    const alt = steps.map((s, i) => (change.has(i) ? { ...s, num: change.get(i) } : s));
+    const loc = locateParsed(doc, { ...parsed, steps: alt }, title);
+    if (!loc.found) return;
+    const at = [...change.keys()];
+    const sign = at.every((i) => digits.includes(supOf(change.get(i))));
+    if (!sign && (at.some((i) => isExcludedPoint(own[i].at, steps[i])) || (absentOnly && at.some((i) => own[i].found)))) return;
+    hits.push({ path: loc.path, count: loc.count, sign, changed: at.map((i) => alt[i]) });
+  };
+  options.forEach((xs, i) => {
+    for (const x of xs) attempt(new Map([[i, x]]));
+    for (let j = i + 1; j < options.length; j++) for (const x of xs) for (const y of options[j]) attempt(new Map([[i, x], [j, y]]));
+  });
+  if (!hits.length) return null;
+  const near = hits.filter((h) => h.sign);
+  return {
+    label: supVariantsLabel(near.length ? near : hits),
+    hits: near.length ? near : hits,
+    byDigits: [...new Set(near.flatMap((h) => h.changed.map((s) => supOf(s.num))))],
+    rest: near.length ? supVariantsLabel(hits.filter((h) => !near.includes(h))) : '',
+  };
 }
 
 /**

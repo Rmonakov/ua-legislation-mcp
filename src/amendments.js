@@ -4,8 +4,8 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { missedChanges } from './missed-changes.js';
-import { findReferences, prepareText, quoteMatcher, readQuoted, stems } from './references.js';
-import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, unsureLetters, excludedRows, wholeLines } from './structure.js';
+import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits } from './references.js';
+import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supVariantsLabel, unsureLetters, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -1095,6 +1095,7 @@ function missedNotes(out, src) {
  */
 export function parseInstructions(input, { codes = [], missed = false } = {}) {
   const src = String(input ?? '');
+  const srcLines = src.split('\n');
   const { text, map } = prepareText(src);
   const starts = [0];
   for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
@@ -1381,7 +1382,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         if (blockMark) c = c.slice(blockMark[0].length);
         const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes, lastAct || docAct);
         if (h?.act || h?.attachment) {
-          block = h;
+          block = { ...h, digits: tornDigits(srcLines, line) };
           if (h.act) lastAct = h.act;
           sub = null;
         } else if (h?.scope.length) {
@@ -1390,7 +1391,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           // уточнює заданий вище («10. У частині першій статті 255:» → «1) у пункті 1:» → пункт 1 частини 1 статті 255),
           // а наступний маркер того самого рівня повертає до нього («2) в абзаці другому пункту 9 …» — теж у статті 255).
           const lv = blockMark ? 0 : mark ? level : level + 0.5;
-          sub = { scope: sub && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv, parent: blockMark ? null : sub };
+          sub = { scope: sub && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv, parent: blockMark ? null : sub, digits: [...(sub && !blockMark ? sub.digits : []), ...tornDigits(srcLines, line)] };
         } else if (docAct && docAttachment && sameAttachment(c.replace(/:\s*$/, ''), docAttachment)) {
           // «1. У Порядку:» у «ЗМІНАХ, що вносяться до Порядку …» — документ, названий у постанові («Внести до Порядку …,
           // затвердженого постановою …, зміни, що додаються»).
@@ -1440,6 +1441,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         act: actView(act),
         attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
         ...(column ? { column } : {}),
+        // Маленькі цифри, які PDF відірвав від номерів у заголовках вище («12» / «3. У статті 166:»); цифри самої інструкції — наприкінці.
+        ...(block?.digits?.length || sub?.digits.length ? { supDigits: [...(block?.digits || []), ...(sub?.digits || [])] } : {}),
         // Акт — той самий об'єкт, що й docAct (блок «1. У Порядку:», «У додатку 1 до Порядку:», «зазначеної постанови»): сумнів щодо
         // документа — і тут.
         ...(docUnsure && act && act === docAct ? { docUnsure } : {}),
@@ -1865,11 +1868,10 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     }
   }
   // PDF ставить надрядковий номер окремим рядком над інструкцією: «1» / «8. В абзаці шостому … пункту 48 …» (пункт 48¹).
-  // Лише підказка для supRetry, коли загублений номер можна відновити кількома способами.
-  const srcLines = src.split('\n');
+  // Лише підказка для supRetry і supNote, коли загублений номер можна відновити кількома способами.
   for (const ins of out) {
-    const prev = ins.line > 1 ? String(srcLines[ins.line - 2] ?? '').trim() : '';
-    if (/^[1-9]\d?$/.test(prev)) ins.supHint = prev;
+    const digits = [...new Set([...(ins.supDigits || []), ...tornDigits(srcLines, ins.line)])];
+    if (digits.length) ins.supDigits = digits;
   }
   annexedNotes(out, srcLines, { codes, docAct });
   if (missed) missedNotes(out, src);
@@ -2216,7 +2218,6 @@ export function sentenceSpans(text) {
   return out;
 }
 
-/** Знаходить елемент за інструкцією: {found, node, eId, path, text, ref, sentence?} або {found:false, error, ref}. */
 /**
  * Єдиний варіант кроків із надрядковим номером («пункт 4» → «пункт 4¹»), за яким елемент знаходиться: його шлях або null. Абзац, який там є
  * лише разом із рядками пунктів (#197), теж може бути тим самим — тоді називаємо всі варіанти.
@@ -2232,11 +2233,31 @@ function supAlternative(doc, ins, steps) {
       if (r.error) return null;
       const loc = locate(doc, r.ref);
       if (loc.found && loc.count?.kind === 'whole') whole = true;
-      if (loc.found) found.push(loc.path);
+      if (loc.found) found.push({ path: loc.path, changed: [alt[i]] });
     }
   }
   if (found.length !== 1 && !whole) return null;
-  return `«${found.slice(0, 3).join('», «')}»${found.length > 3 ? ` і ще в ${found.length - 3}` : ''}`;
+  // Названо всі варіанти: до трьох — повним шляхом, більше — номерами («пункт 4¹, 4², 4³, 4⁴»).
+  return found.length > 3 ? `кількох місцях (${supVariantsLabel(found)})` : `«${found.map((x) => x.path).join('», «')}»`;
+}
+
+/**
+ * Елемента, який змінюють, немає, а з маленькими цифрами номерів він є — в одному кроці чи у двох («частина 2 статті 166» — це «частина 2²
+ * статті 166¹⁰»): що перевірити, або null. Викликається, коли жоден варіант не вибрано за самою зміною (supRetry); варіантів кілька —
+ * названо всі. Немає без пояснення ще якогось елемента інструкції — це «немає такого елемента».
+ */
+function supNote(doc, ins) {
+  const notes = [];
+  for (const target of [ins.target, ...(ins.targets || []), ins.insert?.after]) {
+    const steps = (target || []).filter((s) => !['heading', 'sentence'].includes(s.type));
+    if (!steps.length || SPECIAL.has(steps[0].type) || find(doc, ins, steps).found) continue;
+    const r = refFor(doc, ins, steps);
+    const lost = r.ref ? lostSup(doc, r.ref, { digits: ins.supDigits }) : null;
+    if (!lost) return null;
+    const torn = lost.byDigits.map((d) => `«${d}»`).join(', ');
+    notes.push(`такий елемент є, якщо номер — ${lost.label}: можливо, у тексті загубилася маленька цифра номера${torn ? ` (поруч окремо стоїть ${torn})` : ''}; перевірте номер за оригіналом документа${lost.rest ? `. З іншою маленькою цифрою він є ще тут: ${lost.rest}` : ''}`);
+  }
+  return notes.length ? [...new Set(notes)].join('; ') : null;
 }
 
 /** Елемент інструкції в тексті акта (з урахуванням затвердженого документа з заголовка блоку) — для наслідків змін. */
@@ -3368,8 +3389,8 @@ function supRetry(doc, ins, draft, renumber) {
   });
   hits.push(...dottedSupHits(doc, ins, draft, renumber));
   if (hits.length === 1) return hits[0].path;
-  // Кілька варіантів (48¹ і 48² однакові): цифра окремим рядком над інструкцією в PDF — це і є надрядковий номер.
-  const hinted = ins.supHint ? hits.filter((h) => h.sup === ins.supHint) : [];
+  // Кілька варіантів (48¹ і 48² однакові): цифра окремим рядком над інструкцією (чи над заголовком «У статті 48:») — це і є маленька цифра.
+  const hinted = hits.filter((h) => ins.supDigits?.includes(h.sup));
   return hinted.length === 1 ? hinted[0].path : null;
 }
 
@@ -3759,6 +3780,11 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
       const src = unsureAdded.find((p) => p.doc === docOf(ins) && p.path.length <= ins.target.length && pathKey(ins.target.slice(0, p.path.length)) === pathKey(p.path));
       if (src) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню зміну № ${src.n} до цього елемента не внесено — сервер не певен, що це той документ`] });
+    }
+    // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер».
+    if (r.status === 'no_element') {
+      const note = supNote(doc, ins);
+      if (note) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), note] });
     }
     // Інша зміна (не з того документа змін), результат якої залежить від тих змін (shadow — чернетка разом з ними): «можна застосувати»
     // лише без них (з ними — інша відповідь), помилка лише без них, «перевірте» без них і помилка з ними. Ні помилки, ні «можна
