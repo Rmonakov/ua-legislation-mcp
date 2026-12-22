@@ -206,6 +206,14 @@ const short = (s, n = 140) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 };
+// Елемент у звіті: скорочується назва документа, а не пояснення про перенумерацію (#185) — без нього незрозуміло, чому номер не такий,
+// як у проєкті. Формат пояснення задає applyAll (src/amendments.js, «r.ref = …»): зміниться там — змінити й тут.
+const RENUMBER_NOTE = [' (у тексті змін — ', ', з урахуванням перенумерації)'];
+const shortElement = (s, n = 90) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  const at = t.endsWith(RENUMBER_NOTE[1]) ? t.lastIndexOf(RENUMBER_NOTE[0]) : -1;
+  return at < 0 ? short(t, n) : short(t.slice(0, at), n) + t.slice(at);
+};
 const cell = (s) => String(s ?? '').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
 
 /** Звіт як структура (для structuredContent). */
@@ -366,12 +374,12 @@ export function reportText(v) {
   }
   if (v.items.length) {
     out.push('', '| № | Рядок | Акт | Елемент (eId) | Зміна | Результат |', '|---|---|---|---|---|---|');
-    for (const x of v.items) out.push(`| ${x.n} | ${x.line} | ${x.nreg || '—'} | ${cell(short(x.element, 90))}${x.eId ? ` (${x.eId})` : ''} | ${cell(x.op || '—')} | ${cell(x.label)} |`);
+    for (const x of v.items) out.push(`| ${x.n} | ${x.line} | ${x.nreg || '—'} | ${cell(shortElement(x.element))}${x.eId ? ` (${x.eId})` : ''} | ${cell(x.op || '—')} | ${cell(x.label)} |`);
   }
   const errs = v.items.filter((x) => ['no_element', 'no_words', 'many_words', 'numbering'].includes(x.status) || (x.status === 'ok' && x.problems.length));
   if (errs.length) {
     out.push('', 'Потребують уваги:');
-    for (const x of errs) out.push(`• № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${x.label} — ${x.problems.join('; ')}`);
+    for (const x of errs) out.push(`• № ${x.n} (рядок ${x.line}) — ${shortElement(x.element)}: ${x.label} — ${x.problems.join('; ')}`);
   }
   // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168) чи з офіційного тексту акта (inAct, #172): одна пара
   // назв — один рядок.
@@ -413,7 +421,7 @@ export function reportText(v) {
   const fut = v.items.filter((x) => x.future.length);
   if (fut.length) {
     out.push('', 'Майбутні редакції зачіпають змінювані елементи:');
-    for (const x of fut) out.push(`• № ${x.n} — ${short(x.element, 90)}: ${x.future.join('; ')}`);
+    for (const x of fut) out.push(`• № ${x.n} — ${shortElement(x.element)}: ${x.future.join('; ')}`);
   }
   const futErr = v.acts.flatMap((a) => a.future.filter((f) => f.error).map((f) => `${a.nreg}, ${f.edition}: ${f.error}`));
   const futMore = v.acts.filter((a) => a.future.some((f) => f.more)).map((a) => a.nreg);
