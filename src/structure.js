@@ -492,9 +492,10 @@ function articleHasNumberedParts(lines, i) {
 
 /**
  * Будує дерево структури тексту.
+ * bareArticles — номери документів (0 — основний текст, k — k-й затверджений), де «N. …» верхнього рівня — статті без слова «Стаття» (bareDoc).
  * @returns {{root, attachments, lines}} root — основний текст; attachments — затверджені документи.
  */
-export function parseStructure(text) {
+export function parseStructure(text, { bareArticles = null } = {}) {
   const lines = classifyLines(text);
   const samples = sampleLines(lines);
   const latin = latinListLetters(lines);
@@ -505,6 +506,7 @@ export function parseStructure(text) {
   // extraLines — логічні рядки, яких немає в lines: перше речення статті без назви має номер «рядок + 0.5», щоб
   // номер статті («Стаття 19.») і частина перша були окремими рядками (чернетка змін і звірка працюють за рядками).
   const doc = { root, attachments: [], lines, extraLines: new Map() };
+  sources.set(doc, text);
 
   let scope = root;
   let chain = [root]; // відкриті елементи від scope донизу
@@ -516,6 +518,10 @@ export function parseStructure(text) {
 
   const top = () => chain[chain.length - 1];
   const inArticle = () => chain.some((x) => x.type === 'article');
+  // Статті без слова «Стаття» (bareArticles): у самому акті вони закінчуються на підписі, грифі, додатку або там, де нумерація почалася знову.
+  let bareSeen = false;
+  let bareEnd = false;
+  const bareHere = () => bareArticles?.has(scope === root ? 0 : doc.attachments.indexOf(scope) + 1) && !(scope === root && bareEnd);
   // Назва затвердженого документа з рядків шапки («ПОРЯДОК» + продовження). Шапка без тексту норми («ТИПОВИЙ ДОГОВІР» /
   // «{Текст Типового договору з додатками}») — документ подано на порталі окремим файлом: позначаємо noText.
   const closeHeader = () => {
@@ -853,6 +859,11 @@ export function parseStructure(text) {
       closeHeader();
     }
 
+    if (bareSeen && !bareEnd && scope === root && l.kind === 'text' && (BARE_END.test(t) || t.match(PARA_RE)?.[1] === '1')) {
+      bareEnd = true;
+      popTo((x) => x === scope);
+    }
+
     // Розділ, глава тощо.
     if (l.kind === 'section') {
       // «ІІ. Реєстрація господарства» — розділ без слова «Розділ» (classifyLines).
@@ -910,6 +921,26 @@ export function parseStructure(text) {
       }
       if (!inArticle()) popTo((x) => x === scope || isContainer(x.type));
       continue;
+    }
+
+    // «29. Командир має право …» у статуті чи указі, де слова «Стаття» немає: стаття 29, а рядок — її частина перша.
+    if (bareHere() && !DOTTED_RE.test(t)) {
+      const num = t.match(PARA_RE);
+      const next = nextContent(lines, i);
+      if (num) {
+        const node = open('article', num[1], l.n, popTo((x) => x === scope || isContainer(x.type)));
+        node.bare = true;
+        bareSeen ||= scope === root;
+        numberedParts = false;
+        inNote = false;
+        addLine(open('para', null, l.n, node), l);
+        continue;
+      }
+      // Підзаголовок між статтями («Обов'язки чергового») — не частина попередньої статті.
+      if (inArticle() && !ENDS_SENTENCE.test(t) && t.length < 150 && next && PARA_RE.test(next.text.trim())) {
+        popTo((x) => x === scope || isContainer(x.type));
+        continue;
+      }
     }
 
     if (inArticle()) {
@@ -1146,7 +1177,7 @@ export function parseReference(ref) {
       if (!type) return { ok: false, error: `Невідомий ідентифікатор «${part}».` };
       steps.push({ type, num: type === 'attachment' ? m[2] : normalizeNum(m[2]) });
     }
-    return { ok: true, steps };
+    return { ok: true, steps, id: true };
   }
   const words = s
     .replace(/[’ʼ`´]/g, "'")
@@ -1344,6 +1375,11 @@ const LABEL_PL = {
   para: 'частини', point: 'пункти', subpoint: 'підпункти', item: 'підпункти', note: 'примітки', subpara: 'абзаци',
 };
 
+const LABEL_GEN = {
+  book: 'книги', section: 'розділу', subsection: 'підрозділу', chapter: 'глави', paragraph: 'параграфа', article: 'статті',
+  para: 'частини', point: 'пункту', subpoint: 'підпункту', item: 'підпункту',
+};
+
 const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
 const toSup = (digits) => [...digits].map((d) => SUP_DIGITS[+d]).join('');
 
@@ -1387,8 +1423,13 @@ export function nodeLabel(node) {
   if (node.type === 'point' && /^\p{L}$/u.test(n)) return `пункт «${n}»`;
   if (node.type === 'note') return 'примітка';
   const label = LABEL[node.type] || node.type;
-  return `${node.type === 'article' || isContainer(node.type) ? label.charAt(0).toUpperCase() + label.slice(1) : label} ${n}`;
+  // «Стаття 2 («2.» без слова «Стаття»)» — людина знайде її в тексті акта, де цього слова немає (bareDoc).
+  return `${node.type === 'article' || isContainer(node.type) ? label.charAt(0).toUpperCase() + label.slice(1) : label} ${n}${node.bare ? ` (${bareText(n)})` : ''}`;
 }
+const bareText = (n) => `«${n}.» без слова «Стаття»`;
+/** Як статтю записано в тексті, якщо слова «Стаття» там немає: «2.» без слова «Стаття»; інакше null. path — шлях елемента (pathOf). */
+export const plainPath = (path) => String(path ?? '').replace(/ \(«[^»]+\.» без слова «Стаття»\)/gu, '');
+export const bareWritten = (path) => String(path || '').match(/\((«[^»]+\.» без слова «Стаття»)\)/u)?.[1] || null;
 
 /**
  * Шлях до елемента: «Розділ II → Стаття 23 → частина перша → пункт 3».
@@ -1920,7 +1961,152 @@ export function renderNode(node) {
  */
 export function locate(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
-  if (!parsed.ok) return { found: false, error: parsed.error };
+  return parsed.ok ? locateParsed(doc, parsed, title) : { found: false, error: parsed.error };
+}
+
+// ─── Статті без слова «Стаття» (#203) ────────────────────────────────
+
+const sources = new WeakMap(); // розбір → текст, з якого його зроблено
+const bareDocs = new WeakMap();
+
+/**
+ * Той самий текст, де «N. …» верхнього рівня — статті, а їхні рядки — частини: лише в документах, у яких немає жодної «Стаття N». Номери рядків ті
+ * самі, що й у doc, тож чернетка змін працює з обома. Немає таких документів — null.
+ */
+function bareDoc(doc) {
+  if (!bareDocs.has(doc)) {
+    const bare = new Set([doc.root, ...doc.attachments].flatMap((s, i) => (descendantsOfType(s, 'article').length ? [] : [i])));
+    const alt = bare.size && sources.has(doc) ? parseStructure(sources.get(doc), { bareArticles: bare }) : null;
+    const same = alt && alt.attachments.length === doc.attachments.length && alt.attachments.every((a, i) => a.lineStart === doc.attachments[i].lineStart);
+    bareDocs.set(doc, same ? alt : null);
+  }
+  return bareDocs.get(doc);
+}
+
+const BARE_ACT = /^(?:указ|закон)(?!\p{L})/iu;
+/** «Закон … Про внесення змін (зміни, доповнення) …»: там пункти, а «N. …» бувають і з нового тексту інших актів. */
+const AMENDING_LAW = /^про\s+внесення\s+(?:змін[иу]?|доповнен(?:ь|ня))(?!\p{L})/iu;
+/** Назва самого акта («Указу Президента України», «Закон України «Про …»»), а не документа, який він затвердив («Доктрини …», «Кодексу …»). */
+const OWN_WORD = /^(?:зу|(?:закон|указ|декрет|наказ)(?:у|ом|а|і)?|постанов(?:а|и|і|у|ою)|(?:розпорядженн|рішенн)(?:я|ю|ям|і))$/iu;
+const ownTitle = (title) => /^[«"“„\s]*про\s/iu.test(title) || title.trim().split(/\s+/u).slice(0, 2).some((w) => OWN_WORD.test(stripPunct(w)));
+/** Кінець статей самого акта: підпис, гриф чи додаток, хоч би їх записано не окремим рядком («ЗАТВЕРДЖЕНО Указом Президента …»). */
+const BARE_END = /^(?:ЗАТВЕРДЖЕН\p{Lu}*(?!\p{L})|(?:ДОДАТОК|Додаток)(?!\p{L})|(?:Президент України|Голова Верховної Ради(?: України)?)(?:\s+[\p{Lu}.'’\s-]+)?$)/u;
+/** «Статут …», «Дисциплінарний статут …»; не «Зміни до Статуту» і не «Додаток 1 до Статуту». */
+const isStatute = (scope) => scope.type === 'attachment' && scope.annex == null
+  && [scope.nameKey, scope.heading].some((s) => String(s || '').toLowerCase().split(/[^\p{L}'’]+/u).filter(Boolean).slice(0, 3).includes('статут'));
+/** Примітка бази сама називає елемент статтею: «{Частину другу статті 29 виключено …}», а не «{Із змінами … ст.38}». */
+const noteNames = (word) => new RegExp(String.raw`^\{\s*(?:[^{}№]*?\s)?${word}\p{L}{0,3}\s+\d[^{}№]*?(?:доповнен|виключен|в\s+редакції|із\s+змінами|змінен|втрат)`, 'iu');
+const NOTE_NAMES_ARTICLE = noteNames('статт');
+const NOTE_NAMES_POINT = noteNames('пункт');
+
+/**
+ * Чи «N. …» у цьому документі — статті: указ, закон, затверджений законом статут або документ, статті якого так називають примітки бази. Постанова,
+ * порядок, положення — ні: там це пункти.
+ */
+function hasBareArticles(doc, scope) {
+  if (scope.type === 'body' || isStatute(scope)) {
+    const kind = doc.root.kindLabel || doc.lines.filter((l) => l.text.trim()).slice(0, 8).map((l) => l.text.trim()).find((t) => /^(?:указ|закон|постанова|розпорядження|наказ|рішення)(?!\p{L})/iu.test(t));
+    const amending = scope.type === 'body' && /^закон/iu.test(kind || '') && doc.lines.filter((l) => l.text.trim()).slice(0, 8).some((l) => AMENDING_LAW.test(l.text.trim()));
+    if (BARE_ACT.test(kind || '') && !amending) return true;
+  }
+  // Одна примітка серед багатьох про пункти («{Абзац перший статті 69 …}» у додатку до порядку) — описка бази, а не доказ.
+  let balance = 0;
+  const walk = (x) => x.items.forEach((it) => {
+    if (it.kind === 'child') return walk(it.node);
+    const note = it.kind === 'note' ? noteText(it.note).trim() : '';
+    if (NOTE_NAMES_ARTICLE.test(note)) balance++;
+    else if (NOTE_NAMES_POINT.test(note)) balance--;
+  });
+  walk(scope);
+  return balance > 0;
+}
+
+/** «6. …» перед «2. …» — рядок нового тексту чи переліку, а не стаття 6. Номер із маленькою цифрою база пише злито («33.» = 3³) — не рахуємо. */
+const outOfOrder = (scope, article, step) => {
+  const all = descendantsOfType(scope, 'article');
+  return !String(step.num).includes('-') && all.slice(all.indexOf(article) + 1).some((a) => leadingInt(a.num) < leadingInt(article.num));
+};
+
+/**
+ * «Стаття 2 Указу», а в тексті — «2. …» без слова «Стаття». «Є» (шлях каже, як це записано) — для статті самого указу чи закону або названого
+ * статуту. Постанова чи порядок — «перевірте: у Порядку немає статей, є пункт 5»; документа не названо, а стаття лише в затвердженому статуті чи далі,
+ * після підпису, — теж «перевірте». Документ, де є справжні «Стаття N», — як завжди: null.
+ */
+function locateBare(doc, parsed, title) {
+  const alt = bareDoc(doc);
+  if (!alt) return null;
+  const { steps } = parsed;
+  const step = steps.find((x) => x.type === 'article');
+  const docTitle = title || parsed.title;
+  const other = steps[0].type !== 'attachment' && docTitle && !ownTitle(docTitle);
+  const byTitle = other ? pickByTitle(alt.attachments, docTitle) : null;
+  if (other && !byTitle) return null; // названо документ, якого тут не знайдено, — стаття самого акта ні до чого
+  const check = (error, noArticles, at) => ({ found: false, unverifiable: true, at, error, noArticles });
+  const answer = (r, scope) => {
+    let article = r.node;
+    while (article && !article.bare) article = article.parent;
+    if (!article) return null;
+    const num = displayNum(article.num);
+    // «1. …» у розділі I закону про внесення змін — пункт розділу, а не стаття; у статуті статті стоять у розділах і главах.
+    const sure = hasBareArticles(alt, scope) && !(scope.type === 'body' && article.parent !== scope);
+    if (sure && !outOfOrder(scope, article, step)) return { ...r, bare: num };
+    if (sure) return check(`У тексті є рядок «${num}.», але він стоїть не за порядком номерів: звірте, чи це стаття ${num}.`, `рядок «${num}.» стоїть не за порядком номерів`, scope);
+    const where = scope.type === 'body' ? (doc.root.kindLabel ? `В акті («${doc.root.kindLabel}»)` : 'В акті') : `У документі «${attachmentLabel(scope)}»`;
+    return check(`${where} немає статей, є пункт ${num}: звірте, чи саме його названо.`, `статей там немає, є пункт ${num}`, scope);
+  };
+  const missing = (r, scope) => (hasBareArticles(alt, scope) && descendantsOfType(scope, 'article').length
+    ? { ...r, error: `${r.error} Статті тут записано без слова «Стаття»: «1.», «2.».` } : null);
+
+  // Документ названо словом («статті 5 Порядку») або назвою, за якою його визначено.
+  if (steps[0].type === 'attachment' || byTitle) {
+    const r = locateAsWritten(alt, parsed, title);
+    let scope = r.found ? r.node : r.at;
+    while (scope?.parent) scope = scope.parent;
+    if (scope?.type !== 'attachment' || (byTitle && scope !== byTitle)) return null;
+    return r.found ? answer(r, scope) : missing(r, scope);
+  }
+
+  // Документа не названо або названо сам акт.
+  if (descendantsOfType(doc.root, 'article').length) return null;
+  const own = steps[0].type === 'body' ? steps : [{ type: 'body' }, ...steps];
+  const r = locateAsWritten(alt, { ...parsed, steps: own });
+  if (r.found) return answer(r, alt.root);
+  const upTo = (list) => list.slice(0, list.indexOf(step) + 1);
+  if (steps[0].type === 'body' || parsed.id || locateAsWritten(alt, { ...parsed, steps: upTo(own) }).found) return missing(r, alt.root);
+  const num = displayNum(step.num);
+  const real = doc.attachments.some((a) => descendantsOfType(a, 'article').length);
+  const statute = real ? null : alt.attachments.find((a) => isStatute(a) && hasBareArticles(alt, a) && locateIn(a, steps).found);
+  if (statute) {
+    const full = attachmentLabel(statute);
+    const name = full.length > 80 ? `${full.slice(0, 79)}…` : full;
+    return check(`У самому акті статті ${num} немає, є в документі «${name}», який він затвердив: звірте, чи саме її названо. Щоб узяти її, назвіть документ: «стаття ${num} Статуту».`,
+      `у самому акті її немає, є в документі «${name}»`, alt.root);
+  }
+  const later = hasBareArticles(alt, alt.root) && locateAsWritten(doc, { ...parsed, steps: [{ type: 'body' }, { type: 'point', num: step.num }] }).found;
+  if (later) return check(`Серед статей акта статті ${num} немає, є пункт ${num} далі в тексті (мабуть, у затвердженому документі): звірте, чи саме його названо.`, `серед статей акта її немає, є пункт ${num} далі в тексті`, alt.root);
+  return missing(r, alt.root);
+}
+
+/** Документ чи розділ node, у якому «N. …» — статті (bareDoc): той самий вузол другого розбору, щоб додати до нього статтю; інакше null. */
+export function bareScope(doc, node) {
+  let top = node;
+  while (top.parent) top = top.parent;
+  const alt = descendantsOfType(top, 'article').length ? null : bareDoc(doc);
+  const scope = alt && [alt.root, ...alt.attachments][[doc.root, ...doc.attachments].indexOf(top)];
+  if (!scope || !hasBareArticles(alt, scope)) return null;
+  const find = (x) => (x.type === node.type && x.eId === node.eId ? x : x.children.map(find).find(Boolean) || null);
+  return find(scope);
+}
+
+function locateParsed(doc, parsed, title) {
+  const r = locateAsWritten(doc, parsed, title);
+  if (!parsed.steps.some((s) => s.type === 'article')) return r;
+  // art_2 — стаття основного тексту, а не затвердженого документа (там — att_1__art_2).
+  const elsewhere = r.found && parsed.id && parsed.steps[0].type === 'article' && !r.eId.startsWith('art_');
+  return r.found && !elsewhere ? r : locateBare(doc, parsed, title) || r;
+}
+
+function locateAsWritten(doc, parsed, title) {
   // Повна назва затвердженого документа: з посилання або від того, хто викликає (check_references знає її зі згадки).
   const docTitle = title || parsed.title;
   let steps = parsed.steps;
@@ -2066,6 +2252,164 @@ export function locate(doc, ref, { title = null } = {}) {
   return finish(r);
 }
 
+// ─── Загублена маленька цифра номера ───────────────────────────────────────
+
+const supNumsCache = new WeakMap();
+/** Надрядкові номери акта за тим, на що вони перетворюються без маленької цифри: «17» і злите «171» → 17-1. → Map(номер → Set) */
+function supNumsOf(doc) {
+  if (!supNumsCache.has(doc)) {
+    const by = new Map();
+    const walk = (node) => {
+      for (const c of node.children) {
+        const num = c.dotted ? '' : normalizeNum(c.num);
+        const m = num.match(/^(\d+)-\d+(?:-\d+)*$/);
+        for (const key of m ? [m[1], num.replace(/-/g, '')] : []) by.set(key, (by.get(key) || new Set()).add(num));
+        walk(c);
+      }
+    };
+    [doc.root, ...doc.attachments].forEach(walk);
+    supNumsCache.set(doc, by);
+  }
+  return supNumsCache.get(doc);
+}
+
+const supOf = (num) => num.slice(num.indexOf('-') + 1);
+const lowLabel = (step) => stepLabel(step).replace(/^\p{Lu}/u, (c) => c.toLowerCase());
+
+/** «стаття 166¹, 166², частина 2² статті 166¹⁰» — лише змінені номери; варіанти з тим самим зміненим кроком — разом. */
+export function supVariantsLabel(hits) {
+  const groups = new Map();
+  for (const { changed } of hits) {
+    const key = changed.length === 1 ? changed[0].type : JSON.stringify(changed);
+    groups.set(key, [...(groups.get(key) || []), changed]);
+  }
+  return [...groups.values()].map((list) => {
+    if (list[0].length > 1) return [...list[0]].reverse().map((s, k) => (k ? `${LABEL_GEN[s.type] || s.type} ${displayNum(s.num)}` : lowLabel(s))).join(' ');
+    return [lowLabel(list[0][0]), ...list.slice(1).map(([s]) => displayNum(s.num))].join(', ');
+  }).join(', ');
+}
+
+/** Номери частин, виключених за приміткою: «{Частини другу - четверту і шосту статті 23 виключено …}» → 2, 3, 4, 6. */
+function excludedParts(note) {
+  if (!EXCLUDED_PART_NOTE.test(note)) return [];
+  const out = [];
+  let range = false;
+  for (const w of note.replace(/^\{\s*\S+\s+/u, '').split(/[\s,]+/u)) {
+    if (/^[-–—]$/u.test(w)) range = true;
+    else if (/^(?:і|й|та)$/iu.test(w)) range = false;
+    else {
+      const n = ordinalValue(w);
+      if (!n) break;
+      for (let k = range && out.length ? out[out.length - 1] + 1 : n; k <= n; k++) out.push(k);
+      range = false;
+    }
+  }
+  return out;
+}
+
+/** Номери статей, виключених за приміткою («{Статті 17 - 19 виключено …}»): запис той самий, що й у пунктів. */
+const excludedArticles = (note) => excludedPoints(note.replace(/^\{\s*статтю\s/iu, '{Пункт ').replace(/^\{\s*статті\s/iu, '{Пункти '));
+
+/** Чи виключено статтю, частину, пункт чи підпункт step: у вузлі node лишилася примітка «{Пункт 1 частини першої статті 1 виключено …}». */
+function isExcludedStep(node, step) {
+  const word = { article: /^\{\s*статт/iu, para: /^\{\s*частин/iu, point: /^\{\s*пункт/iu, subpoint: /^\{\s*підпункт/iu }[step.type];
+  const numsOf = { article: excludedArticles, para: excludedParts }[step.type] || excludedPoints;
+  const walk = (x) => x.items.some((it) => (it.kind === 'child' ? walk(it.node) : it.kind === 'note' && word.test(noteText(it.note).trim()) && numsOf(noteText(it.note).trim()).includes(Number(step.num))));
+  return Boolean(word && node?.items && walk(node));
+}
+
+/**
+ * Чи елемент з номером num (16-1) розбір лишив злитим — «161.», і це справді 16¹, а не пункт 161. Попередній номер за порядком (перед першим у
+ * розділі — останній попереднього) — сам 16 чи менший; між ними — лише такі самі злиті («161.», «162.»). «11.» після «9.» чи після «{Пункти 2–10
+ * виключено}» — справжній пункт 11; «10.» злитим не буває: маленької цифри 0 немає.
+ */
+function isFusedTail(doc, parsed, steps, i, num, title) {
+  const loc = locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1).map((s, j) => (j === i ? { ...s, num } : s)) }, title);
+  if (!loc.found) return false;
+  const { type } = loc.node;
+  let top = loc.node.parent;
+  while (isContainer(top.type) && top.parent) top = top.parent;
+  const list = descendantsOfType(top, type).filter((x) => {
+    let p = x.parent;
+    while (p !== top && isContainer(p.type)) p = p.parent;
+    return p === top;
+  });
+  const [base] = num.split('-');
+  const numOf = (x) => leadingInt(normalizeNum(x.num));
+  const fused = (n) => String(n).length > base.length && String(n).startsWith(base) && String(n)[base.length] !== '0';
+  let at = list.indexOf(loc.node);
+  while (at > 0 && fused(numOf(list[at - 1]))) at--;
+  if (at < 1 || numOf(list[at - 1]) > Number(base)) return false;
+  return !isExcludedStep(top, { type, num: String(numOf(list[at]) - 1) });
+}
+/** Надрядкові номери елементів акта з основою num: 166 → 166-1, 166-2, 166-10. */
+export const supNumbers = (doc, num) => [...(supNumsOf(doc).get(String(num)) || [])].filter((x) => x.startsWith(`${num}-`));
+/** Елемент знайдено за злитим записом бази («статті 312» — «Стаття 312.», тобто 31²): назва з маленькою цифрою («стаття 31²») або null. */
+export function fusedSup(ref, node) {
+  const { steps = [] } = parseReference(ref);
+  const out = [];
+  for (let x = node; x; x = x.parent) {
+    const num = normalizeNum(x.num);
+    if (x.rawNum == null || x.dotted || !num.includes('-') || num === normalizeNum(x.rawNum)) continue;
+    if (steps.some((s) => normalizeNum(s.num) === normalizeNum(x.rawNum) && s.type !== 'subpara')) out.push(lowLabel({ type: lawType(x), num }));
+  }
+  return out.join(', ') || null;
+}
+
+/**
+ * Елемента ref в акті немає, а з надрядковим номером він є: PDF відриває маленьку цифру («статті 17¹» → «статті 17») або зливає її з
+ * основним номером («статті 171»). Лише номери, які в акті є, і не більше двох у посиланні («частина 2² статті 166¹⁰»). Це підказка, що
+ * перевірити, а не «є».
+ * digits — цифри, які стоять у тексті окремо біля посилання; підходять до якогось варіанта — він у label, а решта варіантів — у rest.
+ * Без такої цифри: частина чи пункт, виключені за приміткою, — не загублена цифра; absentOnly — лише коли в акті немає самого номера («стаття 17»,
+ * а є 17¹), а не чогось усередині («частина сьома статті 4», а стаття 4 є): там частіше помилився автор.
+ * @returns {{label, hits: Array<{path, count, changed}>, byDigits: string[], rest: string}|null}
+ */
+export function lostSup(doc, ref, { title = null, digits = [], absentOnly = false } = {}) {
+  const parsed = parseReference(ref);
+  if (!parsed.ok) return null;
+  const nums = supNumsOf(doc);
+  const { steps } = parsed;
+  // Чи є в акті кожен крок посилання з номером, як його написано; gone — перший, якого немає.
+  const own = steps.map((_, i) => locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1) }, title));
+  const gone = own.findIndex((x) => !x.found);
+  // Документа не визначено («пункт 4 Порядку», а Порядків два) — at немає: чи виключено елемент, не видно.
+  const lastAt = own[gone]?.at;
+  const excluded = Boolean(lastAt) && (isExcludedStep(lastAt, steps[gone]) || isDeletedStub(lastAt));
+  const options = steps.map((s, i) => {
+    if (['subpara', 'attachment', 'body'].includes(s.type)) return [];
+    // «Частина сьома статті 12», а стаття 12 є: «12» — не злите 1².
+    const known = [...(nums.get(String(s.num)) || [])].filter((x) => !own[i].found || x.startsWith(`${s.num}-`));
+    // «161.» останнім у переліку розбір лишає як 161 (чи це 16¹, не видно): 16¹, якщо перед ним немає 160. Коли сам пункт 16 є, для
+    // посилання (absentOnly) потрібна цифра поруч.
+    const tail = absentOnly && own[i].found ? digits : [...new Set([...digits, ...'123456789'])];
+    const byDigit = /^\d+$/.test(String(s.num)) ? tail.map((d) => `${s.num}-${d}`).filter((x) => !known.includes(x) && isFusedTail(doc, parsed, steps, i, x, title)) : [];
+    return [...known, ...byDigit];
+  });
+  const hits = [];
+  const attempt = (change) => {
+    const alt = steps.map((s, i) => (change.has(i) ? { ...s, num: change.get(i) } : s));
+    const loc = locateParsed(doc, { ...parsed, steps: alt }, title);
+    if (!loc.found) return;
+    const at = [...change.keys()];
+    const sign = at.every((i) => digits.includes(supOf(change.get(i))));
+    if (!sign && (excluded || (absentOnly && at.some((i) => own[i].found)))) return;
+    hits.push({ path: loc.path, count: loc.count, sign, changed: at.map((i) => alt[i]) });
+  };
+  options.forEach((xs, i) => {
+    for (const x of xs) attempt(new Map([[i, x]]));
+    for (let j = i + 1; j < options.length; j++) for (const x of xs) for (const y of options[j]) attempt(new Map([[i, x], [j, y]]));
+  });
+  if (!hits.length) return null;
+  const near = hits.filter((h) => h.sign);
+  return {
+    label: supVariantsLabel(near.length ? near : hits),
+    hits: near.length ? near : hits,
+    byDigits: [...new Set(near.flatMap((h) => h.changed.map((s) => supOf(s.num))))],
+    rest: near.length ? supVariantsLabel(hits.filter((h) => !near.includes(h))) : '',
+  };
+}
+
 /**
  * Елемента eId (є в doc) немає в розборі іншої редакції other. Перш ніж казати «немає», перевіряємо, чи не збився
  * розбір тієї редакції (лапки без пари, незвичне оформлення). Ідемо від елемента вгору: якщо перший рядок елемента чи
@@ -2096,7 +2440,10 @@ export function locateScoped(doc, scope, ref) {
   const parsed = parseReference(ref);
   if (!parsed.ok) return { found: false, error: parsed.error };
   if (!scope || ['attachment', 'body'].includes(parsed.steps[0].type)) return locate(doc, ref);
-  const r = locateIn(scope, parsed.steps);
+  let r = locateIn(scope, parsed.steps);
+  // «Стаття 29 цього Статуту», де в тексті «29. …» без слова «Стаття».
+  const bare = !r.found && parsed.steps.some((s) => s.type === 'article') ? bareScope(doc, scope) : null;
+  if (bare) r = locateIn(bare, parsed.steps);
   if (!r.found) return { found: false };
   return { found: true, node: r.node, eId: r.node.eId, path: nodePath(r.node) };
 }

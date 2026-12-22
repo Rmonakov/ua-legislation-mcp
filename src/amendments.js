@@ -4,8 +4,8 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { missedChanges } from './missed-changes.js';
-import { findReferences, prepareText, quoteMatcher, readQuoted, stems } from './references.js';
-import { childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, unsureLetters, excludedRows, wholeLines } from './structure.js';
+import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits } from './references.js';
+import { bareScope, childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, unsureLetters, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -1095,6 +1095,7 @@ function missedNotes(out, src) {
  */
 export function parseInstructions(input, { codes = [], missed = false } = {}) {
   const src = String(input ?? '');
+  const srcLines = src.split('\n');
   const { text, map } = prepareText(src);
   const starts = [0];
   for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
@@ -1381,7 +1382,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         if (blockMark) c = c.slice(blockMark[0].length);
         const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes, lastAct || docAct);
         if (h?.act || h?.attachment) {
-          block = h;
+          block = { ...h, digits: tornDigits(srcLines, line) };
           if (h.act) lastAct = h.act;
           sub = null;
         } else if (h?.scope.length) {
@@ -1390,7 +1391,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           // уточнює заданий вище («10. У частині першій статті 255:» → «1) у пункті 1:» → пункт 1 частини 1 статті 255),
           // а наступний маркер того самого рівня повертає до нього («2) в абзаці другому пункту 9 …» — теж у статті 255).
           const lv = blockMark ? 0 : mark ? level : level + 0.5;
-          sub = { scope: sub && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv, parent: blockMark ? null : sub };
+          sub = { scope: sub && !blockMark ? nest(sub.scope, h.scope) : h.scope, level: lv, parent: blockMark ? null : sub, digits: [...(sub && !blockMark ? sub.digits : []), ...tornDigits(srcLines, line)] };
         } else if (docAct && docAttachment && sameAttachment(c.replace(/:\s*$/, ''), docAttachment)) {
           // «1. У Порядку:» у «ЗМІНАХ, що вносяться до Порядку …» — документ, названий у постанові («Внести до Порядку …,
           // затвердженого постановою …, зміни, що додаються»).
@@ -1440,6 +1441,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         act: actView(act),
         attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
         ...(column ? { column } : {}),
+        // Маленькі цифри, які PDF відірвав від номерів у заголовках вище («12» / «3. У статті 166:»); цифри самої інструкції — наприкінці.
+        ...(block?.digits?.length || sub?.digits.length ? { supDigitsAbove: [...(block?.digits || []), ...(sub?.digits || [])] } : {}),
         // Акт — той самий об'єкт, що й docAct (блок «1. У Порядку:», «У додатку 1 до Порядку:», «зазначеної постанови»): сумнів щодо
         // документа — і тут.
         ...(docUnsure && act && act === docAct ? { docUnsure } : {}),
@@ -1865,11 +1868,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     }
   }
   // PDF ставить надрядковий номер окремим рядком над інструкцією: «1» / «8. В абзаці шостому … пункту 48 …» (пункт 48¹).
-  // Лише підказка для supRetry, коли загублений номер можна відновити кількома способами.
-  const srcLines = src.split('\n');
+  // Лише підказка для supRetry і supNote, коли загублений номер можна відновити кількома способами.
   for (const ins of out) {
-    const prev = ins.line > 1 ? String(srcLines[ins.line - 2] ?? '').trim() : '';
-    if (/^[1-9]\d?$/.test(prev)) ins.supHint = prev;
+    // Число рядком вище беремо й після порожнього рядка (хоч то може бути номер сторінки): воно лише вибирає з варіантів, які є в акті, а
+    // «можна застосувати» змінює на «перевірте номер» (bareSupNote) — теж лише коли в акті є стаття з такою маленькою цифрою.
+    const above = String(srcLines[ins.line - 2] ?? '').trim();
+    const digits = [...new Set([...tornDigits(srcLines, ins.line), ...(/^[1-9]\d?$/.test(above) ? [above] : [])])];
+    if (digits.length) ins.supDigits = digits;
   }
   annexedNotes(out, srcLines, { codes, docAct });
   if (missed) missedNotes(out, src);
@@ -2216,27 +2221,82 @@ export function sentenceSpans(text) {
   return out;
 }
 
-/** Знаходить елемент за інструкцією: {found, node, eId, path, text, ref, sentence?} або {found:false, error, ref}. */
+/** Цифри, які PDF міг відірвати від номерів інструкції: спершу ті, що біля неї самої, далі — разом із цифрами біля заголовків вище. */
+const digitSets = (ins) => [ins.supDigits || [], [...(ins.supDigits || []), ...(ins.supDigitsAbove || [])]].filter((x) => x.length);
+const tornNote = (digits) => (digits.length ? ` (поруч окремо стоїть ${digits.map((d) => `«${d}»`).join(', ')})` : '');
+
 /**
- * Єдиний варіант кроків із надрядковим номером («пункт 4» → «пункт 4¹»), за яким елемент знаходиться: його шлях або null. Абзац, який там є
- * лише разом із рядками пунктів (#197), теж може бути тим самим — тоді називаємо всі варіанти.
+ * Абзац із надрядковим номером вищого елемента («абзац третій пункту 4» → пункту 4¹) є, але там його лічать разом із рядками пунктів (#197):
+ * усі варіанти або null. Решту випадків пояснюють supRetry і supNote — вони зважають на цифри поруч і називають усі варіанти.
  */
 function supAlternative(doc, ins, steps) {
   const found = [];
   let whole = false;
   for (let i = 0; i < steps.length - 1; i++) {
     if (!/^\d+$/.test(String(steps[i].num))) continue;
-    for (let k = 1; k <= 9; k++) {
-      const alt = steps.map((s, j) => (j === i ? { ...s, num: `${s.num}-${k}` } : s));
+    // Номери, які в акті є (166¹⁰ теж), і 1–9: злитий номер у кінці переліку розбір не відновлює, а locate знаходить.
+    for (const num of new Set([...Array.from({ length: 9 }, (_, k) => `${steps[i].num}-${k + 1}`), ...supNumbers(doc, steps[i].num)])) {
+      const alt = steps.map((s, j) => (j === i ? { ...s, num } : s));
       const r = refFor(doc, ins, alt);
       if (r.error) return null;
       const loc = locate(doc, r.ref);
       if (loc.found && loc.count?.kind === 'whole') whole = true;
-      if (loc.found) found.push(loc.path);
+      if (loc.found) found.push({ path: loc.path, changed: [alt[i]] });
     }
   }
-  if (found.length !== 1 && !whole) return null;
-  return `«${found.slice(0, 3).join('», «')}»${found.length > 3 ? ` і ще в ${found.length - 3}` : ''}`;
+  if (!whole) return null;
+  // Названо всі варіанти: до трьох — повним шляхом, більше — номерами («пункт 4¹, 4², 4³, 4⁴»).
+  return found.length > 3 ? `кількох місцях (${supVariantsLabel(found)})` : `«${found.map((x) => x.path).join('», «')}»`;
+}
+
+/**
+ * Елемента, який змінюють, немає, а з маленькими цифрами номерів він є — в одному кроці чи у двох («частина 2 статті 166» — це «частина 2²
+ * статті 166¹⁰»): що перевірити, або null. Викликається, коли жоден варіант не вибрано за самою зміною (supRetry); варіантів кілька —
+ * названо всі. Немає без пояснення ще якогось елемента інструкції — це «немає такого елемента».
+ */
+function supNote(doc, ins, { digitsOnly = false } = {}) {
+  const notes = [];
+  for (const target of [ins.target, ...(ins.targets || []), ins.insert?.after]) {
+    const steps = (target || []).filter((s) => !['heading', 'sentence'].includes(s.type));
+    if (!steps.length || SPECIAL.has(steps[0].type) || find(doc, ins, steps).found) continue;
+    const r = refFor(doc, ins, steps);
+    if (!r.ref) return null;
+    const byDigits = digitSets(ins).map((digits) => lostSup(doc, r.ref, { digits })).find((x) => x?.byDigits.length);
+    const lost = byDigits || (digitsOnly ? null : lostSup(doc, r.ref));
+    if (!lost) return null;
+    notes.push(`такий елемент є, якщо номер — ${lost.label}: можливо, у тексті загубилася маленька цифра номера${tornNote(lost.byDigits)}; перевірте номер за оригіналом документа${lost.rest ? `. З іншою маленькою цифрою він є ще тут: ${lost.rest}` : ''}`);
+  }
+  return notes.length ? [...new Set(notes)].join('; ') : null;
+}
+
+/**
+ * Статтю, записану без слова «Стаття», знайдено, але поруч з інструкцією чи над її заголовком («У статті 2:») стоїть відірвана цифра, і стаття з нею теж є
+ * («1», нижче «статтю 2 викласти», а в законі — «2.» і «21.», тобто 2¹): яку з них змінюють, не видно. Що перевірити, або null.
+ */
+function bareSupNote(doc, ins) {
+  const sets = digitSets(ins);
+  if (!sets.length) return null;
+  let lost = null;
+  for (const target of [ins.target, ...(ins.targets || [])]) {
+    const steps = (target || []).filter((s) => !['heading', 'sentence'].includes(s.type));
+    if (!steps.length || SPECIAL.has(steps[0].type) || !find(doc, ins, steps).bare) continue;
+    const { ref } = refFor(doc, ins, steps);
+    lost ||= sets.map((digits) => lostSup(doc, ref, { digits })).find((x) => x?.byDigits.length);
+  }
+  return lost ? `перевірте номер: в акті є й ${lost.label}, а в тексті могла загубитися маленька цифра номера${tornNote(lost.byDigits)}` : null;
+}
+
+/**
+ * Де ще є елемент із маленькою цифрою номера, крім місць, у яких зміна виконується (done — supRetry): « Такий елемент є і за іншим номером:
+ * частина 2² статті 166¹⁰» або ''. Чинний текст там може відрізнятися чи новий текст починатися з «2.», бо PDF згубив цифру і в ньому.
+ */
+function supOthers(doc, ins, done) {
+  const steps = ins.target.filter((s) => !['heading', 'sentence'].includes(s.type));
+  const r = refFor(doc, ins, steps);
+  const key = (h) => h.changed.map((s) => `${s.type} ${s.num}`).join(' ');
+  const seen = new Set(done.map(key));
+  const others = (r.ref && lostSup(doc, r.ref)?.hits.filter((h) => !seen.has(key(h)))) || [];
+  return others.length ? `. Такий елемент є й за іншим номером: ${supVariantsLabel(others)}` : '';
 }
 
 /** Елемент інструкції в тексті акта (з урахуванням затвердженого документа з заголовка блоку) — для наслідків змін. */
@@ -2301,7 +2361,7 @@ function find(doc, ins, steps) {
   // countDoubt — номер абзацу може бути за лічбою з виключеними (від них лишилися примітки): «немає» не доведено (правило 8). applyAll
   // спершу пробує цю лічбу (excludedRetry), а якщо зміна й так не виконується — каже «не розпізнано».
   if (lastStep?.type === 'subpara' && loc.unverifiable && loc.countNote && countDoubt(loc.at, Number(lastStep.num))) return { found: false, error: loc.countNote, ref: r.label, countDoubt: true };
-  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous) || noArticle || noKind };
+  return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous || loc.noArticles) || noArticle || noKind };
 }
 
 /** Абзац n крапкового елемента, якщо рахувати разом із вкладеними крапковими підпунктами (текст рядка), або null. */
@@ -2660,12 +2720,16 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     if (want && node.type !== 'subpara' && !isSpecial) {
       // Після «пункти 5–27 вважати 4–26» нова редакція чинного пункту 5 починається з «4.» — це його новий номер.
       const projLast = ins.projectTarget?.[ins.projectTarget.length - 1];
-      const have = [node.num, node.rawNum, projLast?.type === node.type ? projLast.num : null].filter(Boolean);
+      // Частина перша статті без слова «Стаття» починається з номера самої статті: «231. Військовослужбовці …».
+      const owner = node.type === 'para' && node.num === '1' && node.parent?.bare ? node.parent : node;
+      const have = [owner.num, owner.rawNum, projLast?.type === node.type ? projLast.num : null].filter(Boolean);
       const same = /^\d/.test(want) ? have.map(digitsOf).includes(digitsOf(want)) : have.includes(want);
       if (!same) return result(ins, 'numbering', { ...base, newText: content, problems: [`елемент — ${nameOf(node.type, node.num)}, а нова редакція починається з номера «${want}»`] });
     }
     // Абзац перший пункту в новій редакції без номера («Під час …») — номер пункту лишається («9. Під час …»).
-    const prefix = node.type === 'subpara' && node.num === '1' && !want ? oldText.match(/^\s*(\d+(?:-\d+)?(?:\.\d+(?:-\d+)?)*[.)]\s+)/)?.[1] || '' : '';
+    // Так само частина перша статті, записаної без слова «Стаття» («29. Командир …»).
+    const first = node.num === '1' && (node.type === 'subpara' || (node.type === 'para' && node.parent?.bare));
+    const prefix = first && !want ? oldText.match(/^\s*(\d+(?:-\d+)?(?:\.\d+(?:-\d+)?)*[.)]\s+)/)?.[1] || '' : '';
     const newText = prefix + content;
     // Нова редакція зовсім не схожа на чинну — найчастіше проєкт готували до старішої редакції, і номер елемента змістився.
     // Це попередження: людина бачить обидва тексти і вирішує сама. Короткі елементи (до 8 слів) не перевіряємо —
@@ -3041,8 +3105,9 @@ function insertDotted({ ins, parent, type, nums, contents, draft, base }) {
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
   if (p.error) return result(ins, p.special ? 'unrecognized' : 'no_element', { ref: p.ref, problems: [p.error] });
-  const parent = p.node;
   const { type, nums, count, after } = ins.insert;
+  // «Доповнити статтею 5» указ, де статті записано «1. …» без слова «Стаття»: сусідні статті — з другого розбору.
+  const parent = (type === 'article' && bareScope(doc, p.node)) || p.node;
   const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: draft.textOf(parent) };
   // «Після абзацу шостого», а без рядків пунктів абзаців лише один: рахуємо разом із ними (wholeCount каже про це людині).
   const whole = type === 'subpara' ? wholeLines(parent) : null;
@@ -3183,7 +3248,10 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const want = numKey(nums[0]);
   const nextSib = want ? sibs.find((c) => !c.added && numKey(c.num) && cmpKey(numKey(c.num), want) > 0) : null;
   const nextLine = nextSib && nodeLines(nextSib)[0];
-  const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: all[all.length - 1], add: contents }, { type, parent, nums, count });
+  // Указ без слова «Стаття»: після останньої статті, а не в кінці тексту, де може бути гриф і затверджений документ.
+  const lastBare = parent !== p.node && parent.type === 'body' ? sibs.filter((c) => c.bare).at(-1) : null;
+  const end = (lastBare && nodeLines(lastBare).at(-1)) ?? all[all.length - 1];
+  const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: end, add: contents }, { type, parent, nums, count });
   r.problems.push(...notes);
   return r;
 }
@@ -3331,13 +3399,16 @@ function dottedSupHits(doc, ins, draft, renumber) {
         ...(ins.insert ? { insert: { ...ins.insert, nums: ins.insert.nums.map((n) => swapNum(String(n), P, to)), after: swapSteps(ins.insert.after, P, to) || null } } : {}),
       };
       const r = applyInstruction(doc, alt, { draft, renumber });
-      if (r.status === 'ok') hits.push({ path: r.path || toRef(alt.target), sup });
+      if (r.status === 'ok') hits.push({ path: r.path || toRef(alt.target), sup, changed: alt.target.slice(-1) });
     }
   }
   return hits;
 }
 
-/** Та сама інструкція з надрядковим номером в одному з кроків (стаття 115 → 115¹): шлях, якщо рівно один варіант виконується. */
+/**
+ * Та сама інструкція з надрядковим номером в одному з кроків (стаття 115 → 115¹): що перевірити, якщо виконується рівно один варіант або
+ * якщо на варіант вказує цифра, яка стоїть окремо поруч (тоді названо й решту); інакше — null.
+ */
 function supRetry(doc, ins, draft, renumber) {
   const hits = [];
   ins.target.forEach((s, i) => {
@@ -3352,7 +3423,7 @@ function supRetry(doc, ins, draft, renumber) {
       }
       const r = applyInstruction(doc, alt, { draft, renumber });
       // З надрядковим номером зміна виконується, якщо рядок після останнього пункту вважати його абзацом (trailingRetry).
-      if (r.status === 'ok' || (ERROR_STATUS.has(r.status) && trailingRetry(doc, alt, draft, renumber))) hits.push({ path: r.path || toRef(alt.target), sup: String(k) });
+      if (r.status === 'ok' || (ERROR_STATUS.has(r.status) && trailingRetry(doc, alt, draft, renumber))) hits.push({ path: r.path || toRef(alt.target), sup: String(k), changed: [alt.target[i]] });
     }
     // Надрядковий номер злився з основним (PDF: «статтю 1481» = 148¹, «пункт 212» = 2¹² чи 21²): лише наявні елементи.
     const num = String(s.num);
@@ -3363,14 +3434,16 @@ function supRetry(doc, ins, draft, renumber) {
       const r0 = refFor(doc, alt, alt.target.slice(0, i + 1));
       if (r0.error || !locate(doc, r0.ref).found) continue;
       const r = applyInstruction(doc, alt, { draft, renumber });
-      if (r.status === 'ok') hits.push({ path: r.path || toRef(alt.target), sup: supN });
+      if (r.status === 'ok') hits.push({ path: r.path || toRef(alt.target), sup: supN, changed: [alt.target[i]] });
     }
   });
   hits.push(...dottedSupHits(doc, ins, draft, renumber));
-  if (hits.length === 1) return hits[0].path;
-  // Кілька варіантів (48¹ і 48² однакові): цифра окремим рядком над інструкцією в PDF — це і є надрядковий номер.
-  const hinted = ins.supHint ? hits.filter((h) => h.sup === ins.supHint) : [];
-  return hinted.length === 1 ? hinted[0].path : null;
+  // Кілька варіантів (48¹ і 48² однакові): цифра окремим рядком над інструкцією (чи над заголовком «У статті 48:») — це і є маленька цифра.
+  const near = digitSets(ins).map((set) => hits.filter((h) => set.includes(h.sup))).find((x) => x.length) || (hits.length === 1 ? hits : []);
+  if (!near.length) return null;
+  const digits = digitSets(ins).length ? [...new Set(near.map((h) => h.sup))].filter((d) => digitSets(ins).at(-1).includes(d)) : [];
+  const rest = hits.filter((h) => !near.includes(h));
+  return { byDigits: digits.length > 0, hits, text: `у «${near.map((h) => h.path).join('», «')}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер${tornNote(digits)}; перевірте номер вручну${rest.length ? ` (виконується вона і з іншою маленькою цифрою: ${supVariantsLabel(rest)})` : ''}` };
 }
 
 /** «двадцять перший» / «четвертий» → число або null. */
@@ -3731,9 +3804,17 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // надрядковий номер. Не стверджуємо помилку проєкту.
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
       const alt = supRetry(doc, ins, work, renumber);
-      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `у «${alt}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер; перевірте номер вручну`] });
+      // Цифри поруч («2 10») складаються у два номери («частина 2² статті 166¹⁰»), а сама зміна виконується десь іще (166¹): названо за цифрами.
+      const pair = alt && !alt.byDigits && r.status === 'no_element' ? supNote(doc, ins, { digitsOnly: true }) : null;
+      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), pair || `${alt.text}${r.status === 'no_element' ? supOthers(doc, ins, alt.hits) : ''}`] });
       else r = excludedRetry(doc, ins, work, renumber) || trailingRetry(doc, ins, work, renumber) || r;
     }
+    // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер» — нижче, разом з
+    // іншими причинами, чому «немає» не доведено.
+    const lostNote = r.status === 'no_element' ? supNote(doc, ins) : null;
+    const bareNote = ['ok', 'check_element'].includes(r.status) ? bareSupNote(doc, ins) : null;
+    // «Перевірте, чи це той елемент» лишається: там людина бачить обидва тексти.
+    if (bareNote) r = r.status === 'ok' ? result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), bareNote] }) : { ...r, problems: [...(r.problems || []), bareNote] };
     // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
     // окремо від рядка таблиці (або його немає зовсім): відсутність цифр у рядку ще не помилка проєкту.
     if (ins.column && r.status === 'no_words') {
@@ -3760,6 +3841,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const src = unsureAdded.find((p) => p.doc === docOf(ins) && p.path.length <= ins.target.length && pathKey(ins.target.slice(0, p.path.length)) === pathKey(p.path));
       if (src) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню зміну № ${src.n} до цього елемента не внесено — сервер не певен, що це той документ`] });
     }
+    if (lostNote) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), lostNote] });
     // Інша зміна (не з того документа змін), результат якої залежить від тих змін (shadow — чернетка разом з ними): «можна застосувати»
     // лише без них (з ними — інша відповідь), помилка лише без них, «перевірте» без них і помилка з ними. Ні помилки, ні «можна
     // застосувати» тут не доведено — «не розпізнано». Однакова відповідь — правку для shadow беремо з shadow (shadowEdit).

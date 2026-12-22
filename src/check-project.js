@@ -12,7 +12,7 @@ import { titleKey } from './index-store.js';
 import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { RadaError } from './rada-client.js';
-import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference } from './structure.js';
+import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
 const SHOW_HITS = 3;
@@ -32,12 +32,12 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
   },
   // check_references: згадка акта
   mention: {
     kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
-    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»',
+    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»', elementsDigits: '—',
     elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
   },
   // check_references: який це акт
@@ -225,7 +225,7 @@ const TYPE_OF = Object.entries(NOUN).filter(([t]) => t !== 'item' && t !== 'head
 
 /** «Порядок ведення … → пункт 6 → абзац другий» → {doc: 'Порядок ведення …' | null, steps}. */
 function pathSteps(path) {
-  const parts = String(path ?? '').split(' → ').map((x) => x.trim()).filter(Boolean);
+  const parts = plainPath(path).split(' → ').map((x) => x.trim()).filter(Boolean);
   const steps = [];
   let doc = null;
   for (const p of parts) {
@@ -412,7 +412,7 @@ const OP_TEXT = {
   restate: 'викласти', replace_elements: 'замінити', insert_sentence: 'доповнити реченням', delete_element: 'виключити', renumber: 'перенумерувати',
 };
 /** Порядок у «Перевірити самостійно»: спершу зміни, далі їхні наслідки, посилання, таблиця. */
-const SELF_ORDER = ['check_element', 'unrecognized', 'unsupported', 'annexed', 'missed', 'time', 'error', 'date', 'note', 'other', 'future', 'effects', 'effects_relative', 'effects_partial', 'effects_unseen', 'status', 'elements', 'recount', 'suspended', 'unresolved', 'registration', 'alias', 'quotes', 'eu', 'table'];
+const SELF_ORDER = ['check_element', 'unrecognized', 'unsupported', 'annexed', 'missed', 'time', 'error', 'date', 'note', 'other', 'future', 'effects', 'effects_relative', 'effects_partial', 'effects_unseen', 'status', 'elements', 'fused_sup', 'recount', 'suspended', 'unresolved', 'registration', 'alias', 'quotes', 'eu', 'table'];
 /** На ці частини акта не посилаються як на елемент — наслідків для посилань зміна не має. */
 const NOT_REFERENCED = new Set(['sentence', 'heading', 'title', 'preamble']);
 const IN_FORCE = new Set([4, 5]);
@@ -1070,6 +1070,7 @@ export function projectView(res) {
   const suspended = [];
   const recount = []; // знайдені абзаци, перед якими є виключені: за іншою лічбою це інший абзац
   const newOk = [];
+  const fusedSups = []; // «статті 312» знайдено як 31²: у базі номер злитий
   let elementsAll = 0;
   let elementsOk = 0; // знайдено, і жодного застереження до елемента немає
   const openElements = new Set(); // акти, у яких згадано елементи, не охоплені перевіркою змін
@@ -1097,7 +1098,8 @@ export function projectView(res) {
           if (own) own.lines = uniq([...own.lines, m.line]);
           else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци' });
         }
-        if (!unknown && !e.suspended && !e.countNote) elementsOk++;
+        if (e.fusedSup) fusedSups.push({ line: m.line, nreg, element: refWords(e.ref), sup: e.fusedSup });
+        if (!unknown && !e.suspended && !e.countNote && !e.fusedSup) elementsOk++;
         continue;
       }
       if (twin && twin.r.status !== 'ok') {
@@ -1109,7 +1111,8 @@ export function projectView(res) {
         }
       }
       if (twin && e.unverifiable) continue; // елемент знайдено, коли перевіряли саму зміну
-      if (e.unverifiable) {
+      // «Пункт 21», який додає сам проєкт, — не загублена цифра номера 2¹.
+      if (e.unverifiable && !(e.lostSup && newElement(nreg, steps))) {
         say(refWords(e.ref), human(low(e.error)));
         continue;
       }
@@ -1307,6 +1310,12 @@ export function projectView(res) {
     addSelf({
       kind: 'elements', lines: uniq(doubtful.map((x) => x.line)), acts: uniq(doubtful.map((x) => x.nreg)), title: 'Посилання, які сервер не перевірив',
       text: listed(doubtful, (x) => `рядок ${x.line} — ${short(x.element, 90)} (${actIn(x.nreg, 0, 60)}): ${noDot(short(x.why, 260))}`), all: doubtful,
+    });
+  }
+  if (fusedSups.length) {
+    addSelf({
+      kind: 'fused_sup', lines: uniq(fusedSups.map((x) => x.line)), acts: uniq(fusedSups.map((x) => x.nreg)), title: 'Номер без маленької цифри', all: fusedSups,
+      text: `${listed(fusedSups, (x) => `рядок ${x.line} — ${x.element} (${actIn(x.nreg, 0, 60)}): у базі це ${x.sup}`)}. Перевірте, чи в документі маленька цифра є: копіювання з Word і PDF її зливає`,
     });
   }
   if (recount.length) {
@@ -1627,6 +1636,7 @@ export function projectView(res) {
   }
   if (newOk.length) cleanLines.push(`Посилання на нові елементи, які додає сам проєкт: ${firstOf(newOk.map((x) => `${x.element} (рядок ${x.line})`))}.`);
   if (elementsOk) cleanLines.push(`${elementsOk < elementsAll ? 'Інші згадані' : 'Згадані'} статті й пункти в текстах актів є (${elementsOk}).`);
+
   if (quotesOk) cleanLines.push(`${quotesOk < refs.quotes.length ? 'Інші цитати' : 'Цитати'} збігаються з офіційним текстом (${quotesOk}).`);
   const tableActs = tableOk.acts.filter((n) => !of(n).length).map((n) => actIn(n));
   if (tableOk.matched && !tableOk.noColumns) cleanLines.push(`Порівняльна таблиця${tableActs.length ? ` (у ній є ${firstOf(tableActs, 3, ', ')}, змін до ${tableActs.length > 1 ? 'цих актів' : 'цього акта'} сервер у проєкті не знайшов)` : ''}: ${tableOk.matched < tableOk.checked ? `інші абзаци (${tableOk.matched})` : `усі абзаци (${tableOk.matched})`} збігаються з текстом акта до і після змін.`);

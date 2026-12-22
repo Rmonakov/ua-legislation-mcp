@@ -13,7 +13,7 @@ const BY_TOOL = {
       acts: v.acts ?? 0,
       // acts.problems містить і «не вдалося перевірити» — їх рахуємо лише в unchecked.
       problems: Math.max(0, (s.acts?.problems ?? 0) - (s.acts?.unchecked ?? 0)) + (s.elements?.missing ?? 0) + (s.quotes?.problems ?? 0),
-      unchecked: (s.acts?.unchecked ?? 0) + (s.elements?.unchecked ?? 0) + (s.quotes?.unchecked ?? 0),
+      unchecked: (s.acts?.unchecked ?? 0) + (s.elements?.unchecked ?? 0) + (s.elements?.lostSup ?? 0) + (s.quotes?.unchecked ?? 0),
       unresolved: s.unresolved ?? (Array.isArray(v.unresolved) ? v.unresolved.length : 0),
       quotes: s.quotes?.total ?? 0,
       // Акти, які не встигли перевірити за цей виклик: сервер просить повторити виклик.
