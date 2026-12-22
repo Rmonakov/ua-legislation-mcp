@@ -2144,10 +2144,10 @@ function isExcludedStep(node, step) {
 function isFusedTail(doc, parsed, steps, i, num, title) {
   const loc = locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1).map((s, j) => (j === i ? { ...s, num } : s)) }, title);
   if (!loc.found) return false;
-  let top = loc.node;
-  while (top.parent) top = top.parent;
+  let top = loc.node.parent;
+  while (loc.node.type === 'article' && top.parent) top = top.parent;
   const before = Number(num.replace(/-/g, '')) - 1;
-  return !descendantsOfType(top, loc.node.type).some((x) => x.parent && leadingInt(normalizeNum(x.num)) === before && (x.type === 'article' || x.parent === loc.node.parent));
+  return !(loc.node.type === 'article' ? descendantsOfType(top, 'article') : top.children).some((x) => x.type === loc.node.type && leadingInt(normalizeNum(x.num)) === before);
 }
 /** Надрядкові номери елементів акта з основою num: 166 → 166-1, 166-2, 166-10. */
 export const supNumbers = (doc, num) => [...(supNumsOf(doc).get(String(num)) || [])].filter((x) => x.startsWith(`${num}-`));
@@ -2158,7 +2158,7 @@ export function fusedSup(ref, node) {
   for (let x = node; x; x = x.parent) {
     const num = normalizeNum(x.num);
     if (x.rawNum == null || x.dotted || !num.includes('-') || num === normalizeNum(x.rawNum)) continue;
-    if (steps.some((s) => normalizeNum(s.num) === normalizeNum(x.rawNum) && s.type !== 'subpara')) out.push(lowLabel({ type: x.type, num }));
+    if (steps.some((s) => normalizeNum(s.num) === normalizeNum(x.rawNum) && s.type !== 'subpara')) out.push(lowLabel({ type: lawType(x), num }));
   }
   return out.join(', ') || null;
 }
@@ -2180,7 +2180,7 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
   // Чи є в акті кожен крок посилання з номером, як його написано; gone — перший, якого немає.
   const own = steps.map((_, i) => locateParsed(doc, { ...parsed, steps: steps.slice(0, i + 1) }, title));
   const gone = own.findIndex((x) => !x.found);
-  const excluded = gone >= 0 && isExcludedStep(own[gone].at, steps[gone]);
+  const excluded = gone >= 0 && (isExcludedStep(own[gone].at, steps[gone]) || isDeletedStub(own[gone].at));
   const options = steps.map((s, i) => {
     if (['subpara', 'attachment', 'body'].includes(s.type)) return [];
     // «Частина сьома статті 12», а стаття 12 є: «12» — не злите 1².

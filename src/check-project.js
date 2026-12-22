@@ -32,7 +32,7 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', fusedSup: '«Номер без маленької цифри»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)',
   },
   // check_references: згадка акта
   mention: {
@@ -1070,6 +1070,7 @@ export function projectView(res) {
   const suspended = [];
   const recount = []; // знайдені абзаци, перед якими є виключені: за іншою лічбою це інший абзац
   const newOk = [];
+  const fusedSups = []; // «статті 312» знайдено як 31²: у базі номер злитий
   let elementsAll = 0;
   let elementsOk = 0; // знайдено, і жодного застереження до елемента немає
   const openElements = new Set(); // акти, у яких згадано елементи, не охоплені перевіркою змін
@@ -1097,6 +1098,7 @@ export function projectView(res) {
           if (own) own.lines = uniq([...own.lines, m.line]);
           else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци' });
         }
+        if (e.fusedSup) fusedSups.push(`${refWords(e.ref)} — це ${e.fusedSup} (рядок ${m.line})`);
         if (!unknown && !e.suspended && !e.countNote) elementsOk++;
         continue;
       }
@@ -1628,6 +1630,7 @@ export function projectView(res) {
   }
   if (newOk.length) cleanLines.push(`Посилання на нові елементи, які додає сам проєкт: ${firstOf(newOk.map((x) => `${x.element} (рядок ${x.line})`))}.`);
   if (elementsOk) cleanLines.push(`${elementsOk < elementsAll ? 'Інші згадані' : 'Згадані'} статті й пункти в текстах актів є (${elementsOk}).`);
+  if (fusedSups.length) cleanLines.push(`Номер без маленької цифри, як його пише база: ${firstOf(fusedSups)}. Перевірте, чи в документі маленька цифра є: копіювання з Word і PDF її зливає.`);
   if (quotesOk) cleanLines.push(`${quotesOk < refs.quotes.length ? 'Інші цитати' : 'Цитати'} збігаються з офіційним текстом (${quotesOk}).`);
   const tableActs = tableOk.acts.filter((n) => !of(n).length).map((n) => actIn(n));
   if (tableOk.matched && !tableOk.noColumns) cleanLines.push(`Порівняльна таблиця${tableActs.length ? ` (у ній є ${firstOf(tableActs, 3, ', ')}, змін до ${tableActs.length > 1 ? 'цих актів' : 'цього акта'} сервер у проєкті не знайшов)` : ''}: ${tableOk.matched < tableOk.checked ? `інші абзаци (${tableOk.matched})` : `усі абзаци (${tableOk.matched})`} збігаються з текстом акта до і після змін.`);

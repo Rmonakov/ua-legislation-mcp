@@ -760,6 +760,7 @@ function summaryOf(rep, items, unresolved) {
   const elSuspended = [];
   const elRecount = []; // знайдені абзаци, перед якими є виключені
   const elLostSup = []; // «немає», а з маленькою цифрою номера є
+  const elFused = []; // «статті 312» знайдено як 31² (у базі номер злитий)
   const quoted = new Set((rep.quotes || []).filter((q) => q.mention).map((q) => q.mention));
   const paraphrase = [];
   for (const row of rep.rows) {
@@ -775,6 +776,7 @@ function summaryOf(rep, items, unresolved) {
       for (const e of row.elements) if (e.unverifiable) (e.lostSup ? elLostSup : elUnchecked).push(row.m.line);
       for (const e of row.elements) if (e.suspended) elSuspended.push(row.m.line);
       for (const e of row.elements) if (e.countNote) elRecount.push(row.m.line);
+      for (const e of row.elements) if (e.fusedSup) elFused.push(`«${e.ref}» — ${e.fusedSup} (рядок ${row.m.line})`);
     } else elUnchecked.push(row.m.line);
     if (row.m.elementsMore && row.elements) elUnchecked.push(row.m.line);
     if (!quoted.has(row.m)) paraphrase.push(row.m.line);
@@ -805,7 +807,7 @@ function summaryOf(rep, items, unresolved) {
     date: rep.date,
     coverage: rep.coverage || null,
     acts: { mentions: items.length, problems: actProblems.length, problemLines: lines(actProblems.map((x) => x.line)), unchecked: unchecked.length, indexOnly: indexOnly.length },
-    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended), recount: elRecount.length, recountLines: lines(elRecount), lostSup: elLostSup.length, lostSupLines: lines(elLostSup) },
+    elements: { total: elTotal, missing: elMissing.length, missingLines: lines(elMissing), unchecked: elUnchecked.length, suspended: elSuspended.length, suspendedLines: lines(elSuspended), recount: elRecount.length, recountLines: lines(elRecount), lostSup: elLostSup.length, lostSupLines: lines(elLostSup), fusedSup: elFused },
     quotes: {
       total: qs.length,
       exact: qBy('exact').length,
@@ -867,6 +869,7 @@ export function summaryText(sm) {
     else if (e.recount) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу абзаців (наступний рядок).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
     if (e.lostSup) out.push(`⚠ Схоже, загублено маленьку цифру номера (17¹ → «17» чи «171»): ${e.lostSup}${linesText(e.lostSupLines)}. За написаним номером такого елемента немає, а з маленькою цифрою він є — перевірте номер за оригіналом документа.`);
+    if (e.fusedSup?.length) out.push(`• Номер без маленької цифри, як його пише база: ${e.fusedSup.slice(0, 5).join('; ')}${e.fusedSup.length > 5 ? `; ще ${e.fusedSup.length - 5}` : ''}. Перевірте, чи в документі маленька цифра є: копіювання з Word і PDF її зливає.`);
     if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — в елементі є виключені абзаци чи рядки пунктів («1) …»); перевірте, чи це ті абзаци.`);
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
     if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);

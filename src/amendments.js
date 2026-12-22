@@ -2225,8 +2225,8 @@ const digitSets = (ins) => [ins.supDigits || [], [...(ins.supDigits || []), ...(
 const tornNote = (digits) => (digits.length ? ` (поруч окремо стоїть ${digits.map((d) => `«${d}»`).join(', ')})` : '');
 
 /**
- * Єдиний варіант кроків із надрядковим номером («пункт 4» → «пункт 4¹»), за яким елемент знаходиться: його шлях або null. Абзац, який там є
- * лише разом із рядками пунктів (#197), теж може бути тим самим — тоді називаємо всі варіанти.
+ * Абзац із надрядковим номером вищого елемента («абзац третій пункту 4» → пункту 4¹) є, але там його лічать разом із рядками пунктів (#197):
+ * усі варіанти або null. Решту випадків пояснюють supRetry і supNote — вони зважають на цифри поруч і називають усі варіанти.
  */
 function supAlternative(doc, ins, steps) {
   const found = [];
@@ -2243,8 +2243,7 @@ function supAlternative(doc, ins, steps) {
       if (loc.found) found.push({ path: loc.path, changed: [alt[i]] });
     }
   }
-  // Єдиний варіант двозначний (2¹²) — його назве supRetry, і скаже, чи виконується там зміна.
-  if (!whole && (found.length !== 1 || !/-\d$/.test(found[0].changed[0].num))) return null;
+  if (!whole) return null;
   // Названо всі варіанти: до трьох — повним шляхом, більше — номерами («пункт 4¹, 4², 4³, 4⁴»).
   return found.length > 3 ? `кількох місцях (${supVariantsLabel(found)})` : `«${found.map((x) => x.path).join('», «')}»`;
 }
@@ -2254,7 +2253,7 @@ function supAlternative(doc, ins, steps) {
  * статті 166¹⁰»): що перевірити, або null. Викликається, коли жоден варіант не вибрано за самою зміною (supRetry); варіантів кілька —
  * названо всі. Немає без пояснення ще якогось елемента інструкції — це «немає такого елемента».
  */
-function supNote(doc, ins) {
+function supNote(doc, ins, { digitsOnly = false } = {}) {
   const notes = [];
   for (const target of [ins.target, ...(ins.targets || []), ins.insert?.after]) {
     const steps = (target || []).filter((s) => !['heading', 'sentence'].includes(s.type));
@@ -2262,7 +2261,7 @@ function supNote(doc, ins) {
     const r = refFor(doc, ins, steps);
     if (!r.ref) return null;
     const byDigits = digitSets(ins).map((digits) => lostSup(doc, r.ref, { digits })).find((x) => x?.byDigits.length);
-    const lost = byDigits || lostSup(doc, r.ref);
+    const lost = byDigits || (digitsOnly ? null : lostSup(doc, r.ref));
     if (!lost) return null;
     notes.push(`такий елемент є, якщо номер — ${lost.label}: можливо, у тексті загубилася маленька цифра номера${tornNote(lost.byDigits)}; перевірте номер за оригіналом документа${lost.rest ? `. З іншою маленькою цифрою він є ще тут: ${lost.rest}` : ''}`);
   }
@@ -3405,7 +3404,7 @@ function supRetry(doc, ins, draft, renumber) {
   if (!near.length) return null;
   const digits = digitSets(ins).length ? [...new Set(near.map((h) => h.sup))].filter((d) => digitSets(ins).at(-1).includes(d)) : [];
   const rest = hits.filter((h) => !near.includes(h));
-  return `у «${near.map((h) => h.path).join('», «')}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер${tornNote(digits)}; перевірте номер вручну${rest.length ? ` (виконується вона і з іншою маленькою цифрою: ${supVariantsLabel(rest)})` : ''}`;
+  return { byDigits: digits.length > 0, text: `у «${near.map((h) => h.path).join('», «')}» ця зміна виконується — можливо, у тексті загубився (чи злився з основним) надрядковий номер${tornNote(digits)}; перевірте номер вручну${rest.length ? ` (виконується вона і з іншою маленькою цифрою: ${supVariantsLabel(rest)})` : ''}` };
 }
 
 /** «двадцять перший» / «четвертий» → число або null. */
@@ -3766,9 +3765,14 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // надрядковий номер. Не стверджуємо помилку проєкту.
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
       const alt = supRetry(doc, ins, work, renumber);
-      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), alt] });
+      // Цифри поруч («2 10») складаються у два номери («частина 2² статті 166¹⁰»), а сама зміна виконується десь іще (166¹): названо за цифрами.
+      const pair = alt && !alt.byDigits && r.status === 'no_element' ? supNote(doc, ins, { digitsOnly: true }) : null;
+      if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), pair || alt.text] });
       else r = excludedRetry(doc, ins, work, renumber) || trailingRetry(doc, ins, work, renumber) || r;
     }
+    // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер» — нижче, разом з
+    // іншими причинами, чому «немає» не доведено.
+    const lostNote = r.status === 'no_element' ? supNote(doc, ins) : null;
     // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
     // окремо від рядка таблиці (або його немає зовсім): відсутність цифр у рядку ще не помилка проєкту.
     if (ins.column && r.status === 'no_words') {
@@ -3795,11 +3799,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const src = unsureAdded.find((p) => p.doc === docOf(ins) && p.path.length <= ins.target.length && pathKey(ins.target.slice(0, p.path.length)) === pathKey(p.path));
       if (src) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню зміну № ${src.n} до цього елемента не внесено — сервер не певен, що це той документ`] });
     }
-    // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер».
-    if (r.status === 'no_element') {
-      const note = supNote(doc, ins);
-      if (note) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), note] });
-    }
+    if (lostNote) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), lostNote] });
     // Інша зміна (не з того документа змін), результат якої залежить від тих змін (shadow — чернетка разом з ними): «можна застосувати»
     // лише без них (з ними — інша відповідь), помилка лише без них, «перевірте» без них і помилка з ними. Ні помилки, ні «можна
     // застосувати» тут не доведено — «не розпізнано». Однакова відповідь — правку для shadow беремо з shadow (shadowEdit).
