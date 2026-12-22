@@ -4,10 +4,10 @@
 
 import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
-import { RadaError } from './rada-client.js';
+import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { locate, namesNode, parseReference, parseStructure } from './structure.js';
+import { locate, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -74,7 +74,7 @@ const noteShown = (text) => {
   return t.length > 140 ? `${t.slice(0, 139)}…` : t;
 };
 function suspensionNote(node) {
-  const n = (node?.notes || []).find((x) => SUSPENDED_NOTE.test(String(x.text || '')));
+  const n = (node?.notes || []).find((x) => SUSPENDED_NOTE.test(noteText(x)));
   return n ? noteShown(n.text) : null;
 }
 
@@ -99,12 +99,12 @@ function suspendedNodes(doc) {
   const map = new Map();
   const walk = (x) => {
     for (const note of x.notes || []) {
-      const text = String(note.text || '');
+      const text = noteText(note);
       const steps = SUSPENDED_NOTE.test(text) && suspensionTarget(text);
       if (!steps) continue;
       for (let a = x; a && a.type !== 'body' && a.type !== 'attachment'; a = a.parent) {
         if (!namesNode(steps, a)) continue;
-        if (!map.has(a)) map.set(a, noteShown(text));
+        if (!map.has(a)) map.set(a, noteShown(note.text));
         break;
       }
     }
@@ -125,7 +125,7 @@ export function suspensionOf(doc, node) {
   const own = suspensionNote(node);
   if (own || !doc?.root || !node) return own;
   const map = suspendedNodes(doc);
-  for (let x = node; x; x = x.parent) if (map.has(x)) return map.get(x);
+  for (let x = node; x; x = x.host || x.parent) if (map.has(x)) return map.get(x);
   return null;
 }
 
@@ -268,6 +268,27 @@ const titleNote = (written, official) => {
   return titleKey(written) === titleKey(official) ? { same: true } : { same: false, official };
 };
 
+const OF_LIST = 'у реченні названо кілька актів, а в останньому дослівно такого тексту немає — звірте з іншими';
+const OF_LIST_NEAR = 'у реченні названо кілька актів, а в останньому є лише схожий текст — звірте з ним і з іншими';
+const NO_OLD = '; попередніх редакцій не переглянуто';
+
+/** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
+const NAME_REQUESTS = 2;
+
+/**
+ * Документ згадано цілком, без елемента («Порядку передачі …, затвердженого постановою …»): row.documents — офіційні назви документів,
+ * які має на увазі згадка. Лише точна назва в будь-якому відмінку; не збіглася — нічого не кажемо: елемента немає, перевіряти нічого.
+ */
+function nameDocuments(rows, doc) {
+  for (const row of rows) {
+    const pick = (names) => (names || []).map((name) => pickByExactTitle(doc.attachments, name)).filter(Boolean);
+    const one = pick(row.m.approvedFull)[0];
+    const docs = one && row.m.approvedDocs.length < 2 ? [one] : pick(row.m.approvedDocs);
+    if (!docs.length && one) docs.push(one);
+    if (docs.length) row.documents = docs.map((x) => x.titleText || x.heading);
+  }
+}
+
 /**
  * Головна функція.
  * @param {object} p
@@ -333,6 +354,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   // Бюджет перевіряється з урахуванням того, скільки ще чекати порталу: акт, що не встигне, — у наступний виклик
   // (перший акт виклику — завжди, щоб повторні виклики просувалися навіть при довгій черзі).
   const overBudget = (a) => now() - started + (client.estimateWaitMs?.(need(a)) ?? 0) > budgetMs;
+  // Повтор після помилки порталу (500, 502–504) — теж лише в межах бюджету; не вміщається — «не вдалося перевірити».
+  const mayRetry = retryInBudget({ client, started, budgetMs, now });
   for (const { a, cached } of order) {
     onProgress(done, order.length, `Перевірка: ${a.doc.title.slice(0, 80)}`);
     if (!cached && (stopReason || ((fetched > 0 || mayOverrun === false) && overBudget(a)))) {
@@ -341,23 +364,33 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     }
     if (!cached) fetched++;
     try {
-      const card = await client.getCard(a.nreg);
+      const card = await client.getCard(a.nreg, { mayRetry: mayRetry(a.needsText ? 1 : 0) });
       const s = summarizeCard(card);
       a.summary = s;
       a.edition = date ? editionAt(s.editions, date) : s.currentEdition;
       if (date && !a.edition) a.noEditionAtDate = true;
       if (a.needsText && a.edition) {
-        const { text: actText } = await client.getText(a.nreg, a.edition);
+        const { text: actText } = await client.getText(a.nreg, a.edition, { mayRetry: mayRetry() });
         const doc = parseStructure(actText);
+        nameDocuments(a.rows, doc);
         for (const row of a.rows) {
           // «пункту 3 1 § 33» — номер неоднозначний (розірваний надрядковий?): не перевіряємо, щоб не показати «є» для не того пункту.
           if (row.m.elementsUncertain) continue;
+          // «Порядку … Стратегії та Плану …, затвердженого …» — одна назва, якщо документ із такою повною назвою є.
+          const title = row.m.elementsDocFull && pickByExactTitle(doc.attachments, row.m.elementsDocFull) ? row.m.elementsDocFull : row.m.elementsDoc;
+          // «Пункту 5 Порядку … та Положення …, затвердженого …»: акт напевно затвердив лише Положення. Порядку з такою назвою в ньому
+          // немає — елемент не звідси, і «є» чи «немає» було б про інший документ.
+          if (row.m.elementsDocUnsure && !pickByExactTitle(doc.attachments, title)) {
+            const error = `серед документів, які затвердив цей акт, документа з точно такою назвою — «${title}» — не знайдено; звірте, чи цим актом його затверджено`;
+            row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
+            continue;
+          }
           row.elements = row.m.elements.map((ref) => {
-            const loc = locate(doc, ref, { title: row.m.elementsDoc });
-            // countNote — в елементі є виключені абзаци, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
+            const loc = locate(doc, ref, { title });
+            // countNote (count) — в елементі є виключені абзаци чи рядки пунктів, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
             return loc.found
-              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous) };
           });
         }
@@ -366,7 +399,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           for (const q of quotesOf.get(row) || []) {
             q.act = a;
             const actOnly = !row.m.elements.length;
-            const targets = (row.elements || []).filter((e) => e.found).map((e) => ({ label: e.path, toks: tokenize(e.text) }));
+            const targets = (row.elements || []).filter((e) => e.found).flatMap((e) => [e.text, e.count?.altText].filter(Boolean).map((t) => ({ label: e.path, toks: tokenize(t) })));
             q.targetLabels = targets.map((t) => t.label);
             if (!actOnly && !targets.length) {
               const unsure = row.elements?.some((e) => e.unverifiable);
@@ -375,6 +408,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             toks ??= docTokens(doc);
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
+            // «Частини шостої статті 8 Закону … та Порядку …, встановлено, що «…»»: цитата, найімовірніше, зі статті, названої перед Порядком, а
+            // порядки часто переказують закон. Схожий текст у Порядку — не доказ, що цитата неточна, але його показуємо.
+            if (q.ofList === 'element' && q.result.status === 'diff') q.result = { status: 'not_checked', reason: OF_LIST_NEAR + NO_OLD, diff: q.result.diff };
+            else if (q.ofList === 'element' && q.result.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST + NO_OLD };
           }
         }
       }
@@ -400,7 +437,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         }
         if (!cached) fetched++;
         try {
-          oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date)).text));
+          oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date, { mayRetry: mayRetry() })).text));
         } catch (err) {
           const msg = err instanceof RadaError ? err.message : String(err?.message || err);
           // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе.
@@ -419,6 +456,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       }
     }
   }
+  // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
+  for (const q of quotes) {
+    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST, oldSkipped: q.result.oldSkipped, oldError: q.result.oldError };
+  }
   // Цитати актів, які не вдалося перевірити (ліміт часу, помилка порталу, немає редакції на дату).
   for (const q of quotes) {
     if (q.result) continue;
@@ -428,6 +469,23 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       status: 'not_checked',
       reason: a.skipped === 'time' ? 'не перевірено в цьому виклику' : a.skipped ? String(a.skipped) : a.error ? `не вдалося перевірити: ${a.error}` : a.noEditionAtDate ? 'на дату перевірки акта ще не було' : 'не перевірено',
     };
+  }
+
+  // Документи, згадані цілком, — назвати, якщо текст акта заради елементів чи цитат не читали. Наприкінці, з часу, що лишився: з кешу —
+  // усі, з порталу — не більше NAME_REQUESTS текстів за виклик (у check_project — жодного: час спільний з іншими перевірками). Не
+  // прочиталося — просто не називаємо: назва — підказка, а не результат перевірки.
+  const toName = [...acts.values()].filter((a) => a.edition && !a.needsText && !a.error && a.rows.some((row) => row.m.approvedDocs));
+  let names = mayOverrun === null && !stopReason ? NAME_REQUESTS : 0;
+  for (const a of toName) {
+    if (!client.hasText(a.nreg, a.edition)) {
+      if (!names || now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs) continue;
+      names--;
+    }
+    try {
+      nameDocuments(a.rows, parseStructure((await client.getText(a.nreg, a.edition, { mayRetry: mayRetry() })).text));
+    } catch {
+      names = 0;
+    }
   }
 
   onProgress(order.length, order.length, 'Готово');
@@ -486,7 +544,7 @@ function rowView(row, acts) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
       // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ' (перевірте лічбу: перед ним є виключені абзаци)' : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте лічбу: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
         if (!e.found) issues.push(`елемент «${e.ref}» ${e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
@@ -503,7 +561,7 @@ function rowView(row, acts) {
       elements += `; ще ${m.elementsMore}: не перевірено`;
       issues.push(`елемент «${m.elementsRaw}» — перевірено перші ${m.elements.length} елементів переліку, ще ${m.elementsMore} не перевірено — звірте вручну`);
     }
-  }
+  } else if (row.documents) elements = `документ ${row.documents.map((x) => `«${short(x, 120)}»`).join(', ')}`;
   // «… статті 3 і додатка до Закону»: чи є в акті додаток, сервер у посиланні не перевіряє — так і пишемо, а не мовчимо.
   if (m.elementsAnnex) elements = `${elements === '—' ? '' : `${elements}; `}${m.elementsAnnex}: не перевірено (додатки в посиланнях сервер не шукає)`;
   let edition = '—';
@@ -570,7 +628,7 @@ function quoteView(q) {
     default:
       notes.push(`не перевірено — ${r.reason}`);
   }
-  if (r.status === 'diff' || r.status === 'absent') {
+  if (['diff', 'absent', 'not_checked'].includes(r.status)) {
     if (r.oldSkipped) notes.push(RETRY_OLD);
     else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError}`);
   }
@@ -790,7 +848,7 @@ export function summaryText(sm) {
     else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»).`);
     else if (e.recount) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу абзаців (наступний рядок).`);
     else out.push(`✔ Статті й пункти: ${e.total} — є в редакціях.`);
-    if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — перед ними є виключені; перевірте, чи це ті абзаци.`);
+    if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — в елементі є виключені абзаци чи рядки пунктів («1) …»); перевірте, чи це ті абзаци.`);
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
     if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);
   }

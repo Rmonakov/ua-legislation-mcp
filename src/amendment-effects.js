@@ -10,7 +10,7 @@ import { checkAmendments } from './check-amendments.js';
 import { resolveAll } from './check-references.js';
 import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
-import { RadaError } from './rada-client.js';
+import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
@@ -65,6 +65,7 @@ export async function checkAmendmentEffects({
   let total = 0;
   const overBudget = () => now() - started > budgetMs;
   const wouldOverrun = (need) => now() - started + (client.estimateWaitMs?.(need) ?? 0) > budgetMs;
+  const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
   const withTargets = acts.filter((e) => e.targets?.length);
   for (const e of withTargets) {
     const l = (e.linked = { state: linksState, ids: 0, inCard: null, notInIndex: 0, inactive: 0, eligible: 0, reviewed: [], skipped: 0, stopped: 0, overLimit: [], errors: [] });
@@ -110,11 +111,11 @@ export async function checkAmendmentEffects({
       if (!inCache) fetched++;
       onProgress(0, 1, `Наслідки змін: ${d.title.slice(0, 80)}`);
       try {
-        const card = await client.getCard(d.nreg);
+        const card = await client.getCard(d.nreg, { mayRetry: mayRetry(1) });
         const s = summarizeCard(card);
         const ed = s.currentEdition;
         if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
-        const { text: t } = await client.getText(d.nreg, ed);
+        const { text: t } = await client.getText(d.nreg, ed, { mayRetry: mayRetry() });
         const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed };
         l.reviewed.push(r);
         for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
@@ -232,8 +233,9 @@ function unverifiedChanges(res) {
       if (r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
       if (r.status === 'ok') return unsearched.has(ins.n);
       // Вставка посередині з документа «перевірте, чи це той документ» (#168, #172): номери наступних зсуваються, а посилань на них не шукали.
-      if (r.status === 'check_element' && (ins.docUnsure || r.docUnsure) && ins.op === 'insert_element') {
-        return Boolean(r.info?.mid || (r.info?.type === 'subpara' && r.info.pos < r.info.total)) && !res.rep.results.some((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === ins.n);
+      // Так само — коли непевна лише лічба абзаців (#197).
+      if (r.status === 'check_element' && (ins.docUnsure || r.docUnsure || r.wholeCount) && ins.op === 'insert_element') {
+        return Boolean(r.info?.mid || r.wholeCount || (r.info?.type === 'subpara' && r.info.pos < r.info.total)) && !res.rep.results.some((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === ins.n);
       }
       if (NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return false;
       return ins.op ? ELEMENT_OPS.has(ins.op) : mayTouchElement(ins.raw);

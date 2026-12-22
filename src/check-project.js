@@ -32,13 +32,13 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—',
   },
   // check_references: згадка акта
   mention: {
     kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
     elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»',
-    elementsDoc: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
+    elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
   },
   // check_references: який це акт
   resolved: { state: '«не розпізнав»', doc: '—', via: '«Скорочені назви актів»', candidates: '«можливо: …»', reason: '«не розпізнав»', issues: '«Виправити» або «Реєстрація в Мін’юсті»' },
@@ -54,7 +54,7 @@ export const REPORT_FIELDS = {
   // check_amendments: результат зміни
   change: {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
-    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', remap: '—',
+    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', remap: '—',
     docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
     shadowApplied: '«їх уже змінює попередня зміна»',
   },
@@ -130,8 +130,8 @@ function meter(client) {
     peekCard: (nreg) => client.peekCard(nreg),
     hasText: (nreg, edition) => client.hasText(nreg, edition),
     estimateWaitMs: (requests) => client.estimateWaitMs?.(requests) ?? 0,
-    getCard: (nreg) => guard(hasCard(nreg), () => client.getCard(nreg)),
-    getText: (nreg, edition) => guard(hasCard(nreg) && client.hasText(nreg, edition), () => client.getText(nreg, edition)),
+    getCard: (nreg, opts) => guard(hasCard(nreg), () => client.getCard(nreg, opts)),
+    getText: (nreg, edition, opts) => guard(hasCard(nreg) && client.hasText(nreg, edition), () => client.getText(nreg, edition, opts)),
   };
   return m;
 }
@@ -1095,7 +1095,7 @@ export function projectView(res) {
         if (e.countNote) {
           const own = twin && self.find((x) => x.kind === 'check_element' && x.changes.includes(twin.n));
           if (own) own.lines = uniq([...own.lines, m.line]);
-          else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote });
+          else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци' });
         }
         if (!unknown && !e.suspended && !e.countNote) elementsOk++;
         continue;
@@ -1289,7 +1289,7 @@ export function projectView(res) {
     // Лічба абзаців непевна: «такого тексту немає» — лише за лічбою сервера, тож помилкою цього не називаємо.
     const shaky = q.row?.elements?.some((e) => e.found && e.countNote);
     if (!todo || shaky) {
-      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? '. Але перед цим абзацом є виключені — можливо, рахували й їх, і йдеться про інший абзац' : ''}` });
+      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? `. Але лічба абзаців тут непевна (${q.row.elements.find((e) => e.found && e.countNote).count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про інший абзац` : ''}` });
       return;
     }
     addFix({ group: GROUP.reference, lines: [q.line], acts: [v.nreg].filter(Boolean), quotes: [v.quote], where: `${label(q.line) ? `${label(q.line)}, ` : ''}рядок ${q.line}: цитата ${inQuotes(v.quote, 100)}`, wrong: `${wrong}${later}`, todo });
@@ -1312,7 +1312,7 @@ export function projectView(res) {
   if (recount.length) {
     addSelf({
       kind: 'recount', lines: uniq(recount.map((x) => x.line)), acts: uniq(recount.map((x) => x.nreg)), title: 'Лічба абзаців', all: recount,
-      text: `${listed(recount, (x) => `рядок ${x.line} — ${x.element} (${actIn(x.nreg, 0, 60)}): сервер узяв ${inQuotes(x.text, 90)}`)}. Але перед ${recount.length > 1 ? 'цими абзацами' : 'цим абзацом'} є виключені: якщо рахувати й їх, номер указує на інший абзац. Перевірте, чи це ${recount.length > 1 ? 'ті абзаци' : 'той абзац'}`,
+      text: `${listed(recount, (x) => `рядок ${x.line} — ${x.element} (${actIn(x.nreg, 0, 60)}): сервер узяв ${inQuotes(x.text, 90)} (${x.short})`)}. За іншою лічбою номер може вказувати на інший абзац. Перевірте, чи це ${recount.length > 1 ? 'ті абзаци' : 'той абзац'}`,
     });
   }
   if (oddIssues.length) {
@@ -1389,7 +1389,7 @@ export function projectView(res) {
   if (loose.length) {
     addSelf({
       kind: 'quotes', lines: uniq(loose.map((x) => x.q.line)), acts: uniq(loose.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, які сервер не звірив',
-      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}`, (x) => x.q.line),
+      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? '. Попередню редакцію отримати не вдалося' : ''}`, (x) => x.q.line),
     });
   }
   // Стан акта, який не означає ні «чинний», ні «втратив чинність».

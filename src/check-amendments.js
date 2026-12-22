@@ -7,8 +7,8 @@ import { OP_LABEL, STATUS_LABEL, applyAll, findAttachment, headLines, nodeLines,
 import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-table.js';
 import { editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
-import { RadaError } from './rada-client.js';
-import { diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
+import { RadaError, retryInBudget } from './rada-client.js';
+import { countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
 const SHOW_TEXT = 700;
@@ -99,6 +99,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // Як у check_references: акт, якому ще чекати порталу довше, ніж лишилося бюджету, — у наступний виклик
   // (перший акт виклику — завжди). Потрібні запити: картка, якщо її немає в кеші, і текст редакції.
   const wouldOverrun = (a) => now() - started + (client.estimateWaitMs?.((client.peekCard(a.nreg) ? 0 : 1) + 1) ?? 0) > budgetMs;
+  const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
   for (const { a, cached } of order) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
     if (!cached && (stopReason || (fetched > 0 && wouldOverrun(a)))) {
@@ -106,17 +107,17 @@ export async function checkAmendments({ text, table = null, date = null, client,
     } else {
       if (!cached) fetched++;
       try {
-        const s = summarizeCard(await client.getCard(a.nreg));
+        const s = summarizeCard(await client.getCard(a.nreg, { mayRetry: mayRetry(1) }));
         a.summary = s;
         a.edition = editionOf(s);
         if (!a.edition) a.noEdition = true;
         else {
-          const doc = parseStructure((await client.getText(a.nreg, a.edition)).text);
+          const doc = parseStructure((await client.getText(a.nreg, a.edition, { mayRetry: mayRetry() })).text);
           a.structure = doc; // для порівняльної таблиці (make-table.js)
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
           a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
-          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget() });
+          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry() });
           for (const b of a.blocks || []) {
             const scope = b.attachment ? findAttachment(doc, b.attachment) : doc.root;
             if (!scope) {
@@ -164,7 +165,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
  * Майбутні редакції (пізніші за перевірену): чи змінюється в них кожен знайдений елемент — порівняння за eId, як у get_act_text.
  * Тексти майбутніх редакцій великі, тож лише в межах ліміту часу; що не встигли — так і кажемо.
  */
-export async function futureCheck({ client, a, doc, overBudget }) {
+export async function futureCheck({ client, a, doc, overBudget, mayRetry }) {
   const later = a.summary.editions.filter((e) => e.date !== a.edition && (isUndeterminedDate(e.date) || e.date > a.edition));
   if (!later.length) return [];
   const withEid = a.results.filter((r) => r.eId);
@@ -178,19 +179,20 @@ export async function futureCheck({ client, a, doc, overBudget }) {
       continue;
     }
     try {
-      const fdoc = parseStructure((await client.getText(a.nreg, String(e.date))).text);
+      const fdoc = parseStructure((await client.getText(a.nreg, String(e.date), { mayRetry })).text);
       const seen = new Set();
       for (const r of withEid) {
         if (seen.has(r.eId)) continue;
         seen.add(r.eId);
         const now = locate(doc, r.eId);
         const fut = locate(fdoc, r.eId);
-        // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є: «не вдалося перевірити», а не «немає» (правило 8).
-        if (!fut.found && unparsedHeading(doc, fdoc, r.eId)) f.unparsed.push(r.eId);
+        // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є, або його місце неоднозначне: «не вдалося перевірити», а не
+        // «немає» (правило 8).
+        if (countDiffers(now, fut) || (!fut.found && (fut.ambiguous || fut.unverifiable || unparsedHeading(doc, fdoc, r.eId)))) f.unparsed.push(r.eId);
         else if (!fut.found) f.missing.push(r.eId);
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
-      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, хоча рядки з ними в тексті є; перевірте вручну (get_act_text з edition і find)`;
+      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, виділив неоднозначно або лічба абзаців у ній непевна; перевірте вручну (get_act_text з edition і find)`;
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
     }
@@ -205,6 +207,14 @@ const LABEL = { ...STATUS_LABEL, not_checked: 'не перевірено в ць
 const short = (s, n = 140) => {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+// Елемент у звіті: скорочується назва документа, а не пояснення про перенумерацію (#185) — без нього незрозуміло, чому номер не такий,
+// як у проєкті. Формат пояснення задає applyAll (src/amendments.js, «r.ref = …»): зміниться там — змінити й тут.
+const RENUMBER_NOTE = [' (у тексті змін — ', ', з урахуванням перенумерації)'];
+const shortElement = (s, n = 90) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  const at = t.endsWith(RENUMBER_NOTE[1]) ? t.lastIndexOf(RENUMBER_NOTE[0]) : -1;
+  return at < 0 ? short(t, n) : short(t.slice(0, at), n) + t.slice(at);
 };
 const cell = (s) => String(s ?? '').replace(/\|/g, '/').replace(/\s+/g, ' ').trim();
 
@@ -366,12 +376,12 @@ export function reportText(v) {
   }
   if (v.items.length) {
     out.push('', '| № | Рядок | Акт | Елемент (eId) | Зміна | Результат |', '|---|---|---|---|---|---|');
-    for (const x of v.items) out.push(`| ${x.n} | ${x.line} | ${x.nreg || '—'} | ${cell(short(x.element, 90))}${x.eId ? ` (${x.eId})` : ''} | ${cell(x.op || '—')} | ${cell(x.label)} |`);
+    for (const x of v.items) out.push(`| ${x.n} | ${x.line} | ${x.nreg || '—'} | ${cell(shortElement(x.element))}${x.eId ? ` (${x.eId})` : ''} | ${cell(x.op || '—')} | ${cell(x.label)} |`);
   }
   const errs = v.items.filter((x) => ['no_element', 'no_words', 'many_words', 'numbering'].includes(x.status) || (x.status === 'ok' && x.problems.length));
   if (errs.length) {
     out.push('', 'Потребують уваги:');
-    for (const x of errs) out.push(`• № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${x.label} — ${x.problems.join('; ')}`);
+    for (const x of errs) out.push(`• № ${x.n} (рядок ${x.line}) — ${shortElement(x.element)}: ${x.label} — ${x.problems.join('; ')}`);
   }
   // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168) чи з офіційного тексту акта (inAct, #172): одна пара
   // назв — один рядок.
@@ -413,7 +423,7 @@ export function reportText(v) {
   const fut = v.items.filter((x) => x.future.length);
   if (fut.length) {
     out.push('', 'Майбутні редакції зачіпають змінювані елементи:');
-    for (const x of fut) out.push(`• № ${x.n} — ${short(x.element, 90)}: ${x.future.join('; ')}`);
+    for (const x of fut) out.push(`• № ${x.n} — ${shortElement(x.element)}: ${x.future.join('; ')}`);
   }
   const futErr = v.acts.flatMap((a) => a.future.filter((f) => f.error).map((f) => `${a.nreg}, ${f.edition}: ${f.error}`));
   const futMore = v.acts.filter((a) => a.future.some((f) => f.more)).map((a) => a.nreg);

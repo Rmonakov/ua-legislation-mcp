@@ -326,10 +326,63 @@ test('інструкції сервера: головне — у перших 51
   assert.ok(SERVER_INSTRUCTIONS.length + 1 + feedbackInstruction().length < 4096);
   // Правила, що раніше обрізалися на 4096 (наслідки змін, текст змін до власного проєкту, агрегатори), і решта підказок про інструменти.
   for (const s of ['Агрегатори', 'check_amendment_effects', 'draft_amendments', 'get_act_links', 'search_acts']) assert.ok(SERVER_INSTRUCTIONS.includes(s), s);
+  // «НЕМАЄ» від будь-якої перевірки — ще не зауваження: спершу find у тій самій редакції; помилився сервер — блок для розробників.
+  const rule6 = SERVER_INSTRUCTIONS.split('\n').find((l) => l.startsWith('6. '));
+  for (const s of ['НЕМАЄ', 'check_references', 'check_project', 'find', 'у тій самій редакції', 'зауваження не пиши', '«Для розробників сервера»', 'nreg', 'без тексту людини', 'перш ніж казати, що немає, чи писати зауваження', 'з урахуванням попередніх змін проєкту', 'Є на своєму місці дослівно — зауваження не пиши']) assert.ok(rule6.includes(s), s);
   // Навичка: «елемента немає» — лише після перегляду статті цілком.
   const base = fs.readFileSync(new URL('../skills/npa-ofitsiini-dzherela/SKILL.md', import.meta.url), 'utf8');
   assert.match(base, /спершу переглядаємо цілком статтю \(get_act_text з article\)/);
   assert.doesNotMatch(base, /не шукаємо його іншими способами/);
+});
+
+test('методики: «немає» від сервера — спершу перевірка пошуком і блок «Для розробників сервера», однаково в усіх темах', async () => {
+  const { GUIDE_TOPICS, guideText } = await import('../src/guides.js');
+  const sections = [];
+  for (const t of GUIDE_TOPICS) {
+    const text = guideText(t).replace(/\r\n/g, '\n');
+    const m = text.match(/\n## (\d+[а-я])\. («Немає» від сервера — спершу перевірити пошуком\n[\s\S]*?)(?=\n## )/u);
+    assert.ok(m, `${t}: розділ є`);
+    const [whole, num, body] = m;
+    assert.match(body, /get_act_text` з `find`/, t);
+    assert.match(body, /ту саму редакцію/, t);
+    assert.match(body, /зауваження не пишемо/, t);
+    assert.match(body, /«не перевірено», а не «немає» і не «є»/, t);
+    // Збіг у find — ще не ті самі слова: «протягом десяти» є і в «протягом десяти календарних днів», а регістру find не розрізняє.
+    const step = (re) => body.split('\n').find((l) => /^\d\. /.test(l) && re.test(l)) || '';
+    const search = step(/через `get_act_text` з `find`/);
+    assert.match(search, /не розрізняє великих і малих літер/, t);
+    assert.match(search, /коротший фрагмент та інші форми слів лише допомагають знайти місце/, t);
+    assert.match(search, /лише перші 40 збігів[^;]*уточнюємо фрагмент, а не робимо висновку «немає»/, t);
+    assert.doesNotMatch(body, /точний збіг/, t);
+    const wrong = step(/помилився сервер/);
+    assert.match(wrong, /сам елемент, а якщо йшлося про слова — саме ці слова, дослівно, з тими самими літерами й розділовими знаками/, t);
+    assert.match(wrong, /зауваження не пишемо/, t);
+    const other = step(/слова в елементі інші/);
+    assert.match(other, /форма, регістр, пропущене слово/, t);
+    assert.match(other, /сервер не помилився: зауваження пишемо й наводимо чинний текст/, t);
+    // Зразок блоку: рівно п'ять полів, без тексту людини.
+    const sample = body.match(/```\nДля розробників сервера\n([\s\S]*?)\n```/);
+    assert.ok(sample, `${t}: зразок блоку`);
+    assert.deepEqual(sample[1].split('\n').map((l) => l.split(':')[0]), ['- Інструмент', '- Акт (nreg)', '- Редакція', '- Елемент', '- Що показав find'], t);
+    assert.match(body, /Тексту людини в блоці немає/, t);
+    assert.match(body, /send_feedback/, t);
+    // Крок стоїть у порядку роботи, а не лише в окремому розділі.
+    assert.match(text.replace(whole, ''), new RegExp(`розділ(?:у|ом)? ${num}(?![\\p{L}\\d])`, 'u'), `${t}: посилання на розділ ${num}`);
+    sections.push(body.trim());
+  }
+  for (const s of sections) assert.equal(s, sections[0], 'текст розділу однаковий в усіх навичках');
+});
+
+test('методики кажуть про find правду: регістру не розрізняє, показує перші 40 збігів, а перевірка змін шукає слова дослівно', async () => {
+  const { findInText } = await import('../src/text.js');
+  const { findWords } = await import('../src/amendments.js');
+  const act = '1. Уповноважений орган розглядає заяву протягом десяти календарних днів.';
+  assert.equal(findInText(act, 'уповноважений орган').total, 1);
+  assert.equal(findWords(act, 'уповноважений орган').length, 0);
+  assert.equal(findInText(act, 'протягом десяти').total, 1);
+  assert.equal(findWords(act, 'протягом десяти днів').length, 0);
+  const many = findInText(Array.from({ length: 45 }, (_, i) => `${i + 1}. Заява.`).join('\n'), 'заява');
+  assert.deepEqual([many.total, many.matches.length], [45, 40]);
 });
 
 test('методики в сервері: кожна навичка доступна через get_guide, без заголовка YAML', async () => {
