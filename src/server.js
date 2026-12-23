@@ -253,7 +253,7 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry }, 
         continue;
       }
       if (countDiffers(r, f)) {
-        out.push(`• ${label}: не вдалося перевірити — ${r.count?.parts || f.count?.parts ? 'частини статті не пронумеровано, і номер частини непевний' : 'абзац з цим номером у ній є лише за іншою лічбою'}. ${f.countNote || r.countNote} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        out.push(`• ${label}: не вдалося перевірити — ${[r, f].some((x) => x.count?.kind === 'note') ? 'не видно, частина це статті чи продовження примітки' : r.count?.parts || f.count?.parts ? 'частини статті не пронумеровано, і номер частини непевний' : 'абзац з цим номером у ній є лише за іншою лічбою'}. ${f.countNote || r.countNote} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
         continue;
       }
       if (!f.found) {

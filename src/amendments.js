@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits } from './references.js';
-import { bareScope, childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, unsureLetters, excludedRows, wholeLines } from './structure.js';
+import { bareScope, childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unsureLetters, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -2324,6 +2324,9 @@ function find(doc, ins, steps) {
   // Затверджений документ не визначено — межа сервера (документ може бути додатком без «ЗАТВЕРДЖЕНО»), а не вада проєкту.
   if (r.error) return { found: false, error: r.error, ref: r.label, special: true };
   const loc = locate(doc, r.ref);
+  // Рядок після останнього підпункту: чий це абзац, не видно (#209) — спершу trailingRetry («перевірте, чи це той абзац»), інакше «не розпізнано».
+  // Так само рядок після примітки: частина статті чи продовження примітки (#210).
+  if (loc.found && ['tail', 'note'].includes(loc.count?.kind)) return { found: false, error: loc.countNote, ref: r.label, countDoubt: true };
   if (loc.found) return { ...loc, ref: r.label };
   // Частини статті без номерів, а якісь виключено (#208): «немає» не доведено — «не розпізнано» з поясненням, яка це може бути частина.
   if (loc.partsDoubt) return { found: false, error: loc.countNote, ref: r.label, special: true };
@@ -2628,11 +2631,11 @@ function trailingRetry(doc, ins, draft, renumber) {
   const host = locate(doc, r0.ref);
   const x = host.found ? host.node : null;
   // Лише останній дочірній елемент свого виду, і після нього в батьківському — рядки без нових дочірніх елементів.
-  const trailing = trailingLines(x);
-  if (!trailing) return null;
-  const parent = x.parent;
+  const tail = tailLines(x);
+  if (!tail || tail.parent !== x.parent) return null;
+  const { parent, lines: trailing } = tail;
   const n = Number(ins.target[i].num);
-  const k = n - x.own.length; // котрий рядок після пункту
+  const k = n - tail.from; // котрий рядок після пункту
   if (k < 1 || k > trailing.length) return null;
   const m = parent.own.findIndex((it) => it.n === trailing[k - 1].n) + 1;
   if (m < 1) return null;
@@ -2642,7 +2645,7 @@ function trailingRetry(doc, ins, draft, renumber) {
   if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте, чи це той абзац', warning: true, edit: null,
-    problems: [...(r.problems || []), `у тексті акта ${nameOf(x.type, x.num)} має ${x.own.length === 1 ? 'один абзац' : `абзаців: ${x.own.length}`}, а рядок після нього належить «${nodePath(parent)}» (там це абзац ${m}); якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`],
+    problems: [...(r.problems || []), `у тексті акта ${nameOf(x.type, x.num)} має ${tail.from === 1 ? 'один абзац' : `абзаців: ${tail.from}`}, а рядок після нього належить «${nodePath(parent)}» (там це абзац ${m}); якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`],
   });
 }
 
@@ -3129,6 +3132,19 @@ function applyInsert(doc, ins, draft, renumber = null) {
     const own = after && whole && partedArticle(parent) ? [] : ownLines(parent);
     const total = own.length;
     let pos = total;
+    // Після останнього підпункту стоять рядки, які можуть бути і його абзацами (#209): «після абзацу другого», «доповнити абзацом третім» — за
+    // такою лічбою місце є. Чия це лічба, вирішує людина.
+    const tail = tailLines(parent);
+    const at1 = after ? (after[after.length - 1].type === 'subpara' ? plainInt(after[after.length - 1].num) : null) : nums.length ? plainInt(nums[0]) - 1 : null;
+    const row = tail && at1 > total ? tail.lines[at1 - tail.from - 1] : null;
+    if (row && nums.every((x, k) => Number(x) === at1 + 1 + k)) {
+      const edit = { kind: 'after', line: row.n, add: contents };
+      const note = locate(doc, `${parent.eId}__subpara_${at1}`).countNote || `рядок «${snippetOf(row.text)}» стоїть після ${GEN[parent.type]} ${displayNum(parent.num)}`;
+      return result(ins, 'check_element', {
+        ...base, eId: tail.parent.eId, path: nodePath(tail.parent), oldText: draft.textOf(tail.parent), newText: draft.preview(edit, tail.parent), edit: null, ok: false, label: 'перевірте, чи це той абзац', warning: true,
+        problems: [note],
+      });
+    }
     if (after) {
       const a = after[after.length - 1];
       const at0 = a.type === 'subpara' && plainInt(a.num) > total ? locate(doc, `${parent.eId}__subpara_${a.num}`) : null;

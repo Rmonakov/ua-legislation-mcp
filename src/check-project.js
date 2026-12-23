@@ -1096,7 +1096,7 @@ export function projectView(res) {
         if (e.countNote) {
           const own = twin && self.find((x) => x.kind === 'check_element' && x.changes.includes(twin.n));
           if (own) own.lines = uniq([...own.lines, m.line]);
-          else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци', parts: e.count?.kind === 'parts' });
+          else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци', parts: ['parts', 'note'].includes(e.count?.kind) });
         }
         if (e.fusedSup) fusedSups.push({ line: m.line, nreg, element: refWords(e.ref), sup: e.fusedSup });
         if (!unknown && !e.suspended && !e.countNote && !e.fusedSup) elementsOk++;
@@ -1292,7 +1292,7 @@ export function projectView(res) {
     // Лічба абзаців непевна: «такого тексту немає» — лише за лічбою сервера, тож помилкою цього не називаємо.
     const shaky = q.row?.elements?.find((e) => e.found && e.countNote);
     if (!todo || shaky) {
-      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? `. Але лічба ${shaky.count?.kind === 'parts' ? 'частин' : 'абзаців'} тут непевна (${shaky.count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про ${shaky.count?.kind === 'parts' ? 'іншу частину' : 'інший абзац'}` : ''}` });
+      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? `. Але лічба ${['parts', 'note'].includes(shaky.count?.kind) ? 'частин' : 'абзаців'} тут непевна (${shaky.count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про ${['parts', 'note'].includes(shaky.count?.kind) ? 'іншу частину' : 'інший абзац'}` : ''}` });
       return;
     }
     addFix({ group: GROUP.reference, lines: [q.line], acts: [v.nreg].filter(Boolean), quotes: [v.quote], where: `${label(q.line) ? `${label(q.line)}, ` : ''}рядок ${q.line}: цитата ${inQuotes(v.quote, 100)}`, wrong: `${wrong}${later}`, todo });
@@ -1319,7 +1319,7 @@ export function projectView(res) {
     });
   }
   if (recount.length) {
-    const parts = recount.filter((x) => x.parts).length; // частини без номерів, серед яких є виключені (#208)
+    const parts = recount.filter((x) => x.parts).length; // частини без номерів, серед яких є виключені (#208), рядки після примітки (#210)
     const [many, one, those] = !parts ? ['абзаців', 'інший абзац', 'ті абзаци'] : parts === recount.length ? ['частин', 'іншу частину', 'ті частини'] : ['частин і абзаців', 'іншу частину чи абзац', 'ті частини й абзаци'];
     addSelf({
       kind: 'recount', lines: uniq(recount.map((x) => x.line)), acts: uniq(recount.map((x) => x.nreg)), title: `Лічба ${many}`, all: recount,

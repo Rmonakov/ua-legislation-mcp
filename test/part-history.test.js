@@ -83,7 +83,10 @@ test('історія змін статті без номерів частин: �
     assert.equal(parts.length, live.length, text);
     for (const [k, p] of parts.entries()) {
       total++;
-      if (p.partRange) continue;
+      if (p.partRange) {
+        assert.ok(live[k].num >= p.partRange[0] && live[k].num <= p.partRange[1], `«${live[k].text}» — частина ${live[k].num}, а межі ${p.partRange.join('–')}\n\n${text}`);
+        continue;
+      }
       certain++;
       assert.equal(p.num, String(live[k].num), `«${live[k].text}» — частина ${live[k].num}, а сервер певен, що ${p.num}\n\n${text}`);
     }
