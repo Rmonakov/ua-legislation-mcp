@@ -771,6 +771,12 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     // Поза статтями «б)» після «а)» розбір вкладає в «а)» (#187): рядок — абзац останньої літери, а не «а)».
     const last = prev.children[prev.children.length - 1];
     const node = isLetterNum(raw) && last && isLetterNum(last.rawNum) && continuesList(last, raw, excluded) ? last : prev;
+    // «а) …; / б) …: / 1) …: / а) …; / б) … . / Абзац. / в) …»: «в)» продовжує і вкладений перелік, і старший — чий абзац, не видно.
+    // Літери під попереднім числом («1) …: / а) …; / б) … . / 2) …: / а) …») — не старший перелік: числа після них тривають.
+    const at = parent.children.slice(0, -1).findLastIndex((x) => x.rawNum != null && isLetterNum(x.rawNum));
+    const older = parent.children.slice(0, Math.max(at, 0)).findLast((x) => x.rawNum != null && !isLetterNum(x.rawNum));
+    const outer = at >= 0 && !(older && continuesList(older, parent.children[at + 1].rawNum ?? '', excluded)) ? [parent.children[at], ...parent.children[at].children.slice(-1)] : [];
+    if (node !== prev && !isLetterNum(prev.rawNum) && outer.some((x) => x.rawNum != null && continuesList(x, raw, excluded))) return;
     if (!continuesList(node, raw, excluded) || (isLetterNum(raw) && skippedLetters(node.rawNum, raw).some((x) => !excluded.has(x)))) return;
     moveTail(parent, node);
   };
@@ -823,9 +829,14 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     const part = note.parent.children.findLast((x) => x.type === 'para');
     const last = part?.children[part.children.length - 1];
     const prev = type === 'para' ? part : last?.type === 'point' ? last : null;
-    const gone = new Set([note.parent, part, prev, note].flatMap((x) => x?.notes || []).flatMap((x) => (type === 'para' ? excludedParts(noteText(x)) : excludedPoints(noteText(x)))));
+    // «{Частину третю … виключено}» після «2) …» розбір чіпляє до останнього пункту частини.
+    const under = (x) => (x ? [...x.notes, ...under(x.children[x.children.length - 1])] : []);
+    const notes = type === 'para' ? [...note.parent.notes, ...under(part), ...note.notes] : [note.parent, part, prev, note].flatMap((x) => x?.notes || []);
+    const gone = new Set(notes.flatMap((x) => (type === 'para' ? excludedParts(noteText(x)) : excludedPoints(noteText(x)))));
     const more = prev?.rawNum != null && continuesList(prev, raw, gone);
-    const mine = note.list[type] == null ? raw === '1' : continuesList({ type, rawNum: note.list[type], parent: { children: [] } }, raw, gone);
+    // «Примітка. 1. … / {Пункт 2 примітки … виключено} / 3. …»: «2.» у примітці портал зве пунктом.
+    const goneHere = new Set([...gone, ...note.notes.flatMap((x) => excludedPoints(noteText(x)))]);
+    const mine = note.list[type] == null ? raw === '1' : continuesList({ type, rawNum: note.list[type], parent: { children: [] } }, raw, goneHere);
     const doubt = note.unsureRows.some((x) => x.type === type);
     if (more && !mine && !doubt) return 'article';
     // «{Частину третю … виключено}», «Примітка. 1. … / 2. … / 3. …»: частини 3 немає, тож «3.» і далі — перелік примітки.
@@ -1941,6 +1952,8 @@ export function tailLines(node) {
     const rest = x.parent.items.slice(at + 1);
     const next = rest.findIndex((it) => it.kind === 'child');
     const lines = (next < 0 ? rest : rest.slice(0, next)).filter((it) => it.kind === 'line' && !it.sample);
+    // «2) … . / Рада не може: / 1) …» — рядок починає новий перелік, а не продовжує пункт 2.
+    if (next >= 0 && /:$/.test(lines[lines.length - 1]?.text || '') && ['1', 'а'].includes(normalizeNum(rest[next].node.rawNum ?? ''))) lines.pop();
     if (at >= 0 && lines.length) return { from: (wholeLines(node) || node.own).length, parent: x.parent, lines, last: next < 0 };
     if (at < 0 || next >= 0) return null;
   }
@@ -2092,7 +2105,8 @@ function locateInNote(cur, steps) {
     if (!row && step.type === 'para' && parts.length && parts.every((c) => c.rawNum == null)) {
       // Рядки після першого, що не продовжують переліку примітки.
       const free = note.items.filter(isLine).filter((it, k, all) => k > 0 && !isNumbered(it.text) && !CONTINUES_PART.test(it.text) && !ENDS_LIST.test(all[k - 1].text) && !isNumbered(all[k - 1].text));
-      row = free[Number(step.num) - Number(parts[parts.length - 1].num) - 1];
+      // Виключені після останньої частини теж мають номери: «{Частину третю … виключено}» — рядок після примітки може бути четвертою.
+      row = free[Number(step.num) - Math.max(Number(parts[parts.length - 1].num), ...(article.partsGone?.keys() || [])) - 1];
     }
     if (!row) continue;
     const at = note.items.findIndex((it) => isLine(it) && it.n === row.n);
