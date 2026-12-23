@@ -3220,6 +3220,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (unsure) return result(ins, 'unrecognized', { ...base, problems: [`«${unsure})» у «${p.path}» уже є, але з тексту не видно, пункт це частини чи підпункт глибшого переліку — перевірте за офіційним текстом`] });
   const problems = [];
   const notes = [];
+  let proven = false; // помилка в номері, якого виключені частини не зсувають
   let excluded = null;
   // Номери виключених частин статті, де частини не пронумеровано, — з розбору (примітки пишуть їх словами).
   const gone = type === 'para' && parent.partsGone;
@@ -3228,6 +3229,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   for (const num of nums) {
     if (has(num)) {
       problems.push(`${nameOf(type, num)} уже є в «${p.path}»`);
+      if (!partsShifted(parent, plainInt(num))) proven = true;
       continue;
     }
     const sup = String(num).match(/^(\d+)-(\d+)$/);
@@ -3251,7 +3253,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
     }
   }
   // Проєкт міг рахувати лише чинні частини, а номерів у тексті немає: помилку не доведено (#208).
-  if (problems.length && gone) return result(ins, 'unrecognized', { ...base, problems: [...problems, `але частини цієї статті в тексті не пронумеровано, а серед них є виключені («${snippetOf([...gone.values()][0])}») — перевірте нумерацію за офіційним текстом`] });
+  if (problems.length && gone && !proven) return result(ins, 'unrecognized', { ...base, problems: [...problems, `але частини цієї статті в тексті не пронумеровано, а серед них є виключені («${snippetOf([...gone.values()][0])}») — перевірте нумерацію за офіційним текстом`] });
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
   if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
   // Новий стає перед першим чинним з більшим номером («статтею 4¹» — між статтями 4 і 5; відновлений на місці
@@ -3703,6 +3705,10 @@ function forkDraft(draft) {
   return copy;
 }
 
+/** Чи залежить номер якоїсь із частин 1–n (без номерів у тексті) від того, як рахувати виключені (#208): ті, що стоять далі, на нього не впливають. */
+const partsShifted = (parent, n) => Boolean(parent?.partsGone)
+  && parent.children.filter((c) => c.type === 'para').some((c, k) => Number(c.num) <= n && (c.partRange || Number(c.num) !== k + 1));
+
 /**
  * Частини статті в тексті не пронумеровано, якісь із них виключено, і номер названої частини примітки порталу не підтверджують (#208): за
  * лічбою лише чинних це інша частина. Ні «можна застосувати», ні помилки не доведено: «перевірте лічбу частин», до чернетки зміна не йде.
@@ -4098,7 +4104,7 @@ function checkRenumber(ins, byN) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але місце зміни № ${prev.ins.n} непевне: можливо, проєкт має на увазі інший елемент (наприклад, загубився надрядковий номер) або рахує абзаци інакше — перевірте вручну`] });
   }
   // Частини без номерів, серед яких є виключені (#208): проєкт міг рахувати лише чинні.
-  if ((prev.r.partsCount || (info.type === 'para' && info.parent?.partsGone)) && !countBad.length && shiftOk) {
+  if ((prev.r.partsCount || (info.type === 'para' && partsShifted(info.parent, Infinity))) && !countBad.length && shiftOk) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але частини цієї статті в тексті не пронумеровано, а серед них є виключені — перевірте, як рахувати частини`] });
   }
   // Пункти, виключені без перенумерації (лишилися примітки): примітки порталу рахують і їх, а скільки їх було рядків — не видно.

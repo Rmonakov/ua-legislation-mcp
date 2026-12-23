@@ -796,7 +796,8 @@ export function parseStructure(text, { bareArticles = null } = {}) {
   // або в переліку вже були рядки з великої. Інакше «;» могла лишитися від виключеного останнього рядка, а це — нова частина.
   const listItem = (para, t, i) => {
     if (!/[;,]$/.test(para.lastText || '')) return false;
-    if (/[;,]$/.test(t)) return true;
+    // «"найкращі" означає …», «0,56 долара США за …», «30 відсотків суми …» — і останній рядок такого переліку: з цього речення не починають.
+    if (/[;,]$/.test(t) || /^(?:["«“„]\p{Ll}|\d+(?:,\d+)?\s+\p{Ll})/u.test(t)) return true;
     for (let j = i - 1; j >= 0 && lines[j].kind === 'meta'; j--) if (/виключ|втрати/iu.test(lines[j].text)) return false;
     return para.own.slice(1).some((x) => /^\p{Lu}/u.test(x.text));
   };
