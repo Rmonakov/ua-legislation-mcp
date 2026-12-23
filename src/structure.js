@@ -216,8 +216,17 @@ function namedPart(text, article) {
   return other || words.some((w) => /^(?:замін|поділ|вважа)/iu.test(w)) ? null : Number(r.num);
 }
 
-/** Дата останнього закону, названого в примітці («від 05.07.2011», «від 26.12.92»), — РРРРММДД; дати немає — 0. */
-const noteDate = (text) => Math.max(0, ...[...text.matchAll(/(?<!\d)(\d\d)\.(\d\d)\.(\d{4}|\d\d)(?!\d)/gu)].map(([, d, m, y]) => Number(`${y.length === 2 ? 19 : ''}${y}${m}${d}`)));
+/**
+ * Коли частина мала номер, названий у примітці: дата останнього закону в ній («від 05.07.2011», «від 26.12.92») — РРРРММДД; дати немає — 0.
+ * «{Статтю 30 доповнено частиною четвертою … від 24.09.2008; із змінами … від 17.12.2024}» — номер дав перший закон. Такий номер частина дістала вже
+ * після виключень того самого закону (+0,5), а «{Частина третя … із змінами …}» може називати номер, який був до них.
+ */
+function noteDate(text) {
+  const dates = [...text.matchAll(/\sвід\s+(\d\d)\.(\d\d)\.(\d{4}|\d\d)(?!\d)/gu)].map(([, d, m, y]) => Number(`${y.length === 2 ? 19 : ''}${y}${m}${d}`));
+  if (!dates.length) return 0;
+  const added = text.split(/\sзгідно\s/iu)[0].match(/\s(?:доповнено|включено)\s+(?:\S+\s+)?\S+/iu);
+  return added ? dates[0] + (/\sчастин/iu.test(added[0]) ? 0.5 : 0) : Math.max(...dates);
+}
 
 /**
  * Номери частин статті, де самі частини не пронумеровано, а якісь виключено. Лічимо разом із виключеними; опори — номери, які називають
@@ -273,7 +282,9 @@ function countParts(article) {
   };
   // На скільки номер опори k менший за лічбу разом із виключеними; можливо від 0 (номери збережено) до lost (зайнято).
   const short = (k) => numAt(from) + k - from - marks[k].num;
-  const fits = (k) => short(k) >= 0 && short(k) <= lost(k);
+  // Виключена з номером у примітці сама собі номера не зсуває: рахуємо лише виключені перед нею.
+  const lostBefore = (k) => lost(k) - (marks[k].gone ? 1 : 0);
+  const fits = (k) => short(k) >= 0 && short(k) <= lostBefore(k);
   const lastGone = (k) => Math.max(-1, ...marks.slice(0, k).filter((m) => m.gone).map((m) => m.date || Infinity)); // дати немає — не порівняти
   // Новіша примітка називає номер, який уже дістала попередня частина: виключені могли-таки втратити номери, тож і прийняті досі номери — непевні.
   const doubt = (d) => {
@@ -290,14 +301,14 @@ function countParts(article) {
   let odd = []; // опори, з якими лічба не зійшлася
   for (const [i, k] of anchors.entries()) {
     const d = short(k);
-    if (fits(k)) count(k, (j) => [Math.min(lost(j), d), -Math.max(0, d - (lost(k) - lost(j)))]);
+    if (fits(k)) count(k, (j) => [Math.min(lost(j), d), -Math.max(0, d - (lostBefore(k) - lost(j)))]);
     else {
       // Частин у тексті менше, ніж каже примітка (розбір міг злити дві), але наступна опора з нею згодна: далі рахуємо від неї.
       const next = anchors[i + 1];
       const agrees = d < 0 && next != null && marks[next].num - marks[k].num === next - k;
       if (!agrees) {
         odd.push(k);
-        if (d > 0 && from >= 0 && marks[k].date > marks[from].date) doubt(d);
+        if (d > 0 && from >= 0 && marks[k].date >= marks[from].date) doubt(d);
         continue;
       }
       count(k - 1, (j) => [lost(j), -d]);
