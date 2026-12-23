@@ -222,7 +222,7 @@ const noteLaws = (text) => [...text.matchAll(/(?:№\s*(\S+)\s+)?від\s+(\d\d)
 
 /**
  * Номери частин статті, де самі частини не пронумеровано, а якісь виключено. Після виключення решта частин зберігає номери або закон перенумеровує
- * її — з тексту цього не видно. Тож перебираємо обидві можливості для кожного закону, що виключав частини, і лишаємо сумісні з усіма примітками, які
+ * її, на місце виключеної може стати нова — з тексту цього не видно. Тож перебираємо всі можливості (maybe) і лишаємо сумісні з усіма примітками, які
  * називають номер частини: виключеної («{Частину другу … виключено}») чи чинної, після якої стоять. Примітка називає номер на свій день: пізніших
  * виключень і доданих частин вона не знає. Усі можливості дають частині той самий номер — він певний. Різні — num найбільший (разом із виключеними),
  * partRange — [найменший, найбільший] (locatePart).
@@ -240,20 +240,22 @@ function countParts(article) {
       } else if (it.kind === 'note') {
         const text = noteText(it.note).trim();
         const laws = noteLaws(text);
+        // «… від 17.09.2020 - вводиться в дію з 24.01.2021» → 20210124: чи враховували зміну закони, ухвалені між цими днями, не видно.
+        const inForce = (s) => Math.max(...noteLaws(s.replace(/\sз\s+(?=\d\d\.)/gu, ' від ')).map((l) => l.date));
         const nums = EXCLUDED_PART_NOTE.test(text) ? excludedParts(text) : null;
         const last = marks.at(-1);
         if (nums) {
-          // «… від 17.09.2020 - вводиться в дію з 24.01.2021»: до того дня закони писали за старою нумерацією. Дати немає — не новіша жодна примітка.
-          const inForce = noteLaws(text.replace(/\sз\s+(?=\d\d\.)/gu, ' від ')).map((l) => l.date);
-          marks.push(...(nums.length ? nums : [null]).map((num) => ({ gone: true, num, date: laws.length ? Math.max(...inForce) : Infinity, law: laws.at(-1)?.law, text })));
+          // Дати немає — жодна примітка не новіша за виключення.
+          const { law, date: from } = laws.at(-1) || { date: Infinity };
+          marks.push(...(nums.length ? nums : [null]).map((num) => ({ gone: true, num, law, from, date: laws.length ? inForce(text) : from, text })));
         } else if (last?.part && laws.length) {
           // «{Статтю 30 доповнено частиною четвертою … від 24.09.2008; із змінами … від 17.12.2024}»: номер дав перший закон.
           const added = /\s(?:доповнено|включено)\s/iu.test(text.split(/\sзгідно\s/iu)[0]);
           const newPart = added && /^\{\s*(?:Статтю|До\s+статті|У\s+статтю)\s[^}]*?\s(?:доповнено|включено)\s+(?:\S+\s+)?частин/iu.test(text);
           const own = added ? laws[0] : laws.reduce((a, b) => (b.date > a.date ? b : a));
-          if (newPart) last.born = own.date;
-          const num = own.date > last.date ? namedPart(text, article) : null;
-          if (num != null) Object.assign(last, { num, date: own.date, law: own.law, added: newPart }); // найновіша з приміток до цієї частини
+          const num = namedPart(text, article);
+          if (newPart) Object.assign(last, { born: { law: own.law, from: own.date, date: inForce(text.split(';')[0]) }, bornNum: num });
+          if (num != null && own.date > last.date) Object.assign(last, { num, date: own.date, law: own.law, added: newPart }); // найновіша з приміток до цієї частини
         }
       }
     }
@@ -262,29 +264,60 @@ function countParts(article) {
   const gone = marks.filter((m) => m.gone);
   if (!gone.length) return;
 
+  // «{Частину другу … виключено}», а згодом «{До статті … включено частину другу …}»: нова частина могла стати на місце виключеної (і нову могли теж
+  // виключити).
+  // Номер у них той самий або — якщо між ними лише частини, додані пізніше, — будь-який: решту тим часом могли перенумерувати.
+  const fills = gone.flatMap((m) => {
+    const k = marks.indexOf(m);
+    const newer = (x) => (x.gone ? x.law !== m.law && x.date >= m.from : x.born?.date >= m.from);
+    const beside = (list) => list.slice(0, list.findIndex((x) => x.part && !newer(x)) >>> 0);
+    const near = [...beside(marks.slice(k + 1)), ...beside(marks.slice(0, k).reverse())];
+    const sameNum = (x) => m.num != null && (x.gone ? x.num : x.bornNum) === m.num;
+    return marks.filter((x) => x !== m && newer(x) && (sameNum(x) || (near.includes(x) && !(x.gone && x.num != null && m.num != null)))).map((x) => ({ m, x }));
+  });
   const lawOf = (m) => `${m.law}|${m.date}`;
-  // Чи знає примітка by про виключення m: її написано пізніше або той самий закон додав частину вже з новим номером.
-  const knows = (by, m) => by.date > m.date || Boolean(by.added && by.law && by.law === m.law && by.date === m.date);
-  // Номер рядка k на день примітки by (без неї — тепер), якщо закони lost перенумерували решту, а розбір з рядка step.at помилився на step.by.
-  const numAt = (k, by, { lost, step }) => {
+  // Чи враховує номер у примітці by іншу зміну x (виключену чи додану частину): враховує пізніша примітка і номер частини, яку той самий закон
+  // додав; частини, виключені одним законом, названо за нумерацією до нього. Інакше — не видно (той самий день, той самий закон, закон x ще не
+  // введено в дію): перебираємо обидві можливості для кожної пари законів (pairOf).
+  const written = (m) => (m.gone ? m.from : m.date);
+  const oneLaw = (by, x) => Boolean(x.law) && by.law === x.law;
+  const clear = (by, x) => (oneLaw(by, x) ? by.added || (by.gone && x.gone) : written(by) < x.from || written(by) > x.date);
+  const pairOf = (by, x) => `${by.law}|${written(by)}→${x.law}|${x.from}`;
+  const sees = (by, x, on) => (clear(by, x) ? (oneLaw(by, x) ? Boolean(by.added) : written(by) > x.date) : on.has(pairOf(by, x)));
+  // Виключену частину могли додати вже після старішої примітки (закон, що її виключив, уже її застав).
+  const late = gone.flatMap((m) => [...new Set(marks.slice(marks.indexOf(m) + 1).filter((by) => by.num != null && !oneLaw(by, m) && written(by) <= m.from).map(written))]
+    .map((after) => ({ m, after })));
+  // Номер рядка k на день примітки by (без неї — тепер). on — що вважаємо правдою: закони, які перенумерували решту; виключені частини, на місце
+  // яких стала нова; виключені частини, яких під час старіших приміток ще не було (слід такої вставки портал не лишає); step — де розбір помилився на
+  // одну частину.
+  const numAt = (k, by, { on, step }) => {
     let n = step && k >= step.at ? step.by : 0;
-    for (const [j, m] of marks.slice(0, k + 1).entries()) {
-      if (j < k && ((by && m.born > by.date) || (m.gone && lost.has(lawOf(m)) && (!by || knows(by, m))))) continue;
-      n++;
+    // Чи вже була частина на день примітки.
+    const there = (m) => {
+      if (!by || by === m || (m.gone && oneLaw(by, m))) return true;
+      if (!m.gone) return !m.born || sees(by, m.born, on);
+      return sees(by, m, on) || (!late.some((l) => l.m === m && l.after >= written(by) && on.has(l)) && fills.every((f) => f.x !== m || !on.has(f) || sees(by, f.m, on)));
+    };
+    for (const m of marks.slice(0, k)) {
+      const filled = fills.some((f) => f.m === m && on.has(f) && there(f.x));
+      if (!filled && there(m) && !(m.gone && on.has(lawOf(m)) && (!by || sees(by, m, on)))) n++;
     }
+    n++;
     return n;
   };
-  const laws = [...new Set(gone.map(lawOf))];
+  const changes = marks.flatMap((m) => (m.gone ? [[m, m]] : m.born ? [[m, m.born]] : []));
+  const pairs = marks.filter((by) => by.num != null).flatMap((by) => changes.filter(([m, x]) => m !== by && !clear(by, x)).map(([, x]) => pairOf(by, x)));
+  const maybe = [...new Set([...gone.map(lawOf), ...pairs]), ...fills, ...late];
   const solve = (steps) => {
     const out = [];
-    for (let bits = 0; bits < 2 ** laws.length; bits++) {
-      const lost = new Set(laws.filter((_, i) => bits & (1 << i)));
-      for (const step of steps) if (marks.every((m, k) => m.num == null || numAt(k, m, { lost, step }) === m.num)) out.push({ lost, step });
+    for (let bits = 0; bits < 2 ** maybe.length; bits++) {
+      const on = new Set(maybe.filter((_, i) => bits & (1 << i)));
+      for (const step of steps) if (marks.every((m, k) => m.num == null || numAt(k, m, { on, step }) === m.num)) out.push({ on, step });
     }
     return out;
   };
   // Жодна можливість не сумісна — розбір міг злити дві частини в одну (+1) чи поділити одну на дві (−1). «Частина друга» на першому рядку — наостанок.
-  const many = laws.length > 8;
+  const many = maybe.length > 10;
   let fits = many ? [] : solve([null]);
   if (!fits.length && !many) fits = solve(marks.flatMap((m, at) => (at ? [{ at, by: 1 }, ...(m.part ? [{ at, by: -1 }] : [])] : [])));
   if (!fits.length && !many) fits = solve([{ at: 0, by: 1 }]);
@@ -293,7 +326,7 @@ function countParts(article) {
   let prev = 0; // номер попередньої частини: двох частин з одним номером не буває
   for (const [k, m] of marks.entries()) {
     if (m.gone) {
-      article.partsGone.set(m.num ?? numAt(k, m, fits[0] || { lost: new Set() }), m.text);
+      article.partsGone.set(m.num ?? numAt(k, m, fits[0] || { on: new Set() }), m.text);
       continue;
     }
     const nums = fits.map((f) => numAt(k, null, f));
@@ -1898,7 +1931,7 @@ function locatePart(article, steps) {
     const r = locateIn(own, steps.slice(1));
     const alt = live && live !== own ? live : others[0];
     const countNote = [
-      `${intro} Якщо рахувати й виключені, як у примітках порталу, ${partName(n)} — ${quote(own)}${alt ? `, а якщо лише чинні, — ${quote(alt)}` : ''}.`,
+      `${intro} Якщо рахувати й виключені, як у примітках порталу, ${partName(n)} — ${quote(own)}${alt ? `, а ${alt === live ? 'якщо лише чинні,' : 'може бути й'} — ${quote(alt)}` : ''}.`,
       r.countNote, 'Перевірте, чи це та частина.'].filter(Boolean).join(' ');
     if (!r.found) return { ...r, countNote, partsDoubt: true };
     const altText = alt ? locateIn(alt, steps.slice(1)) : null;
@@ -1910,7 +1943,7 @@ function locatePart(article, steps) {
   const alt = live || others[0];
   return {
     found: false, at: article, want: steps[0], reason: 'not_found', available: availableText('para', parts), partsDoubt: true,
-    countNote: `${intro}${note && !named ? ` Якщо рахувати й виключені, це ${partName(n)}.` : ''}${alt ? ` Якщо рахувати лише чинні, ${partName(n)} — ${quote(alt)}.` : ''} Перевірте номер частини за офіційним текстом.`,
+    countNote: `${intro}${note && !named ? ` Якщо рахувати й виключені, це ${partName(n)}.` : ''}${alt ? (live ? ` Якщо рахувати лише чинні, ${partName(n)} — ${quote(alt)}.` : ` Можливо, її текст — у складі частини ${quote(alt)}.`) : ''} Перевірте номер частини за офіційним текстом.`,
   };
 }
 
