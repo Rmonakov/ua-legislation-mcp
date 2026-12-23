@@ -192,7 +192,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry }) {
         else if (!fut.found) f.missing.push(r.eId);
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
-      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, виділив неоднозначно або лічба абзаців чи частин у ній непевна; перевірте вручну (get_act_text з edition і find)`;
+      if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, виділив неоднозначно, лічба абзаців чи частин у ній непевна або інший лише текст одразу після елемента; перевірте вручну (get_act_text з edition і find)`;
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
     }

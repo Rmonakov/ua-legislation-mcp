@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
-import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, parseStructure, topLevelSummary, unparsedHeading } from './structure.js';
+import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
@@ -250,6 +250,10 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry }, 
       if (!f.found && f.unverifiable) {
         // У тій редакції перед ним є виключені (лишилися примітки), тож номер може бути за іншою лічбою, — це не «немає» (правило 8).
         out.push(`• ${label}: не вдалося перевірити. ${f.countNote || f.error} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      if (tailDiffers(r, f)) {
+        out.push(`• ${label}: не вдалося перевірити — сам елемент не змінюється, а текст одразу після нього — інший. ${(f.cutTail || r.cutTail).why} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
         continue;
       }
       if (countDiffers(r, f)) {
