@@ -216,28 +216,22 @@ function namedPart(text, article) {
   return other || words.some((w) => /^(?:замін|поділ|вважа)/iu.test(w)) ? null : Number(r.num);
 }
 
-/**
- * Коли частина мала номер, названий у примітці: дата останнього закону в ній («від 05.07.2011», «від 26.12.92») — РРРРММДД; дати немає — 0.
- * «{Статтю 30 доповнено частиною четвертою … від 24.09.2008; із змінами … від 17.12.2024}» — номер дав перший закон. Такий номер частина дістала вже
- * після виключень того самого закону (+0,5), а «{Частина третя … із змінами …}» може називати номер, який був до них.
- */
-function noteDate(text) {
-  const dates = [...text.matchAll(/\sвід\s+(\d\d)\.(\d\d)\.(\d{4}|\d\d)(?!\d)/gu)].map(([, d, m, y]) => Number(`${y.length === 2 ? 19 : ''}${y}${m}${d}`));
-  if (!dates.length) return 0;
-  const added = text.split(/\sзгідно\s/iu)[0].match(/\s(?:доповнено|включено)\s+(?:\S+\s+)?\S+/iu);
-  return added ? dates[0] + (/\sчастин/iu.test(added[0]) ? 0.5 : 0) : Math.max(...dates);
-}
+/** Закони, названі в примітці: «Закону № 586-VI від 24.09.2008», «від 26.12.92» → [{law, date: РРРРММДД}]. */
+const noteLaws = (text) => [...text.matchAll(/(?:№\s*(\S+)\s+)?від\s+(\d\d)\.(\d\d)\.(\d{4}|\d\d)(?!\d)/gu)]
+  .map(([, law, d, m, y]) => ({ law: law || null, date: Number(`${y.length === 2 ? 19 : ''}${y}${m}${d}`) }));
 
 /**
- * Номери частин статті, де самі частини не пронумеровано, а якісь виключено. Лічимо разом із виключеними; опори — номери, які називають
- * примітки: виключеної частини або чинної, після якої стоїть примітка, — якщо примітка новіша за виключення перед нею. Опора каже, чи виключені перед нею зберегли номери, чи їх зайняли наступні
- * («{Частину третю … виключено}», а після наступної — «{Частина третя …}»). Номер, який опори не підтверджують, — непевний: num — за лічбою
- * разом із виключеними, partRange — [найменший, найбільший можливий] (locatePart).
+ * Номери частин статті, де самі частини не пронумеровано, а якісь виключено. Після виключення решта частин зберігає номери або закон перенумеровує
+ * її — з тексту цього не видно. Тож перебираємо обидві можливості для кожного закону, що виключав частини, і лишаємо сумісні з усіма примітками, які
+ * називають номер частини: виключеної («{Частину другу … виключено}») чи чинної, після якої стоять. Примітка називає номер на свій день: пізніших
+ * виключень і доданих частин вона не знає. Усі можливості дають частині той самий номер — він певний. Різні — num найбільший (разом із виключеними),
+ * partRange — [найменший, найбільший] (locatePart).
  */
 function countParts(article) {
   const parts = article.children.filter((c) => c.type === 'para');
   if (!parts.length || parts.some((c) => c.rawNum != null)) return;
-  const marks = []; // за порядком у тексті: {part, num — з примітки, date — її} або {gone: true, num — з примітки чи null, date, text}
+  // За порядком у тексті: {part, num, date, law, added, born} або {gone: true, num, date, law, text}; num — з примітки або null.
+  const marks = [];
   const walk = (x) => {
     for (const it of x.items) {
       if (it.kind === 'child' && it.node.type !== 'note') {
@@ -245,82 +239,77 @@ function countParts(article) {
         walk(it.node);
       } else if (it.kind === 'note') {
         const text = noteText(it.note).trim();
+        const laws = noteLaws(text);
         const nums = EXCLUDED_PART_NOTE.test(text) ? excludedParts(text) : null;
-        const date = noteDate(text);
-        if (nums) marks.push(...(nums.length ? nums : [null]).map((num) => ({ gone: true, num, date, text })));
-        else if (marks.at(-1)?.part && date > marks.at(-1).date) {
-          const num = namedPart(text, article);
-          if (num != null) Object.assign(marks.at(-1), { num, date }); // найновіша з приміток до цієї частини
+        const last = marks.at(-1);
+        if (nums) {
+          // «… від 17.09.2020 - вводиться в дію з 24.01.2021»: до того дня закони писали за старою нумерацією. Дати немає — не новіша жодна примітка.
+          const inForce = noteLaws(text.replace(/\sз\s+(?=\d\d\.)/gu, ' від ')).map((l) => l.date);
+          marks.push(...(nums.length ? nums : [null]).map((num) => ({ gone: true, num, date: laws.length ? Math.max(...inForce) : Infinity, law: laws.at(-1)?.law, text })));
+        } else if (last?.part && laws.length) {
+          // «{Статтю 30 доповнено частиною четвертою … від 24.09.2008; із змінами … від 17.12.2024}»: номер дав перший закон.
+          const added = /\s(?:доповнено|включено)\s/iu.test(text.split(/\sзгідно\s/iu)[0]);
+          const newPart = added && /^\{\s*(?:Статтю|До\s+статті|У\s+статтю)\s[^}]*?\s(?:доповнено|включено)\s+(?:\S+\s+)?частин/iu.test(text);
+          const own = added ? laws[0] : laws.reduce((a, b) => (b.date > a.date ? b : a));
+          if (newPart) last.born = own.date;
+          const num = own.date > last.date ? namedPart(text, article) : null;
+          if (num != null) Object.assign(last, { num, date: own.date, law: own.law, added: newPart }); // найновіша з приміток до цієї частини
         }
       }
     }
   };
   walk(article);
-  if (!marks.some((m) => m.gone)) return;
+  const gone = marks.filter((m) => m.gone);
+  if (!gone.length) return;
+
+  const lawOf = (m) => `${m.law}|${m.date}`;
+  // Чи знає примітка by про виключення m: її написано пізніше або той самий закон додав частину вже з новим номером.
+  const knows = (by, m) => by.date > m.date || Boolean(by.added && by.law && by.law === m.law && by.date === m.date);
+  // Номер рядка k на день примітки by (без неї — тепер), якщо закони lost перенумерували решту, а розбір з рядка step.at помилився на step.by.
+  const numAt = (k, by, { lost, step }) => {
+    let n = step && k >= step.at ? step.by : 0;
+    for (const [j, m] of marks.slice(0, k + 1).entries()) {
+      if (j < k && ((by && m.born > by.date) || (m.gone && lost.has(lawOf(m)) && (!by || knows(by, m))))) continue;
+      n++;
+    }
+    return n;
+  };
+  const laws = [...new Set(gone.map(lawOf))];
+  const solve = (steps) => {
+    const out = [];
+    for (let bits = 0; bits < 2 ** laws.length; bits++) {
+      const lost = new Set(laws.filter((_, i) => bits & (1 << i)));
+      for (const step of steps) if (marks.every((m, k) => m.num == null || numAt(k, m, { lost, step }) === m.num)) out.push({ lost, step });
+    }
+    return out;
+  };
+  // Жодна можливість не сумісна — розбір міг злити дві частини в одну (+1) чи поділити одну на дві (−1). «Частина друга» на першому рядку — наостанок.
+  const many = laws.length > 8;
+  let fits = many ? [] : solve([null]);
+  if (!fits.length && !many) fits = solve(marks.flatMap((m, at) => (at ? [{ at, by: 1 }, ...(m.part ? [{ at, by: -1 }] : [])] : [])));
+  if (!fits.length && !many) fits = solve([{ at: 0, by: 1 }]);
+  const noParts = (from, to) => !marks.slice(from, to).some((m) => m.part);
   article.partsGone = new Map(); // номер виключеної частини → примітка
-  let from = -1; // остання опора
-  const numAt = (k) => (k < 0 ? 0 : marks[k].num);
-  // Скільки виключених до k могли втратити номер: що стоять перед самою опорою from і після неї.
-  const lost = (k) => {
-    let n = 0;
-    while (from - n >= 0 && marks[from - n].gone) n++;
-    return n + marks.slice(from + 1, k + 1).filter((m) => m.gone).length;
-  };
-  // Номери рядків після from до to; range(k) — на скільки номер може бути менший і більший за лічбу разом із виключеними.
-  const count = (to, range) => {
-    for (let k = from + 1; k <= to; k++) {
-      const m = marks[k];
-      const n = numAt(from) + k - from;
-      const [less, more] = range(k);
-      // Примітка номера не називає — він за лічбою разом із виключеними (мінус ті, що перед нею номер певно втратили).
-      if (m.gone) article.partsGone.set(m.num ?? (less === -more ? n - Math.max(0, less - 1) : n), m.text);
-      else {
-        m.part.num = String(less === -more ? n - less : n);
-        if (less !== -more) m.part.partRange = [n - less, n + more];
-      }
+  let prev = 0; // номер попередньої частини: двох частин з одним номером не буває
+  for (const [k, m] of marks.entries()) {
+    if (m.gone) {
+      article.partsGone.set(m.num ?? numAt(k, m, fits[0] || { lost: new Set() }), m.text);
+      continue;
     }
-  };
-  // На скільки номер опори k менший за лічбу разом із виключеними; можливо від 0 (номери збережено) до lost (зайнято).
-  const short = (k) => numAt(from) + k - from - marks[k].num;
-  // Виключена з номером у примітці сама собі номера не зсуває: рахуємо лише виключені перед нею.
-  const lostBefore = (k) => lost(k) - (marks[k].gone ? 1 : 0);
-  const fits = (k) => short(k) >= 0 && short(k) <= lostBefore(k);
-  const lastGone = (k) => Math.max(-1, ...marks.slice(0, k).filter((m) => m.gone).map((m) => m.date || Infinity)); // дати немає — не порівняти
-  // Новіша примітка називає номер, який уже дістала попередня частина: виключені могли-таки втратити номери, тож і прийняті досі номери — непевні.
-  const doubt = (d) => {
-    let gone = 0;
-    for (const m of marks.slice(0, from + 1)) {
-      if (m.gone) gone++;
-      else if (gone) {
-        const [min, max] = m.part.partRange || [Number(m.part.num), Number(m.part.num)];
-        m.part.partRange = [Math.min(min, Number(m.part.num) - Math.min(d, gone)), max];
-      }
-    }
-  };
-  const anchors = marks.flatMap((m, k) => (m.num != null && m.date > lastGone(k) ? [k] : []));
-  let odd = []; // опори, з якими лічба не зійшлася
-  for (const [i, k] of anchors.entries()) {
-    const d = short(k);
-    if (fits(k)) count(k, (j) => [Math.min(lost(j), d), -Math.max(0, d - (lostBefore(k) - lost(j)))]);
-    else {
-      // Частин у тексті менше, ніж каже примітка (розбір міг злити дві), але наступна опора з нею згодна: далі рахуємо від неї.
-      const next = anchors[i + 1];
-      const agrees = d < 0 && next != null && marks[next].num - marks[k].num === next - k;
-      if (!agrees) {
-        odd.push(k);
-        if (d > 0 && from >= 0 && marks[k].date >= marks[from].date) doubt(d);
-        continue;
-      }
-      count(k - 1, (j) => [lost(j), -d]);
-      if (marks[k].gone) article.partsGone.set(marks[k].num, marks[k].text);
-      else marks[k].part.num = String(marks[k].num);
-    }
-    from = k;
-    odd = [];
+    const nums = fits.map((f) => numAt(k, null, f));
+    const num = Math.max(prev + 1, ...(fits.length ? nums : [k + 1]));
+    prev = num;
+    if (!fits.length) nums.push(num, k + 2, Math.max(1, k - marks.slice(0, k).filter((x) => x.gone).length)); // примітки суперечать одна одній
+    // Злито дві: частина, якої бракує, — у попередній або в наступній (якщо в ній кілька рядків чи попередньої немає).
+    const roomy = noParts(0, k) || m.part.items.filter((it) => it.kind !== 'note').length > 1;
+    for (const f of fits) if (f.step?.by === 1 && (k < f.step.at ? noParts(k + 1, f.step.at) : roomy && noParts(f.step.at, k))) nums.push(num, numAt(f.step.at, null, f) - 1);
+    // Поділено зайве: де саме — примітки не кажуть, тож непевні й попередня частина, і всі після неї.
+    const split = fits.filter((f) => f.step?.by === -1);
+    if (split.some((f) => k >= f.step.at)) nums.push(num, Math.max(...nums) + 1);
+    const before = split.some((f) => k < f.step.at && noParts(k + 1, f.step.at));
+    m.part.num = String(num);
+    if (before || new Set(nums).size > 1) m.part.partRange = [Math.min(...nums), Math.max(...nums)];
   }
-  const less = Math.max(0, ...odd.map(short));
-  const more = Math.max(0, ...odd.map((k) => -short(k)));
-  count(marks.length - 1, (j) => [Math.max(less, lost(j)), more]);
 }
 
 // ─── Дерево ────────────────────────────────────────────────────────────────
