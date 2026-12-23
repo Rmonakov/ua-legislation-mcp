@@ -49,8 +49,8 @@ const ENDS_LIST = /[;:,]$/;
 const OPENS_LIST = /[^;.]$/;
 const ACT_KIND_RE = /^(ПОСТАНОВА|РОЗПОРЯДЖЕННЯ|НАКАЗ|УКАЗ|РІШЕННЯ|ЗАКОН УКРАЇНИ)$/;
 const ENDS_SENTENCE = /[.;:,!?]$/;
-// Санкція статті окремим рядком: «тягне за собою …», «тягнуть за собою …», «тягне накладення …».
-const SANCTION_RE = /^тягн(?:е|уть)\s/u;
+// Рядок статті, що не починає нової частини: з малої літери («тягне за собою …», «карається штрафом …», «забезпечення …;») чи з тире («- ведення …»).
+const CONTINUES_PART = /^(?:\p{Ll}|[-–—]\s*\p{L})/u;
 
 // Формула великими літерами («РЦ = ЗЦОД/КDDD,», «НЦ1 + НЦ2 + НЦ3») — не заголовок: інакше вона закривала б пункт
 // і наступні підпункти губилися.
@@ -193,9 +193,169 @@ function finalizeNumbers(scope) {
   };
   walk(scope);
   renumberSiblings(articles);
+  articles.forEach(countParts);
   for (const list of containers.values()) renumberSiblings(list);
   fixDottedPrefixes(scope);
   assignEids(scope, scope.eId);
+}
+
+// ─── Лічба частин без номерів (#208) ───
+// Після «{Частину другу статті 9 виключено …}» номери решти частин портал зазвичай не змінює: наступна — третя. Доказ — його ж примітки далі в статті:
+// «{Частина третя статті 9 …}», «{Статтю 9 доповнено частиною восьмою …}», номер наступної виключеної. Немає доказу — «перевірте». Примітка, не новіша за
+// виключення, — не доказ: її написали за старою нумерацією, а після виключення частини могли перенумерувати.
+
+/** Номер частини, після якої стоїть примітка: «{Частина п'ята статті 49 …}», «{Абзац другий частини п'ятої …}», «{Статтю 49 доповнено частиною п'ятою …}». */
+function namedPart(text, article) {
+  if (!/^\{\s*(?:Частин[ау]|Абзац|Пункт|Підпункт|Статтю\s+[\d-]+\s+доповнено|(?:До\s+статті|У\s+статтю)\s+[\d-]+\s+включено)\s/iu.test(text)) return null;
+  const words = text.replace(/^\{\s*/u, '').split(/\s(?:згідно|на\s+підставі|№)/iu)[0].split(/\s+/u);
+  const at = words.flatMap((w, k) => (kindOf(w) === 'para' ? [k] : []));
+  const r = at.length === 1 ? readNumber(words, at[0] + 1, 'para') : null;
+  if (!r || !/^\d+$/.test(r.num) || /,$/u.test(words[at[0] + r.used]) || LIST_WORDS.test(words[at[0] + r.used + 1] || '')) return null;
+  const digits = (x) => String(x ?? '').replace(/\D/gu, '');
+  const other = words.some((w, k) => kindOf(w) === 'article' && /^\d/.test(words[k + 1] || '') && digits(words[k + 1]) !== digits(article.rawNum));
+  return other || words.some((w) => /^(?:замін|поділ|вважа)/iu.test(w)) ? null : Number(r.num);
+}
+
+/** Закони, названі в примітці: «Закону № 586-VI від 24.09.2008», «від 26.12.92» → [{law, date: РРРРММДД}]. */
+const noteLaws = (text) => [...text.matchAll(/(?:№\s*(\S+)\s+)?від\s+(\d\d)\.(\d\d)\.(\d{4}|\d\d)(?!\d)/gu)]
+  .map(([, law, d, m, y]) => ({ law: law || null, date: Number(`${y.length === 2 ? 19 : ''}${y}${m}${d}`) }));
+
+/**
+ * Номери частин статті, де самі частини не пронумеровано, а якісь виключено. Після виключення решта частин зберігає номери або закон перенумеровує
+ * її, на місце виключеної може стати нова — з тексту цього не видно. Тож перебираємо всі можливості (maybe) і лишаємо сумісні з усіма примітками, які
+ * називають номер частини: виключеної («{Частину другу … виключено}») чи чинної, після якої стоять. Примітка називає номер на свій день: пізніших
+ * виключень і доданих частин вона не знає. Усі можливості дають частині той самий номер — він певний. Різні — num найбільший (разом із виключеними),
+ * partRange — [найменший, найбільший] (locatePart).
+ */
+function countParts(article) {
+  const parts = article.children.filter((c) => c.type === 'para');
+  if (!parts.length || parts.some((c) => c.rawNum != null)) return;
+  // За порядком у тексті: {part, num, date, law, added, born} або {gone: true, num, date, law, text}; num — з примітки або null.
+  const marks = [];
+  const walk = (x) => {
+    for (const it of x.items) {
+      if (it.kind === 'child' && it.node.type !== 'note') {
+        if (it.node.type === 'para') marks.push({ part: it.node, num: null, date: -1 });
+        walk(it.node);
+      } else if (it.kind === 'note') {
+        const text = noteText(it.note).trim();
+        const laws = noteLaws(text);
+        // «… від 17.09.2020 - вводиться в дію з 24.01.2021» → 20210124: чи враховували зміну закони, ухвалені між цими днями, не видно.
+        const inForce = (s) => Math.max(...noteLaws(s.replace(/\sз\s+(?=\d\d\.)/gu, ' від ')).map((l) => l.date));
+        const nums = EXCLUDED_PART_NOTE.test(text) ? excludedParts(text) : null;
+        const last = marks.at(-1);
+        if (nums) {
+          // Дати немає — жодна примітка не новіша за виключення.
+          const { law, date: from } = laws.at(-1) || { date: Infinity };
+          marks.push(...(nums.length ? nums : [null]).map((num) => ({ gone: true, num, law, from, date: laws.length ? inForce(text) : from, text })));
+        } else if (last?.part && laws.length) {
+          // «{Статтю 30 доповнено частиною четвертою … від 24.09.2008; із змінами … від 17.12.2024}»: номер дав перший закон.
+          const added = /\s(?:доповнено|включено)\s/iu.test(text.split(/\sзгідно\s/iu)[0]);
+          const newPart = added && /^\{\s*(?:Статтю|До\s+статті|У\s+статтю)\s[^}]*?\s(?:доповнено|включено)\s+(?:\S+\s+)?частин/iu.test(text);
+          const own = added ? laws[0] : laws.reduce((a, b) => (b.date > a.date ? b : a));
+          const num = namedPart(text, article);
+          if (newPart) Object.assign(last, { born: { law: own.law, from: own.date, date: inForce(text.split(';')[0]) }, bornNum: num });
+          if (num != null && own.date > last.date) Object.assign(last, { num, date: own.date, law: own.law, added: newPart }); // найновіша з приміток до цієї частини
+        }
+      }
+    }
+  };
+  walk(article);
+  const gone = marks.filter((m) => m.gone);
+  if (!gone.length) return;
+
+  // «{Частину другу … виключено}», а згодом «{До статті … включено частину другу …}»: нова частина могла стати на місце виключеної (і нову могли теж
+  // виключити).
+  // Між ними — лише виключені й додані пізніше. Номер у примітці може бути й інший: решту тим часом могли перенумерувати.
+  const fills = gone.flatMap((m) => {
+    const k = marks.indexOf(m);
+    const later = (x) => x.from > m.from || (x.from === m.from && parseInt(x.law, 10) > parseInt(m.law, 10));
+    const newer = (x) => (x.gone ? later(x) : x.born?.date >= m.from);
+    const beside = (list) => list.slice(0, list.findIndex((x) => x.part && !newer(x)) >>> 0);
+    const near = [...beside(marks.slice(k + 1)), ...beside(marks.slice(0, k).reverse())];
+    return near.filter((x) => newer(x) && !(x.gone && x.num != null && m.num != null && x.num !== m.num)).map((x) => ({ m, x }));
+  });
+  const lawOf = (m) => `${m.law}|${m.date}`;
+  // Чи враховує номер у примітці by іншу зміну x (виключену чи додану частину): враховує пізніша примітка і номер частини, яку той самий закон
+  // додав; частини, виключені одним законом, названо за нумерацією до нього. Інакше — не видно (той самий день, той самий закон, закон x ще не
+  // введено в дію): перебираємо обидві можливості для кожної пари законів (pairOf).
+  const written = (m) => (m.gone ? m.from : m.date);
+  const oneLaw = (by, x) => Boolean(x.law) && by.law === x.law;
+  const clear = (by, x) => (oneLaw(by, x) ? by.added || (by.gone && x.gone) : written(by) < x.from || written(by) > x.date);
+  const pairOf = (by, x) => `${by.law}|${written(by)}→${x.law}|${x.from}`;
+  const sees = (by, x, on) => (clear(by, x) ? (oneLaw(by, x) ? Boolean(by.added) : written(by) > x.date) : on.has(pairOf(by, x)));
+  // Виключену частину могли додати вже після старішої примітки (закон, що її виключив, уже її застав).
+  const late = gone.flatMap((m) => [...new Set(marks.slice(marks.indexOf(m) + 1).filter((by) => by.num != null && !oneLaw(by, m) && written(by) <= m.from).map(written))]
+    .map((after) => ({ m, after })));
+  // Номер рядка k на день примітки by (без неї — тепер). on — що вважаємо правдою: закони, які перенумерували решту; виключені частини, на місце
+  // яких стала нова; виключені частини, яких під час старіших приміток ще не було (слід такої вставки портал не лишає); step — де розбір помилився на
+  // одну частину.
+  const numAt = (k, by, { on, order, step }) => {
+    let n = step && k >= step.at ? step.by : 0;
+    // Чи вже була частина на день примітки.
+    const there = (m) => {
+      if (!by || by === m || (m.gone && oneLaw(by, m))) return true;
+      if (!m.gone) return !m.born || sees(by, m.born, on);
+      return sees(by, m, on) || (!late.some((l) => l.m === m && l.after >= written(by) && on.has(l)) && fills.every((f) => f.x !== m || !on.has(f) || sees(by, f.m, on)));
+    };
+    for (const m of order) {
+      if (m === marks[k]) break;
+      const filled = fills.some((f) => f.m === m && on.has(f) && there(f.x));
+      if (!filled && there(m) && !(m.gone && on.has(lawOf(m)) && (!by || sees(by, m, on)))) n++;
+    }
+    return n + 1;
+  };
+  const changes = marks.flatMap((m) => (m.gone ? [[m, m]] : m.born ? [[m, m.born]] : []));
+  const pairs = marks.filter((by) => by.num != null).flatMap((by) => changes.filter(([m, x]) => m !== by && !clear(by, x)).map(([, x]) => pairOf(by, x)));
+  const maybe = [...new Set([...gone.map(lawOf), ...pairs]), ...fills, ...late];
+  // Нова частина на місці виключеної рахується там, де стояла виключена, а не після інших виключених між ними; разом із нею — додані поруч.
+  const moveTo = (list, { m, x }) => {
+    const [i, j] = [list.indexOf(m), list.indexOf(x)];
+    const [from, to] = i < j ? [i + 1, j + 1] : [j, i];
+    const between = list.slice(from, to);
+    const moved = between.filter((y) => y.part || y === x);
+    const rest = between.filter((y) => !moved.includes(y));
+    return [...list.slice(0, from), ...(i < j ? [...moved, ...rest] : [...rest, ...moved]), ...list.slice(to)];
+  };
+  const solve = (steps) => {
+    const out = [];
+    for (let bits = 0; bits < 2 ** maybe.length; bits++) {
+      const on = new Set(maybe.filter((_, i) => bits & (1 << i)));
+      const taken = fills.filter((f) => on.has(f)); // одна нова частина — на одному місці, на одному місці — одна
+      if (new Set(taken.map((f) => f.x)).size < taken.length || new Set(taken.map((f) => f.m)).size < taken.length) continue;
+      const order = taken.reduce(moveTo, marks);
+      for (const step of steps) if (marks.every((m, k) => m.num == null || numAt(k, m, { on, order, step }) === m.num)) out.push({ on, order, step });
+    }
+    return out;
+  };
+  // Жодна можливість не сумісна — розбір міг злити дві частини в одну (+1) чи поділити одну на дві (−1). «Частина друга» на першому рядку — наостанок.
+  const many = maybe.length > 10;
+  let fits = many ? [] : solve([null]);
+  if (!fits.length && !many) fits = solve(marks.flatMap((m, at) => (at ? [{ at, by: 1 }, ...(m.part ? [{ at, by: -1 }] : [])] : [])));
+  if (!fits.length && !many) fits = solve([{ at: 0, by: 1 }]);
+  const noParts = (from, to) => !marks.slice(from, to).some((m) => m.part);
+  article.partsGone = new Map(); // номер виключеної частини → примітка
+  let prev = 0; // номер попередньої частини: двох частин з одним номером не буває
+  for (const [k, m] of marks.entries()) {
+    if (m.gone) {
+      article.partsGone.set(m.num ?? numAt(k, m, fits[0] || { on: new Set(), order: marks }), m.text);
+      continue;
+    }
+    const nums = fits.map((f) => numAt(k, null, f));
+    const num = Math.max(prev + 1, ...(fits.length ? nums : [k + 1]));
+    if (fits.length && !nums.includes(num)) nums.push(num);
+    prev = num;
+    if (!fits.length) nums.push(num, k + 2, Math.max(1, k - marks.slice(0, k).filter((x) => x.gone).length)); // примітки суперечать одна одній
+    // Злито дві: частина, якої бракує, — у попередній або в наступній (якщо в ній кілька рядків чи попередньої немає).
+    const roomy = noParts(0, k) || m.part.items.filter((it) => it.kind !== 'note').length > 1;
+    for (const f of fits) if (f.step?.by === 1 && (k < f.step.at ? noParts(k + 1, f.step.at) : roomy && noParts(f.step.at, k))) nums.push(num, numAt(f.step.at, null, f) - 1);
+    // Поділено зайве: де саме — примітки не кажуть, тож непевні й попередня частина, і всі після неї.
+    const split = fits.filter((f) => f.step?.by === -1);
+    if (split.some((f) => k >= f.step.at)) nums.push(num, Math.max(...nums) + 1);
+    const before = split.some((f) => k < f.step.at && noParts(k + 1, f.step.at));
+    m.part.num = String(num);
+    if (before || new Set(nums).size > 1) m.part.partRange = [Math.min(...nums), Math.max(...nums)];
+  }
 }
 
 // ─── Дерево ────────────────────────────────────────────────────────────────
@@ -334,6 +494,9 @@ function listBases(node) {
   }
   return bases;
 }
+
+/** Літери між from і to, які в переліках зазвичай є: «а» … «г» → б, в (без «ґ», «є», «і», «ї», «й», «ь», «щ», які часто пропускають). */
+const skippedLetters = (from, to) => [...LIST_LETTERS.slice(LIST_LETTERS.indexOf(normalizeNum(from)[0]) + 1, Math.max(LIST_LETTERS.indexOf(normalizeNum(to)[0]), 0))].filter((x) => !'ґєіїйьщ'.includes(x));
 
 /**
  * Чи продовжує номер raw перелік, останній елемент якого — node: «б» → «в» (літери бувають пропущені), 4 → 5, 54 → 54-1 → 54-2,
@@ -512,6 +675,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
   let chain = [root]; // відкриті елементи від scope донизу
   let numberedParts = false;
   let inNote = false;
+  let beforeNote = null; // відкриті елементи перед «Примітка. …»: нумерація статті може тривати й після неї (#210)
   let header = null; // заголовок затвердженого документа, що збирається
   let headerLines = []; // ті самі рядки з номерами — для опису без нумерованих пунктів
   let lastNote = null;
@@ -590,17 +754,59 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     touch(l.n);
   };
 
+  // Літери parent, які можуть бути старшим переліком щодо останнього числа. Літера під попереднім числом («1) …: / а) … . / Абзац. / б) …; / 2) …»:
+  // «б)» продовжує «а)» під «1)», а «2)» — «1)») розбором стоїть поруч із ним, але старшою не є. Так само «1) … . / Абзац: / а) …; / 2) …».
+  const olderLetters = (parent) => {
+    const kids = parent.children.filter((x) => x.rawNum != null);
+    const notes = (x) => [...x.notes, ...x.children.flatMap(notes)];
+    const excluded = new Set(notes(parent).flatMap((x) => excludedPoints(x.text)));
+    const out = [];
+    let under = null; // остання літера під попереднім числом
+    for (const [i, x] of kids.entries()) {
+      const inner = x.children[x.children.length - 1];
+      const letter = inner?.rawNum != null && isLetterNum(inner.rawNum) ? inner : null;
+      if (!isLetterNum(x.rawNum)) under = letter;
+      else {
+        const number = kids.slice(0, i).findLast((y) => !isLetterNum(y.rawNum));
+        const next = kids.slice(i).find((y) => !isLetterNum(y.rawNum));
+        const mine = under ? continuesList(under, x.rawNum, excluded) : normalizeNum(x.rawNum) === 'а';
+        if (mine && number && next && continuesList(number, next.rawNum, excluded)) under = letter || x;
+        else out.push(x, ...(letter ? [letter] : []));
+      }
+    }
+    return out;
+  };
+
   // Рядки між пунктами «4)» і «5)» однієї частини («4) підставу …; / У разі … / У разі … / 5) вимоги …») — абзаци пункту 4,
   // а не частини: перелік триває. Переносимо їх у попередній пункт, коли новий пункт іде за ним по порядку. Так само
   // з підпунктами в порядку чи положенні («16) … ст. 4493). / Невід'ємною частиною … / - вид … / 17) …»).
   const adoptBetween = (parent, raw) => {
     const prev = parent.children[parent.children.length - 1];
-    if (!prev || !['point', 'subpoint', 'item'].includes(prev.type) || !/^\d+$/.test(String(prev.rawNum)) || Number(raw) !== Number(prev.rawNum) + 1) return;
-    const at = parent.items.findIndex((it) => it.kind === 'child' && it.node === prev);
+    if (!prev || !['point', 'subpoint', 'item'].includes(prev.type) || prev.rawNum == null || prev.dotted) return;
+    // «5) … . / Абзац. / {Підпункт 6 … виключено} / 7) …», «5) … . / Абзац. / 5-1) …» — перелік теж триває. Абзац після «{Підпункт 6 … виключено}»
+    // стоїть уже за місцем підпункту 6: чий він, не видно (tailLines).
+    const gone = (x) => excludedPoints(x.text);
+    const lineAt = parent.items.findLast((it) => it.kind === 'line')?.n;
+    const order = (x) => (isLetterNum(raw) ? letterAt(String(x)[0]) : leadingInt(String(x)));
+    const between = (x) => isLetterNum(String(x)) === isLetterNum(raw) && order(x) > order(prev.rawNum) && order(x) < order(raw);
+    if ([...prev.notes, ...parent.notes].some((x) => x.n > prev.lineStart && x.n < lineAt && gone(x).some(between))) return;
+    const excluded = new Set([...prev.notes, ...parent.notes].flatMap(gone));
+    // Поза статтями «б)» після «а)» розбір вкладає в «а)» (#187): рядок — абзац останньої літери, а не «а)».
+    const last = prev.children[prev.children.length - 1];
+    const node = isLetterNum(raw) && last && isLetterNum(last.rawNum) && continuesList(last, raw, excluded) ? last : prev;
+    // «а) …; / б) …: / 1) …: / а) …; / б) … . / Абзац. / в) …»: «в)» продовжує і вкладений перелік, і старший — чий абзац, не видно.
+    if (node !== prev && !isLetterNum(prev.rawNum) && olderLetters(parent).some((x) => continuesList(x, raw, excluded))) return;
+    if (!continuesList(node, raw, excluded) || (isLetterNum(raw) && skippedLetters(node.rawNum, raw).some((x) => !excluded.has(x)))) return;
+    moveTail(parent, node);
+  };
+  // Рядки parent після його останнього елемента — абзаци prev: цього елемента або останнього вкладеного в ньому.
+  const moveTail = (parent, prev) => {
+    const at = parent.items.findIndex((it) => it.kind === 'child' && it.node === parent.children[parent.children.length - 1]);
     const tail = parent.items.slice(at + 1);
-    if (at < 0 || !tail.length || tail.some((it) => it.kind !== 'line' && it.kind !== 'note') || !tail.some((it) => it.kind === 'line')) return;
+    if (at < 0 || !tail.length || tail.some((it) => it.kind !== 'line' && it.kind !== 'note') || !tail.some((it) => it.kind === 'line')) return false;
     const moved = new Set(tail.filter((it) => it.kind === 'line').map((it) => it.n));
     parent.items.splice(at + 1);
+    prev.lastText = tail.findLast((it) => it.kind === 'line').text;
     parent.own = parent.own.filter((x) => !moved.has(x.n));
     const notes = new Set(tail.filter((it) => it.kind === 'note').map((it) => it.note));
     parent.notes = parent.notes.filter((x) => !notes.has(x));
@@ -611,6 +817,51 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       } else prev.notes.push(it.note);
       prev.lineEnd = Math.max(prev.lineEnd, it.n ?? it.note?.n ?? prev.lineEnd);
     }
+    return true;
+  };
+
+  // «5) … . / Абзац. / {Підпункт 5 пункту 20 доповнено абзацом …}», «{Абзац другий підпункту 5 …}»: чий це абзац, каже сама примітка порталу (#209).
+  const adoptNamed = (note) => {
+    const text = noteText(note);
+    const m = text.match(/^\{\s*(?:(Абзац\p{L}*)\s|(?:Під)?пункт\s)/iu);
+    if (!m || /виключен|втрати/iu.test(text) || (!m[1] && !/^[^№]*?\sдоповнено\s+(?:\S+\s+)?абзац/iu.test(text))) return;
+    const steps = noteOwners(text).reverse();
+    const parent = top();
+    const path = [];
+    for (let x = parent.children[parent.children.length - 1]; x && ['point', 'subpoint', 'item'].includes(x.type) && x.rawNum != null && !x.dotted; x = x.children[x.children.length - 1]) {
+      path.push(x);
+      if (namesNode(steps, x)) {
+        // «…;» — перелік у ньому триває. Поза статтями літера після відкритої літери стала б вкладеною (#187), тож літер не відкриваємо.
+        if (moveTail(parent, x) && ENDS_LIST.test(x.lastText) && (inArticle() || !isLetterNum(x.rawNum))) chain.push(...path);
+        return;
+      }
+      // Після вкладеного елемента вже є рядки вищого — межі між ними не видно.
+      if (x.items.slice(x.items.findIndex((it) => it.kind === 'child' && it.node === x.children[x.children.length - 1]) + 1).some((it) => it.kind === 'line')) return;
+    }
+  };
+
+  /**
+   * «Примітка. …» посеред статті: чиї «4. …», «9) …» після неї (#210). 'article' — продовжують нумерацію статті; 'note' — власний перелік
+   * примітки («Примітка. 1. … / 2. …»); 'unsure' — і те, й те можливе (частина 1, «Примітка. 1. …», «2. …») або номер пропущено.
+   */
+  const rowAfterNote = (note, type, raw) => {
+    const part = note.parent.children.findLast((x) => x.type === 'para');
+    const last = part?.children[part.children.length - 1];
+    const prev = type === 'para' ? part : last?.type === 'point' ? last : null;
+    // «{Частину третю … виключено}» після «2) …» розбір чіпляє до останнього пункту частини.
+    const under = (x) => (x ? [...x.notes, ...under(x.children[x.children.length - 1])] : []);
+    const notes = type === 'para' ? [...note.parent.notes, ...under(part), ...note.notes] : [note.parent, part, prev, note].flatMap((x) => x?.notes || []);
+    const gone = new Set(notes.flatMap((x) => (type === 'para' ? excludedParts(noteText(x)) : excludedPoints(noteText(x)))));
+    const more = prev?.rawNum != null && continuesList(prev, raw, gone);
+    // «Примітка. 1. … / {Пункт 2 примітки … виключено} / 3. …»: «2.» у примітці портал зве пунктом.
+    const goneHere = new Set([...gone, ...note.notes.flatMap((x) => excludedPoints(noteText(x)))]);
+    const mine = note.list[type] == null ? raw === '1' : continuesList({ type, rawNum: note.list[type], parent: { children: [] } }, raw, goneHere);
+    const doubt = note.unsureRows.some((x) => x.type === type);
+    if (more && !mine && !doubt) return 'article';
+    // «{Частину третю … виключено}», «Примітка. 1. … / 2. … / 3. …»: частини 3 немає, тож «3.» і далі — перелік примітки.
+    if (mine && gone.has(leadingInt(raw))) note.ownList[type] = true;
+    if (mine) return (more || doubt) && !note.ownList[type] ? 'unsure' : 'note';
+    return note.list[type] == null && prev?.rawNum != null && leadingInt(raw) > leadingInt(prev.rawNum) ? 'unsure' : 'note';
   };
 
   // «а) …: / 1) …: / а) …»: відкриті підпункт «1)» літерного пункту частини (sub) і літера під ним (item).
@@ -698,6 +949,16 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       levels = levels.slice(at + 1).filter((x) => raw !== 'а' || !isLetterNum(x.rawNum));
     }
     return null;
+  };
+
+  // «Національної поліції - …; / Державного бюро розслідувань - …;» — рядок переліку з великої літери: попередній закінчився на «;», а цей теж не останній
+  // або в переліку вже були рядки з великої. Інакше «;» могла лишитися від виключеного останнього рядка, а це — нова частина.
+  const listItem = (para, t, i) => {
+    if (!/[;,]$/.test(para.lastText || '')) return false;
+    // «"найкращі" означає …», «0,56 долара США за …», «30 відсотків суми …» — і останній рядок такого переліку: з цього речення не починають.
+    if (/[;,]$/.test(t) || /^(?:["«“„]\p{Ll}|\d+(?:,\d+)?\s+\p{Ll})/u.test(t)) return true;
+    for (let j = i - 1; j >= 0 && lines[j].kind === 'meta'; j--) if (/виключен|втрати/iu.test(lines[j].text)) return false;
+    return para.own.slice(1).some((x) => /^\p{Lu}/u.test(x.text));
   };
 
   // ─── Крапкова нумерація ───
@@ -798,6 +1059,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
         lastNote = { n: l.n, text: t };
         top().notes.push(lastNote);
         top().items.push({ kind: 'note', note: lastNote });
+        adoptNamed(lastNote);
       } else {
         lastNote.text += `\n${t}`;
       }
@@ -954,12 +1216,36 @@ export function parseStructure(text, { bareArticles = null } = {}) {
         continue;
       }
       if (inNote) {
-        addLine(top(), l);
-        continue;
+        const note = top();
+        const type = numberedParts && (m = t.match(PARA_RE)) ? 'para' : (m = t.match(POINT_RE)) ? 'point' : null;
+        const whose = type && rowAfterNote(note, type, m[1]);
+        if (whose !== 'article') {
+          if (type) {
+            note.list[type] = m[1];
+            if (type === 'para') note.list.point = null;
+            if (whose === 'unsure') note.unsureRows.push({ type, raw: m[1], n: l.n });
+          }
+          addLine(note, l);
+          continue;
+        }
+        // Нумерація статті триває: примітка кінчилася. Перед новим пунктом вона стоїть усередині частини — там її місце і в тексті.
+        inNote = false;
+        chain = beforeNote;
+        if (type === 'point') {
+          const part = chain.find((x) => x.type === 'para');
+          article.items = article.items.filter((it) => it.node !== note);
+          part.items.push({ kind: 'child', node: note });
+          note.inside = beforeNote[beforeNote.length - 1];
+        }
       }
       if (NOTE_RE.test(t)) {
+        beforeNote = chain.slice();
         popTo((x) => x.type === 'article');
         const note = makeNode('note', article.children.filter((c) => c.type === 'note').length + 1, null, l.n, article, scope);
+        // Власний перелік примітки («Примітка. 1. …», «Примітка 1. …») і рядки, про які не видно, чи це не частини або пункти статті.
+        note.list = { para: t.match(/^\p{L}+[\s.:]+(\d+)\.\s/u)?.[1] ?? null, point: t.match(/^\p{L}+[\s.:]+(\d+)\)/u)?.[1] ?? null };
+        note.ownList = {};
+        note.unsureRows = [];
         chain.push(note);
         addLine(note, l);
         inNote = true;
@@ -1030,14 +1316,10 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       if (numberedParts) {
         addLine(cur, l);
       } else if (cur.type === 'para' && /:$/.test(cur.lastText || '')) {
-        cur.listOpen = true;
         addLine(cur, l);
-      } else if (cur.type === 'para' && cur.listOpen && /[;,]$/.test(cur.lastText || '') && /^\p{Ll}/u.test(t)) {
-        // Ненумерований перелік після двокрапки («зобов'язана: / забезпечити …; / дотримуватися …») — абзаци тієї самої частини.
-        addLine(cur, l);
-      } else if (cur.type === 'para' && SANCTION_RE.test(t)) {
-        // Кодекс про адмінправопорушення: «Порушення … -» / «тягне за собою накладення штрафу …» — санкція є абзацом другим
-        // тієї самої частини, а не окремою частиною.
+      } else if (cur.type === 'para' && (CONTINUES_PART.test(t) || listItem(cur, t, i))) {
+        // Ненумерований перелік («зобов'язана: / забезпечити …; / дотримуватися …») і санкція («Порушення … -» / «тягне за собою …», «карається …») —
+        // абзаци тієї самої частини.
         addLine(cur, l);
       } else {
         popTo((x) => x.type === 'article');
@@ -1070,6 +1352,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     }
     if ((m = letterLine.match(LETTER_RE)) && chain.some((x) => x.type === 'point')) {
       const parent = popTo((x) => x.type === 'subpoint' || x.type === 'point');
+      adoptBetween(parent, m[1]);
       addLine(open(parent.type === 'subpoint' ? 'item' : 'subpoint', m[1], l.n, parent), l);
       continue;
     }
@@ -1380,6 +1663,8 @@ const LABEL_GEN = {
   para: 'частини', point: 'пункту', subpoint: 'підпункту', item: 'підпункту',
 };
 
+const LABEL_DAT = { para: 'частині', point: 'пункту', subpoint: 'підпункту', item: 'підпункту' };
+
 const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
 const toSup = (digits) => [...digits].map((d) => SUP_DIGITS[+d]).join('');
 
@@ -1663,20 +1948,42 @@ export function wholeLines(node) {
   walk(node);
   return dotted ? null : out;
 }
-const EXCLUDED_PART_NOTE = /^\{\s*Частин\p{L}+\s[^}]*?виключ/iu;
+/** Елементи, які називає початок примітки, від меншого до більшого, без абзаців: «{Абзац другий підпункту 5 пункту 20 виключено …}» → підпункт 5, пункт 20. */
+function noteOwners(text, from = 0) {
+  const words = text.replace(/^\{\s*/u, '').split(/\s(?:виключ|втрат|доповнено|із\s+змінами|в\s+редакції|згідно|на\s+підставі|№)/iu)[0].split(/\s+/);
+  const owners = [];
+  for (let k = from; k < words.length; k++) {
+    const type = kindOf(words[k]);
+    const r = type && type !== 'subpara' ? readNumber(words, k + 1, type) : null;
+    if (r) owners.push({ type, num: r.num });
+  }
+  return owners;
+}
+/**
+ * Рядки без номера після підпункту («5) … . / Абзац.»), який останній або після якого номер пропущено («9) …») чи почався новий перелік («1) …»): у дереві вони належать пункту,
+ * а можуть бути й абзацами підпункту — з тексту не видно (#209). → {from: скільки абзаців має сам елемент, parent, lines, last} або null.
+ */
+export function tailLines(node) {
+  const nested = ['point', 'subpoint', 'item'];
+  if (!node || node.dotted || node.rawNum == null || !nested.includes(node.type)) return null;
+  for (let x = node; nested.includes(x.type) && ['para', ...nested].includes(x.parent?.type); x = x.parent) {
+    const at = x.parent.items.findIndex((it) => it.kind === 'child' && it.node === x);
+    const rest = x.parent.items.slice(at + 1);
+    const next = rest.findIndex((it) => it.kind === 'child');
+    const lines = (next < 0 ? rest : rest.slice(0, next)).filter((it) => it.kind === 'line' && !it.sample);
+    if (at >= 0 && lines.length) return { from: (wholeLines(node) || node.own).length, parent: x.parent, lines, last: next < 0 };
+    if (at < 0 || next >= 0) return null;
+  }
+  return null;
+}
+const EXCLUDED_PART_NOTE = /^\{\s*Частин\p{L}+\s[^}]*?(?:виключен|(?<!№[^}]*)втрати\p{L}+\s+чинн)/iu;
 /**
  * Чи примітка про виключений пункт — про пункт усередині node. «{Пункт 2 частини другої … виключено}» розбір чіпляє до пункту 1, після
  * якого вона стоїть, але до абзаців пункту 1 вона не належить. Частина (не «пункт» прикінцевих положень) і стаття містять усі такі пункти.
  */
 function excludedInside(text, node) {
   if (node.type === 'article' || (node.type === 'para' && lawType(node) === 'para')) return true;
-  const words = text.split(/\s(?:виключ|втрат)/iu)[0].split(/\s+/);
-  const owners = [];
-  for (let k = 1; k < words.length; k++) {
-    const type = kindOf(words[k]);
-    const r = type && type !== 'subpara' ? readNumber(words, k + 1, type) : null;
-    if (r) owners.push({ type, num: r.num });
-  }
+  const owners = noteOwners(text, 1); // без самого виключеного пункту
   if (owners.some((o) => isNamed(o, node))) return true;
   // «{Підпункт 3 виключено …}» без номера пункту.
   return /^\{\s*підпункт/iu.test(text) && lawType(node) === 'point' && !owners.some((o) => o.type === 'point' || o.type === 'subpoint');
@@ -1710,9 +2017,12 @@ export function excludedRows(node) {
 export const rowsLabel = (node) => (node.type === 'article' ? 'рядками частин і пунктів («1. …», «1) …»)' : 'рядками пунктів («1) …», «а) …»)');
 /**
  * Той самий eId абзацу в двох редакціях знайдено за різними лічбами (в одній — без рядків пунктів, у другій — лише разом із ними): це різні
- * рядки, порівнювати їх не можна (#197). r, other — відповіді locate.
+ * рядки, порівнювати їх не можна (#197). Так само з частинами без номерів (#208): лише в одній із редакцій номер непевний (є виключені), і тексти різні —
+ * це може бути інша частина, а не зміна. Так само рядок після останнього підпункту (#209, tailLines) чи після примітки (#210, locateInNote). r, other — відповіді locate.
  */
-export const countDiffers = (r, other) => Boolean(r?.found && other?.found) && (r.count?.kind === 'whole') !== (other.count?.kind === 'whole');
+export const countDiffers = (r, other) => Boolean(r?.found && other?.found)
+  && ((r.count?.kind === 'whole') !== (other.count?.kind === 'whole')
+    || ((Boolean(r.count?.parts) !== Boolean(other.count?.parts) || (r.count?.kind === 'tail') !== (other.count?.kind === 'tail')) && !diffLines(r.text, other.text).same));
 
 /** Початок рядка для пояснень: «1) вигадані дані; …». */
 export const snippetOf = (text) => {
@@ -1748,6 +2058,93 @@ function excludedSubparaLines(cur, own, counted) {
 
 const COUNT_WHY = 'Сервер рахує лише чинні абзаци; примітки порталу й акти про зміни часто рахують і виключені — ';
 
+/** «третя», «двадцять друга» — або «частина 35», якщо слова немає. */
+const partName = (n) => nodeLabel({ type: 'para', num: String(n) });
+
+/**
+ * Частина статті без номерів, у якій є виключені (countParts): номер певний — null (шукаємо, як завжди). Непевний — знайдена частина із
+ * застереженням (countNote); названо виключену або номер, який частина має лише за іншою лічбою, — «не перевірено», а не «немає».
+ */
+function locatePart(article, steps) {
+  const n = Number(steps[0].num);
+  const parts = article.children.filter((c) => c.type === 'para');
+  const own = parts.find((c) => c.num === String(n)) || null;
+  if (!article.partsGone || !Number.isInteger(n) || (own && !own.partRange)) return null;
+  const others = parts.filter((c) => c !== own && c.partRange && n >= c.partRange[0] && n <= c.partRange[1]);
+  const note = article.partsGone.get(n);
+  if (!own && !others.length && !note) return null;
+  const named = Boolean(note) && (excludedParts(note) || []).includes(n); // «{Частину статті 5 виключено …}» номера не називає — його порахував сервер
+  // Виключена остання: чинної частини з таким номером немає за жодною лічбою.
+  if (!own && !others.length && !parts[n - 1]) {
+    return { found: false, at: article, want: steps[0], reason: 'not_found', available: `${named ? 'За приміткою порталу її виключено' : 'Останню частину виключено'}: «${snippetOf(note)}». ${availableText('para', parts)}` };
+  }
+  const quote = (c) => `«${snippetOf(c.own[0]?.text)}»`;
+  const live = parts[n - 1];
+  const gone = note || [...article.partsGone.values()][0];
+  const intro = `Частини цієї статті в тексті не пронумеровано${named ? `. За приміткою порталу ${partName(n)} виключена` : ', а серед них є виключені'}: «${snippetOf(gone)}».`;
+  if (own) {
+    const r = locateIn(own, steps.slice(1));
+    const alt = live && live !== own ? live : others[0];
+    const countNote = [
+      `${intro} Якщо рахувати й виключені, як у примітках порталу, ${partName(n)} — ${quote(own)}${alt ? `, а ${alt === live ? 'якщо лише чинні,' : 'може бути й'} — ${quote(alt)}` : ''}.`,
+      r.countNote, 'Перевірте, чи це та частина.'].filter(Boolean).join(' ');
+    if (!r.found) return { ...r, countNote, partsDoubt: true };
+    const altText = alt ? locateIn(alt, steps.slice(1)) : null;
+    return {
+      ...r, note: [r.note, countNote].filter(Boolean).join(' '), countNote,
+      count: { ...r.count, kind: r.count?.kind || 'parts', parts: true, short: [r.count?.short, 'у статті є виключені частини'].filter(Boolean).join('; '), ...(altText?.found && { altText: renderNode(altText.node).text }) },
+    };
+  }
+  const alt = live || others[0];
+  return {
+    found: false, at: article, want: steps[0], reason: 'not_found', available: availableText('para', parts), partsDoubt: true,
+    countNote: `${intro}${note && !named ? ` Якщо рахувати й виключені, це ${partName(n)}.` : ''}${alt ? (live ? ` Якщо рахувати лише чинні, ${partName(n)} — ${quote(alt)}.` : ` Можливо, її текст — у складі частини ${quote(alt)}.`) : ''} Перевірте номер частини за офіційним текстом.`,
+  };
+}
+
+const articleOf = (node) => (node.type === 'article' ? node : node.parent ? articleOf(node.parent) : null);
+const notesOf = (node) => (articleOf(node)?.children || []).filter((c) => c.type === 'note');
+const isUnder = (node, top) => node === top || Boolean(node.parent && isUnder(node.parent, top));
+
+/**
+ * Частини чи пункту в статті немає, а після «Примітка. …» стоїть рядок, який може бути ними (#210): «2. …» — і продовження «Примітка. 1. …»,
+ * і частина друга; рядок без номера — і абзац примітки, і нова частина. → знайдено із застереженням або null.
+ */
+function locateInNote(cur, steps) {
+  const [step, ...rest] = steps;
+  const article = cur.type === 'article' ? cur : null;
+  if (!(step.type === 'para' && article) && !(step.type === 'point' && (article || cur.type === 'para'))) return null;
+  const parts = articleOf(cur)?.children.filter((c) => c.type === 'para') || [];
+  if (step.type === 'point' && !article && parts[parts.length - 1] !== cur) return null;
+  for (const note of notesOf(cur)) {
+    const isLine = (it) => it.kind === 'line';
+    let row = note.unsureRows.find((x) => x.type === step.type && normalizeNum(x.raw) === normalizeNum(step.num));
+    if (!row && step.type === 'para' && parts.length && parts.every((c) => c.rawNum == null)) {
+      // Рядки після першого, що не продовжують переліку примітки.
+      const free = note.items.filter(isLine).filter((it, k, all) => k > 0 && !isNumbered(it.text) && !CONTINUES_PART.test(it.text) && !ENDS_LIST.test(all[k - 1].text) && !isNumbered(all[k - 1].text));
+      // Виключені після останньої частини теж мають номери: «{Частину третю … виключено}» — рядок після примітки може бути четвертою.
+      row = free[Number(step.num) - Math.max(Number(parts[parts.length - 1].num), ...(article.partsGone?.keys() || [])) - 1];
+    }
+    if (!row) continue;
+    const at = note.items.findIndex((it) => isLine(it) && it.n === row.n);
+    const ends = (it) => isLine(it) && (row.type === 'para' ? PARA_RE.test(it.text) : row.type === 'point' ? PARA_RE.test(it.text) || POINT_RE.test(it.text) : true);
+    let to = at + 1;
+    while (to < note.items.length && !ends(note.items[to])) to++;
+    const items = note.items.slice(at, to);
+    const own = items.filter(isLine).map((it) => ({ n: it.n, text: it.text }));
+    const node = {
+      type: step.type, num: String(step.num), rawNum: row.raw ?? null, eId: `${cur.eId}__${PREFIX[step.type]}_${normalizeNum(step.num)}`, heading: null,
+      lineStart: own[0].n, lineEnd: own[own.length - 1].n, own, items, children: [], notes: items.filter((it) => it.kind === 'note').map((it) => it.note), parent: cur, host: note,
+    };
+    const r = locateIn(node, rest);
+    const what = step.type === 'para' ? 'частина' : 'пункт';
+    const countNote = [`Рядок «${snippetOf(own[0].text)}» стоїть після «${snippetOf(note.own[0].text)}»: з тексту не видно, це ${nodeLabel(node)} чи продовження примітки.`, r.countNote, `Перевірте, чи це ${step.type === 'para' ? 'та' : 'той'} ${what}.`].filter(Boolean).join(' ');
+    if (!r.found) return { ...r, countNote, partsDoubt: true };
+    return { ...r, note: countNote, countNote, count: { kind: 'note', parts: true, short: 'рядок після примітки може бути й продовженням примітки' } };
+  }
+  return null;
+}
+
 function locateIn(scopeNode, steps) {
   let cur = scopeNode;
   let note = null;
@@ -1764,7 +2161,7 @@ function locateIn(scopeNode, steps) {
         const owners = new Map();
         const walk = (x) => {
           for (const it of x.items) {
-            if (it.kind === 'child') walk(it.node);
+            if (it.kind === 'child') it.node.type !== 'note' && walk(it.node);
             else if (it.kind === 'line' && !it.sample) owners.set(it, x);
           }
         };
@@ -1791,16 +2188,24 @@ function locateIn(scopeNode, steps) {
       const inWhole = Number.isInteger(n) && n > own.length ? whole?.[n - 1] : null;
       const byWhole = inWhole && !gone.some((x) => x <= inWhole.n) ? inWhole : null;
       const rows = rowsLabel(cur);
-      if (!byWhole && (!Number.isInteger(n) || n < 1 || n > own.length)) {
+      // «5) … . / Абзац.»: рядок після підпункту може бути і його абзацом, і абзацом пункту (#209).
+      const tail = !byWhole && n > own.length && !gone.length ? tailLines(cur) : null;
+      const late = tail?.lines[n - tail.from - 1];
+      if (!byWhole && !late && (!Number.isInteger(n) || n < 1 || n > own.length)) {
         // За лічбою з виключеними абзац з таким номером може бути — «немає» не доведено (правило 8).
         if (n > own.length && gone.length) {
           countNote = `${own.length ? `Чинних абзаців тут ${own.length}${whole ? ` (разом із рядками пунктів — ${whole.length})` : ''}` : 'Окремих чинних абзаців сервер тут не виділив'}, але є виключені (лишилися примітки). ${COUNT_WHY}за такою лічбою абзац з цим номером може бути. Звірте з офіційним текстом.`;
         }
         return { found: false, at: cur, want: step, reason: 'not_found', available: own.length ? `Абзаців у цьому елементі: ${own.length}${whole ? ` (разом із рядками пунктів — ${whole.length})` : ''}` : 'Окремих абзаців немає', countNote };
       }
-      const line = byWhole || own[n - 1];
+      const line = byWhole || late || own[n - 1];
       const other = !byWhole && whole?.[n - 1] && whole[n - 1].n !== line.n ? whole[n - 1] : null;
-      if (byWhole) {
+      if (late) {
+        const [mine, its] = [cur, tail.parent].map((x) => LABEL_GEN[lawType(x)]);
+        const after = `${tail.last ? 'останнього ' : ''}${mine}`;
+        countNote = `Рядок «${snippetOf(line.text)}» стоїть після ${after} («${snippetOf(cur.own[0]?.text)}»): з тексту не видно, це абзац цього ${mine} чи вже ${its} ${displayNum(tail.parent.num)}. Перевірте, чи це той абзац.`;
+        count = { kind: 'tail', short: `рядок після ${after} може належати й ${LABEL_DAT[lawType(tail.parent)]}` };
+      } else if (byWhole) {
         countNote = `Якщо рахувати абзаци разом із ${rows}, як у примітках порталу, це «${snippetOf(line.text)}», а без них ${own.length ? `абзаців тут ${own.length}` : 'окремих абзаців тут немає'}. Перевірте, чи це той абзац.`;
         count = { kind: 'whole', short: cur.type === 'article' ? 'рахунок по всій статті, разом із рядками частин' : 'рахунок разом із рядками пунктів' };
       } else if (other) {
@@ -1820,7 +2225,7 @@ function locateIn(scopeNode, steps) {
       }
       const items = [{ kind: 'line', n: line.n, text: line.text }];
       // Примітки про зміни, що стоять одразу після абзацу, стосуються саме його.
-      const host = byWhole ? line.host : ownerOf(line);
+      const host = byWhole ? line.host : late ? tail.parent : ownerOf(line);
       const at = host.items.findIndex((it) => it.kind === 'line' && it.n === line.n);
       // Перед абзацом є виключені абзаци, від яких лишилися примітки: примітки порталу й акти про зміни часто рахують і їх
       // — тоді «абзац N» інший. Не видаємо одну лічбу за безсумнівну (правило 8).
@@ -1833,12 +2238,28 @@ function locateIn(scopeNode, steps) {
       const sub = {
         type: 'subpara', num: String(n), rawNum: null, eId: `${cur.eId}__subpara_${n}`, heading: null,
         lineStart: line.n, lineEnd: line.n, own: [{ n: line.n, text: line.text }], items, children: [], notes: items.filter((it) => it.kind === 'note').map((it) => it.note), parent: cur,
-        ...(byWhole && { host }), // пункт, у якому стоїть рядок (номер — за лічбою parent)
+        ...((byWhole || late) && { host }), // елемент, у якому стоїть рядок (номер — за лічбою parent)
       };
       cur = sub;
       continue;
     }
+    if (step.type === 'para' && cur.type === 'article') {
+      const r = locatePart(cur, steps.slice(si));
+      if (r) return r;
+    }
+    // «Примітка до пункту 3 частини першої статті 46» — примітка посеред частини (#210).
+    if (step.type === 'note' && cur.type !== 'article') {
+      const inside = notesOf(cur).filter((x) => x.inside && isUnder(x.inside, cur));
+      if (inside.length === 1) {
+        cur = inside[0];
+        continue;
+      }
+    }
     const { all, found } = findChild(cur, step);
+    if (!found.length) {
+      const r = locateInNote(cur, steps.slice(si));
+      if (r) return r;
+    }
     // «Прикінцеві положення» статтею закону: елементи «1.», «3¹.» закон називає пунктами, а в розборі вони — частини
     // (стаття з нумерацією «N.»). «Пункт 8 статті 17» — це її «8.», а не «8)» усередині «6.» (той — «підпункт 8 пункту 6»).
     // В іншій статті — лише якщо пунктів у ній немає зовсім.
@@ -2128,7 +2549,7 @@ function locateAsWritten(doc, parsed, title) {
     if (!r.found) {
       const where = r.at.type === 'body' ? (doc.attachments.length ? 'В основному тексті' : 'У тексті') : `У «${nodePath(r.at)}»`;
       const what = r.reason === 'ambiguous' ? `${stepLabel(r.want)} — неоднозначно` : `немає: ${stepLabel(r.want)}`;
-      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, ambiguous: r.reason === 'ambiguous', ...(r.countNote && { countNote: r.countNote, unverifiable: true }) };
+      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, ambiguous: r.reason === 'ambiguous', ...(r.countNote && { countNote: r.countNote, unverifiable: true }), ...(r.partsDoubt && { partsDoubt: true }) };
     }
     const { text, notes } = renderNode(r.node);
     const inDoc = chosen && doc.attachments.length >= 2 ? docName(r.node) : null;
@@ -2294,12 +2715,15 @@ function excludedParts(note) {
   if (!EXCLUDED_PART_NOTE.test(note)) return [];
   const out = [];
   let range = false;
-  for (const w of note.replace(/^\{\s*\S+\s+/u, '').split(/[\s,]+/u)) {
-    if (/^[-–—]$/u.test(w)) range = true;
-    else if (/^(?:і|й|та)$/iu.test(w)) range = false;
+  const words = note.replace(/^\{\s*\S+\s+/u, '').split(/[\s,]+/u);
+  for (let i = 0; i < words.length; i++) {
+    if (/^[-–—]$/u.test(words[i])) range = true;
+    else if (/^(?:і|й|та)$/iu.test(words[i])) range = false;
     else {
-      const n = ordinalValue(w);
+      const r = readNumber(words, i, 'para'); // і «двадцять четверту»
+      const n = r && /^\d+$/.test(r.num) ? Number(r.num) : null;
       if (!n) break;
+      i += r.used - 1;
       for (let k = range && out.length ? out[out.length - 1] + 1 : n; k <= n; k++) out.push(k);
       range = false;
     }

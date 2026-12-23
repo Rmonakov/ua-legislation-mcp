@@ -32,7 +32,7 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців»', count: '«Лічба абзаців» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців» чи «Лічба частин»', count: '«Лічба абзаців» чи «Лічба частин» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
   },
   // check_references: згадка акта
   mention: {
@@ -54,7 +54,7 @@ export const REPORT_FIELDS = {
   // check_amendments: результат зміни
   change: {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
-    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', remap: '—',
+    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', remap: '—',
     docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
     shadowApplied: '«їх уже змінює попередня зміна»',
   },
@@ -1096,7 +1096,7 @@ export function projectView(res) {
         if (e.countNote) {
           const own = twin && self.find((x) => x.kind === 'check_element' && x.changes.includes(twin.n));
           if (own) own.lines = uniq([...own.lines, m.line]);
-          else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци' });
+          else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци', parts: ['parts', 'note'].includes(e.count?.kind) });
         }
         if (e.fusedSup) fusedSups.push({ line: m.line, nreg, element: refWords(e.ref), sup: e.fusedSup });
         if (!unknown && !e.suspended && !e.countNote && !e.fusedSup) elementsOk++;
@@ -1290,9 +1290,9 @@ export function projectView(res) {
     }[r.status];
     const [wrong, todo] = unknown || !say ? [unknown || `сервер позначив її «${v.label || r.status}»`, null] : say();
     // Лічба абзаців непевна: «такого тексту немає» — лише за лічбою сервера, тож помилкою цього не називаємо.
-    const shaky = q.row?.elements?.some((e) => e.found && e.countNote);
+    const shaky = q.row?.elements?.find((e) => e.found && e.countNote);
     if (!todo || shaky) {
-      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? `. Але лічба абзаців тут непевна (${q.row.elements.find((e) => e.found && e.countNote).count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про інший абзац` : ''}` });
+      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? `. Але лічба ${['parts', 'note'].includes(shaky.count?.kind) ? 'частин' : 'абзаців'} тут непевна (${shaky.count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про ${['parts', 'note'].includes(shaky.count?.kind) ? 'іншу частину' : 'інший абзац'}` : ''}` });
       return;
     }
     addFix({ group: GROUP.reference, lines: [q.line], acts: [v.nreg].filter(Boolean), quotes: [v.quote], where: `${label(q.line) ? `${label(q.line)}, ` : ''}рядок ${q.line}: цитата ${inQuotes(v.quote, 100)}`, wrong: `${wrong}${later}`, todo });
@@ -1319,9 +1319,11 @@ export function projectView(res) {
     });
   }
   if (recount.length) {
+    const parts = recount.filter((x) => x.parts).length; // частини без номерів, серед яких є виключені (#208), рядки після примітки (#210)
+    const [many, one, those] = !parts ? ['абзаців', 'інший абзац', 'ті абзаци'] : parts === recount.length ? ['частин', 'іншу частину', 'ті частини'] : ['частин і абзаців', 'іншу частину чи абзац', 'ті частини й абзаци'];
     addSelf({
-      kind: 'recount', lines: uniq(recount.map((x) => x.line)), acts: uniq(recount.map((x) => x.nreg)), title: 'Лічба абзаців', all: recount,
-      text: `${listed(recount, (x) => `рядок ${x.line} — ${x.element} (${actIn(x.nreg, 0, 60)}): сервер узяв ${inQuotes(x.text, 90)} (${x.short})`)}. За іншою лічбою номер може вказувати на інший абзац. Перевірте, чи це ${recount.length > 1 ? 'ті абзаци' : 'той абзац'}`,
+      kind: 'recount', lines: uniq(recount.map((x) => x.line)), acts: uniq(recount.map((x) => x.nreg)), title: `Лічба ${many}`, all: recount,
+      text: `${listed(recount, (x) => `рядок ${x.line} — ${x.element} (${actIn(x.nreg, 0, 60)}): сервер узяв ${inQuotes(x.text, 90)} (${x.short})`)}. За іншою лічбою номер може вказувати на ${one}. Перевірте, чи це ${recount.length > 1 ? those : parts ? 'та частина' : 'той абзац'}`,
     });
   }
   if (oddIssues.length) {
