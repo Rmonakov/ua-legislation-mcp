@@ -2382,7 +2382,7 @@ const nestedSubparaHint = (num, text) => `Якщо рахувати абзаци
 function parentNode(doc, ins) {
   if (ins.target?.length) {
     const loc = find(doc, ins, ins.target);
-    return loc.found ? { node: loc.node, path: loc.path, ref: loc.ref } : { error: loc.error, ref: loc.ref, special: loc.special };
+    return loc.found ? { node: loc.node, path: loc.path, ref: loc.ref } : { error: loc.error, ref: loc.ref, special: loc.special, countDoubt: loc.countDoubt };
   }
   if (ins.attachment) {
     const r = refFor(doc, ins, []);
@@ -2447,7 +2447,7 @@ function ownLines(node) {
     const out = [];
     const walk = (x) => {
       for (const it of x.items) {
-        if (it.kind === 'child') walk(it.node);
+        if (it.kind === 'child') it.node.type !== 'note' && walk(it.node); // «Примітка. …» усередині частини (#210) — не її абзаци
         else if (it.kind === 'line' && !it.sample) out.push({ n: it.n, text: it.text }); // зразок оформлення — не абзац
       }
     };
@@ -2630,7 +2630,7 @@ function trailingRetry(doc, ins, draft, renumber) {
   if (r0.error) return null;
   const host = locate(doc, r0.ref);
   const x = host.found ? host.node : null;
-  // Лише останній дочірній елемент свого виду, і після нього в батьківському — рядки без нових дочірніх елементів.
+  // Рядки батьківського елемента одразу після цього — до наступного дочірнього.
   const tail = tailLines(x);
   if (!tail || tail.parent !== x.parent) return null;
   const { parent, lines: trailing } = tail;
@@ -3109,7 +3109,7 @@ function insertDotted({ ins, parent, type, nums, contents, draft, base }) {
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
-  if (p.error) return result(ins, p.special ? 'unrecognized' : 'no_element', { ref: p.ref, problems: [p.error] });
+  if (p.error) return result(ins, p.special ? 'unrecognized' : 'no_element', { ref: p.ref, problems: [p.error], ...(p.countDoubt && { countDoubt: true }) });
   const { type, nums, count, after } = ins.insert;
   // «Доповнити статтею 5» указ, де статті записано «1. …» без слова «Стаття»: сусідні статті — з другого розбору.
   const parent = (type === 'article' && bareScope(doc, p.node)) || p.node;

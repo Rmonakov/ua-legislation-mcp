@@ -495,6 +495,9 @@ function listBases(node) {
   return bases;
 }
 
+/** Літери між from і to, які в переліках зазвичай є: «а» … «г» → б, в (без «ґ», «є», «і», «ї», «й», «ь», «щ», які часто пропускають). */
+const skippedLetters = (from, to) => [...LIST_LETTERS.slice(LIST_LETTERS.indexOf(normalizeNum(from)[0]) + 1, Math.max(LIST_LETTERS.indexOf(normalizeNum(to)[0]), 0))].filter((x) => !'ґєіїйьщ'.includes(x));
+
 /**
  * Чи продовжує номер raw перелік, останній елемент якого — node: «б» → «в» (літери бувають пропущені), 4 → 5, 54 → 54-1 → 54-2,
  * злиті надрядкові 2 → 21 (= 2¹) → 3; 2 → 4 — лише коли пункт 3 названо в примітках виключеним (excluded).
@@ -757,12 +760,19 @@ export function parseStructure(text, { bareArticles = null } = {}) {
   const adoptBetween = (parent, raw) => {
     const prev = parent.children[parent.children.length - 1];
     if (!prev || !['point', 'subpoint', 'item'].includes(prev.type) || prev.rawNum == null || prev.dotted) return;
-    // «5) … . / {Підпункт 6 … виключено} / Абзац. / 7) …», «5) … . / Абзац. / 5-1) …» — перелік теж триває.
-    const excluded = new Set([...prev.notes, ...parent.notes].flatMap((x) => excludedPoints(x.text)));
-    if (!continuesList(prev, raw, excluded)) return;
+    // «5) … . / Абзац. / {Підпункт 6 … виключено} / 7) …», «5) … . / Абзац. / 5-1) …» — перелік теж триває. Абзац після «{Підпункт 6 … виключено}»
+    // стоїть уже за місцем підпункту 6: чий він, не видно (tailLines).
+    const gone = (x) => excludedPoints(x.text);
+    const lineAt = parent.items.findLast((it) => it.kind === 'line')?.n;
+    const order = (x) => (isLetterNum(raw) ? letterAt(String(x)[0]) : leadingInt(String(x)));
+    const between = (x) => isLetterNum(String(x)) === isLetterNum(raw) && order(x) > order(prev.rawNum) && order(x) < order(raw);
+    if ([...prev.notes, ...parent.notes].some((x) => x.n > prev.lineStart && x.n < lineAt && gone(x).some(between))) return;
+    const excluded = new Set([...prev.notes, ...parent.notes].flatMap(gone));
     // Поза статтями «б)» після «а)» розбір вкладає в «а)» (#187): рядок — абзац останньої літери, а не «а)».
     const last = prev.children[prev.children.length - 1];
-    moveTail(parent, isLetterNum(raw) && last && isLetterNum(last.rawNum) && continuesList(last, raw, excluded) ? last : prev);
+    const node = isLetterNum(raw) && last && isLetterNum(last.rawNum) && continuesList(last, raw, excluded) ? last : prev;
+    if (!continuesList(node, raw, excluded) || (isLetterNum(raw) && skippedLetters(node.rawNum, raw).some((x) => !excluded.has(x)))) return;
+    moveTail(parent, node);
   };
   // Рядки parent після його останнього елемента — абзаци prev: цього елемента або останнього вкладеного в ньому.
   const moveTail = (parent, prev) => {
@@ -818,7 +828,9 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     const mine = note.list[type] == null ? raw === '1' : continuesList({ type, rawNum: note.list[type], parent: { children: [] } }, raw, gone);
     const doubt = note.unsureRows.some((x) => x.type === type);
     if (more && !mine && !doubt) return 'article';
-    if (mine) return more || doubt ? 'unsure' : 'note';
+    // «{Частину третю … виключено}», «Примітка. 1. … / 2. … / 3. …»: частини 3 немає, тож «3.» і далі — перелік примітки.
+    if (mine && gone.has(leadingInt(raw))) note.ownList[type] = true;
+    if (mine) return (more || doubt) && !note.ownList[type] ? 'unsure' : 'note';
     return note.list[type] == null && prev?.rawNum != null && leadingInt(raw) > leadingInt(prev.rawNum) ? 'unsure' : 'note';
   };
 
@@ -1202,6 +1214,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
         const note = makeNode('note', article.children.filter((c) => c.type === 'note').length + 1, null, l.n, article, scope);
         // Власний перелік примітки («Примітка. 1. …», «Примітка 1. …») і рядки, про які не видно, чи це не частини або пункти статті.
         note.list = { para: t.match(/^\p{L}+[\s.:]+(\d+)\.\s/u)?.[1] ?? null, point: t.match(/^\p{L}+[\s.:]+(\d+)\)/u)?.[1] ?? null };
+        note.ownList = {};
         note.unsureRows = [];
         chain.push(note);
         addLine(note, l);
@@ -1917,8 +1930,8 @@ function noteOwners(text, from = 0) {
   return owners;
 }
 /**
- * Рядки без номера після останнього підпункту («5) … . / Абзац.»): у дереві вони належать пункту, а можуть бути й абзацами підпункту — з
- * тексту не видно (#209). → {from: скільки абзаців має сам елемент, parent, lines} або null.
+ * Рядки без номера після підпункту («5) … . / Абзац.»), який останній або після якого номер пропущено («9) …»): у дереві вони належать пункту,
+ * а можуть бути й абзацами підпункту — з тексту не видно (#209). → {from: скільки абзаців має сам елемент, parent, lines, last} або null.
  */
 export function tailLines(node) {
   const nested = ['point', 'subpoint', 'item'];
@@ -1926,9 +1939,10 @@ export function tailLines(node) {
   for (let x = node; nested.includes(x.type) && ['para', ...nested].includes(x.parent?.type); x = x.parent) {
     const at = x.parent.items.findIndex((it) => it.kind === 'child' && it.node === x);
     const rest = x.parent.items.slice(at + 1);
-    if (at < 0 || rest.some((it) => it.kind === 'child')) return null;
-    const lines = rest.filter((it) => it.kind === 'line' && !it.sample);
-    if (lines.length) return { from: (wholeLines(node) || node.own).length, parent: x.parent, lines };
+    const next = rest.findIndex((it) => it.kind === 'child');
+    const lines = (next < 0 ? rest : rest.slice(0, next)).filter((it) => it.kind === 'line' && !it.sample);
+    if (at >= 0 && lines.length) return { from: (wholeLines(node) || node.own).length, parent: x.parent, lines, last: next < 0 };
+    if (at < 0 || next >= 0) return null;
   }
   return null;
 }
@@ -2078,7 +2092,7 @@ function locateInNote(cur, steps) {
     if (!row && step.type === 'para' && parts.length && parts.every((c) => c.rawNum == null)) {
       // Рядки після першого, що не продовжують переліку примітки.
       const free = note.items.filter(isLine).filter((it, k, all) => k > 0 && !isNumbered(it.text) && !CONTINUES_PART.test(it.text) && !ENDS_LIST.test(all[k - 1].text) && !isNumbered(all[k - 1].text));
-      row = free[Number(step.num) - parts.length - 1];
+      row = free[Number(step.num) - Number(parts[parts.length - 1].num) - 1];
     }
     if (!row) continue;
     const at = note.items.findIndex((it) => isLine(it) && it.n === row.n);
@@ -2095,7 +2109,7 @@ function locateInNote(cur, steps) {
     const what = step.type === 'para' ? 'частина' : 'пункт';
     const countNote = [`Рядок «${snippetOf(own[0].text)}» стоїть після «${snippetOf(note.own[0].text)}»: з тексту не видно, це ${nodeLabel(node)} чи продовження примітки.`, r.countNote, `Перевірте, чи це ${step.type === 'para' ? 'та' : 'той'} ${what}.`].filter(Boolean).join(' ');
     if (!r.found) return { ...r, countNote, partsDoubt: true };
-    return { ...r, countNote, count: { kind: 'note', parts: true, short: 'рядок після примітки може бути й продовженням примітки' } };
+    return { ...r, note: countNote, countNote, count: { kind: 'note', parts: true, short: 'рядок після примітки може бути й продовженням примітки' } };
   }
   return null;
 }
@@ -2143,7 +2157,7 @@ function locateIn(scopeNode, steps) {
       const inWhole = Number.isInteger(n) && n > own.length ? whole?.[n - 1] : null;
       const byWhole = inWhole && !gone.some((x) => x <= inWhole.n) ? inWhole : null;
       const rows = rowsLabel(cur);
-      // «5) … . / Абзац.»: рядок після останнього підпункту може бути і його абзацом, і абзацом пункту (#209).
+      // «5) … . / Абзац.»: рядок після підпункту може бути і його абзацом, і абзацом пункту (#209).
       const tail = !byWhole && n > own.length && !gone.length ? tailLines(cur) : null;
       const late = tail?.lines[n - tail.from - 1];
       if (!byWhole && !late && (!Number.isInteger(n) || n < 1 || n > own.length)) {
@@ -2157,8 +2171,9 @@ function locateIn(scopeNode, steps) {
       const other = !byWhole && whole?.[n - 1] && whole[n - 1].n !== line.n ? whole[n - 1] : null;
       if (late) {
         const [mine, its] = [cur, tail.parent].map((x) => LABEL_GEN[lawType(x)]);
-        countNote = `Рядок «${snippetOf(line.text)}» стоїть після останнього ${mine} («${snippetOf(cur.own[0]?.text)}»): з тексту не видно, це абзац цього ${mine} чи вже ${its} ${displayNum(tail.parent.num)}. Перевірте, чи це той абзац.`;
-        count = { kind: 'tail', short: `рядок після останнього ${mine} може належати й ${LABEL_DAT[lawType(tail.parent)]}` };
+        const after = `${tail.last ? 'останнього ' : ''}${mine}`;
+        countNote = `Рядок «${snippetOf(line.text)}» стоїть після ${after} («${snippetOf(cur.own[0]?.text)}»): з тексту не видно, це абзац цього ${mine} чи вже ${its} ${displayNum(tail.parent.num)}. Перевірте, чи це той абзац.`;
+        count = { kind: 'tail', short: `рядок після ${after} може належати й ${LABEL_DAT[lawType(tail.parent)]}` };
       } else if (byWhole) {
         countNote = `Якщо рахувати абзаци разом із ${rows}, як у примітках порталу, це «${snippetOf(line.text)}», а без них ${own.length ? `абзаців тут ${own.length}` : 'окремих абзаців тут немає'}. Перевірте, чи це той абзац.`;
         count = { kind: 'whole', short: cur.type === 'article' ? 'рахунок по всій статті, разом із рядками частин' : 'рахунок разом із рядками пунктів' };
