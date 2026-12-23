@@ -80,7 +80,7 @@ test('перелік триває і з надрядковим номером, �
   ];
   for (const [n, lines] of older) {
     const r = locate(order(...lines), `абзац другий підпункту «б» підпункту ${n} пункту 20`);
-    assert.ok(!r.found || (r.text === TAIL && /Перевірте/.test(r.countNote)), JSON.stringify([lines, r.text, r.countNote]));
+    assert.deepEqual([r.text, /Перевірте/.test(r.countNote)], [TAIL, true], lines.join('\n'));
   }
   // Літери під попереднім підпунктом — не старший перелік.
   const twice = locate(order('1) віковий:', 'а) діти.', TAIL, 'б) дорослі.', '2) гірський:', 'а) низький;', 'б) високий.', 'Гору вимірює рада.', 'в) середній;', '3) сільський.'), 'абзац другий підпункту «б» підпункту 2 пункту 20');
