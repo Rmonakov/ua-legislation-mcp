@@ -2325,6 +2325,8 @@ function find(doc, ins, steps) {
   if (r.error) return { found: false, error: r.error, ref: r.label, special: true };
   const loc = locate(doc, r.ref);
   if (loc.found) return { ...loc, ref: r.label };
+  // Частини статті без номерів, а якісь виключено (#208): «немає» не доведено — «не розпізнано» з поясненням, яка це може бути частина.
+  if (loc.partsDoubt) return { found: false, error: loc.countNote, ref: r.label, special: true };
   // «пункт 1» — таких кілька: найчастіше загублено область («у пункті 2:»), а не помилка проєкту — «не розпізнано».
   // «частина четверта» без статті в акті зі статтями — так само загублено «у статті N:» (PDF, складний заголовок).
   const noArticle = steps[0]?.type === 'para' && loc.at === doc.root && descendantsOfType(doc.root, 'article').length > 0;
@@ -3176,14 +3178,18 @@ function applyInsert(doc, ins, draft, renumber = null) {
     let pos = paras.length;
     if (after) {
       const a = after[after.length - 1];
-      if (a.type !== 'para' || !plainInt(a.num) || Number(a.num) > paras.length) {
+      pos = a.type === 'para' && plainInt(a.num) ? paras.findIndex((c) => c.num === String(plainInt(a.num))) + 1 : 0;
+      if (!pos) {
+        const doubt = a.type === 'para' && parent.partsGone ? locate(doc, `${parent.eId}__para_${a.num}`) : null;
+        if (doubt?.partsDoubt) return result(ins, 'unrecognized', { ...base, problems: [doubt.countNote] });
         return result(ins, 'no_element', { ...base, problems: [`у «${p.path}» частин: ${paras.length}; немає ${nameOf(a.type, a.num)}`] });
       }
-      pos = Number(a.num);
     }
+    // Номер — за попередньою частиною: у статті з виключеними частинами він не збігається з порядковим.
+    const prev = pos ? Number(paras[pos - 1].num) : 0;
     const lines = pos < paras.length ? nodeLines(paras[pos]) : all;
     const edit = pos < paras.length ? { kind: 'before', line: lines[0], add: contents } : { kind: 'after', line: lines[lines.length - 1], add: contents };
-    return done(edit, { type, parent, nums: contents.map((_, k) => String(pos + 1 + k)), count, mid: pos < paras.length });
+    return done(edit, { type, parent, nums: contents.map((_, k) => String(prev + 1 + k)), count, mid: pos < paras.length });
   }
   // Нумеровані елементи: стаття, частина, пункт, підпункт.
   if (!nums.length) return result(ins, 'unrecognized', { ...base, problems: ['не названо номер нового елемента'] });
@@ -3215,6 +3221,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const problems = [];
   const notes = [];
   let excluded = null;
+  // Номери виключених частин статті, де частини не пронумеровано, — з розбору (примітки пишуть їх словами).
+  const gone = type === 'para' && parent.partsGone;
+  if (gone) excluded = new Set([...gone.keys()].map(String));
   const wasExcluded = (num) => (excluded ??= excludedNums(parent, type)).has(String(num));
   for (const num of nums) {
     if (has(num)) {
@@ -3241,6 +3250,8 @@ function applyInsert(doc, ins, draft, renumber = null) {
       if (Number(num) !== last + 1 && Number(num) !== lastEx() + 1) problems.push(`останній ${NOM[type]} у «${p.path}» має номер ${last}; новий мав би бути ${last + 1}, а не ${num}`);
     }
   }
+  // Проєкт міг рахувати лише чинні частини, а номерів у тексті немає: помилку не доведено (#208).
+  if (problems.length && gone) return result(ins, 'unrecognized', { ...base, problems: [...problems, `але частини цієї статті в тексті не пронумеровано, а серед них є виключені («${snippetOf([...gone.values()][0])}») — перевірте нумерацію за офіційним текстом`] });
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
   if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
   // Новий стає перед першим чинним з більшим номером («статтею 4¹» — між статтями 4 і 5; відновлений на місці
@@ -3693,7 +3704,38 @@ function forkDraft(draft) {
 }
 
 /**
- * Застосовує інструкції по черзі. excludedCheck — попереджати про лічбу абзаців з виключеними (excludedAmbiguity);
+ * Частини статті в тексті не пронумеровано, якісь із них виключено, і номер названої частини примітки порталу не підтверджують (#208): за
+ * лічбою лише чинних це інша частина. Ні «можна застосувати», ні помилки не доведено: «перевірте лічбу частин», до чернетки зміна не йде.
+ */
+function partsCount(doc, ins, r) {
+  const target = ins.target || [];
+  const paths = ins.op === 'replace_elements' && ins.targets?.length ? [...ins.targets] : [target];
+  // «Статтю 9 після частини третьої доповнити …» — номер частини в insert.after.
+  const after = (ins.insert?.after || []).filter((s) => !target.some((t) => t.type === s.type));
+  if (after.length) paths.push([...target, ...after]);
+  let note = null;
+  for (const p of paths) {
+    const i = p.map((s) => s.type).lastIndexOf('para');
+    if (i < 1) continue;
+    const { ref, error } = refFor(doc, ins, p.slice(0, i + 1));
+    const loc = error ? null : locate(doc, ref);
+    if (loc?.found && loc.count?.parts) note ||= loc.countNote;
+  }
+  // «Доповнити частиною п'ятою», а номер останньої частини непевний: можливо, вона вже п'ята або лише третя.
+  if (!note && ins.insert?.type === 'para' && ins.insert.nums?.length && r.status === 'ok') {
+    const last = r.info?.parent?.children?.filter((c) => c.type === 'para').at(-1);
+    if (last?.partRange) note = locate(doc, last.eId).countNote;
+  }
+  if (!note) return null;
+  const why = `${note.charAt(0).toLowerCase()}${note.slice(1)}`;
+  if (r.status === 'ok' || r.status === 'check_element') {
+    return result(ins, 'check_element', { ...r, status: 'check_element', label: r.status === 'ok' ? 'перевірте лічбу частин' : r.label, ok: false, warning: true, edit: null, partsCount: true, problems: [...(r.problems || []), why] });
+  }
+  return ERROR_STATUS.has(r.status) ? result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), why] }) : null;
+}
+
+/**
+ * Застосовує інструкції по черзі. excludedCheck — попереджати про лічбу абзаців і частин з виключеними (excludedAmbiguity, partsCount);
  * draft_amendments вимикає: там абзац називає сама людина, а текст змін складає сервер за своєю лічбою.
  */
 export function applyAll(doc, instructions, { edition = null, draft = new Draft(doc), excludedCheck = true } = {}) {
@@ -3874,6 +3916,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if (doubt) r = result(ins, 'unrecognized', { ref: r.ref, problems: r.problems });
     if (excludedCheck && r.status === 'ok' && ins.op !== 'renumber') r = excludedAmbiguity(doc, ins, r, work, renumber) || r;
     if (excludedCheck && !doubt && ins.op !== 'renumber') r = wholeCount(doc, ins, r) || r;
+    if (excludedCheck && ins.op !== 'renumber') r = partsCount(doc, ins, r) || r;
     // Не певен щодо документа: зміна, яка виконується, — «перевірте, чи це той документ» (причина першою); помилка лишається помилкою,
     // з тією самою приміткою в кінці.
     const unsureOk = Boolean(unsure) && r.status === 'ok';
@@ -3891,7 +3934,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     }
     // Лише вставки, яких сервер не зміг перевірити (зокрема за іншою лічбою абзаців — до чернетки вони не йдуть):
     // вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
-    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount || r.wholeCount) && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
+    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount || r.wholeCount || r.partsCount) && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
     // виконується, але сервер не певен щодо документа, — лише в shadow.
@@ -3913,7 +3956,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   // Текст акта після змін (для порівняльної таблиці).
   out.draft = draft;
   for (const { ins, r, unsureOk } of byN.values()) {
-    if ((!r.ok && !unsureOk && !(r.wholeCount && ins.op === 'insert_element')) || !r.info) continue;
+    if ((!r.ok && !unsureOk && !((r.wholeCount || r.partsCount) && ins.op === 'insert_element')) || !r.info) continue;
     if (instructions.some((x) => x.op === 'renumber' && x.renumber?.after === ins.n)) continue;
     if (ins.op === 'insert_element' && r.info.type === 'subpara' && r.info.pos < r.info.total) {
       r.problems.push(`${r.wholeCount ? 'за цією лічбою ' : ''}після вставки абзаци ${span(r.info.pos + 1, r.info.total)} стають ${span(r.info.pos + 1 + r.info.count, r.info.total + r.info.count)}, але в тексті змін про це не сказано`);
@@ -3942,8 +3985,8 @@ function checkRenumber(ins, byN) {
   const prev = ins.renumber.after != null ? byN.get(ins.renumber.after) : null;
   if (!prev) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, "немає попередньої зміни (вставки чи виключення), з якою пов'язана перенумерація"] });
   // Попередню зміну не внесено лише тому, що сервер не певен щодо документа (unsureOk, #168): звіряємо з нею так само.
-  // Так само — коли непевна лише лічба абзаців (wholeCount).
-  if ((!prev.r.ok && !prev.unsureOk && !prev.r.wholeCount) || !prev.r.info) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `не перевірено: зміна № ${prev.ins.n} не застосовна`] });
+  // Так само — коли непевна лише лічба абзаців (wholeCount) чи частин (partsCount).
+  if ((!prev.r.ok && !prev.unsureOk && !prev.r.wholeCount && !prev.r.partsCount) || !prev.r.info) return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `не перевірено: зміна № ${prev.ins.n} не застосовна`] });
   const info = prev.r.info;
   const expFrom = [];
   const expTo = [];
@@ -3991,6 +4034,9 @@ function checkRenumber(ins, byN) {
       const line = k >= 0 ? nodeLines(c)[0] : null;
       return line == null ? [] : [{ line, from: c.rawNum ?? c.num, to: String(expTo[k]) }];
     });
+    if (prev.r.partsCount) {
+      return result(ins, 'check_element', { path: prev.r.path, label: 'перевірте лічбу частин', warning: true, problems: [`перенумерація узгоджена, якщо частини рахувати так само, як у зміні № ${prev.ins.n}; перевірте лічбу частин там`] });
+    }
     if (prev.r.wholeCount) {
       return result(ins, 'check_element', { path: prev.r.path, label: 'перевірте лічбу абзаців', warning: true, problems: [`перенумерація узгоджена, якщо абзаци рахувати так само, як у зміні № ${prev.ins.n}; перевірте лічбу абзаців там`] });
     }
@@ -4050,6 +4096,10 @@ function checkRenumber(ins, byN) {
   const shiftOk = moved == null ? !same(from.map((x) => x.num), to.map((x) => x.num)) : from.every((x, k) => Number(to[k]?.num) - Number(x.num) === moved);
   if (prev.r.wholeCount === 'element' && !countBad.length && shiftOk) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але місце зміни № ${prev.ins.n} непевне: можливо, проєкт має на увазі інший елемент (наприклад, загубився надрядковий номер) або рахує абзаци інакше — перевірте вручну`] });
+  }
+  // Частини без номерів, серед яких є виключені (#208): проєкт міг рахувати лише чинні.
+  if ((prev.r.partsCount || (info.type === 'para' && info.parent?.partsGone)) && !countBad.length && shiftOk) {
+    return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але частини цієї статті в тексті не пронумеровано, а серед них є виключені — перевірте, як рахувати частини`] });
   }
   // Пункти, виключені без перенумерації (лишилися примітки): примітки порталу рахують і їх, а скільки їх було рядків — не видно.
   if (info.type === 'subpara' && typeOk && !countBad.length && excludedRows(info.parent).length && shiftOk) {
