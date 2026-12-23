@@ -754,6 +754,29 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     touch(l.n);
   };
 
+  // Літери parent, які можуть бути старшим переліком щодо останнього числа. Літера під попереднім числом («1) …: / а) … . / Абзац. / б) …; / 2) …»:
+  // «б)» продовжує «а)» під «1)», а «2)» — «1)») розбором стоїть поруч із ним, але старшою не є. Так само «1) … . / Абзац: / а) …; / 2) …».
+  const olderLetters = (parent) => {
+    const kids = parent.children.filter((x) => x.rawNum != null);
+    const notes = (x) => [...x.notes, ...x.children.flatMap(notes)];
+    const excluded = new Set(notes(parent).flatMap((x) => excludedPoints(x.text)));
+    const out = [];
+    let under = null; // остання літера під попереднім числом
+    for (const [i, x] of kids.entries()) {
+      const inner = x.children[x.children.length - 1];
+      const letter = inner?.rawNum != null && isLetterNum(inner.rawNum) ? inner : null;
+      if (!isLetterNum(x.rawNum)) under = letter;
+      else {
+        const number = kids.slice(0, i).findLast((y) => !isLetterNum(y.rawNum));
+        const next = kids.slice(i).find((y) => !isLetterNum(y.rawNum));
+        const mine = under ? continuesList(under, x.rawNum, excluded) : normalizeNum(x.rawNum) === 'а';
+        if (mine && number && next && continuesList(number, next.rawNum, excluded)) under = letter || x;
+        else out.push(x, ...(letter ? [letter] : []));
+      }
+    }
+    return out;
+  };
+
   // Рядки між пунктами «4)» і «5)» однієї частини («4) підставу …; / У разі … / У разі … / 5) вимоги …») — абзаци пункту 4,
   // а не частини: перелік триває. Переносимо їх у попередній пункт, коли новий пункт іде за ним по порядку. Так само
   // з підпунктами в порядку чи положенні («16) … ст. 4493). / Невід'ємною частиною … / - вид … / 17) …»).
@@ -772,11 +795,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     const last = prev.children[prev.children.length - 1];
     const node = isLetterNum(raw) && last && isLetterNum(last.rawNum) && continuesList(last, raw, excluded) ? last : prev;
     // «а) …; / б) …: / 1) …: / а) …; / б) … . / Абзац. / в) …»: «в)» продовжує і вкладений перелік, і старший — чий абзац, не видно.
-    // Літери під попереднім числом («1) …: / а) …; / б) … . / 2) …: / а) …») — не старший перелік: числа після них тривають.
-    const at = parent.children.slice(0, -1).findLastIndex((x) => x.rawNum != null && isLetterNum(x.rawNum));
-    const older = parent.children.slice(0, Math.max(at, 0)).findLast((x) => x.rawNum != null && !isLetterNum(x.rawNum));
-    const outer = at >= 0 && !(older && continuesList(older, parent.children[at + 1].rawNum ?? '', excluded)) ? [parent.children[at], ...parent.children[at].children.slice(-1)] : [];
-    if (node !== prev && !isLetterNum(prev.rawNum) && outer.some((x) => x.rawNum != null && continuesList(x, raw, excluded))) return;
+    if (node !== prev && !isLetterNum(prev.rawNum) && olderLetters(parent).some((x) => continuesList(x, raw, excluded))) return;
     if (!continuesList(node, raw, excluded) || (isLetterNum(raw) && skippedLetters(node.rawNum, raw).some((x) => !excluded.has(x)))) return;
     moveTail(parent, node);
   };
@@ -1941,7 +1960,7 @@ function noteOwners(text, from = 0) {
   return owners;
 }
 /**
- * Рядки без номера після підпункту («5) … . / Абзац.»), який останній або після якого номер пропущено («9) …»): у дереві вони належать пункту,
+ * Рядки без номера після підпункту («5) … . / Абзац.»), який останній або після якого номер пропущено («9) …») чи почався новий перелік («1) …»): у дереві вони належать пункту,
  * а можуть бути й абзацами підпункту — з тексту не видно (#209). → {from: скільки абзаців має сам елемент, parent, lines, last} або null.
  */
 export function tailLines(node) {
@@ -1952,8 +1971,6 @@ export function tailLines(node) {
     const rest = x.parent.items.slice(at + 1);
     const next = rest.findIndex((it) => it.kind === 'child');
     const lines = (next < 0 ? rest : rest.slice(0, next)).filter((it) => it.kind === 'line' && !it.sample);
-    // «2) … . / Рада не може: / 1) …» — рядок починає новий перелік, а не продовжує пункт 2.
-    if (next >= 0 && /:$/.test(lines[lines.length - 1]?.text || '') && ['1', 'а'].includes(normalizeNum(rest[next].node.rawNum ?? ''))) lines.pop();
     if (at >= 0 && lines.length) return { from: (wholeLines(node) || node.own).length, parent: x.parent, lines, last: next < 0 };
     if (at < 0 || next >= 0) return null;
   }
