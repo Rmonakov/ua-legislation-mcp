@@ -266,14 +266,14 @@ function countParts(article) {
 
   // «{Частину другу … виключено}», а згодом «{До статті … включено частину другу …}»: нова частина могла стати на місце виключеної (і нову могли теж
   // виключити).
-  // Номер у них той самий або — якщо між ними лише частини, додані пізніше, — будь-який: решту тим часом могли перенумерувати.
+  // Між ними — лише виключені й додані пізніше. Номер у примітці може бути й інший: решту тим часом могли перенумерувати.
   const fills = gone.flatMap((m) => {
     const k = marks.indexOf(m);
-    const newer = (x) => (x.gone ? x.law !== m.law && x.date >= m.from : x.born?.date >= m.from);
+    const later = (x) => x.from > m.from || (x.from === m.from && parseInt(x.law, 10) > parseInt(m.law, 10));
+    const newer = (x) => (x.gone ? later(x) : x.born?.date >= m.from);
     const beside = (list) => list.slice(0, list.findIndex((x) => x.part && !newer(x)) >>> 0);
     const near = [...beside(marks.slice(k + 1)), ...beside(marks.slice(0, k).reverse())];
-    const sameNum = (x) => m.num != null && (x.gone ? x.num : x.bornNum) === m.num;
-    return marks.filter((x) => x !== m && newer(x) && (sameNum(x) || (near.includes(x) && !(x.gone && x.num != null && m.num != null)))).map((x) => ({ m, x }));
+    return near.filter((x) => newer(x) && !(x.gone && x.num != null && m.num != null && x.num !== m.num)).map((x) => ({ m, x }));
   });
   const lawOf = (m) => `${m.law}|${m.date}`;
   // Чи враховує номер у примітці by іншу зміну x (виключену чи додану частину): враховує пізніша примітка і номер частини, яку той самий закон
@@ -290,7 +290,7 @@ function countParts(article) {
   // Номер рядка k на день примітки by (без неї — тепер). on — що вважаємо правдою: закони, які перенумерували решту; виключені частини, на місце
   // яких стала нова; виключені частини, яких під час старіших приміток ще не було (слід такої вставки портал не лишає); step — де розбір помилився на
   // одну частину.
-  const numAt = (k, by, { on, step }) => {
+  const numAt = (k, by, { on, order, step }) => {
     let n = step && k >= step.at ? step.by : 0;
     // Чи вже була частина на день примітки.
     const there = (m) => {
@@ -298,21 +298,33 @@ function countParts(article) {
       if (!m.gone) return !m.born || sees(by, m.born, on);
       return sees(by, m, on) || (!late.some((l) => l.m === m && l.after >= written(by) && on.has(l)) && fills.every((f) => f.x !== m || !on.has(f) || sees(by, f.m, on)));
     };
-    for (const m of marks.slice(0, k)) {
+    for (const m of order) {
+      if (m === marks[k]) break;
       const filled = fills.some((f) => f.m === m && on.has(f) && there(f.x));
       if (!filled && there(m) && !(m.gone && on.has(lawOf(m)) && (!by || sees(by, m, on)))) n++;
     }
-    n++;
-    return n;
+    return n + 1;
   };
   const changes = marks.flatMap((m) => (m.gone ? [[m, m]] : m.born ? [[m, m.born]] : []));
   const pairs = marks.filter((by) => by.num != null).flatMap((by) => changes.filter(([m, x]) => m !== by && !clear(by, x)).map(([, x]) => pairOf(by, x)));
   const maybe = [...new Set([...gone.map(lawOf), ...pairs]), ...fills, ...late];
+  // Нова частина на місці виключеної рахується там, де стояла виключена, а не після інших виключених між ними; разом із нею — додані поруч.
+  const moveTo = (list, { m, x }) => {
+    const [i, j] = [list.indexOf(m), list.indexOf(x)];
+    const [from, to] = i < j ? [i + 1, j + 1] : [j, i];
+    const between = list.slice(from, to);
+    const moved = between.filter((y) => y.part || y === x);
+    const rest = between.filter((y) => !moved.includes(y));
+    return [...list.slice(0, from), ...(i < j ? [...moved, ...rest] : [...rest, ...moved]), ...list.slice(to)];
+  };
   const solve = (steps) => {
     const out = [];
     for (let bits = 0; bits < 2 ** maybe.length; bits++) {
       const on = new Set(maybe.filter((_, i) => bits & (1 << i)));
-      for (const step of steps) if (marks.every((m, k) => m.num == null || numAt(k, m, { on, step }) === m.num)) out.push({ on, step });
+      const taken = fills.filter((f) => on.has(f)); // одна нова частина — на одному місці, на одному місці — одна
+      if (new Set(taken.map((f) => f.x)).size < taken.length || new Set(taken.map((f) => f.m)).size < taken.length) continue;
+      const order = taken.reduce(moveTo, marks);
+      for (const step of steps) if (marks.every((m, k) => m.num == null || numAt(k, m, { on, order, step }) === m.num)) out.push({ on, order, step });
     }
     return out;
   };
@@ -326,11 +338,12 @@ function countParts(article) {
   let prev = 0; // номер попередньої частини: двох частин з одним номером не буває
   for (const [k, m] of marks.entries()) {
     if (m.gone) {
-      article.partsGone.set(m.num ?? numAt(k, m, fits[0] || { on: new Set() }), m.text);
+      article.partsGone.set(m.num ?? numAt(k, m, fits[0] || { on: new Set(), order: marks }), m.text);
       continue;
     }
     const nums = fits.map((f) => numAt(k, null, f));
     const num = Math.max(prev + 1, ...(fits.length ? nums : [k + 1]));
+    if (fits.length && !nums.includes(num)) nums.push(num);
     prev = num;
     if (!fits.length) nums.push(num, k + 2, Math.max(1, k - marks.slice(0, k).filter((x) => x.gone).length)); // примітки суперечать одна одній
     // Злито дві: частина, якої бракує, — у попередній або в наступній (якщо в ній кілька рядків чи попередньої немає).

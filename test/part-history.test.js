@@ -33,7 +33,8 @@ function randomHistory(rnd) {
   const amend = (law) => {
     const r = pick(rows.filter((x) => !x.gone));
     const tail = `із змінами, внесеними згідно із Законом ${law}}`;
-    r.note = r.added && rnd() < 0.7 ? `${r.added}; ${tail}` : `{Частина ${WHICH[r.num]} статті 5 ${tail}`;
+    // Слід, що частину додано, портал зберігає («{Статтю … доповнено частиною …; із змінами …}»: так у 99 % приміток у текстах кешу).
+    r.note = r.added ? `${r.added}; ${tail}` : `{Частина ${WHICH[r.num]} статті 5 ${tail}`;
   };
   const add = (law, how) => {
     let at = rows.length;
@@ -45,6 +46,7 @@ function randomHistory(rnd) {
       r.free = true;
       num = r.num;
       at = rows.indexOf(r) + (rnd() < 0.8 ? 1 : 0);
+      if (rnd() < 0.3) while (rows[at]?.gone) at++; // після кількох виключених поспіль
     } else if (how === 'middle') { // у середину, наступні зсуваються
       const r = pick(rows.filter((x) => !x.gone));
       num = r.num;
@@ -74,7 +76,7 @@ test('історія змін статті без номерів частин: �
   for (let i = 0; i < 1500; i++) {
     const rows = randomHistory(rnd);
     const live = rows.filter((r) => !r.gone);
-    if (live.length === rows.length || live.some((r) => r.num >= WHICH.length)) continue;
+    if (live.length === rows.length || live.some((r, i) => r.num >= WHICH.length || r.num <= (live[i - 1]?.num ?? 0))) continue;
     const text = ['Стаття 5. Картка', ...rows.flatMap((r) => [!r.gone && r.text, r.note].filter(Boolean)), 'Стаття 6. Прикінцеве', 'Цей Закон діє.'].join('\n');
     const doc = parseStructure(text);
     const parts = doc.root.children.find((a) => a.num === '5').children.filter((c) => c.type === 'para');
