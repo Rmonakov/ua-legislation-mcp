@@ -1092,6 +1092,8 @@ const SECTION_WORD = /(?<!\p{L})(?:(?:під)?розділ(?:у|і|ом|и|ів|
 const SECTIONS_WORD = /^(?:(?:під)?розділ(?:и|ів|ами?|ах)|(?:глав|книг)(?:ами?|ах)?)$/iu; // множина: «розділів І V та V І», «розділи V І – V ІІ»
 const ROMAN_RUN = /[IVXLІХ]{1,7}(?: {1,3}[IVXLІХ]{1,7})*(?![\p{L}\d'’ʼ])/uy;
 const NEXT_ROMAN = /(?: *, *(?:(?:та|і|й|або|чи) +)?| +(?:та|і|й|або|чи) +| *\n? *[–—-] *)(?=[IVXLІХ])/uy;
+// Після переліку розділів: «: …», «виключити», «слова «…» …», «Закону України …», «Податкового кодексу …».
+const AFTER_SECTIONS = / *(?:$|[:;.](?!\p{L})|,? *(?:виключити|викласти|доповнити|замінити|слов(?:а|о|ами)|після слів|після слова|перед словами|цифри|[ув]важати)(?!\p{L})|Закон(?:у|ів) |(?:\p{Lu}[\p{L}-]+ого ){1,3}кодексу )/uy;
 
 /**
  * Римські номери після «розділу …» (m — збіг SECTION_WORD), які треба поправити: join — [{at, run}], номери, розірвані пробілом («Х І І»);
@@ -1134,13 +1136,12 @@ function tornRomans(text, m, src, map) {
   const clear = plural ? runs.length > 1 && !rising(runs.flatMap((r) => r.parts.map(romanValue))) && rising(whole) : new Set(whole).size === whole.length;
   const join = clear && !whole.includes(null) && !torn.some((r) => foreign(r) || (caps && r.parts.slice(1).some((p) => /^[IІ]$/.test(p)))) ? torn : [];
   const ones = [];
-  // «У розділах І, V Порядку …, затвердженого …:» і «Розділи І, V Порядку …, затвердженого …, доповнити пунктом …»: розбір змін бере звідси
-  // область, лише коли розділ один, а два губить мовчки — новий пункт приміряли б до всього Порядку. Доки так, лишаємо «І», як є.
-  const last = runs.at(-1).at + runs.at(-1).run.length;
-  const nl = text.indexOf('\n', last);
-  const tail = text.slice(last, nl < 0 ? text.length : nl).trimEnd();
-  const headed = tail.includes('затверджен') && (tail.endsWith(':') || tail.includes('доповнити'));
-  for (const r of caps || headed ? [] : runs) {
+  // Лише де перевірено, що від цього не гірше: далі дія, двокрапка чи назва закону. «У розділах І, V Порядку …, затвердженого …:» — ні: область
+  // зміни розбір бере лише з одного розділу, а два губить мовчки, і новий пункт приміряли б до всього Порядку.
+  const last = runs.at(-1);
+  const next = read(AFTER_SECTIONS, last.at + last.run.length);
+  const plain = next != null && !(next.trim() === ':' && /(?:розділи?|глави|книги)$/iu.test(word)); // «розділи І, V:» — теж заголовок, з якого область губиться
+  for (const r of caps || !plain ? [] : runs) {
     if (join.includes(r) || foreign(r)) continue;
     for (const p of r.run.matchAll(/(?<![^ ])І(?![^ ])/gu)) ones.push(r.at + p.index);
   }
