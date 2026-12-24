@@ -3689,7 +3689,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (doubts.length) {
     const after = (num) => { const [n, sup] = String(num).split('-').map(Number); return String(sup ? n : n - 1); }; // пункт, після якого став би новий
     const doubt = doubts.find((x) => nums.some((num) => after(num) === x.num));
-    const fits = doubt && nums.every((num) => has(after(num)) || nums.includes(after(num)) || doubts.some((x) => x.num === after(num)));
+    const fits = doubt && nums.every((num) => has(after(num)) || wasExcluded(after(num)) || nums.includes(after(num)) || doubts.some((x) => x.num === after(num)));
     // Номер хибний за будь-якої лічби — помилка, але котрий правильний, не видно.
     return result(ins, fits ? 'unrecognized' : 'numbering', { ...base, problems: [...problems, unsureText(doubt || doubts[0])] });
   }
@@ -4794,8 +4794,9 @@ function checkRenumber(ins, byN, renumbers = []) {
   if (whole && typeOk && !countBad.length && shiftOk && prev.ins.op !== 'insert_element' && deleted?.length !== 1) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але в «${nodePath(info.parent)}» є ще й рядки пунктів: можливо, проєкт рахує абзаци разом із ними — перевірте вручну`] });
   }
-  const goneAll = deletedAll?.list?.length; // «пункт 1 виключити», «пункт 2 виключити» — зсув на два
-  const shiftAll = shiftOk || (goneAll > 0 && from.every((x, k) => Number(x.num) - Number(to[k]?.num) === goneAll));
+  // «Пункт 1 виключити», «пункт 3 виключити»: пункт 2 зсувається на один, пункт 4 — на два.
+  const goneBefore = (num) => deletedAll.list.filter((x) => Number(x.r.info.num) < Number(num)).length;
+  const shiftAll = shiftOk || (deletedAll != null && from.every((x, k) => Number(x.num) - Number(to[k]?.num) === goneBefore(x.num)));
   const doubt = typeOk && shiftAll && !countBad.length ? unsureAfter : null;
   if (doubt) return result(ins, 'unrecognized', { path: prev.r.path, problems: [...problems, unsureText(doubt)] });
   problems.push(...countBad);
