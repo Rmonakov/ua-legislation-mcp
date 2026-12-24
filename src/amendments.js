@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits } from './references.js';
-import { bareScope, childrenNamed, descendantsOfType, displayNum, dottedDescendants, dottedLines, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unsureLetters, excludedRows, wholeLines } from './structure.js';
+import { bareScope, childrenNamed, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unsureLetters, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -2637,26 +2637,44 @@ function trailingRetry(doc, ins, draft, renumber) {
   const n = Number(ins.target[i].num);
   const k = n - tail.from; // котрий рядок після пункту
   if (k < 1 || k > trailing.length) return null;
-  const m = parent.own.findIndex((it) => it.n === trailing[k - 1].n) + 1;
-  if (m < 1) return null;
-  const alt = { ...ins, target: [...ins.target.slice(0, i - 1), { type: 'subpara', num: String(m) }] };
-  const r = applyInstruction(doc, alt, { draft, renumber });
+  const line = trailing[k - 1];
+  // Рядок після примітки «{Пункт 3 … виключено}» (#213): пояснення — про виключений пункт.
+  const why = tail.gone && line.n >= tail.cutAt ? cutNoteText(line, x, tail) : null;
+  const m = parent.own.findIndex((it) => it.n === line.n) + 1;
+  let r;
+  if (m > 0) r = applyInstruction(doc, { ...ins, target: [...ins.target.slice(0, i - 1), { type: 'subpara', num: String(m) }] }, { draft, renumber });
+  else if (why && !['insert_element', 'replace_elements'].includes(ins.op)) {
+    // Вищий елемент — документ, розділ чи стаття: рядків поза його пунктами абзацами не рахуємо, тож пробуємо сам рядок.
+    const node = { ...pseudo('subpara', `${x.eId}__subpara_${n}`, [line]), num: String(n), parent: x };
+    r = { ...applyInstruction(doc, ins, { draft, renumber, at: { found: true, node, eId: node.eId, path: `${host.path} → абзац ${n}`, ref: r0.ref } }), info: undefined };
+  } else return null;
   // check_element (наприклад, closerSibling) лишається попередженням: його причина йде в перелік разом із підказкою.
   if (r.status !== 'ok' && r.status !== 'check_element') return null;
   return result(ins, 'check_element', {
     ...r, status: 'check_element', ok: false, label: 'перевірте, чи це той абзац', warning: true, edit: null,
-    problems: [...(r.problems || []), `у тексті акта ${nameOf(x.type, x.num)} має ${tail.from === 1 ? 'один абзац' : `абзаців: ${tail.from}`}, а рядок після нього належить «${nodePath(parent)}» (там це абзац ${m}); якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`],
+    problems: [...(r.problems || []), why ? `${why} Якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`
+      : `у тексті акта ${nameOf(x.type, x.num)} має ${tail.from === 1 ? 'один абзац' : `абзаців: ${tail.from}`}, а рядок після нього належить «${nodePath(parent)}» (там це абзац ${m}); якщо вважати цей рядок абзацом ${GEN[x.type] || x.type} ${displayNum(x.num)}, як у проєкті, зміна виконується — перевірте, чи це той абзац`],
   });
 }
 
-export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = null } = {}) {
+/**
+ * Застереження до зміни самого пункту x (нова редакція, виключення, новий абзац у кінці, слова), коли одразу за ним стоїть рядок, який може бути і
+ * його абзацом (#213): зміна виконується, але цього рядка не зачіпає. look — лише коли ці слова є і в рядку. Немає такого рядка — порожньо.
+ */
+function goneTailNote(x, what, look = null) {
+  const row = goneTail(x, look == null ? null : (text) => findWords(text, look).length > 0);
+  return row ? [`${what}. ${row.why} Перевірте, чи не стосується зміна і цього рядка`] : [];
+}
+
+/** at — уже знайдений елемент (trailingRetry: рядок, якого за посиланням не знайти). */
+export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = null, at = null } = {}) {
   if (ins.status === 'unsupported') return result(ins, 'unsupported', { problems: [ins.reason] });
   if (ins.status !== 'parsed') return result(ins, 'unrecognized', { problems: [ins.reason || 'інструкцію не розпізнано'] });
   if (ins.op === 'renumber') return result(ins, 'unrecognized', { problems: ['перенумерація перевіряється разом із попередньою зміною (applyAll)'] });
   if (ins.op === 'insert_element') return applyInsert(doc, ins, draft, renumber);
   if (ins.op === 'replace_elements') return applyReplaceElements(doc, ins, draft);
 
-  const loc = find(doc, ins, ins.target);
+  const loc = at || find(doc, ins, ins.target);
   const ref = loc.ref;
   // Назву чи частину акта не впізнали в тексті — це не помилка проєкту, а межа сервера: «не розпізнано».
   if (!loc.found) return result(ins, loc.special ? 'unrecognized' : 'no_element', { ref, problems: [loc.error], ...(loc.countDoubt && { countDoubt: true }) });
@@ -2695,7 +2713,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     // Абзаци не є вузлами дерева: їх кількість — для перевірки «абзаци п'ятий – шостий вважати …» після виключення.
     const own = loc.node.type === 'subpara' ? (partedArticle(loc.node.parent) ? 0 : ownLines(loc.node.parent).length) : null;
     const subparas = own != null && Number(loc.node.num) > own ? wholeLines(loc.node.parent)?.length ?? own : own;
-    return ok('', { info: { type: typeAsNamed(loc.node, ins.target), num: loc.node.num, parent: loc.node.parent, subparas } });
+    return ok('', { problems: goneTailNote(loc.node, 'рядок після цього елемента лишається в тексті'), info: { type: typeAsNamed(loc.node, ins.target), num: loc.node.num, parent: loc.node.parent, subparas } });
   }
 
   if (ins.op === 'restate' && loc.owner) {
@@ -2752,7 +2770,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     if (words > SHORT_ELEMENT_WORDS && similarity(oldText, content) < 0.25) {
       return result(ins, 'check_element', { ...base, newText, warning: true, problems: ['нова редакція майже не має спільних слів із чинним текстом — перевірте, чи це той елемент (можливо, проєкт готували до іншої редакції акта)'] });
     }
-    const r = ok(newText);
+    const r = ok(newText, { problems: goneTailNote(node, 'нова редакція не зачіпає рядка після цього елемента') });
     if (ins.contentIntro) {
       // Повторений у тексті вступ батьківського пункту інструкція не змінює: якщо він інший, ніж чинний, — кажемо.
       const p = node.parent;
@@ -2770,7 +2788,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     if (parts.length !== 1) return result(ins, 'unrecognized', { ...base, problems: [`в елементі ${parts.length} абзаців — незрозуміло, до якого додати слова`] });
     const m = oldText.match(/^([\s\S]*?)([.;:,]?)\s*$/u);
     const add = String(w.new ?? '').trim();
-    return ok(`${m[1]}${/^[,.;:)]/.test(add) ? '' : ' '}${add}${m[2]}`);
+    return ok(`${m[1]}${/^[,.;:)]/.test(add) ? '' : ' '}${add}${m[2]}`, { problems: goneTailNote(loc.node, 'слова сервер додає перед рядком, що стоїть після цього елемента') });
   }
   const look = ins.op === 'insert_after_words' ? w.after : w.old;
   let hits = findWords(oldText, look);
@@ -2790,7 +2808,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     // «у другому реченні абзацу першого»: слова шукаємо лише в цьому реченні.
     const spans = sentenceSpans(oldText);
     const s = spans[loc.sentence - 1];
-    if (!s) return result(ins, 'no_element', { ...base, problems: [`в елементі речень: ${spans.length}; немає речення ${loc.sentence}`] });
+    if (!s) return noSentence(ins, loc, base, spans.length, loc.sentence);
     hits = hits.filter((h) => h.start >= s.start && h.end <= s.end);
     if (!hits.length) return result(ins, 'no_words', { ...base, problems: [`у реченні ${loc.sentence} немає слів «${look}»`] });
   }
@@ -2804,6 +2822,15 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
         problems: [`якщо рахувати абзаци разом із рядками пунктів (1), 2) …), ${nameOf('subpara', loc.node.num)} — це рядок «${alt.text.slice(0, 80)}${alt.text.length > 80 ? '…' : ''}», і слова є саме там; перевірте, чи це той абзац`],
       });
     }
+    // Слова є лише в рядках після примітки про виключений пункт: чиї вони, не видно (#213) — не «слів немає».
+    const tail = isSpecial || loc.sentence ? null : goneTail(loc.node, (text) => findWords(text, look).length > 0);
+    if (tail) {
+      const found = findWords(tail.text, look);
+      return result(ins, 'check_element', {
+        ...base, label: 'перевірте, чи це той абзац', oldText: tail.text, ...(found.length === 1 && { newText: wordsEdit(tail.text, found[0], ins.op, w) }), warning: true,
+        problems: [`у самому елементі слів «${look}» немає, а після нього — є${found.length > 1 ? ` (${found.length} рази)` : ''}. ${tail.why} Перевірте, чи це той абзац`],
+      });
+    }
     // «слова та знаки «старшого ( )»» — порожні дужки означають «дужки без того, що в них»: так сервер не шукає.
     if (/\(\s*\)/u.test(String(look ?? ''))) {
       return result(ins, 'unrecognized', { ...base, problems: [`у словах «${look}» порожні дужки — імовірно, виключаються лише дужки без їхнього вмісту; сервер так не перевіряє — перевірте вручну`] });
@@ -2812,7 +2839,18 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     return result(ins, 'no_words', { ...base, problems: [`в елементі немає слів «${look}»`, ...(hint ? [hint] : [])] });
   }
   if (hits.length > 1) return result(ins, 'many_words', { ...base, label: `слова трапляються ${hits.length} рази — уточнити`, problems: [`слова «${look}» трапляються ${loc.sentence ? `у реченні ${loc.sentence}` : 'в елементі'} ${hits.length} рази`] });
+  // Ті самі слова є і в рядку, про який не видно, чий він (#213): якщо це абзац цього пункту, слова трапляються двічі.
+  const twice = loc.sentence ? [] : goneTailNote(loc.node, `слова «${look}» є і в елементі, і в рядку після нього`, look);
+  if (twice.length) return result(ins, 'check_element', { ...base, label: 'перевірте, чи це той абзац', newText: wordsEdit(oldText, hits[0], ins.op, w), warning: true, problems: twice });
   return ok(wordsEdit(oldText, hits[0], ins.op, w));
+}
+
+/** Речення з таким номером в елементі немає. Після елемента стоїть рядок, який може бути і його абзацом (#213), — речення може бути там: «перевірте». */
+function noSentence(ins, loc, base, have, nth) {
+  const why = `в елементі речень: ${have}; немає речення ${nth}`;
+  const tail = goneTail(loc.node);
+  if (!tail) return result(ins, 'no_element', { ...base, problems: [why] });
+  return result(ins, 'check_element', { ...base, label: 'перевірте, чи це той абзац', oldText: tail.text, warning: true, problems: [`${why}. ${tail.why} Перевірте, чи це речення не там`] });
 }
 
 /** Текст після зміни слів (заміна, виключення, доповнення після слів) у знайденому місці. */
@@ -2916,7 +2954,7 @@ function applySentence(ins, loc, draft, base) {
   const spans = sentenceSpans(text);
   const nth = ins.op === 'insert_sentence' ? ins.afterSentence : loc.sentence;
   const s = nth ? spans[nth - 1] : null;
-  if (nth && !s) return result(ins, 'no_element', { ...base, problems: [`в елементі речень: ${spans.length}; немає речення ${nth}`] });
+  if (nth && !s) return noSentence(ins, loc, base, spans.length, nth);
   const add = (ins.content || []).join(' ').replace(/\s+/gu, ' ').trim();
   let line;
   if (ins.op === 'insert_sentence') {
@@ -2938,7 +2976,8 @@ function applySentence(ins, loc, draft, base) {
     line = text.slice(0, a) + text.slice(b);
   }
   const edit = withNode({ kind: 'replace', lines: [one.n], text: line }, 'cover', loc.node);
-  return result(ins, 'ok', { ...base, newText: draft.preview(edit, loc.node), edit });
+  const problems = ins.op === 'insert_sentence' && !nth ? goneTailNote(loc.node, 'речення сервер додає перед рядком, що стоїть після цього елемента') : [];
+  return result(ins, 'ok', { ...base, newText: draft.preview(edit, loc.node), edit, problems });
 }
 
 // Виключений елемент часто лишається в тексті бази лише приміткою: «{Підпункт 258 пункту 4 виключено на підставі …}».
@@ -3184,7 +3223,8 @@ function applyInsert(doc, ins, draft, renumber = null) {
     // Новий абзац стає перед наступним абзацом (або в кінці елемента).
     const edit = pos < total ? { kind: 'before', line: own[pos].n, add: contents } : { kind: 'after', line: all[all.length - 1], add: contents };
     if (edit.line == null) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
-    return done(edit, { type, parent, pos, count, total });
+    const notes = pos === total ? goneTailNote(parent, 'новий абзац сервер ставить перед рядком, що стоїть після цього елемента') : [];
+    return { ...done(edit, { type, parent, pos, count, total }), problems: notes };
   }
 
   // «Статтю 38 доповнити частиною такого змісту: «…»» у статті без нумерованих частин: номерів частин у тексті немає,
@@ -3366,6 +3406,7 @@ function replaceNumbered(ins, locs, nodes, draft) {
     newText: draft.preview(edit, parent),
     edit,
     info: { type, parent, replaced: { from: nums[0], to: nums[nums.length - 1] }, count: newNums.length },
+    problems: goneTailNote(nodes[nodes.length - 1], 'заміна не зачіпає рядка після цих елементів'),
   });
 }
 
@@ -3592,6 +3633,25 @@ function excludedAmbiguity(doc, ins, r, draft, renumber) {
     ...r, status: 'check_element', ok: false, label: 'перевірте лічбу абзаців', warning: true, edit: null, excludedCount: true,
     problems: [...(r.problems || []), `у «${where}» є виключені абзаци (${ex.join(', ')}), від яких лишилися примітки. Сервер рахує лише чинні абзаци: ${nameOf('subpara', n)}${snip(n) ? ` — «${snip(n)}»` : ''}, і за цією лічбою зміна виконується. Якщо рахувати й виключені, як у примітках порталу й актах про зміни, ${other}. Перевірте, чи це той абзац`],
   });
+}
+
+/**
+ * «Абзац другий пункту 73.2», а цей рядок стоїть за місцем виключеного підпункту 73.2.3 (#213): він може бути й залишком виключеного чи абзацом
+ * 73.2.2. Зміна такого рядка (чи вставка поруч із ним) — «перевірте, чи це той абзац», а не «можна застосувати».
+ */
+function cutAmbiguity(doc, ins, r) {
+  const insert = ins.op === 'insert_element' && ins.insert?.type === 'subpara' ? ins.insert : null;
+  const after = insert?.after?.at(-1)?.type === 'subpara' ? insert.after : null;
+  const next = insert && !after ? plainInt(insert.nums?.[0]) : null; // «доповнити абзацом третім» — після другого
+  const paths = after ? [after] : next > 1 ? [[...(ins.target || []), { type: 'subpara', num: String(next - 1) }]] : ins.op === 'replace_elements' && ins.targets?.length ? ins.targets : [ins.target || []];
+  for (const p of paths) {
+    const i = p.map((s) => s.type).lastIndexOf('subpara');
+    const ref = i < 1 ? null : refFor(doc, ins, p.slice(0, i + 1));
+    const loc = ref && !ref.error ? locate(doc, ref.ref) : null;
+    if (!loc?.found || !loc.count?.cut) continue;
+    return result(ins, 'check_element', { ...r, status: 'check_element', ok: false, label: 'перевірте, чи це той абзац', warning: true, edit: null, excludedCount: true, problems: [...(r.problems || []), loc.countNote] });
+  }
+  return null;
 }
 
 /**
@@ -3938,6 +3998,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if (doubt) r = result(ins, 'unrecognized', { ref: r.ref, problems: r.problems });
     if (excludedCheck && r.status === 'ok' && ins.op !== 'renumber') r = excludedAmbiguity(doc, ins, r, work, renumber) || r;
     if (excludedCheck && !doubt && ins.op !== 'renumber') r = wholeCount(doc, ins, r) || r;
+    if (excludedCheck && r.status === 'ok' && ins.op !== 'renumber') r = cutAmbiguity(doc, ins, r) || r;
     if (excludedCheck && ins.op !== 'renumber') r = partsCount(doc, ins, r) || r;
     // Не певен щодо документа: зміна, яка виконується, — «перевірте, чи це той документ» (причина першою); помилка лишається помилкою,
     // з тією самою приміткою в кінці.
