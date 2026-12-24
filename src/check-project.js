@@ -55,7 +55,7 @@ export const REPORT_FIELDS = {
   // check_amendments: результат зміни
   change: {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
-    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', remap: '—',
+    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', placeDoubt: 'текст пункту (problems)', remap: '—',
     docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
     shadowApplied: '«їх уже змінює попередня зміна»',
   },
