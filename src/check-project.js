@@ -297,7 +297,7 @@ const inner = (s) => flat(s).replace(/[«"](?=[\p{L}\d„(])/gu, '„').replace(
 const inQuotes = (s, n = 120) => `«${inner(short(s, n))}»`;
 const uniq = (xs) => [...new Set(xs)];
 /** Можливі акти для згадки. Назву, яка вже є в самій згадці, не повторюємо: дати й номери — у причині. */
-const maybeTitles = (m, docs = []) => { const t = uniq(docs.map((d) => inQuotes(d.title, 70))); return m.title && docs.length > 1 && t.length === 1 ? [] : t; };
+const maybeTitles = (m, docs = []) => (m.title && docs.length > 1 && docs.every((d) => titleKey(d.title) === titleKey(m.title)) ? [] : uniq(docs.map((d) => inQuotes(d.title, 70))));
 const plural = (n, one, few, many) => {
   const d = n % 10;
   const h = n % 100;
