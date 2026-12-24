@@ -538,7 +538,7 @@ function nodePathOf(node) {
   return parts.length ? parts.map(labelOf).join(' → ') : '';
 }
 
-const LABEL = { section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт', subpara: 'абзац' };
+const LABEL = { book: 'книга', section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт', subpara: 'абзац' };
 function labelOf(x) {
   if (x.type === 'attachment') return x.heading || 'додаток';
   const word = LABEL[x.type] || x.type;

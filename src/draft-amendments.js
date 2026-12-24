@@ -228,6 +228,7 @@ const NOUN = {
   subpoint: ['підпункт', 'підпункту', 'підпункті', 'підпункт'],
   item: ['підпункт', 'підпункту', 'підпункті', 'підпункт'],
   subpara: ['абзац', 'абзацу', 'абзаці', 'абзац'],
+  book: ['книга', 'книги', 'книзі', 'книгу'],
   section: ['розділ', 'розділу', 'розділі', 'розділ'],
   subsection: ['підрозділ', 'підрозділу', 'підрозділі', 'підрозділ'],
   chapter: ['глава', 'глави', 'главі', 'главу'],
@@ -264,12 +265,12 @@ function linkWord(node, c) {
   return `${noun} ${rest || displayNum(node.num)}`;
 }
 
-/** Ланцюг вузлів від елемента вгору до документа; розділи й глави — лише якщо без них посилання неоднозначне. */
+/** Ланцюг вузлів від елемента вгору до документа; книги, розділи й глави — лише якщо без них посилання неоднозначне. */
 function refChain(doc, node) {
   const all = [];
   for (let x = node; x && x.type !== 'body' && x.type !== 'attachment'; x = x.parent) all.push(x);
   const scope = scopeOf(node);
-  const containers = new Set(['section', 'subsection', 'chapter', 'paragraph']);
+  const containers = new Set(['book', 'section', 'subsection', 'chapter', 'paragraph']);
   const short = all.filter((x, k) => k === 0 || !containers.has(x.type));
   const nom = (chain) => chain.map((x, k) => linkWord(x, k ? 'gen' : 'nom')).join(' ');
   const finds = (chain) => {
