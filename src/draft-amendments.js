@@ -279,6 +279,8 @@ function refChain(doc, node) {
     return r.found && (r.node === node || (node.eId && r.node.eId === node.eId));
   };
   if (finds(short)) return short;
+  const noBook = all.filter((x) => x.type !== 'book'); // «… книги третьої» розбір змін не читає — книгу лише тоді, коли без неї ніяк
+  if (finds(noBook)) return noBook;
   if (finds(all)) return all;
   return null;
 }
