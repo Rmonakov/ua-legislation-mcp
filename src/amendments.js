@@ -3430,6 +3430,8 @@ function excludedNums(parent, type) {
         const parts = m[2].split(/\s*(?:,|\sі\s|\sта\s)\s*/u);
         const pairOf = (part) => part.match(/^(\d+)\s*[-–—]\s*(\d+)$/);
         for (const part of parts) {
+          const sup = part.match(/^(\d+)-(\d+)\s*[-–—]\s*\1-(\d+)$/); // «Підпункти 3-1 - 3-4» — з 3¹ по 3⁴
+          for (let k = Number(sup?.[2]); k <= Math.min(Number(sup?.[3]), 200); k++) out.add(`${sup[1]}-${k}`);
           const r = pairOf(part);
           // «Підпункт 3-1», «Підпункти 1-2 і 1-3» — 3¹, 1² і 1³; «Підпункти 4-6» — з 4 по 6.
           if (r && (!/[иі]$/iu.test(m[1]) || Number(r[2]) <= Number(r[1]) || parts.filter((x) => pairOf(x)?.[1] === r[1]).length > 1)) {
@@ -3460,6 +3462,8 @@ function excludedDotted(node) {
           if (r && r[1] === r[3] && Number(r[4]) > Number(r[2]) && Number(r[4]) - Number(r[2]) < 200) {
             for (let k = Number(r[2]); k <= Number(r[4]); k++) out.add(`${r[1]}.${k}`);
           } else if (isDotted(part)) out.add(part);
+          const sup = part.match(/^(\d+(?:\.\d+)+)-(\d+)\s*[-–—]\s*\1-(\d+)$/); // «14.1.2-1 - 14.1.2-4»
+          for (let k = Number(sup?.[2]); k <= Math.min(Number(sup?.[3]), 200); k++) out.add(`${sup[1]}-${k}`);
         }
       }
     }
@@ -3820,7 +3824,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (host && host !== parent && RANK[host.type] > RANK.article && nodeLines(host).at(-1) !== end) {
     return result(ins, 'unrecognized', { ...base, problems: [`${missingHost(host.type)} належить новий ${NOM[type]}: останній такий — у «${nodePath(host)}», а далі в «${p.path}» є ще текст; допишіть це в текст змін і повторіть перевірку`] });
   }
-  const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: end, add: contents }, { type, parent, nums, count, home: nextSib?.parent ?? host });
+  // Частина чи пункт, у які новий став, — але не розділ: на межі розділів наступна стаття — вже з іншого.
+  const home = nextSib?.parent ?? host;
+  const r = done(nextLine != null ? { kind: 'before', line: nextLine, add: contents } : { kind: 'after', line: end, add: contents }, { type, parent, nums, count, ...(RANK[home?.type] > RANK.article && { home }) });
   r.problems.push(...notes);
   return r;
 }
@@ -4479,14 +4485,18 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     }
     return target;
   };
-  /** Чи звільнила перенумерація цей номер, а якщо елемент названо не так докладно («пункт 4 статті 7», а перенумеровано в частині другій) — чи змінила. */
-  const numberMoved = (x, steps) => {
-    const key = keyOf(x, steps);
+  /**
+   * Чи звільнила перенумерація цей номер або номер вищого елемента («пункт 4 частини другої», а частина друга — вже третя), а якщо елемент названо
+   * не так докладно («пункт 4 статті 7», а перенумеровано в частині другій), — чи змінила.
+   */
+  const numberMoved = (x, steps) => steps.some((_, n) => {
+    const part = steps.slice(0, n + 1);
+    const key = keyOf(x, part);
     if (vacated.has(key)) return true;
     if (renamed.has(key)) return false;
     const own = `${docOf(x)}#`;
-    return [...vacated.keys(), ...renamed.keys()].some((k) => k.startsWith(own) && sameElement(k.slice(own.length).split('/'), pathKey(steps).split('/')));
-  };
+    return [...vacated.keys(), ...renamed.keys()].some((k) => k.startsWith(own) && sameElement(k.slice(own.length).split('/'), pathKey(part).split('/')));
+  });
   for (const ins0 of instructions) {
     let ins = ins0;
     if (renamed.size && ins.target?.length) {
