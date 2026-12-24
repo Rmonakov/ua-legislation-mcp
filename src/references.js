@@ -263,14 +263,19 @@ function actInName(tokens, k, i, pre, endsAct) {
 
 // «Пунктом 9 Порядку визначено, що … відповідно до особливостей …, затверджених постановою …»: присудок закінчив назву, тож постановою
 // затверджено не цей Порядок. У підрядній частині («місцевостей, де введено …», «робіт, які не потребують …») присудок — частина назви.
-const PREDICATE = /^(?:\p{L}[\p{L}'’ʼ]*(?:(?:[ая]н|ен|[яиу]т)о|[аюяу]є|[аюяуиї]ть|[еєиюуая]ться)|є|діє|діють|може|повин(?:ен|н[аоі]))$/iu;
+const PREDICATE = /^(?:\p{L}[\p{L}'’ʼ]*(?:(?:[ая]н|ен|[яиу]т)о|[аюяу]є|[аюяуиї]ть|[еєиюуая]ться)|є|діє|діють|може|повин(?:ен|н[аоі])|необхідно|потрібно|доцільно|бажано|варто|слід|треба|можна|неможливо)$/iu;
 // «П’ять», «ртуть» — не дієслова, хоч закінчення те саме.
 const NOT_VERB = /^(?:п['’ʼ]?ять|дев['’ʼ]?ять|десять|\p{L}+дцять|ртуть|суть|путь|лють|мить|нить)$/iu;
 const RELATIVE = /^(?:(?:як|котр)(?:ий|а|е|і|ого|ої|ому|ій|их|им|ими|у|ою)|що|щоб|якщо|де|куди|звідки|коли|поки|доки|хто|чи[йяєї])$/iu;
+// «Пункту 2 Порядку, якщо громада не подала заявку, застосовуються правила …»: після «Порядку,» — уже не назва.
+const CLAUSE_START = /^(?:якщо|щоб|коли|поки|доки|оскільки|бо)$/iu;
+// «Пункту 2 Порядку, що …, правила …, затверджені постановою»: затверджено не «Порядку», а щось у множині чи іншому відмінку.
+const NOT_OF_DOC = /^затверджен(?:і|ими|ою|а|е)$/iu;
 function hasPredicate(tokens, from, to) {
+  if (/,$/u.test(tokens[from].t) && CLAUSE_START.test(stripEdge(tokens[from + 1].t))) return true;
   for (let j = from + 1; j < to; j++) {
     const w = stripEdge(tokens[j].t);
-    if (RELATIVE.test(w)) return false;
+    if (RELATIVE.test(w)) return NOT_OF_DOC.test(stripEdge(tokens[to].t));
     if (PREDICATE.test(w) && !NOT_VERB.test(w)) return true;
   }
   return false;
@@ -363,7 +368,9 @@ function aliasedName(text, m, alias) {
   // Лише те саме речення: «Порядок» із попереднього — інший документ. Крапка скорочення («у м. Києві», «р. №») речення не закінчує.
   const from = Math.max(0, m.start - 400, ...[...text.slice(0, m.start).matchAll(/\n|(?<!(?<![\p{L}])\p{L}{1,2})[.;]\s+(?=\p{Lu})/gu)].slice(-1).map((x) => x.index + x[0].length));
   const key = alias.split(/\s+/u)[0].slice(0, 5).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const last = [...text.slice(from, m.start).matchAll(new RegExp(`(?<![\\p{L}])${key}\\p{L}*`, 'giu'))].pop();
+  // З малої літери — лише коли з великої немає: «Положення …, розроблене на виконання положень Закону …».
+  const find = (flags) => [...text.slice(from, m.start).matchAll(new RegExp(`(?<![\\p{L}])${key}\\p{L}*`, flags))].pop();
+  const last = find('gu') || find('giu');
   return last ? text.slice(from + last.index, m.end).replace(/\s+/g, ' ').trim() : null;
 }
 
@@ -1424,8 +1431,9 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         const e = words[k + a.stems.length - 1].e;
         if (inEu(s) || inTaken(s)) continue;
         aliasSpans.push([s, e]);
-        // Вид документа — перше чи друге слово скорочення («Порядком», «Технічним регламентом»).
-        const inWrongCase = words.slice(k, k + Math.min(2, a.stems.length)).find((x) => ALIAS_INSTRUMENTAL.test(x.w))?.w;
+        // Вид документа в скороченні: «Порядком», «Технічним регламентом», але не «Переліку систем».
+        const docWord = words.slice(k, k + a.stems.length).find((x) => DOC_WORD.test(x.w))?.w || words[k].w;
+        const inWrongCase = ALIAS_INSTRUMENTAL.test(docWord) ? docWord : null;
         const el = elementsBefore(text, s, { limit: elementLimit, annexes, acts: knownActs });
         if (el.loose) loose.push(el.loose);
         if (a.unsure) {
@@ -1441,7 +1449,6 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         }
         const start = el.refs.length && el.start != null ? el.start : s;
         // Для пошуку в затвердженому документі — слово, за яким його знаходить locate («Технічного регламенту» → «регламенту»).
-        const docWord = words.slice(k, k + a.stems.length).find((x) => DOC_WORD.test(x.w))?.w || words[k].w;
         const refs = a.attach ? el.refs.map((r) => `${r} ${docWord}`) : el.refs;
         mentions.push({
           kind: a.target.kind, start, end: e, line: lineOf(text, start), raw: text.slice(start, e).replace(/\s+/g, ' ').trim(),

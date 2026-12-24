@@ -310,7 +310,7 @@ function unclearRef(doc, row, ref, loc, rows) {
   const next = steps[loc.at.type === 'body' ? 0 : steps.findIndex((s) => s.type === loc.at.type) + 1];
   if (!next || !descendantsOfType(loc.at, 'article').length || descendantsOfType(loc.at, next.type).length) return null;
   // Закон, якого сервер не знайшов у базі, — теж інший закон.
-  const others = rows.slice(0, rows.indexOf(row)).some((x) => x.m.kind === m.kind && (x.r.state === 'found' ? x.r.doc.nreg !== r.doc.nreg : !x.m.aliasOf && !x.m.anaphor));
+  const others = rows.slice(0, rows.indexOf(row)).some((x) => x.m.kind === m.kind && (x.r.state === 'found' ? x.r.doc.nreg !== r.doc.nreg : !x.m.aliasOf && !x.m.anaphor && !x.m.unsure));
   if (!others) return null;
   const [what, many] = m.kind === 'code' ? ['кодекс', 'кодекси'] : ['закон', 'закони'];
   const unclear = `не вдалося визначити, про який ${what} мова`;
