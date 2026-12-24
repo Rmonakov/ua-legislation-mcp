@@ -1134,11 +1134,12 @@ function tornRomans(text, m, src, map) {
   const clear = plural ? runs.length > 1 && !rising(runs.flatMap((r) => r.parts.map(romanValue))) && rising(whole) : new Set(whole).size === whole.length;
   const join = clear && !whole.includes(null) && !torn.some((r) => foreign(r) || (caps && r.parts.slice(1).some((p) => /^[IІ]$/.test(p)))) ? torn : [];
   const ones = [];
-  // Заголовок із назвою акта («У розділах І, V Порядку …:»): розбір змін бере з нього область, лише коли розділ один, а два губить мовчки —
-  // новий пункт приміряли б до всього Порядку. Доки так, лишаємо «І», як є.
+  // «У розділах І, V Порядку …, затвердженого …:» і «Розділи І, V Порядку …, затвердженого …, доповнити пунктом …»: розбір змін бере звідси
+  // область, лише коли розділ один, а два губить мовчки — новий пункт приміряли б до всього Порядку. Доки так, лишаємо «І», як є.
   const last = runs.at(-1).at + runs.at(-1).run.length;
   const nl = text.indexOf('\n', last);
-  const headed = !/^(?:(?:під)?розділи?|глави|книги)$/iu.test(word) && text.slice(last, nl < 0 ? text.length : nl).trimStart().indexOf(':') > 0;
+  const tail = text.slice(last, nl < 0 ? text.length : nl).trimEnd();
+  const headed = tail.includes('затверджен') && (tail.endsWith(':') || tail.includes('доповнити'));
   for (const r of caps || headed ? [] : runs) {
     if (join.includes(r) || foreign(r)) continue;
     for (const p of r.run.matchAll(/(?<![^ ])І(?![^ ])/gu)) ones.push(r.at + p.index);
