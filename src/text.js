@@ -258,29 +258,45 @@ export function romanValue(s) {
 /**
  * Позначає рядки «І. Назва», «ІІ. Назва» як розділи, лише коли вони йдуть послідовністю, що починається з І, ІІ (далі
  * можливі пропуски до двох номерів — виключені розділи): поодинокий «І. Петренко» (ініціал у підписі) розділом не стає.
+ * «I. Внести зміни до таких законодавчих актів України:» / «II. Прикінцеві положення» — розділи закону про зміни.
+ * Інший рядок «І. …:» (unsure) — радше рядок переліку («І. Для фізичних осіб:»). Розділ він (#228), лише коли продовжує без пропуску розділи
+ * без двокрапки («I. Міністерства», «II. Інші органи», «III. Органи, діяльність яких координують:») або коли двокрапкою закінчуються всі, а під
+ * кожним пункти від «1.» і перелік не відкрито рядком із двокрапкою. Так само назва понад 300 знаків — лише між сусідніми розділами.
  */
 function markBareSections(out) {
   const cand = [];
   for (const [i, l] of out.entries()) {
     if (l.kind !== 'text') continue;
     const m = l.text.trim().match(BARE_SECTION_RE);
-    if (!m || /[;,]$/.test(m[2]) || m[2].length > 300) continue;
-    // «I. Внести зміни до таких законодавчих актів України:» / «II. Прикінцеві положення» — розділи закону про зміни.
-    // Інший рядок «І. …:» — радше рядок переліку («І. Для фізичних осіб:»).
-    if (/:$/.test(m[2]) && !AMEND_SECTION_RE.test(m[2])) continue;
+    if (!m || /[;,]$/.test(m[2])) continue;
+    const long = m[2].length > 300;
+    if (long && (m[2].length > 600 || /[.:]$/.test(m[2]))) continue;
     const v = romanValue(m[1]);
-    if (v) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X') });
+    if (v) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X'), unsure: long || (/:$/.test(m[2]) && !AMEND_SECTION_RE.test(m[2])) });
   }
+  const near = (i, step) => {
+    for (let j = i + step; j >= 0 && j < out.length; j += step) if (out[j].kind !== 'meta' && out[j].text.trim()) return out[j].text.trim();
+    return '';
+  };
   let run = [];
+  let inList = false; // «I. Для фізичних осіб:» усередині розділу: «II. …:», «III. …:» після нього — той самий перелік
   const flush = () => {
-    if (run.length >= 2) for (const c of run) Object.assign(out[c.i], { kind: 'section', bareSection: c.num });
+    const sure = run.some((c) => !c.unsure) || (!/:$/.test(near(run[0]?.i ?? 0, -1)) && run.every((c) => /^1\.\s/.test(near(c.i, 1))));
+    if (run.length >= 2 && sure) for (const c of run) Object.assign(out[c.i], { kind: 'section', bareSection: c.num });
     run = [];
   };
   for (const c of cand) {
+    const last = run[run.length - 1];
+    if (!c.unsure) inList = false;
+    else if (inList) continue;
     if (c.v === 1) {
+      if (c.unsure && last && !last.unsure) {
+        inList = true;
+        continue;
+      }
       flush();
       run = [c];
-    } else if (run.length && c.v > run[run.length - 1].v && c.v - run[run.length - 1].v <= (run.length === 1 ? 1 : 3)) run.push(c);
+    } else if (last && c.v > last.v && c.v - last.v <= (run.length === 1 || c.unsure ? 1 : 3)) run.push(c);
   }
   flush();
 }

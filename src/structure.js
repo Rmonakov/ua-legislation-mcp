@@ -12,7 +12,7 @@
 //   документ (порядок, положення) зі своєю нумерацією пунктів; такий самий рядок усередині пункту — зразок оформлення
 //   (sampleLines), а не початок документа.
 
-import { classifyLines, cyrillicLook, cyrillicNum, headingOf, latinListLetters, LIST_LETTERS, normalizeArticleId, splitLeadNotes } from './text.js';
+import { classifyLines, cyrillicLook, cyrillicNum, headingOf, latinListLetters, LIST_LETTERS, normalizeArticleId, romanValue, splitLeadNotes } from './text.js';
 
 const CONTAINER_RANK = { book: 1, section: 2, subsection: 3, chapter: 4, paragraph: 5 };
 const CONTAINER_WORD = { книга: 'book', розділ: 'section', підрозділ: 'subsection', глава: 'chapter', параграф: 'paragraph', '§': 'paragraph' };
@@ -46,6 +46,8 @@ const isDottedRow = (t, article) => {
 const POINT_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\)\s*/;
 const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
 const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф|§)\s*([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
+// «КНИГА ТРЕТЯ», «Розділ двадцять перший»: номер словом.
+const ORD_CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф)\s+(?:(двадцять|тридцять)\s+)?([\p{L}'’ʼ]+)(?:[.\s]+(.*))?$/iu;
 const NOTE_RE = /^примітк[аи](?=[\s.:]|$)/i;
 // Гриф у будь-якому роді й числі: «ЗАТВЕРДЖЕНО», «ЗАТВЕРДЖЕНЕ» (Положення в 731-92-п), «ЗАТВЕРДЖЕНИЙ», «ЗАТВЕРДЖЕНА», «ЗАТВЕРДЖЕНІ».
 const APPROVED_RE = /^затверджен(?:о|е|і|ий|а)$/iu;
@@ -61,6 +63,8 @@ const CONTINUES_PART = /^(?:\p{Ll}|[-–—]\s*\p{L})/u;
 // Формула великими літерами («РЦ = ЗЦОД/КDDD,», «НЦ1 + НЦ2 + НЦ3») — не заголовок: інакше вона закривала б пункт
 // і наступні підпункти губилися.
 const isUpperHeading = (t) => (t.match(/\p{Lu}/gu)?.length ?? 0) >= 3 && !/\p{Ll}/u.test(t) && !/[=+/]/.test(t) && !/\p{L}\d/u.test(t) && !/[,;]$/.test(t);
+// «5. МОН», «24. МОН:», «7. МВС, ДСНС:» — після номера лише скорочення (shortPoint вирішує, пункт це чи заголовок «2. ТЕРМІНИ»).
+const ABBR_ROW_RE = /^\d+(?:\s*[-‐-―]\s*\d+)?\.\s+[\p{Lu}'’ʼ-]{2,10}(?:,\s+[\p{Lu}'’ʼ-]{2,10})*[:.]?$/u;
 // Назва затвердженого документа в шапці: «ПОРЯДОК», а також з комою — «КРИТЕРІЇ,» / «ЗМІНИ,» + «що вносяться …» (без цього
 // документ лишався без назви, і «пункт 2 Критеріїв» не знаходився).
 const isTitleLine = (t) => isUpperHeading(String(t).replace(/,\s*$/u, ''));
@@ -679,6 +683,49 @@ function untitledArticles(lines) {
   return new Map(cand.filter((c) => whole || c.text.length >= 100).map((c) => [c.n, c]));
 }
 
+/** Слово й номер заголовка: «Розділ II. Назва», «КНИГА ТРЕТЯ» → [рядок, слово, номер, назва] або null. */
+function containerParts(line) {
+  const t = line.replace(/^\p{L}+/u, cyrillicLook);
+  const m = t.match(CONTAINER_RE);
+  if (m) return m;
+  const [, word, tens, unit, title] = t.match(ORD_CONTAINER_RE) || [];
+  const n = unit && ordinalValue(unit);
+  if (!n || (tens && n > 9)) return null;
+  return [t, word, String((tens ? (/^д/iu.test(tens) ? 20 : 30) : 0) + n), title];
+}
+
+/**
+ * «5. МОН» (рядок i) — пункт, а не заголовок великими літерами («2. ТЕРМІНИ»): нумерацію до чи після нього продовжує пункт, записаний звичайними
+ * літерами («4. Держрегулювання», «25. Адміністратор …»), і під ним не починається власна («1. …», «5.1. …»). Не видно — лишається заголовком.
+ */
+function shortPoint(lines, i) {
+  const num = (t) => t.match(PARA_RE)?.[1].split(/\s*[-‐-―]\s*/).map(Number);
+  const own = lines[i].text.trim();
+  if (!ABBR_ROW_RE.test(own)) return false;
+  // 'point' — сусідній пункт звичайними літерами, 'other' — нумерація почалася заново, null — не видно.
+  const look = (step) => {
+    let [a, b = 0] = num(own);
+    for (let j = i + step; j >= 0 && j < lines.length; j += step) {
+      const { kind, quoted } = lines[j];
+      const t = lines[j].text.trim();
+      if (kind === 'meta' || quoted || !t) continue;
+      if (kind !== 'text' || isDocStart(lines, j) || ANNEX_RE.test(t)) return null;
+      if (step > 0 && t.match(DOTTED_RE)?.[1].startsWith(`${a}.`)) return 'other';
+      const n = num(t);
+      if (n) {
+        const [c, d = 0] = n;
+        if ((c - a || d - b) * step <= 0) return 'other';
+        if (!isUpperHeading(t)) return 'point';
+        [a, b] = [c, d];
+      }
+      if (isUpperHeading(t) && !ABBR_ROW_RE.test(t)) return null;
+    }
+    return null;
+  };
+  const next = look(1);
+  return next !== 'other' && (next === 'point' || look(-1) === 'point');
+}
+
 /** Чи має стаття (від рядка i) нумеровані частини «1.», «2.». */
 function articleHasNumberedParts(lines, i) {
   for (let j = i + 1; j < lines.length; j++) {
@@ -1277,7 +1324,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     // Розділ, глава тощо.
     if (l.kind === 'section') {
       // «ІІ. Реєстрація господарства» — розділ без слова «Розділ» (classifyLines).
-      const m = l.bareSection ? [t, 'розділ', l.bareSection, t.replace(/^\S+\.\s*/u, '')] : t.replace(/^\p{L}+/u, cyrillicLook).match(CONTAINER_RE);
+      const m = l.bareSection ? [t, 'розділ', l.bareSection, t.replace(/^\S+\.\s*/u, '')] : containerParts(t);
       if (m) {
         const type = CONTAINER_WORD[m[1].toLowerCase()];
         const rank = CONTAINER_RANK[type];
@@ -1289,6 +1336,8 @@ export function parseStructure(text, { bareArticles = null } = {}) {
         const nx = nextContent(lines, i);
         if (!heading && nx?.kind === 'section_title') heading = nx.text.trim();
         node.heading = heading || null;
+        // «III. Органи, діяльність яких координують:» / «1) …» — «1)» тут пункт розділу («{Пункт 2 розділу III виключено}»), а не рядок переліку.
+        node.parenPoints = Boolean(l.bareSection) && /:$/.test(t) && !/^[ВУ]нести\s/u.test(heading) && /^1\)/.test(nx?.text.trim() || '');
         chain.push(node);
         touch(l.n);
         inNote = false;
@@ -1322,8 +1371,8 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       continue;
     }
 
-    // Заголовки великими літерами (назви частин кодексу, «ПОРЯДОК») — не норма.
-    if (isUpperHeading(t)) {
+    // Заголовки великими літерами (назви частин кодексу, «ПОРЯДОК») — не норма; «5. МОН» — пункт (#228).
+    if (isUpperHeading(t) && !shortPoint(lines, i)) {
       // Вид акта із заголовка («ПОСТАНОВА») — для шляху «Постанова → пункт 2», коли є затверджений документ.
       if (scope === root && !root.kindLabel && ACT_KIND_RE.test(t)) {
         const w = t.split(' ')[0];
@@ -1491,6 +1540,10 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     if ((m = t.match(PARA_RE))) {
       const parent = popTo((x) => x === scope || isContainer(x.type));
       addLine(open('point', m[1], l.n, parent), l);
+      continue;
+    }
+    if ((m = t.match(POINT_RE)) && (top().parenPoints || (top().parent?.parenPoints && m[1] !== '1'))) {
+      addLine(open('point', m[1], l.n, popTo((x) => x.parenPoints)), l);
       continue;
     }
     if ((m = t.match(POINT_RE)) && chain.some((x) => x.type === 'point')) {
@@ -1962,6 +2015,9 @@ function findDotted(node, want) {
   return { all: near, found };
 }
 
+/** Номер розділу, глави, книги як число: «III» і «3» → 3; «3-1» → null. */
+const containerValue = (num) => (/^\d+$/.test(num) ? Number(num) : romanValue(String(num).toUpperCase()));
+
 function findChild(node, step) {
   const want = normalizeNum(step.num);
   if (/^\d[\d-]*(?:\.\d[\d-]*)+$/.test(want)) return findDotted(node, want);
@@ -1970,6 +2026,8 @@ function findChild(node, step) {
   if (!found.length) found = all.filter((c) => c.rawNum != null && normalizeNum(c.rawNum) === want);
   // «32¹» = «32-1», а портал пише «321»; якщо номер не вдалося відновити (останній у переліку) — шукаємо злитий.
   if (!found.length && /^\d+(-\d+)+$/.test(want)) found = all.filter((c) => normalizeNum(c.num) === want.replace(/-/g, ''));
+  // «Розділ перший книги третьої», «розділ 1» — це «Розділ I»; «книга III» — «КНИГА ТРЕТЯ».
+  if (!found.length && isContainer(step.type)) found = all.filter((c) => containerValue(c.num) != null && containerValue(c.num) === containerValue(want));
   // Портал іноді лишає і виключену статтю, і нову з тим самим номером: «Стаття 163. {Статтю 163 виключено…}».
   if (found.length > 1) {
     const live = found.filter((c) => !isDeletedStub(c));
@@ -2768,8 +2826,28 @@ export function bareScope(doc, node) {
   return find(scope);
 }
 
+/**
+ * «Пункт 2.2 глави 2» (чи розділу 2), а глав у тексті немає: порядок поділено на пункти «2. Порядок розгляду заяви» з «2.1.», «2.2.» (#228). Номер
+ * «2.2» сам каже, що це той самий елемент. → відповідь locate з поясненням або null.
+ */
+function headAsPoint(doc, parsed, title) {
+  const at = parsed.id ? -1 : parsed.steps.findIndex((s) => ['chapter', 'section'].includes(s.type));
+  const step = parsed.steps[at];
+  const head = step && containerValue(normalizeNum(step.num));
+  const next = parsed.steps[at + 1];
+  if (head == null || !['point', 'subpoint'].includes(next?.type) || !String(next.num).startsWith(`${head}.`)) return null;
+  const r = locateAsWritten(doc, { ...parsed, steps: parsed.steps.filter((s) => s !== step) }, title);
+  let host = r.found ? r.node : null;
+  while (host && !(host.type === 'point' && !host.dotted && normalizeNum(host.num) === String(head))) host = host.parent;
+  if (!host || [doc.root, ...doc.attachments].some((x) => descendantsOfType(x, step.type).length)) return null;
+  const label = `${LABEL_GEN[step.type]} ${displayNum(step.num)}`;
+  const note = `${label.charAt(0).toUpperCase()}${label.slice(1)} у тексті немає: «${snippetOf(host.own[0]?.text)}» — пункт ${displayNum(host.num)}.`;
+  return { ...r, scopeNote: [r.scopeNote, note].filter(Boolean).join(' ') };
+}
+
 function locateParsed(doc, parsed, title) {
-  const r = locateAsWritten(doc, parsed, title);
+  const written = locateAsWritten(doc, parsed, title);
+  const r = written.found || written.ambiguous ? written : headAsPoint(doc, parsed, title) || written;
   if (!parsed.steps.some((s) => s.type === 'article')) return r;
   // art_2 — стаття основного тексту, а не затвердженого документа (там — att_1__art_2).
   const elsewhere = r.found && parsed.id && parsed.steps[0].type === 'article' && !r.eId.startsWith('art_');
