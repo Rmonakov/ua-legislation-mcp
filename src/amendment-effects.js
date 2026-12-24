@@ -12,6 +12,7 @@ import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
+import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, fromCopy } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -34,13 +35,14 @@ const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0]
  * @param {string|null} p.linksState — 'ready' | 'building' | 'failed'
  * @param {object|null} [p.rep] — готовий результат checkAmendments на тому самому тексті (check_project): щоб не розбирати вдруге
  * @param {boolean|null} [p.mayOverrun] — як у checkReferences
+ * @param {Copies} [p.copies] — як у checkAmendments
  */
 export async function checkAmendmentEffects({
-  text, date = null, client, index, links = null, linksState = 'ready', dicts = null, budgetMs = 40000, rep: ready = null, mayOverrun = null,
+  text, date = null, client, index, links = null, linksState = 'ready', dicts = null, budgetMs = 40000, rep: ready = null, mayOverrun = null, copies = new Copies(),
   perActLimit = PER_ACT_LIMIT, totalLimit = TOTAL_LIMIT, onProgress = () => {}, now = () => Date.now(),
 }) {
   const started = now();
-  const rep = ready || await checkAmendments({ text, date, client, index, dicts, budgetMs, now, onProgress });
+  const rep = ready || await checkAmendments({ text, date, client, index, dicts, budgetMs, copies, now, onProgress });
   const codes = index.codes();
   const acts = [];
   for (const a of rep.acts.values()) {
@@ -92,14 +94,15 @@ export async function checkAmendmentEffects({
       .map((d) => ({ d, cached: cached(d) }))
       .sort((x, y) => Number(y.cached) - Number(x.cached) || (STATUS_RANK[x.d.status] ?? 3) - (STATUS_RANK[y.d.status] ?? 3) || adoptDate(y.d).localeCompare(adoptDate(x.d)) || y.d.dokid - x.d.dokid);
     let taken = 0;
-    for (const { d, cached: inCache } of order) {
+    for (const { d, cached: ready } of order) {
       if (taken >= perActLimit || total >= totalLimit) {
         l.overLimit.push(d);
         continue;
       }
       taken++;
       total++;
-      const need = (client.peekCard(d.nreg) ? 0 : 1) + (inCache ? 0 : 1);
+      const need = (client.peekCard(d.nreg) ? 0 : 1) + (ready ? 0 : 1);
+      const inCache = ready || fromCopy(client, d.nreg, copies, () => wouldOverrun(need)); // портал не відповідає — копія запиту не потребує
       if (!inCache && stopReason) {
         l.stopped++;
         continue;
@@ -111,12 +114,12 @@ export async function checkAmendmentEffects({
       if (!inCache) fetched++;
       onProgress(0, 1, `Наслідки змін: ${d.title.slice(0, 80)}`);
       try {
-        const card = await client.getCard(d.nreg, { mayRetry: mayRetry(1) });
+        const card = await client.getCard(d.nreg, { mayRetry: mayRetry(1), copies });
         const s = summarizeCard(card);
         const ed = s.currentEdition;
         if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
-        const { text: t } = await client.getText(d.nreg, ed, { mayRetry: mayRetry() });
-        const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed };
+        const { text: t } = await client.getText(d.nreg, ed, { mayRetry: mayRetry(), copies });
+        const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed, ...(s.copy && { copy: s.copy }) };
         l.reviewed.push(r);
         for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
           h.target.hits.push({ ...h, act: r });
@@ -612,17 +615,18 @@ export function effectsView(res) {
           notInIndex: l.notInIndex,
           inactive: l.inactive,
           eligible: l.eligible,
-          reviewed: l.reviewed.map((r) => ({ nreg: r.nreg, title: r.title, status: r.status, edition: r.edition, link: siteLink(r.nreg, r.edition) })),
+          reviewed: l.reviewed.map((r) => ({ nreg: r.nreg, title: r.title, status: r.status, edition: r.edition, link: siteLink(r.nreg, r.edition), ...(r.copy && { copy: copyView(r.copy) }) })),
           notReviewedTime: l.skipped,
           notReviewedStopped: l.stopped,
           overLimit: l.overLimit.map((d) => ({ nreg: d.nreg, title: d.title, status: statusLabel(d.status), link: siteLink(d.nreg) })),
           errors: l.errors,
         }
       : null;
-    // «Посилань не знайдено» — лише якщо переглянуто всі акти повного переліку.
+    const copy = e.a?.summary?.copy;
+    // «Посилань не знайдено» — лише якщо переглянуто всі акти повного переліку, і жодного — за збереженою копією (портал не відповідає).
     const complete = Boolean(
       linked && linked.state === 'ready' && !linked.cardUnknown && !linked.listIncomplete && !linked.notInIndex &&
-        linked.reviewed.length === linked.eligible && !linked.errors.length,
+        linked.reviewed.length === linked.eligible && !linked.errors.length && !copy && !linked.reviewed.some((r) => r.copy),
     );
     return {
       nreg: e.nreg,
@@ -634,12 +638,19 @@ export function effectsView(res) {
       targets,
       linked,
       complete,
+      ...(copy && { copy: copyView(copy) }),
     };
   });
+  // Акти зі збереженої копії: змінювані й пов'язані; той самий акт — один раз.
+  const seen = new Map();
+  for (const e of res.acts) if (e.a?.summary) seen.set(e.nreg, copiedAct(e.a.summary, e.edition));
+  for (const r of res.acts.flatMap((e) => e.linked?.reviewed || [])) if (!seen.has(r.nreg)) seen.set(r.nreg, copiedAct(r));
+  const copied = [...seen.values()].filter(Boolean);
   const all = acts.flatMap((a) => a.targets);
   const hits = all.flatMap((t) => t.hits);
   return {
     date: res.date,
+    ...(copied.length && { copies: { line: copiesLine(copied, seen.size), acts: copied.length } }),
     targets: all.length,
     hits: hits.length,
     selfHits: hits.filter((h) => h.self).length,
@@ -678,8 +689,8 @@ const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»`;
 
 /** stopKind — вид зупинки з checkAmendmentEffects (у effectsView його немає): від нього залежить порада в рядку «після зупинки». */
 export function effectsText(v, { stopKind = null } = {}) {
-  const out = ['Наслідки змін для інших актів — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)'];
-  out.push(v.date ? `Змінювані акти — у редакції, чинній на ${fmtDate(v.date)}; пов'язані акти — у поточній редакції.` : 'Редакції: поточні.');
+  const out = [...(v.copies ? [v.copies.line] : []), 'Наслідки змін для інших актів — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)'];
+  out.push(v.date ? `Змінювані акти — у редакції, чинній на ${fmtDate(v.date)}; пов'язані акти — у поточній редакції.` : editionsLine(null, v.copies));
   if (!v.instructions) {
     out.push('', 'У тексті не знайдено інструкцій змін («виключити», «вважати відповідно …», «викласти в такій редакції» тощо). Перевірте текст через check_amendments.');
     return out.join('\n');
@@ -738,7 +749,7 @@ export function effectsText(v, { stopKind = null } = {}) {
       if (a.complete) {
         out.push(`У самому акті і в усіх чинних і ще не чинних актах (${n}), що за офіційним набором зв'язків посилаються на нього, посилань не знайдено на: ${list}.`);
       } else {
-        out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, 'Це не означає, що посилань немає: переглянуто не все (див. «Не переглянуто»).');
+        out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, `Це не означає, що посилань немає: ${v.copies ? 'частину актів переглянуто за збереженими копіями, а їхніх новіших редакцій сервер не бачив' : 'переглянуто не все (див. «Не переглянуто»)'}.`);
       }
     }
     out.push(...notReviewed(a, v.limits, stopKind));
@@ -776,7 +787,7 @@ function completeness(a) {
   if (l.state === 'no_dokid') return 'не вдалося визначити внутрішній номер акта — інші акти не переглянуто.';
   if (l.state === 'building') return "набір зв'язків links.csv ще завантажується — повторіть виклик за хвилину; поки переглянуто лише сам акт.";
   if (l.state !== 'ready') return "офіційний набір зв'язків links.csv недоступний — інші акти не переглянуто, переглянуто лише сам акт.";
-  const parts = [`переглянуто ${l.reviewed.length} з ${l.eligible} чинних і ще не чинних актів, що посилаються на нього за links.csv`];
+  const parts = [`переглянуто ${l.reviewed.length} з ${l.eligible} чинних і ще не чинних актів, що посилаються на нього за links.csv${copyCount(l.reviewed.filter((r) => r.copy).length)}`];
   if (l.listIncomplete) parts.push(`перелік зв'язків неповний (у картці акта — ${l.inCard}, у відкритому наборі — ${l.inLinks})`);
   else if (l.cardUnknown) parts.push("кількість зв'язків з карткою акта не звірено — перелік може бути неповним");
   return `${parts.join('; ')}.${a.complete ? '' : ' Висновку «інших посилань немає» зробити не можна.'}`;

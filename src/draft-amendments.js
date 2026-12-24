@@ -9,6 +9,7 @@ import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, siteLink, summarizeCard } from './format.js';
 import { buildRows } from './make-table.js';
 import { retryInBudget } from './rada-client.js';
+import { Copies, copyLine, copyMark, copyView } from './saved-copy.js';
 import { comparableText, displayNum, lawType, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
 import { cyrillicLook, cyrillicNum } from './text.js';
 
@@ -484,15 +485,16 @@ function groupText(name, items) {
 export async function draftAmendments({ nreg, changes, date = null, client, index = null, dicts = null, budgetMs = 40000, now = () => Date.now() }) {
   const started = now();
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — у межах бюджету
-  const card = await client.getCard(nreg, { mayRetry: mayRetry(1) });
+  const copies = new Copies(); // портал не відповідає — картка й текст зі збереженої копії
+  const card = await client.getCard(nreg, { mayRetry: mayRetry(1), copies });
   const s = summarizeCard(card, { dicts });
   const edition = date ? editionAt(s.editions, date) : s.currentEdition;
-  const rep = { nreg, title: s.title, status: s.status?.label || null, date, edition, link: edition ? siteLink(nreg, edition) : null, items: [], groups: [], text: '', rows: [], future: [] };
+  const rep = { nreg, title: s.title, status: s.status?.label || null, date, edition, link: edition ? siteLink(nreg, edition) : null, items: [], groups: [], text: '', rows: [], future: [], ...(s.copy && { copy: s.copy }) };
   if (!edition) {
     rep.error = date ? `на ${fmtDate(date)} акта ще не було` : 'у картці акта немає поточної редакції';
     return rep;
   }
-  const doc = parseStructure((await client.getText(nreg, edition, { mayRetry: mayRetry() })).text);
+  const doc = parseStructure((await client.getText(nreg, edition, { mayRetry: mayRetry(), copies })).text);
 
   // 1. Елементи і план для кожного.
   for (const ch of changes) {
@@ -585,7 +587,7 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     const { rows } = buildRows(doc, res.list, res.results);
     rep.rows = rows.map((r) => ({ element: r.element, left: r.left.map((p) => p.md), right: r.right.map((p) => p.md), notMade: Boolean(r.notMade) || r.ins.length > 0 }));
     const a = { nreg, summary: s, edition, results: res.results };
-    rep.future = (await futureCheck({ client, a, doc, overBudget: () => now() - started > budgetMs, mayRetry: mayRetry() })).filter((f) => !f.more).map((f) => {
+    rep.future = (await futureCheck({ client, a, doc, overBudget: () => now() - started > budgetMs, mayRetry: mayRetry(), copies })).filter((f) => !f.more).map((f) => {
       const ids = new Set(rep.items.filter((x) => x.verified).map((x) => x.eId));
       return { edition: f.label, changed: f.changed.filter((e) => ids.has(e)), missing: f.missing.filter((e) => ids.has(e)), error: f.error };
     });
@@ -675,13 +677,15 @@ export function draftView(rep) {
     })),
     rows: rep.rows,
     future: rep.future,
+    ...(rep.copy && { copies: { line: copyLine(rep.copy, rep.edition), ...copyView(rep.copy) } }),
   };
 }
 
 const MODE = { words: 'зміни слів', restate: 'нова редакція', delete: 'виключення', same: 'без змін' };
 
 export function draftText(v) {
-  const out = [];
+  const out = v.copies ? [v.copies.line] : [];
+  const mark = copyMark(v.copies); // порожньо, поки портал відповідає
   out.push(`${v.nreg} — ${v.title}${v.status ? ` (${v.status})` : ''}`);
   if (v.error) {
     out.push('', `Текст змін не складено: ${v.error}.`);
@@ -695,9 +699,9 @@ export function draftText(v) {
   out.push('', 'Перевірка (сервер розібрав цей текст так само, як check_amendments, і застосував до офіційного тексту редакції):');
   for (const x of v.items) {
     const head = `• ${x.path || x.element}`;
-    if (x.verified) out.push(`${head} — ${MODE[x.mode]}: результат збігається з наданою редакцією${x.mode === 'restate' && x.reason ? ` (викладено в новій редакції: ${x.reason})` : ''}.`);
-    else if (x.mode === 'same') out.push(`${head} — нова редакція збігається з чинною, змін не потрібно.`);
-    else out.push(`${head} — НЕ СКЛАДЕНО: ${x.problem}.`);
+    if (x.verified) out.push(`${head} — ${MODE[x.mode]}: результат збігається з наданою редакцією${x.mode === 'restate' && x.reason ? ` (викладено в новій редакції: ${x.reason})` : ''}${mark}.`);
+    else if (x.mode === 'same') out.push(`${head} — нова редакція збігається з чинною, змін не потрібно${mark}.`);
+    else out.push(`${head} — НЕ СКЛАДЕНО: ${x.problem}${mark}.`);
     if (x.note) out.push(`  Увага: ${x.note}`);
   }
   if (v.text && !v.items.every((x) => x.verified || x.mode === 'same')) {

@@ -164,6 +164,7 @@ export class IndexStore {
     this.loadedFrom = null;
     this._building = null;
     this.lastError = null;
+    client?.useCatalog?.(this); // для звірки збережених копій, коли портал не віддає карток
   }
 
   _fileAge() {
@@ -512,6 +513,21 @@ export class IndexStore {
   byNreg(nreg) {
     if (!this.docs) return null;
     return this._lookups().byNreg.get(nreg) || null;
+  }
+
+  /**
+   * Що перелік знає про акт — для звірки збереженої копії картки під час збою порталу: { asOf, doc } (doc: null — акта в переліку немає) або
+   * null, якщо переліку на диску немає. Лише пам'ять і диск, без запитів до порталу.
+   */
+  known(nreg) {
+    if (!this.docs && this._fileAge() !== Infinity) {
+      try {
+        this._load();
+      } catch (err) {
+        this.log(`index load failed: ${err.message}`);
+      }
+    }
+    return this.docs ? { asOf: this.loadedFrom, doc: this.byNreg(nreg) } : null;
   }
 
   /** Запис переліку за внутрішнім номером dokid (як у links.csv), архівні копії теж. */

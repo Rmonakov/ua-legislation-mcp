@@ -12,6 +12,7 @@ import { titleKey } from './index-store.js';
 import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { RadaError } from './rada-client.js';
+import { Copies, copiedAct, copiesLine, copyMark, copyWords, isOutage } from './saved-copy.js';
 import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
@@ -49,7 +50,7 @@ export const REPORT_FIELDS = {
   },
   refAct: {
     nreg: '—', doc: '—', rows: '—', needsText: '—', summary: 'стан, назва, майбутні редакції', edition: '«За якими текстами перевірено»',
-    noEditionAtDate: '«Не перевірено»', skipped: '«Не перевірено»', error: '«Не перевірено»',
+    noEditionAtDate: '«Не перевірено»', skipped: '«Не перевірено»', error: '«Не перевірено»', conflict: '«Не перевірено» — причина в error',
   },
   // check_amendments: результат зміни
   change: {
@@ -76,16 +77,16 @@ export const REPORT_FIELDS = {
   amendments: { date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
   amendmentsView: {
     date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
-    unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»',
+    unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', copies: 'перший рядок і позначки «за збереженою копією»',
   },
   table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', pdfLike: '«скопійована з PDF»' },
   tableView: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»' },
   effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', stopKind: '«ліміт порталу»', limits: '—' },
   effectsView: {
-    date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', limits: '—',
+    date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', limits: '—', copies: 'перший рядок і позначки «за збереженою копією»',
   },
   effectAct: {
-    nreg: '—', title: '—', status: '—', edition: '«За якими текстами перевірено»', link: '—', notChecked: '«Не перевірено»', targets: 'посилання на елементи', linked: '«Посилання з інших актів»', complete: '«без зауважень» лише коли так',
+    nreg: '—', title: '—', status: '—', edition: '«За якими текстами перевірено»', link: '—', notChecked: '«Не перевірено»', targets: 'посилання на елементи', linked: '«Посилання з інших актів»', complete: '«без зауважень» лише коли так', copy: 'позначки «за збереженою копією»',
   },
   // check_amendment_effects
   linked: {
@@ -125,13 +126,13 @@ function meter(client) {
       throw err;
     }
   };
-  const hasCard = (nreg) => Boolean(client.peekCard(nreg));
+  const peek = (nreg, opts) => client.peekCard(nreg, opts?.copies); // зі збереженої копії (портал не відповідає) — теж без запиту
   m.client = {
-    peekCard: (nreg) => client.peekCard(nreg),
+    peekCard: (nreg, copies) => client.peekCard(nreg, copies),
     hasText: (nreg, edition) => client.hasText(nreg, edition),
     estimateWaitMs: (requests) => client.estimateWaitMs?.(requests) ?? 0,
-    getCard: (nreg, opts) => guard(hasCard(nreg), () => client.getCard(nreg, opts)),
-    getText: (nreg, edition, opts) => guard(hasCard(nreg) && client.hasText(nreg, edition), () => client.getText(nreg, edition, opts)),
+    getCard: (nreg, opts) => guard(Boolean(peek(nreg, opts)), () => client.getCard(nreg, opts)),
+    getText: (nreg, edition, opts) => guard(Boolean(peek(nreg, opts)) && (client.hasText(nreg, edition) || Boolean(peek(nreg, opts).savedCopy)), () => client.getText(nreg, edition, opts)),
   };
   return m;
 }
@@ -151,7 +152,7 @@ export async function checkProject({
   };
   const portal = meter(client);
   const stage = (k) => (done, total, message) => onProgress(k * 100 + Math.round((100 * done) / (total || 1)), 300, message);
-  const common = { date, client: portal.client, index, dicts, now };
+  const common = { date, client: portal.client, index, dicts, copies: new Copies(), now };
   const rep = await checkAmendments({ ...common, text, table, budgetMs, onProgress: stage(0) });
   const refs = await checkReferences({ ...common, text, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(1) });
   const eff = await checkAmendmentEffects({ ...common, text, rep, links, linksState, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(2) });
@@ -432,6 +433,23 @@ export function projectView(res) {
   const fix = [];
   const self = [];
   const touched = new Set();
+  // Портал не відповідає: акти, картку й текст яких узято зі збереженої копії. Кожен рядок звіту, що спирається на них, — з позначкою.
+  const checkedActs = new Map();
+  for (const a of [...rep.acts.values(), ...refs.acts.values()]) if (!checkedActs.get(a.nreg)) checkedActs.set(a.nreg, copiedAct(a.summary, a.edition));
+  for (const r of eff.acts.flatMap((e) => e.linked?.reviewed || [])) if (!checkedActs.get(r.nreg)) checkedActs.set(r.nreg, copiedAct(r));
+  const copied = [...checkedActs.values()].filter(Boolean);
+  const copyOf = (nreg) => checkedActs.get(nreg)?.copy || null;
+  /** «за збереженою копією від …», а якщо з копії взято лише частину актів — ще й які саме; копій немає — ''. */
+  const byCopy = (nregs) => {
+    const all = uniq(nregs.filter(Boolean));
+    const from = all.filter(copyOf);
+    if (!from.length) return '';
+    const days = uniq(from.map((n) => copyWords(copyOf(n)))).map((w, k) => (k ? w.replace(/^.* (?=\S+$)/u, '') : w)).join(', ');
+    return from.length === all.length ? days : `з них ${days}: ${firstOf(from.map((n) => actIn(n, 0, 60)))}`;
+  };
+  const mark = (nregs) => byCopy(nregs).replace(/^(?=з них)/u, '; ').replace(/^(?=за )/u, ' — ');
+  /** Та сама позначка в дужках — у кінці зауважень і застережень, де речень кілька. */
+  const noteCopy = (s, nregs) => (byCopy(nregs) ? `${noDot(s)} (${byCopy(nregs)})` : s);
   const named = new Set(); // акти, названі в розділах
 
   const addFix = (f) => {
@@ -568,6 +586,10 @@ export function projectView(res) {
   /** Причина помилки порталу — словами для людини. */
   const portalReason = (message) => {
     const err = res.errors.get(String(message)) || (res.stop && res.stop.message === message ? res.stop : null);
+    // Збережена копія є, але відомо, що вона застаріла (чи звірити її нема з чим), — причина вже названа словами, з посиланням.
+    if (err?.conflict || err?.noCopy === 'unchecked') return low(noDot(message));
+    if (isOutage(err) && err.noCopy === 'text') return 'портал Ради не відповідає, а збереженого тексту цієї редакції на сервері немає; повторіть перевірку пізніше';
+    if (isOutage(err) && err.noCopy === 'card') return 'портал Ради не відповідає, а збереженої копії на сервері немає; повторіть перевірку пізніше';
     if (err?.kind === 'daily_limit') return 'на сьогодні вичерпано ліміт запитів до порталу Ради; повторіть перевірку завтра';
     if (err?.kind === 'key_quota') return 'вичерпано вашу добову квоту звернень до порталу Ради; повторіть перевірку завтра або зверніться до адміністратора сервера';
     if (err?.kind === 'rate_limited') return 'портал Ради попросив робити запити рідше; повторіть перевірку за кілька хвилин';
@@ -666,7 +688,7 @@ export function projectView(res) {
   };
   const hitText = (nreg, t, h) => {
     const raw = rawTargets.get(`${nreg}|${t.eId}`)?.hits[t.hits.indexOf(h)];
-    return `${hitPlace(nreg, t, h)}${date && !h.self ? ' (поточна редакція)' : ''}: «${inner(excerpt(h, raw?.ref))}»`;
+    return `${hitPlace(nreg, t, h)}${date && !h.self ? ' (поточна редакція)' : ''}: «${inner(excerpt(h, raw?.ref))}»${h.self ? '' : copyMark(copyOf(h.nreg))}`;
   };
   // Положення з посиланням проєкт теж змінює — можливо, посилання вже враховано.
   const alsoChanged = (nreg, h) => changes.find((c) => {
@@ -1006,6 +1028,8 @@ export function projectView(res) {
     } else {
       head = external ? `знайдені названо вище, але перелік може бути неповним` : l.eligible ? 'у переглянутому немає, але перелік може бути неповним' : "в офіційному переліку зв'язків таких актів не вказано, але перелік може бути неповним";
       if (l.eligible) details.push(`переглянуто ${l.reviewed.length} з ${ofActs(l.eligible)}`);
+      const old = l.reviewed.filter((r) => r.copy).length;
+      if (old) details.push(`за збереженими копіями — ${old}, їхніх новіших редакцій сервер не бачив`);
       if (l.notReviewedTime) details.push(`не встигли — ${l.notReviewedTime}, повторіть перевірку`);
       const limited = l.errors.filter((x) => x.message === res.stop?.message);
       if (l.notReviewedStopped + limited.length) details.push(`не отримано через ліміт порталу — ${l.notReviewedStopped + limited.length}`);
@@ -1073,6 +1097,7 @@ export function projectView(res) {
   const fusedSups = []; // «статті 312» знайдено як 31²: у базі номер злитий
   let elementsAll = 0;
   let elementsOk = 0; // знайдено, і жодного застереження до елемента немає
+  const okActs = { elements: [], quotes: [] }; // у яких актах
   const openElements = new Set(); // акти, у яких згадано елементи, не охоплені перевіркою змін
   for (const row of found) {
     const { m, r } = row;
@@ -1099,7 +1124,10 @@ export function projectView(res) {
           else recount.push({ line: m.line, nreg, element: refWords(e.ref), text: e.text, note: e.countNote, short: e.count?.short || 'перед ним є виключені абзаци', parts: ['parts', 'note'].includes(e.count?.kind) });
         }
         if (e.fusedSup) fusedSups.push({ line: m.line, nreg, element: refWords(e.ref), sup: e.fusedSup });
-        if (!unknown && !e.suspended && !e.countNote && !e.fusedSup) elementsOk++;
+        if (!unknown && !e.suspended && !e.countNote && !e.fusedSup) {
+          elementsOk++;
+          okActs.elements.push(nreg);
+        }
         continue;
       }
       if (twin && twin.r.status !== 'ok') {
@@ -1270,6 +1298,7 @@ export function projectView(res) {
     const unknown = unknownNote('quote', r);
     if (r.status === 'exact' && !unknown) {
       quotesOk++;
+      okActs.quotes.push(q.act?.nreg);
       return;
     }
     // «крім форм слів» ніколи не «збігається»: чи змінено лише відмінок, вирішує людина — навіть для одного-двох слів.
@@ -1620,9 +1649,9 @@ export function projectView(res) {
   const clean = changes.filter(isClean);
   const searched = clean.filter((c) => effectState(c) === 'clear');
   const cleanLines = clean.length > SHOW_CLEAN
-    ? [`${cap(changesWord(clean.length))} (${atLines(clean.map((c) => c.line))}): потрібні елементи й слова в тексті акта є, номери узгоджено.`,
+    ? [`${cap(changesWord(clean.length))} (${atLines(clean.map((c) => c.line))}): потрібні елементи й слова в тексті акта є, номери узгоджено${mark(clean.map((c) => c.nreg))}.`,
         ...(searched.length ? [`Посилань з назвою акта й номером на те, що проєкт виключає, перенумеровує чи викладає наново (${atLines(searched.map((c) => c.line))}), не знайдено в самому акті й переглянутих актах${date ? ' (у їхніх поточних редакціях)' : ''}. Записаних інакше сервер міг не помітити.`] : [])]
-    : clean.map((c) => `${cap(c.where)}: ${checkedWhat(c)}.`);
+    : clean.map((c) => `${cap(c.where)}${mark([c.nreg])}: ${checkedWhat(c)}.`);
   // Згадані акти.
   const mentioned = [...refs.acts.keys()];
   const cleanActs = mentioned.filter((n) => refs.acts.get(n).summary && !refs.acts.get(n).error && !refs.acts.get(n).noEditionAtDate && IN_FORCE.has(statusOf(n).code) && !badActs.has(n) && !doubtedActs.has(n) && !regMissing.some((x) => x.nreg === n));
@@ -1632,16 +1661,16 @@ export function projectView(res) {
     const one = `чинний${date ? ' сьогодні' : ''}, наведені назва й реквізити правильні`;
     const many = `чинні${date ? ' сьогодні' : ''}, наведені назви й реквізити правильні`;
     const others = cleanActs.length < mentioned.length || refs.rows.some((row) => row.r.state !== 'found') || references.euActs.length;
-    if (others) cleanLines.push(`${firstOf(cleanActs.map((n) => cap(actIn(n, 0, 70))))} — ${cleanActs.length === 1 ? one.replace('чинний', { m: 'чинний', f: 'чинна', n: 'чинне', p: 'чинні' }[kindForms(cleanActs[0])[4]]) : many}.`);
-    else if (cleanActs.length === 1) cleanLines.push(`Згаданий акт ${one}.`);
-    else cleanLines.push(`${cleanActs.length === 2 ? 'Обидва згадані акти' : `Усі згадані акти (${cleanActs.length})`} ${many}.`);
+    if (others) cleanLines.push(`${firstOf(cleanActs.map((n) => cap(actIn(n, 0, 70))))} — ${cleanActs.length === 1 ? one.replace('чинний', { m: 'чинний', f: 'чинна', n: 'чинне', p: 'чинні' }[kindForms(cleanActs[0])[4]]) : many}${mark(cleanActs)}.`);
+    else if (cleanActs.length === 1) cleanLines.push(`Згаданий акт ${one}${mark(cleanActs)}.`);
+    else cleanLines.push(`${cleanActs.length === 2 ? 'Обидва згадані акти' : `Усі згадані акти (${cleanActs.length})`} ${many}${mark(cleanActs)}.`);
   }
   if (newOk.length) cleanLines.push(`Посилання на нові елементи, які додає сам проєкт: ${firstOf(newOk.map((x) => `${x.element} (рядок ${x.line})`))}.`);
-  if (elementsOk) cleanLines.push(`${elementsOk < elementsAll ? 'Інші згадані' : 'Згадані'} статті й пункти в текстах актів є (${elementsOk}).`);
+  if (elementsOk) cleanLines.push(`${elementsOk < elementsAll ? 'Інші згадані' : 'Згадані'} статті й пункти в текстах актів є (${elementsOk})${mark(okActs.elements)}.`);
 
-  if (quotesOk) cleanLines.push(`${quotesOk < refs.quotes.length ? 'Інші цитати' : 'Цитати'} збігаються з офіційним текстом (${quotesOk}).`);
+  if (quotesOk) cleanLines.push(`${quotesOk < refs.quotes.length ? 'Інші цитати' : 'Цитати'} збігаються з офіційним текстом (${quotesOk})${mark(okActs.quotes)}.`);
   const tableActs = tableOk.acts.filter((n) => !of(n).length).map((n) => actIn(n));
-  if (tableOk.matched && !tableOk.noColumns) cleanLines.push(`Порівняльна таблиця${tableActs.length ? ` (у ній є ${firstOf(tableActs, 3, ', ')}, змін до ${tableActs.length > 1 ? 'цих актів' : 'цього акта'} сервер у проєкті не знайшов)` : ''}: ${tableOk.matched < tableOk.checked ? `інші абзаци (${tableOk.matched})` : `усі абзаци (${tableOk.matched})`} збігаються з текстом акта до і після змін.`);
+  if (tableOk.matched && !tableOk.noColumns) cleanLines.push(`Порівняльна таблиця${tableActs.length ? ` (у ній є ${firstOf(tableActs, 3, ', ')}, змін до ${tableActs.length > 1 ? 'цих актів' : 'цього акта'} сервер у проєкті не знайшов)` : ''}: ${tableOk.matched < tableOk.checked ? `інші абзаци (${tableOk.matched})` : `усі абзаци (${tableOk.matched})`} збігаються з текстом акта до і після змін${mark(tableOk.acts)}.`);
 
   // ── За якими текстами перевірено ──
   const textRead = (nreg) => Boolean(rep.acts.get(nreg)?.results || refs.acts.get(nreg)?.rows.some((row) => row.elements) || refs.quotes.some((q) => q.act?.nreg === nreg && q.result.status !== 'not_checked'));
@@ -1651,7 +1680,7 @@ export function projectView(res) {
   const all = uniq([...[...rep.acts.keys()].filter((n) => named.has(n)), ...[...refs.acts.keys()].filter((n) => named.has(n)), ...named, ...mentioned]).filter((n) => editionOf(n));
   // З датою: акти, у яких шукали посилання, взято в поточній редакції, а не в редакції на дату, — окремим переліком.
   const dated = (nreg) => rep.acts.get(nreg)?.edition || refs.acts.get(nreg)?.edition || null;
-  const source = (n, edition, current) => ({ nreg: n, title: titleOf(n), name: sourceName(n), short: cap(actIn(n, 0, 60)), edition, link: siteLink(n, edition), cardOnly: !current && !textRead(n) && !inLinked.has(n), named: named.has(n), current });
+  const source = (n, edition, current) => ({ nreg: n, title: titleOf(n), name: sourceName(n), short: cap(actIn(n, 0, 60)), edition, link: siteLink(n, edition), cardOnly: !current && !textRead(n) && !inLinked.has(n), named: named.has(n), current, ...(copyOf(n) && { savedCopy: copyWords(copyOf(n)) }) });
   const quoting = date ? uniq(effects.acts.flatMap((e) => e.targets.flatMap((x) => x.hits.filter((h) => !h.self).map((h) => h.nreg)))) : [];
   const current = quoting.map((n) => source(n, effects.acts.flatMap((e) => e.linked?.reviewed || []).find((x) => x.nreg === n)?.edition, true)).filter((x) => x.edition && x.edition !== dated(x.nreg));
   const sources = [...all.filter((n) => !date || dated(n)).map((n) => source(n, editionOf(n), false)), ...current];
@@ -1676,6 +1705,10 @@ export function projectView(res) {
   if (effActs.some((e) => e.targets.length && e.linked?.state === 'building')) incomplete.push("перелік зв'язків між актами ще завантажується — повторіть перевірку за хвилину");
 
   // ── Підсумок ──
+  // Зауваження й застереження, знайдені за збереженою копією. «Не перевірено» — ні: там причина, а не висновок за текстом.
+  const actsOf = (x) => [...x.acts, ...x.changes.map((n) => byN.get(n)?.nreg)];
+  for (const f of fix) f.wrong = noteCopy(f.wrong, actsOf(f));
+  for (const s of self) if (s.title !== 'Не перевірено') s.text = noteCopy(s.text, actsOf(s));
   fix.sort((a, b) => a.group - b.group || (a.lines[0] ?? a.tableLines[0] ?? 0) - (b.lines[0] ?? b.tableLines[0] ?? 0));
   fix.forEach((f, k) => (f.n = k + 1));
   self.sort((a, b) => SELF_ORDER.indexOf(a.kind) - SELF_ORDER.indexOf(b.kind));
@@ -1686,6 +1719,7 @@ export function projectView(res) {
   const paraphrase = uniq(found.filter(({ m }) => m.elements.length && !quoted.has(m) && !lineOfMissing.has(m.line) && !(total && /:\s*$/u.test(srcLines[m.line - 1] ?? '')) && !changes.some((c) => c.line === m.line)).map(({ m }) => m.line));
   return {
     date,
+    ...(copied.length && { copies: { line: copiesLine(copied, checkedActs.size), acts: copied.length } }),
     incomplete,
     // missed — рядки, схожі на зміни, яких розбір не показав: total їх не містить, а підсумок для людини рахує.
     counts: { fix: fix.length, self: self.length, clean: clean.length, total, unparsed, missed: missed.length, mentions: references.mentions, acts: mentioned.length },
@@ -1709,7 +1743,7 @@ const cell = (s) => flat(s).replace(/\|/g, '/');
 
 export function projectText(v) {
   const c = v.counts;
-  const out = [];
+  const out = v.copies ? [v.copies.line, ''] : [];
   if (v.incomplete.length) out.push(`Перевірку не завершено: ${v.incomplete.join('; ')}.`, '');
   const nothing = !c.total && !c.mentions && !c.fix && !c.self;
   if (nothing) {
@@ -1717,7 +1751,8 @@ export function projectText(v) {
   } else {
     const all = c.total + c.missed;
     const third = all ? `без зауважень — ${changesWord(c.clean)} з ${all}` : 'змін до інших актів сервер не впізнав';
-    out.push(!c.fix && !c.self && !v.incomplete.length ? `**Перевірка проєкту: зауважень у сервера немає; ${third}**` : `**Перевірка проєкту: виправити — ${c.fix}, перевірити самостійно — ${c.self}, ${third}**`);
+    const saved = v.copies ? `; актів за збереженою копією — ${v.copies.acts}` : '';
+    out.push(!c.fix && !c.self && !v.incomplete.length ? `**Перевірка проєкту: зауважень у сервера немає; ${third}${saved}**` : `**Перевірка проєкту: виправити — ${c.fix}, перевірити самостійно — ${c.self}, ${third}${saved}**`);
   }
   if (c.unparsed + c.missed > 1) out.push('', `Сервер не розібрав ${changesWord(c.unparsed + c.missed).replace(/ зміна$/u, ' зміну')} із ${c.total + c.missed} — їх перевіряє людина.`);
   if (v.fix.length) {
@@ -1732,13 +1767,13 @@ export function projectText(v) {
   if (v.sources.length) {
     out.push('', '### За якими текстами перевірено', '');
     if (v.date) out.push(`Редакції, чинні на ${fmtDate(v.date)}.`, '');
-    const line = (s) => `- ${s.name} — редакція від ${fmtDate(s.edition)}${s.cardOnly ? ' (звірено лише назву, реквізити й чинність)' : ''}: ${s.link}`;
+    const line = (s) => `- ${s.name} — редакція від ${fmtDate(s.edition)}${s.savedCopy ? `, ${s.savedCopy}` : ''}${s.cardOnly ? ' (звірено лише назву, реквізити й чинність)' : ''}: ${s.link}`;
     const list = v.sources.filter((s) => !s.current);
     const rest = list.filter((s) => !s.named);
     out.push(...[...list.filter((s) => s.named), ...rest.slice(0, SHOW_ACTS)].map(line));
     // Решта — коротко, але кожен акт із датою редакції і посиланням: без них не видно, за яким текстом його перевірено.
     const more = rest.slice(SHOW_ACTS);
-    if (more.length) out.push(`- ще ${more.length} — без зауважень: ${more.map((s) => `${s.short} (${fmtDate(s.edition)}${s.cardOnly ? ', без тексту' : ''}) ${s.link}`).join('; ')}`);
+    if (more.length) out.push(`- ще ${more.length} — без зауважень: ${more.map((s) => `${s.short} (${fmtDate(s.edition)}${s.savedCopy ? `, ${s.savedCopy}` : ''}${s.cardOnly ? ', без тексту' : ''}) ${s.link}`).join('; ')}`);
     const now = v.sources.filter((s) => s.current);
     if (now.length) out.push('', 'Поточні редакції актів, у яких сервер шукав посилання (не на вказану дату):', '', ...now.map(line));
   }
