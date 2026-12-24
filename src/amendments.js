@@ -4610,8 +4610,9 @@ function checkRenumber(ins, byN, renumbers = []) {
   const info = prev.r.info;
   const unsureAfter = info.type === 'point' ? unsureNums(info.parent)[0] : null;
   const sameList = (a, b) => a.length === b.length && a.every((x, k) => String(x) === String(b[k]));
-  // Чинні абзаци пораховано однозначно й так само, як у проєкті: непевно лише, скільки їх додано, — номери, які називає проєкт, певні.
-  const addedUnsure = (olds) => (info.type === 'subpara' && prev.r.ok && sameList(from.map((x) => x.num), olds) && !wholeLines(info.parent) && !excludedRows(info.parent).length
+  // Чинні абзаци пораховано однозначно й так само, як у проєкті: непевно лише, скільки їх додано, — номери, які називає проєкт, певні. Проєкт
+  // називає всі чинні абзаци й ще такі, яких у тексті немає, — це вже його помилка, а не інша лічба.
+  const addedUnsure = (olds) => (info.type === 'subpara' && prev.r.ok && olds.length && sameList(from.slice(0, olds.length).map((x) => x.num), olds) && !wholeLines(info.parent) && !excludedRows(info.parent).length
     && !excludedSubparas(info.parent).length && !trailingLines(info.parent)?.length ? { info: { addedUnsure: true } } : {});
   const expFrom = [];
   const expTo = [];
