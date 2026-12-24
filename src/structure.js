@@ -1155,12 +1155,12 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     const listed = point.children.findLast((x) => x.rawNum != null);
     const last = listed && !isLetterNum(listed.rawNum) ? listed : null; // «б)» після «1)», «2)» закінчує перелік чисел
     // «1) …: / {Підпункт 1 пункту 1 … виключено} / 2) …» — «2)» може бути вкладеним, хоч чисел під «1)» ще немає.
+    const notes = (x) => [...x.notes, ...x.children.flatMap(notes)];
     const goneFirst = () => {
-      const gone = new Set(point.notes.flatMap((x) => excludedPoints(noteText(x))));
+      const gone = new Set(notes(point).flatMap((x) => excludedPoints(noteText(x))));
       return Array.from({ length: leadingInt(raw) - 1 }, (_, k) => k + 1).every((k) => gone.has(k));
     };
     if (raw !== '1' && !last && !goneFirst()) return 'outer';
-    const notes = (x) => [...x.notes, ...x.children.flatMap(notes)];
     const excluded = new Set(notes(host).flatMap((x) => excludedPoints(noteText(x))));
     const place = () => {
       if (raw === '1') return chain.includes(point) ? 'inner' : 'unsure';
@@ -1170,7 +1170,8 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       let broken = false; // виключено номер, який тут уже був: далі може бути новий перелік без «1)»
       for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind) && !isDocStart(lines, j); j++) {
         if (lines[j].kind === 'meta' && excludedPoints(lines[j].text).some((k) => typeof k === 'number' && k <= leadingInt(raw))) broken = true;
-        const num = lines[j].kind === 'text' && !lines[j].quoted ? lines[j].text.trim().match(POINT_RE)?.[1] : null;
+        const text = lines[j].kind === 'meta' ? splitLeadNotes(lines[j].text)?.text : lines[j].text; // «{Дію … зупинено} 1) млини;»
+        const num = lines[j].quoted ? null : text?.trim().match(POINT_RE)?.[1];
         if (num === raw) return broken ? 'unsure' : 'inner';
         if (num === '1') break;
       }
@@ -1679,8 +1680,8 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     }
     // Підзаголовок у порядку чи положенні («Загальні положення», «Склад Реєстру»): короткий, без розділового знака в кінці, далі — пункт.
     const nx = nextContent(lines, i);
-    // Рядок під «5. МОН» — зміст цього пункту (#228), а не підзаголовок.
-    const short = ['para', 'point'].includes(top().type) && ABBR_ROW_RE.test(top().lastText || '');
+    // Рядки під «5. МОН» — зміст цього пункту (#228), а не підзаголовки.
+    const short = ['para', 'point'].includes(top().type) && ABBR_ROW_RE.test(top().own[0]?.text.trim() || '');
     if (!short && !ENDS_SENTENCE.test(t) && t.length < 150 && nx && (PARA_RE.test(nx.text.trim()) || nx.kind === 'section' || nx.kind === 'article')) {
       popTo((x) => x === scope || isContainer(x.type));
       continue;
