@@ -19,10 +19,10 @@ test('у розділі є номери, про які не видно, чиї �
   assert.equal(ren[0].status, 'ok', show(ren));
   assert.equal(ren[1].status, 'unrecognized', show(ren));
   assert.match(ren[1].problems.join(' '), /не видно, до чого належить «3\)»/u);
-  for (const num of ['5', '3-1']) {
+  for (const [num, row] of [['5', 4], ['3-1', 3]]) {
     const add = run(UNSURE, `1. Розділ III доповнити пунктом ${num} такого змісту:\n«${num}) через міністра зір.».`);
     assert.equal(add[0].status, 'unrecognized', `${num}: ${show(add)}`);
-    assert.match(add[0].problems.join(' '), /не видно, до чого належить «3\)»/u);
+    assert.ok(add[0].problems.join(' ').includes(`не видно, до чого належить «${row})»`), show(add));
   }
   // Номер, який у розділі напевно є, — помилка й тут.
   const taken = run(UNSURE, '1. Розділ III доповнити пунктом 2 такого змісту:\n«2) через міністра зір.».');
@@ -41,4 +41,23 @@ test('«розділ I», «розділ перший» і «розділ 1» �
   // Не прочитана перенумерація застерігає й тоді, коли розділ названо інакше.
   const list = run(SECTIONS, "1. Пункт 2 розділу I виключити.\nУ зв'язку з цим пункти 3 і 4 розділу I вважати відповідно пунками 2 і 3.\n2. У пункті 3 розділу першого слово «номер» замінити словом «шифр».");
   assert.equal(list.at(-1).status, 'unrecognized', show(list));
+});
+
+test('непевні номери: «узгоджено» теж не доведено, а помилка за будь-якої лічби лишається помилкою', () => {
+  // «3)» і «4)» можуть бути пунктами розділу — тоді їх забуто перенумерувати.
+  const short = run(UNSURE, "1. Пункт 1 розділу III виключити.\nУ зв'язку з цим пункт 2 розділу III вважати відповідно пунктом 1.");
+  assert.equal(short[1].status, 'unrecognized', show(short));
+  assert.match(short[1].problems.join(' '), /не видно, до чого належить «3\)»/u);
+  const wrong = run(UNSURE, "1. Пункт 1 розділу III виключити.\nУ зв'язку з цим пункти 2, 3 і 4 розділу III вважати відповідно пунктами 3, 4 і 5.");
+  assert.equal(wrong[1].status, 'numbering', show(wrong));
+  const far = run(UNSURE, '1. Розділ III доповнити пунктом 9 такого змісту:\n«9) через міністра зір.».');
+  assert.equal(far[0].status, 'numbering', show(far));
+});
+
+test('непевна літера в одному з пунктів не ховає помилок у номерах пунктів', () => {
+  const doc = act('1. Перша норма.', '2. Бюро:', 'а) рахує;', 'б) міряє:', 'а) дощ;', 'б) сніг;', 'в) звітує.', '3. Третя норма.', '4. Четверта норма.', '5. Кінець.');
+  const add = run(doc, '1. Доповнити пунктом 7 такого змісту:\n«7. Нова норма.».');
+  assert.equal(add[0].status, 'numbering', show(add));
+  const ren = run(doc, "1. Пункт 3 виключити.\nУ зв'язку з цим пункт 4 вважати відповідно пунктом 3.");
+  assert.equal(ren[1].status, 'numbering', show(ren));
 });

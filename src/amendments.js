@@ -3685,7 +3685,10 @@ function applyInsert(doc, ins, draft, renumber = null) {
   // Проєкт міг рахувати лише чинні частини, а номерів у тексті немає: помилку не доведено (#208).
   if (problems.length && gone && !proven) return result(ins, 'unrecognized', { ...base, problems: [...problems, `але частини цієї статті в тексті не пронумеровано, а серед них є виключені («${snippetOf([...gone.values()][0])}») — перевірте нумерацію за офіційним текстом`] });
   // У розділі є «3)», про який не видно, пункт це розділу чи підпункт пункту 2: який номер останній, теж не видно.
-  const doubt = problems.length && !proven && type === 'point' ? unsureLetters(parent)[0] : null;
+  const doubt = problems.length && !proven && type === 'point' ? unsureNums(parent).find((x) => nums.some((num) => {
+    const [base, sup] = String(num).split('-').map(Number);
+    return Number(x.num) === (sup ? base : base - 1); // номер, після якого став би новий пункт
+  })) : null;
   if (doubt) return result(ins, 'unrecognized', { ...base, problems: [...problems, unsureText(doubt)] });
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
   if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
@@ -4584,6 +4587,9 @@ function rowsShifted(info, change, edit, deleted, from) {
   return nums[0] > at && (last === list.length || (last > list.length && gone)) ? { count: list.length } : null;
 }
 
+/** Числа «3)», про які з тексту не видно, пункт це елемента parent чи підпункт одного з його пунктів. Непевні літери номерів пунктів не змінюють. */
+const unsureNums = (parent) => unsureLetters(parent).filter((x) => /^\d+$/.test(x.num) && x.parent.type === 'point');
+
 /** «… вважати відповідно …» — чи збігається з тим, що дає попередня вставка чи виключення. renumbers — номери змін, після яких є перенумерація. */
 function checkRenumber(ins, byN, renumbers = []) {
   const from = ins.renumber.from.map((x) => x[x.length - 1]);
@@ -4602,6 +4608,7 @@ function checkRenumber(ins, byN, renumbers = []) {
     return result(ins, countBad.length ? 'numbering' : 'unrecognized', { problems: [...countBad, `перенумеровано елементи не там, де зміна № ${prev.ins.n} перед нею, — перевірте вручну`], info: { elsewhere: true } });
   }
   const info = prev.r.info;
+  const unsureAfter = info.type === 'point' ? unsureNums(info.parent)[0] : null;
   const sameList = (a, b) => a.length === b.length && a.every((x, k) => String(x) === String(b[k]));
   // Чинні абзаци пораховано однозначно й так само, як у проєкті: непевно лише, скільки їх додано, — номери, які називає проєкт, певні.
   const addedUnsure = (olds) => (info.type === 'subpara' && prev.r.ok && sameList(from.map((x) => x.num), olds) && !wholeLines(info.parent) && !excludedRows(info.parent).length
@@ -4685,6 +4692,8 @@ function checkRenumber(ins, byN, renumbers = []) {
     if (counted.r.wholeCount) {
       return result(ins, 'check_element', { path: prev.r.path, label: 'перевірте лічбу абзаців', warning: true, problems: [`перенумерація узгоджена, якщо абзаци рахувати так само, як у зміні № ${counted.ins.n}; перевірте лічбу абзаців там`] });
     }
+    // Непевні «3)», «4)» можуть бути пунктами, які забуто перенумерувати.
+    if (unsureAfter) return result(ins, 'unrecognized', { path: prev.r.path, problems: [`перенумерацію не звірено: ${unsureText(unsureAfter)}`] });
     return result(ins, 'ok', { path: prev.r.path, edit: renum.length ? { kind: 'renum', lines: renum } : null, info: { renumbers: renumbersAlso } });
   }
   const exp = expFrom.length ? `${nomMany(info.type)} ${spans(expFrom)} → ${spans(expTo)}` : 'перенумерація не потрібна';
@@ -4781,7 +4790,7 @@ function checkRenumber(ins, byN, renumbers = []) {
   if (whole && typeOk && !countBad.length && shiftOk && prev.ins.op !== 'insert_element' && deleted?.length !== 1) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але в «${nodePath(info.parent)}» є ще й рядки пунктів: можливо, проєкт рахує абзаци разом із ними — перевірте вручну`] });
   }
-  const doubt = info.type === 'point' && !countBad.length ? unsureLetters(info.parent)[0] : null;
+  const doubt = typeOk && shiftOk && !countBad.length ? unsureAfter : null;
   if (doubt) return result(ins, 'unrecognized', { path: prev.r.path, problems: [...problems, unsureText(doubt)] });
   problems.push(...countBad);
   const remap = expFrom.length && prev.ins.op === 'insert_element' ? { type: info.type, from: expFrom, to: expTo } : null;
