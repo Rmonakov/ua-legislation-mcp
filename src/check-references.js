@@ -1050,7 +1050,7 @@ export function reportText(v) {
   if (v.unresolved.length) {
     out.push('', 'Нерозпізнані згадки (перевірте вручну):');
     for (const u of v.unresolved) {
-      const c = u.candidates.length ? ` Можливо: ${u.candidates.map((d) => `${d.nreg} — ${short(d.title, 90)} (${d.status}) ${siteLink(d.nreg)}`).join('; ')}` : '';
+      const c = u.candidates.length ? ` Можливо:${u.candidates.map((d) => `\n  – ${d.nreg} — ${short(d.title, 90)} (${d.status}) ${siteLink(d.nreg)}`).join('')}` : '';
       out.push(`• рядок ${u.line} — ${short(u.mention, 160)}: ${u.reason}.${c}`);
     }
   }
