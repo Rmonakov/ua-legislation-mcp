@@ -270,6 +270,7 @@ const titleNote = (written, official) => {
 
 const OF_LIST = 'у реченні названо кілька актів, а в останньому дослівно такого тексту немає — звірте з іншими';
 const OF_LIST_NEAR = 'у реченні названо кілька актів, а в останньому є лише схожий текст — звірте з ним і з іншими';
+const cutTailReason = (r) => `${{ exact: 'цей текст стоїть', forms: 'цей текст в інших формах слів стоїть' }[r.status] || `схожий текст («${short(r.diff.official, 200)}») стоїть`} одразу після названого елемента, а чий він, не видно: перед ним — примітка про виключений пункт. Перевірте, чи це абзац цього елемента${r.status === 'diff' ? NO_OLD : ''}`;
 const NO_OLD = '; попередніх редакцій не переглянуто';
 
 /**
@@ -412,7 +413,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
               return { ref, found: false, error, unverifiable: true, lostSup: near.label, lostSupBoth: true };
             }
             return loc.found
-              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }
+              ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, ...(loc.cutTail && { cutTail: loc.cutTail.text }), suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous), ...(loc.noArticles && { noArticles: loc.noArticles }) };
           });
         }
@@ -430,6 +431,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             toks ??= docTokens(doc);
             q.result = checkQuote(q.parts, { targets, docToks: toks, actOnly });
+            // Цитата — з рядка за місцем виключеного пункту (#213): чи це абзац названого пункту, не видно, тож ні «дослівно», ні «такого тексту немає».
+            const tails = q.result.status === 'exact' ? [] : (row.elements || []).filter((e) => e.found && e.cutTail).map((e) => ({ label: e.path, toks: tokenize(`${e.text}\n${e.cutTail}`) }));
+            const wide = tails.length ? checkQuote(q.parts, { targets: tails, docToks: toks, actOnly }) : null;
+            if (wide && ['exact', 'forms', 'diff'].includes(wide.status) && wide.status !== q.result.status) q.result = { status: 'not_checked', reason: cutTailReason(wide) };
             // «Частини шостої статті 8 Закону … та Порядку …, встановлено, що «…»»: цитата, найімовірніше, зі статті, названої перед Порядком, а
             // порядки часто переказують закон. Схожий текст у Порядку — не доказ, що цитата неточна, але його показуємо.
             if (q.ofList === 'element' && q.result.status === 'diff') q.result = { status: 'not_checked', reason: OF_LIST_NEAR + NO_OLD, diff: q.result.diff };
@@ -890,7 +895,7 @@ export function summaryText(sm) {
     }
     if (e.fusedSup?.length) out.push(`• Номер без маленької цифри, як його пише база: ${e.fusedSup.slice(0, 5).join('; ')}${e.fusedSup.length > 5 ? `; ще ${e.fusedSup.length - 5}` : ''}. Перевірте, чи в документі маленька цифра є: копіювання з Word і PDF її зливає.`);
     if (e.recountParts) out.push(`• Лічба частин може бути іншою: ${e.recountParts}${linesText(e.recountPartsLines)} — ${[e.recountParts > (e.recountNotes || 0) && 'частини цих статей у тексті не пронумеровано, а серед них є виключені', e.recountNotes && 'рядок стоїть після «Примітка. …» і може бути її продовженням'].filter(Boolean).join('; ')}; перевірте, чи це ті частини.`);
-    if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — в елементі є виключені абзаци чи рядки пунктів («1) …») або абзац стоїть після останнього з них; перевірте, чи це ті абзаци.`);
+    if (e.recount) out.push(`• Лічба абзаців може бути іншою: ${e.recount}${linesText(e.recountLines)} — в елементі є виключені абзаци чи рядки пунктів («1) …») або абзац стоїть після останнього з них чи після примітки про виключений пункт; перевірте, чи це ті абзаци.`);
     // Текст є, але база позначила, що дію елемента зупинено, — цитата може бути дослівною, а норма не діяти.
     if (e.suspended) out.push(`⚠ Дію зупинено (за приміткою бази) — елементів: ${e.suspended}${linesText(e.suspendedLines)}; урахуйте це в тексті.`);
   }
