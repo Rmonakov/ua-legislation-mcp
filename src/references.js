@@ -840,7 +840,8 @@ export function stripStamps(text) {
  * - номери сторінок (рядок лише з числом між порожніми рядками) і розриви сторінок прибираються;
  * - перенос слова в кінці рядка («інформа-\nції») зшивається;
  * - розрив рядка всередині речення (PDF ламає рядки за шириною сторінки) стає пробілом, якщо рядок не закінчується
- *   «.», «;», «:», «!», «?» і наступний не починається як пункт переліку. Абзаци після крапки лишаються абзацами.
+ *   «.», «;», «:», «!», «?» і наступний не починається як пункт переліку. Абзаци після крапки лишаються абзацами;
+ * - дієприкметник «за твердженого», розірваний пробілом, зшивається (joinApproved).
  * @returns {{text: string, map: number[]}} map[i] — позиція i-го символу у вихідному тексті
  */
 export function prepareText(input) {
@@ -940,9 +941,30 @@ export function prepareText(input) {
     }
   }
   if (keepCh.includes(false)) {
-    return { text: out.filter((_, i) => keepCh[i]).join(''), map: map.filter((_, i) => keepCh[i]) };
+    return joinApproved(out.filter((_, i) => keepCh[i]).join(''), map.filter((_, i) => keepCh[i]));
   }
-  return { text: out.join(''), map };
+  return joinApproved(out.join(''), map);
+}
+
+// Дієприкметник «затвердженого», розірваний пробілом («Порядку …, за твердженого постановою», «затвердже ному»): за ним упізнають документ,
+// затверджений актом. Літери шукаємо по одній, пробіл — будь-де між ними; закінчення — лише ті, що не бувають окремим словом
+// («затверджені й погоджені», «затверджен у 2020 році» — не розрив).
+const spaced = (word) => [...word].join(' {0,2}');
+const TORN_APPROVED = new RegExp(`(?<!\\p{L})[Зз] {0,2}${spaced('атверджен')}(?: {0,2}(?:${['ий', 'ого', 'ому', 'им', 'их', 'ими', 'ої', 'ою'].map(spaced).join('|')}|(?<! )(?:ій|[аіеу])))(?!\\p{L})`, 'gu');
+
+/** Зшиває розірване «за твердженого» поза лапками свого рядка; map — позиції у вихідному тексті, як у prepareText. */
+function joinApproved(text, map) {
+  const cut = [];
+  for (const m of text.matchAll(TORN_APPROVED)) {
+    if (!m[0].includes(' ')) continue;
+    const before = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index);
+    const count = (re) => (before.match(re) || []).length;
+    if (count(/[«„“]/gu) > count(/[»”]/gu) || count(/"/gu) % 2) continue; // цитата: слова людини лишаються, як є
+    for (let k = 0; k < m[0].length; k++) if (m[0][k] === ' ') cut.push(m.index + k);
+  }
+  if (!cut.length) return { text, map };
+  const drop = new Set(cut);
+  return { text: [...Array(text.length).keys()].filter((k) => !drop.has(k)).map((k) => text[k]).join(''), map: map.filter((_, k) => !drop.has(k)) };
 }
 
 /** Текст для розбору (без відповідності позицій). */
