@@ -263,7 +263,10 @@ export function parseTargets(phrase, { allowDup = false, max = 30, strayDash = f
       continue;
     }
     if (!g) return { ok: false, error: `не вдалося прочитати «${raw}»` };
-    if (CONNECT.test(w)) continue;
+    if (CONNECT.test(w)) {
+      if (w === 'І' && (RANK[g.type] ?? 0) < RANK.article) g.loneI = true; // «розділів І V»: сполучник чи номер — розділ IV, V чи I і V
+      continue;
+    }
     // «підпункти 4-13» (звичайний дефіс) — діапазон, бо назва в множині; «пункт 26-5» — надрядковий номер 26⁵.
     // «статті 92-95», «частини 2-4» — теж діапазон, хоч «статті» буває й одниною: надрядковий номер (92-1) менший за основний.
     // Лише коли це перший елемент фрази («статті 92-95 викласти»), а не область («пункт 2 статті 26-5» — стаття 26⁵).
@@ -346,7 +349,7 @@ export function parseTargets(phrase, { allowDup = false, max = 30, strayDash = f
     let acc = [outerSteps];
     for (const grp of [...groupsOf].reverse()) {
       const next = [];
-      for (const a of acc) for (const num of grp.nums) next.push([...a, { type: grp.type, num }]);
+      for (const a of acc) for (const num of grp.nums) next.push([...a, { type: grp.type, num, ...(grp.loneI && { loneI: true }) }]);
       acc = next;
       if (acc.length > max) return { ok: false, error: `забагато елементів у «${raw}»` };
     }
@@ -659,8 +662,6 @@ function parseInsert(rest) {
   }
   let after = null;
   if (afterWords.length) {
-    // «Після пункту 2 розділів І V» — розділ IV чи I і V, не видно, а «І» parseTargets пропускає як сполучник: лишився б один розділ V.
-    if (afterWords.some((w) => /^І[,;]?$/u.test(w))) return { error: `не вдалося прочитати, після якого елемента: у «${afterWords.join(' ')}» не видно, «І» — номер розділу чи сполучник` };
     const p = parseTargets(afterWords.join(' '));
     if (!p.ok || p.list.length !== 1) return { error: p.error || 'не вдалося прочитати, після якого елемента' };
     if (p.list[0].lostSup) return { error: LOST_SUP };
@@ -1995,6 +1996,12 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         // Але «підпункт 73.3.1 доповнити підпунктом 10» — «10)» усередині крапкового підпункту: його лишаємо.
         if (rank != null) while (parent.length && (RANK[parent[parent.length - 1].type] ?? 0) >= rank && !inDotted(parent[parent.length - 1], newStep) && !unreadTitle(parent[parent.length - 1], newStep)) parent = parent.slice(0, -1);
         if (underUnread([parent])) continue;
+        // «У розділах І V:», «після пункту 2 розділів І V»: «І» пропущено як сполучник, лишився розділ V, а це може бути й IV, і I з V.
+        const vague = [...parent, ...(r.after || [])].find((s) => s.loneI);
+        if (vague) {
+          fail('unrecognized', `не видно, який розділ доповнюють: окрема «І» біля «${vague.num}» — номер чи сполучник; перевірте вручну`);
+          continue;
+        }
         // «4 доповнити пунктом 5 …» після розриву сторінки: «4» — номер сторінки чи маленька цифра (пункт 5⁴) — вирішує applyAll за актом.
         // Номерів кілька («доповнити пунктами 13 та 14») — цифра може належати кожному: усі варіанти. У номері вже є маленька цифра — число лише
         // номер сторінки; чи стає на місце «а²» чи «II¹», applyAll не перевіряє (supAsk).
