@@ -1145,7 +1145,9 @@ function tornRomans(text, m, src, map) {
   // «1) у розділах І, V:» — заголовок, який розбір змін чесно не читає; «розділи І, V:» чи «пункт 1 розділів І, V:» він пропускає, і область губиться.
   const from = Math.max(...['\n', ';', ':'].map((c) => text.lastIndexOf(c, m.index))) + 1;
   const plain = next != null && (next.trim() !== ':' || IN_HEAD.test(text.slice(from, m.index)));
-  for (const r of caps || !plain ? [] : runs) {
+  // Лишився незшитий «І V» — не видно, IV це чи I і V: із «I V» розбір змін додав би розділ I зі здогаду.
+  const guess = torn.length > join.length;
+  for (const r of caps || !plain || guess ? [] : runs) {
     if (join.includes(r) || foreign(r)) continue;
     for (const p of r.run.matchAll(/(?<![^ ])І(?![^ ])/gu)) ones.push(r.at + p.index);
   }
