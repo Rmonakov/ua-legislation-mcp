@@ -1,6 +1,14 @@
 // Робота з чистим текстом акта: зміст, окрема стаття, пошук у тексті, посторінковий вивід.
 // Тексти порталу: один логічний абзац на рядок; історія змін — у фігурних дужках {…}.
 
+// Знаки, які для людини — той самий знак: портал, Word і асистенти пишуть їх по-різному («обов'язковий» / «обов’язковий»). Єдине
+// місце цього правила: ним користуються пошук у тексті (findInText), пошук за назвою (index-store.js) і звірка цитат (quotes.js).
+const SAME_SIGN = new Map(Object.entries({ "'": '’ʼ`´‘', '"': '«»„“”‟', '-': '‐‑‒–—―−⁻' }).flatMap(([to, from]) => [...from].map((c) => [c, to])));
+const SIGN_RE = new RegExp(`[${[...SAME_SIGN.keys()].join('')}]`, 'gu');
+
+/** Той самий рядок з прямим апострофом, прямими лапками й дефісом замість їхніх видів. Довжина та сама; лише для порівняння. */
+export const foldSigns = (s) => String(s ?? '').replace(SIGN_RE, (c) => SAME_SIGN.get(c));
+
 const SUP = { '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9' };
 
 /** «23¹» → «23-1», «23 – 1» → «23-1», «23.» → «23». */
@@ -28,6 +36,16 @@ export function cyrillicLook(s) {
 
 /** Усі схожі латинські літери — українськими: лише для номерів («a)» → «а)»), не для тексту. */
 export const cyrillicNum = (s) => String(s ?? '').replace(/./gu, (c) => LOOKALIKE.get(c) ?? c);
+
+/**
+ * Слово, де є українські літери, а всі латинські схожі на них («Cтаття», «TОВ», «ХХI»), — українськими. Слово з іншою латинською
+ * літерою («Cyprіnus», «ІV») і суто латинське не змінюються. На відміну від cyrillicLook, суто української літери не вимагає:
+ * тут це лише порівняння слів, а не розпізнавання заголовка чи римського номера.
+ */
+const foldMixedWords = (s) => (/[A-Za-zÏï]/.test(s) ? s.replace(/\p{L}+/gu, (w) => (/\p{Script=Cyrillic}/u.test(w) && [...w].every((c) => LOOKALIKE.has(c) || /\p{Script=Cyrillic}/u.test(c)) ? cyrillicNum(w) : w)) : s);
+
+/** Рядок для пошуку в тексті: регістр, вид апострофа, лапок, тире й пробілів і латинська літера в українському слові не важать. */
+const foldForFind = (s) => foldMixedWords(foldSigns(s)).replace(/\s+/gu, ' ').trim().toLowerCase();
 
 /** Літери підпунктів у порядку абетки. */
 export const LIST_LETTERS = 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя';
@@ -342,9 +360,12 @@ export function extractArticle(text, articleId) {
   return { found: true, want, startLine: lines[idx].n, endLine: lines[end - 1]?.n ?? lines[idx].n, section, text: body };
 }
 
-/** Пошук фрагмента в тексті з контекстом і назвою статті, де він трапився. */
+/**
+ * Пошук фрагмента в тексті з контекстом і назвою статті, де він трапився. Порівнюємо за foldForFind, а уривок і назву показуємо
+ * так, як їх подає портал.
+ */
 export function findInText(text, query, { context = 1, maxMatches = 40, scopes = [] } = {}) {
-  const q = String(query ?? '').trim().toLowerCase();
+  const q = foldForFind(query);
   if (!q) return { total: 0, matches: [] };
   const lines = classifyLines(text);
   const matches = [];
@@ -369,7 +390,7 @@ export function findInText(text, query, { context = 1, maxMatches = 40, scopes =
       heading = null;
     }
     if (l.kind === 'article') heading = l.text.trim();
-    if (!l.text.toLowerCase().includes(q)) continue;
+    if (!foldForFind(l.text).includes(q)) continue;
     total += 1;
     if (matches.length >= maxMatches) continue;
     const from = Math.max(0, i - context);

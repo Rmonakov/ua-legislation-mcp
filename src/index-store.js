@@ -3,17 +3,15 @@ import path from 'node:path';
 import { decodeCp1251 } from './cp1251.js';
 import { runInBackground } from './request-context.js';
 import { splitWords, stemCandidates } from './stem.js';
+import { foldSigns } from './text.js';
 
 // Локальний індекс назв усіх документів бази — з офіційного дампу doc.txt порталу відкритих даних.
 // Колонки: dokid, nreg, nazva (може містити табуляції), status, types, organs, minjust, npix, poddat.
 
 export function normalizeForSearch(s) {
-  return String(s ?? '')
+  return foldSigns(s)
     .toLowerCase()
-    .replace(/[’ʼ`´‘]/g, "'")
-    .replace(/[«»"„“”]/g, ' ')
-    .replace(/[‐-―]/g, '-')
-    .replace(/№/g, ' ')
+    .replace(/["№]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -555,11 +553,9 @@ export class IndexStore {
 
 /** Ключ назви: без лапок, апострофів, тире, регістру, зайвих пробілів і крапки в кінці. */
 export function titleKey(s) {
-  return String(s ?? '')
+  return foldSigns(s)
     .toLowerCase()
-    .replace(/[’ʼ`´‘']/g, "'")
-    .replace(/[«»"„“”‟]/g, '')
-    .replace(/[‐-―−]/g, '-')
+    .replace(/"/g, '')
     // Дефіси й тире не враховуємо: у тексті з PDF перенос «інформаційно-|комунікаційних» часто губить дефіс.
     .replace(/\s*-\s*/g, '')
     .replace(/\s+/g, ' ')
