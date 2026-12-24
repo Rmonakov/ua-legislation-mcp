@@ -1097,12 +1097,15 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     if (!continuesList(item, raw, new Set())) return own || older ? 'outer' : 'inner';
     if (!older) return 'inner';
     // Як у nestedLetter: рядок «…:» перед другою «в)» чи виключена літера, яка тут уже була, — може бути новий перелік.
-    let opens = OPENS_LIST.test(lines[i].text.trim());
+    const opensList = (t) => OPENS_LIST.test(t.replace(/\s*\{[^{}]*\}$/, '')); // «б) сірі; {Підпункт "б" … із змінами}» — не відкритий перелік
+    let opens = opensList(lines[i].text.trim());
     let broken = false;
     for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind) && !isDocStart(lines, j); j++) {
       const lead = lines[j].kind === 'meta' ? splitLeadNotes(lines[j].text) : null;
       const t = lead ? lead.text : lines[j].kind === 'text' ? lines[j].text.trim() : '';
       const gone = lines[j].kind === 'meta' ? excludedPoints(lines[j].text) : [];
+      // «б) холодні; / {Підпункт "б" пункту 9 виключено …}» — «б)» самого пункту немає, отже ця — вкладена.
+      if (gone.includes(raw) && letterOf({ text: lines[j].text }, sub.parent)) return 'inner';
       if (gone.some((k) => (typeof k === 'string' ? alreadyListed({ rawNum: raw }, k) : !own && alreadyListed(sub, k)))) broken = true;
       if (!t || lines[j].quoted) continue;
       const letter = latin.get(j) || t.match(LETTER_RE)?.[1];
@@ -1111,7 +1114,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       const back = letter && letter !== 'а' && alreadyListed({ rawNum: raw }, letter) && continuesList(senior, letter, new Set());
       if (back || (num && !own && Number(num) === Number(sub.rawNum) + 1)) return opens || broken ? 'unsure' : 'inner';
       if (num || letter === 'а' || PARA_RE.test(t)) break;
-      opens = OPENS_LIST.test(t);
+      opens = opensList(t);
     }
     return 'unsure';
   };
