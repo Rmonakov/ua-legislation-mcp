@@ -96,3 +96,16 @@ test('кодекс із книгами: draft_amendments складає змін
     assert.doesNotMatch(effects, /book/, effects);
   }, code);
 });
+
+test('draft_amendments: «§ 1» є в главах різних книг — у посиланні глава й розділ, але не книга: її розбір змін не читає', async () => {
+  const part = (book, chapter, art) => [
+    `КНИГА ${book}`, 'ВИГАДАНІ НОРМИ', 'Розділ I', 'ПЕРЕЛІК', `Глава ${chapter}`, 'ХМАРИ', '§ 1. Загальні положення', `Стаття ${art}. Хмара`, '1. Хмара є вигаданою.', '§ 2. Особливі положення', `Стаття ${art + 1}. Дощ`, '1. Дощ є вигаданим.',
+  ];
+  const code = ['ЗАКОН УКРАЇНИ', 'Про вигадані хмари', ...part('ПЕРША', 1, 1), ...part('ДРУГА', 2, 3)].join('\r\n');
+  await withServer(async (tool) => {
+    const draft = await tool('draft_amendments', { nreg: '9227-20', changes: [{ element: 'параграф 1 глави 2', text: '§ 1. Загальні положення\nСтаття 3. Хмара\n1. Хмара є цілком вигаданою.' }] });
+    assert.match(draft, /параграф[іа]? 1 глави 2/, draft);
+    assert.doesNotMatch(draft, /НЕ СКЛАДЕНО/, draft);
+    assert.doesNotMatch(draft, /параграф[іа]? 1 [^\n]*книг/, draft);
+  }, code);
+});
