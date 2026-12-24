@@ -1,5 +1,5 @@
 // Відповіді самих інструментів на елементи, які розбір пропускав (#227, #228, #187): маленька цифра через дефіс і злита, «III. …:», «5. МОН»,
-// «б)» поза статтею. Розбір перевіряють dotted-sup, headings і letters-outside. Тексти вигадані. Без мережі.
+// «б)» поза статтею, книги кодексу. Розбір перевіряють dotted-sup, headings і letters-outside. Тексти вигадані. Без мережі.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,12 +23,12 @@ const TEXT = [
 ].join('\r\n');
 
 /** Виклики інструментів сервера з одним вигаданим законом: tool(name, args) → текст відповіді. */
-async function withServer(run) {
+async function withServer(run, text = TEXT) {
   const index = new IndexStore(null, { cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-227-')), indexMaxAgeMs: 7 * 86400000 });
   index._load(encodeCp1251([DOC_TXT, '9000227\t9227-20\tПро вигадані хмари\t5\t1\t1:20200101:9227-IX\t\t1\t20200101'].join('\r\n')));
   const card = { nreg: '9227-20', nazva: 'Про вигадані хмари', status: 5, orgdat: 20200101, orgnum: '9227-IX', poddat: 20200101, types: '1', org: 1, eds: [{ datred: 20200101 }] };
   const dict = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
-  const client = { getDicts: async () => ({ types: dict(TYP_TXT), organs: dict(ORGANS_TXT) }), peekCard: () => null, hasText: () => true, getCard: async () => card, getText: async () => ({ text: TEXT, edition: '20200101', card }) };
+  const client = { getDicts: async () => ({ types: dict(TYP_TXT), organs: dict(ORGANS_TXT) }), peekCard: () => null, hasText: () => true, getCard: async () => card, getText: async () => ({ text, edition: '20200101', card }) };
   const [a, b] = InMemoryTransport.createLinkedPair();
   await createMcpServer({ client, index, links: new LinksStore(client, { cacheDir: os.tmpdir() }) }).connect(a);
   const mcp = new Client({ name: 'test', version: '1.0.0' });
@@ -77,4 +77,22 @@ test('check_references: пункт розділу «ІІ. …:», «2. МОН» 
     for (const ref of ['пункту 1', 'пункту 2', 'підпункту «б» пункту 3']) assert.match(await refs(ref), new RegExp(`${ref} розділу II Порядку: є \\|`), ref);
     for (const ref of ['пункту 9', 'підпункту «в» пункту 3']) assert.match(await refs(ref), new RegExp(`${ref} розділу II Порядку: НЕМАЄ`), ref);
   });
+});
+
+test('кодекс із книгами: draft_amendments складає зміну без назви книги, check_amendment_effects пише «книга», а не ідентифікатор', async () => {
+  const code = [
+    'ЗАКОН УКРАЇНИ', 'Про вигадані хмари',
+    'КНИГА ПЕРША', 'ЗАГАЛЬНІ НОРМИ', 'Розділ I', 'ОСНОВНІ ПОЛОЖЕННЯ', 'Глава 1', 'ХМАРИ', 'Стаття 1. Хмара', '1. Хмара є вигаданою.', '2. Хмару обліковує рада.',
+    'КНИГА ДРУГА', 'ОБЛІК', 'Розділ I', 'ЖУРНАЛ', 'Глава 2', 'ЗАПИСИ', 'Стаття 2. Запис', '1. Запис робить рада.', '2. Рада діє відповідно до частини другої статті 1 цього Закону.',
+  ].join('\r\n');
+  await withServer(async (tool) => {
+    const draft = await tool('draft_amendments', { nreg: '9227-20', changes: [{ element: 'частина перша статті 2', text: '1. Запис робить вигадана рада.' }] });
+    assert.match(draft, /частині першій статті 2/, draft);
+    assert.doesNotMatch(draft, /НЕ СКЛАДЕНО|book/, draft);
+    const chapter = await tool('get_act_text', { nreg: '9227-20', element: 'розділ I книги другої' });
+    assert.match(chapter, /Елемент: Книга 2 → Розділ I/, chapter);
+    const effects = await tool('check_amendment_effects', { text: `1. Внести до ${NAME} такі зміни:\n1) частину другу статті 1 виключити.` });
+    assert.match(effects, /книга 2 → розділ I → глава 2 → стаття 2/i, effects);
+    assert.doesNotMatch(effects, /book/, effects);
+  }, code);
 });
