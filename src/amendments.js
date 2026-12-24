@@ -331,7 +331,7 @@ export function parseTargets(phrase, { allowDup = false, max = 30, strayDash = f
   let outerSteps = [];
   if (outer) {
     if (outer.some((x) => x.nums.length !== 1)) return { ok: false, error: `кілька елементів в області «${raw}»` };
-    outerSteps = [...outer].reverse().map((x) => ({ type: x.type, num: x.nums[0] }));
+    outerSteps = [...outer].reverse().map((x) => ({ type: x.type, num: x.nums[0], ...(x.loneI && { loneI: true }) }));
   }
   // «у назві та частині першій статті 540», «у пункті 3 частини другої, частині п'ятій статті 301» — статтю (главу, розділ)
   // названо лише в останньому елементі переліку: беремо її з найближчого наступного, де вона є.
@@ -1649,6 +1649,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         pending = null;
         continue;
       }
+      let headI = null; // розділ із «1. Розділи І ІІ Порядку …, після …»: область нижче переписано текстом, позначка loneI зникла б
       if (blockMark) {
         // «2. Підпункт 25 пункту 6 Положення …, затвердженого постановою … № 1068, викласти …» — інструкція з номером блоку
         // сама є новим блоком: акт і документ — з неї; не названо — акт із заголовка документа, а не з попереднього блоку.
@@ -1659,6 +1660,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         if (h?.act) {
           block = { act: h.act, attachment: h.attachment, scope: [] };
           lastAct = h.act;
+          headI = h.scope.find((s) => s.loneI) || null;
           c = `${h.scope.length ? `${toRef(h.scope)} ` : h.scopeRaw ? `${h.scopeRaw} ` : ''}${c.slice(vm0.index)}`;
         } else block = null;
         sub = null;
@@ -1997,7 +1999,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         if (rank != null) while (parent.length && (RANK[parent[parent.length - 1].type] ?? 0) >= rank && !inDotted(parent[parent.length - 1], newStep) && !unreadTitle(parent[parent.length - 1], newStep)) parent = parent.slice(0, -1);
         if (underUnread([parent])) continue;
         // «У розділах І V:», «після пункту 2 розділів І V»: «І» пропущено як сполучник, лишився розділ V, а це може бути й IV, і I з V.
-        const vague = [...parent, ...(r.after || [])].find((s) => s.loneI);
+        const vague = [...parent, ...(r.after || [])].find((s) => s.loneI || (headI && s.type === headI.type && s.num === headI.num));
         if (vague) {
           fail('unrecognized', `не видно, який розділ доповнюють: окрема «І» біля «${vague.num}» — номер чи сполучник; перевірте вручну`);
           continue;
