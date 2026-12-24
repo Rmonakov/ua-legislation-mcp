@@ -583,7 +583,8 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     // Два номери поспіль без сполучника («пункту 3 1 § 33») — у PDF так розпадається надрядковий номер (3¹): котрий елемент
     // мав на увазі автор, однозначно не визначити — такий елемент не перевіряємо, а пояснюємо чому.
     // Так само «частині першій 1 статті 52». Лише слова («частин першої другої», пропущена кома) — звичайний перелік.
-    if (t.num && chain[k - 1]?.num && (/^\d/.test(t.num) || /^\d/.test(chain[k - 1].num)) && !g.split) {
+    // «Розділів І V» (#234) — розділ IV, розірваний у PDF, або розділи I і V без коми.
+    if (t.num && chain[k - 1]?.num && (/^\d/.test(t.num) || /^\d/.test(chain[k - 1].num) || (/^[IVXL]+$/.test(t.num) && romanValue(chain[k - 1].num + t.num))) && !g.split) {
       g.split = `${chain[k - 1].num} ${t.num}`;
       continue;
     }
@@ -647,6 +648,8 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     const [a, b] = split.split.split(' ');
     const why = /^\d/.test(a) && /^\d/.test(b)
       ? `у номері «${split.split}» між числами лише пробіл — можливо, це ${a}${supDigits(b)} (надрядковий номер, розірваний у PDF) або ${a} і ${b} — звірте вручну`
+      : /^[IVXL]+$/.test(a) && /^[IVXL]+$/.test(b)
+      ? `«${split.split}» — або один номер ${a}${b}, розірваний у PDF пробілом, або два (${a} і ${b}), між якими пропущено кому, — звірте вручну`
       : `«${split.split}» — два номери поспіль без коми чи «і», можливо, розірваний у PDF надрядковий номер — звірте вручну`;
     return { refs: [attachment ? `${ref} ${attachment}` : ref], raw, start, uncertain: why };
   }
@@ -1079,10 +1082,12 @@ const ROMAN_RUN = /[IVXLІХ]{1,7}(?: {1,3}[IVXLІХ]{1,7})*(?![\p{L}\d'’ʼ])/
 const NEXT_ROMAN = /(?: *, *(?:(?:та|і|й|або|чи) +)?| +(?:та|і|й|або|чи) +| *\n? *[–—-] *)(?=[IVXLІХ])/uy;
 
 /**
- * Розірвані пробілом римські номери після «розділу …» (m — збіг SECTION_WORD): [{at, run}], де run — номер, як він у тексті («Х І І»).
+ * Римські номери після «розділу …» (m — збіг SECTION_WORD), які треба поправити: join — [{at, run}], номери, розірвані пробілом («Х І І»);
+ * ones — позиції української «І», що сама є номером у переліку: «розділи І, V» розбір змін читав би як «розділи і, V».
  * Перелік («розділів І V та V І») зшивається цілком або зовсім ні: наполовину зшитий назвав би чужі розділи.
  */
 function tornRomans(text, m, src, map) {
+  const none = { join: [], ones: [] };
   const word = m[0].trim();
   const read = (re, at) => {
     re.lastIndex = at;
@@ -1098,25 +1103,30 @@ function tornRomans(text, m, src, map) {
     at += run.length + link.length;
   }
   const torn = runs.filter((r) => r.parts.length > 1);
-  if (!torn.length) return [];
-  const whole = runs.map((r) => romanValue(r.parts.join('')));
-  if (whole.includes(null)) return [];
-  const rising = (list) => list.every((v, i) => !i || v > list[i - 1]);
-  // «Розділи І ІІ та V» — пропущено кому: номери й так ідуть за зростанням, тож це три розділи. «Розділів І V» — радше теж два.
-  if (runs.length > 1 ? rising(runs.flatMap((r) => r.parts.map(romanValue))) || !rising(whole) : SECTIONS_WORD.test(word)) return [];
+  if (runs.length < 2 && !torn.length) return none;
+  const caps = word === word.toUpperCase(); // «ЗМІНИ ДО РОЗДІЛУ ІІ І ДОДАТКА»: у заголовку великими літерами «І» — ще й сполучник
   const foreign = ({ at, run, parts }) => {
     const end = at + run.length;
-    const lone = /^[IІXХ]$/.test(parts.at(-1));
-    // «ЗМІНИ ДО РОЗДІЛУ ІІ І ДОДАТКА»: у заголовку великими літерами «І» — ще й сполучник.
-    if (word === word.toUpperCase() && parts.slice(1).some((p) => /^[IІ]$/.test(p))) return true;
     // «автор розділу V І. Петренко» — ініціал; «… розділу І» + новий рядок «V. Прикінцеві положення» — заголовок наступного розділу.
-    if (/^\. {0,3}\p{Lu}/u.test(text.slice(end, end + 5))) return lone || /[\r\n\f]/.test(src.slice(map[at], map[end - 1]));
+    if (/^\. {0,3}\p{Lu}/u.test(text.slice(end, end + 5))) return /^[IІXХ]$/.test(parts.at(-1)) || /[\r\n\f]/.test(src.slice(map[at], map[end - 1]));
     // «у розділі V» + «І) слова …» — позначка пункту; «(пункт 3 розділу V І)» — номер.
     if (text[end] !== ')') return false;
     const line = text.slice(text.lastIndexOf('\n', at) + 1, at);
     return line.lastIndexOf('(') <= line.lastIndexOf(')');
   };
-  return torn.some(foreign) ? [] : torn;
+  // «Глави І V» на початку зміни — множина, «пункт 3 глави І V» — однина.
+  const plural = SECTIONS_WORD.test(word) || (/^(?:глави|книги)$/iu.test(word) && (runs.length > 1 || /(?:^|[\n.:;,)]) *$/u.test(text.slice(Math.max(0, m.index - 3), m.index))));
+  const whole = runs.map((r) => romanValue(r.parts.join('')));
+  const rising = (list) => list.every((v, i) => !i || v > list[i - 1]);
+  // Після множини «І ІІ та V» — радше пропущено кому: номери й так ідуть за зростанням, тож це три розділи, а не III і V.
+  const clear = plural ? runs.length > 1 && !rising(runs.flatMap((r) => r.parts.map(romanValue))) && rising(whole) : new Set(whole).size === whole.length;
+  const join = clear && !whole.includes(null) && !torn.some((r) => foreign(r) || (caps && r.parts.slice(1).some((p) => /^[IІ]$/.test(p)))) ? torn : [];
+  const ones = [];
+  for (const r of caps ? [] : runs) {
+    if (join.includes(r) || foreign(r)) continue;
+    for (const p of r.run.matchAll(/(?<![^ ])І(?![^ ])/gu)) ones.push(r.at + p.index);
+  }
+  return { join, ones };
 }
 
 /** Чи стоїть позиція в лапках, відкритих і закритих у тому самому рядку. Незакрита лапка («Про «Пасіки» …) решти рядка не накриває. */
@@ -1136,21 +1146,25 @@ function quotedInLine(text) {
   return (at) => depth[at] > 0;
 }
 
-/** Зшиває розірвані пробілом «за твердженого» і «розділу І V» поза лапками; map — позиції у вихідному тексті (src), як у prepareText. */
+/** Зшиває розірвані пробілом «за твердженого» і «розділу І V» поза лапками, «І» в переліку розділів пише латинською; map — позиції у вихідному тексті (src), як у prepareText. */
 function joinTorn(text, map, src) {
   const cut = [];
   let quoted = null;
+  const inQuote = (at) => (quoted ??= quotedInLine(text))(at); // цитата: слова людини лишаються, як є
   const join = (at, s) => {
-    if (!s.includes(' ')) return;
-    quoted ??= quotedInLine(text);
-    if (quoted(at)) return; // цитата: слова людини лишаються, як є
+    if (!s.includes(' ') || inQuote(at)) return;
     for (let k = 0; k < s.length; k++) if (s[k] === ' ') cut.push(at + k);
   };
   for (const m of text.matchAll(TORN_APPROVED)) join(m.index, m[0]);
-  for (const m of text.matchAll(SECTION_WORD)) for (const { at, run } of tornRomans(text, m, src, map)) join(at, run);
-  if (!cut.length) return { text, map };
+  const ones = new Set();
+  for (const m of text.matchAll(SECTION_WORD)) {
+    const roman = tornRomans(text, m, src, map);
+    for (const { at, run } of roman.join) join(at, run);
+    for (const at of roman.ones) if (!inQuote(at)) ones.add(at);
+  }
+  if (!cut.length && !ones.size) return { text, map };
   const drop = new Set(cut);
-  return { text: [...Array(text.length).keys()].filter((k) => !drop.has(k)).map((k) => text[k]).join(''), map: map.filter((_, k) => !drop.has(k)) };
+  return { text: [...Array(text.length).keys()].filter((k) => !drop.has(k)).map((k) => (ones.has(k) ? 'I' : text[k])).join(''), map: map.filter((_, k) => !drop.has(k)) };
 }
 
 /** Текст для розбору (без відповідності позицій). */
