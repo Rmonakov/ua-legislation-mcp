@@ -134,7 +134,7 @@ const reqLabel = (date, num) => [date ? `від ${fmtDate(date)}` : '', num ? `�
 
 /**
  * Визначає документ для згадки за реквізитами.
- * twins — розрізняти закони з тією самою назвою (лише check_references; розбір змін року «Відомостей» ще не читає).
+ * twins — розрізняти закони з тією самою назвою (лише check_references; розбір змін року «Відомостей» ще не читає, наслідки змін — див. resolveAll).
  * @returns {{state: 'found'|'ambiguous'|'not_found', doc?, via?, candidates?, reason?, issues: string[]}}
  */
 export function resolveMention(m, index, dicts, { twins = false } = {}) {
@@ -213,21 +213,21 @@ export function resolveMention(m, index, dicts, { twins = false } = {}) {
 /**
  * Кілька законів з тією самою назвою («Про …» 2001 року і новий, 2023-го, ухвалений йому на заміну) → {doc} або {laws, reason}: з тексту не
  * видно, котрий. Рік «Відомостей Верховної Ради» — рік опублікування: закон того самого чи попереднього року, інакше (нова редакція старого
- * закону) — найближчий попередній. Без року — єдиний чинний; є ще чинний чи такий, що набирає чинності, — сервер не вгадує.
+ * закону) — єдиний, ухвалений до того. Без року — єдиний чинний; є ще чинний чи такий, що ще не набрав чинності, — сервер не вгадує.
  */
 function sameTitleLaw(list, year) {
   const adopted = (d) => Math.min(...d.organs.map((o) => Number(String(o.date).slice(0, 4))).filter(Boolean));
   if (year) {
     const before = list.filter((d) => adopted(d) <= year);
     const near = before.filter((d) => adopted(d) >= year - 1);
-    const latest = before.filter((d) => adopted(d) === Math.max(...before.map(adopted)));
-    const picked = near.length ? near : latest;
+    const picked = near.length ? near : before;
     if (picked.length === 1) return { doc: picked[0] };
-    // Обидва могли бути опубліковані того року: вибираємо лише з них.
+    // Кілька могли бути опубліковані того року: вибираємо лише з них.
     if (picked.length) list = picked;
   }
   const best = preferActive(list);
-  const laws = [...best, ...(rank(best[0]) === 0 ? list.filter((d) => d.status === 2) : [])].sort((a, b) => adopted(a) - adopted(b));
+  const early = year && list.every((d) => adopted(d) > year); // рік раніший за всі закони — жоден не підходить
+  const laws = (early ? [...list] : [...best, ...(rank(best[0]) === 0 ? list.filter((d) => d.status === 2 || d.status === 6) : [])]).sort((a, b) => adopted(a) - adopted(b));
   if (laws.length === 1) return { doc: laws[0] };
   const name = (d) => `${reqLabel(String(d.organs[0]?.date || ''), d.organs[0]?.num)} (${statusLabel(d.status).toLowerCase()})`;
   const count = laws.length === 2 ? 'два' : String(laws.length);
@@ -266,9 +266,11 @@ export function editionAt(editions, date) {
 /**
  * Визначає документи для всіх згадок: власні реквізити, «зазначений …» (попередня згадка того самого виду),
  * скорочення «(далі – Закон № 771)» (згадка, після якої його визначено). Згадка з unsure — акта не видно з самого тексту.
+ * twins — розрізняти закони з тією самою назвою (resolveMention): для check_references. Наслідки змін шукають згадки змінюваного акта в
+ * інших актах — там згадку лише за назвою не відкидаємо, інакше посилання мовчки зникло б.
  * @returns {Array<{m, r}>}
  */
-export function resolveAll(mentions, index, dicts) {
+export function resolveAll(mentions, index, dicts, { twins = false } = {}) {
   const rows = [];
   const lastByKind = {};
   const byMention = new Map();
@@ -282,13 +284,14 @@ export function resolveAll(mentions, index, dicts) {
         : { state: 'not_found', reason: `не вдалося визначити акт, скорочено названий «${m.aliasName}»${t?.reason ? ` (${t.reason})` : ''}`, issues: [] };
     } else if (m.anaphor) {
       const prev = lastByKind[m.kind];
-      r = prev
+      r = prev?.state === 'found'
         ? { state: 'found', doc: prev.doc, via: 'context', issues: [] }
-        : { state: 'not_found', reason: 'не вдалося визначити, на який акт вказує «зазначений»', issues: [] };
+        : { state: 'not_found', reason: `не вдалося визначити, на який акт вказує «зазначений»${prev?.reason ? ` (${prev.reason})` : ''}`, issues: [] };
     } else {
-      r = resolveMention(m, index, dicts, { twins: true });
+      r = resolveMention(m, index, dicts, { twins });
     }
-    if (r.state === 'found' && !m.anaphor && !m.aliasOf) lastByKind[m.kind] = r;
+    // «Зазначений Закон» — останній названий, навіть якщо котрий він, не видно: елемента іншого закону не перевіряємо.
+    if ((r.state === 'found' || (twins && r.state === 'ambiguous')) && !m.anaphor && !m.aliasOf) lastByKind[m.kind] = r;
     byMention.set(m, r);
     rows.push({ m, r });
   }
@@ -383,7 +386,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   const started = now();
   // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
   const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true, unsure: true });
-  const rows = resolveAll(found.mentions, index, dicts);
+  const rows = resolveAll(found.mentions, index, dicts, { twins: true });
 
   // Цитати норм: до якої згадки належить кожна (етап 0.2д). Без згадки чи з невизначеним актом — «не перевірено».
   const rowOf = new Map(rows.map((row) => [row.m, row]));
@@ -1047,7 +1050,7 @@ export function reportText(v) {
   if (v.unresolved.length) {
     out.push('', 'Нерозпізнані згадки (перевірте вручну):');
     for (const u of v.unresolved) {
-      const c = u.candidates.length ? ` Можливо: ${u.candidates.map((d) => `${d.nreg} — ${short(d.title, 90)} (${d.status})`).join('; ')}.` : '';
+      const c = u.candidates.length ? ` Можливо: ${u.candidates.map((d) => `${d.nreg} — ${short(d.title, 90)} (${d.status}) ${siteLink(d.nreg)}`).join('; ')}` : '';
       out.push(`• рядок ${u.line} — ${short(u.mention, 160)}: ${u.reason}.${c}`);
     }
   }

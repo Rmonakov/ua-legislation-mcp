@@ -1,4 +1,4 @@
-// Два закони з тією самою назвою — старий і новий: котрий із них, видно з «Відомостей Верховної Ради» після назви (рік). Не видно — сервер каже
+// Два закони з тією самою назвою (#229) — старий і новий: котрий із них, видно з «Відомостей Верховної Ради» після назви (рік). Не видно — сервер каже
 // «законів із такою назвою два», а не бере один із них. Без мережі; усі закони вигадані.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,14 +6,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkProject, projectText, projectView } from '../src/check-project.js';
+import { externalHits } from '../src/amendment-effects.js';
 import { checkReferences, reportText, reportView, resolveMention } from '../src/check-references.js';
 import { IndexStore } from '../src/index-store.js';
 import { findReferences } from '../src/references.js';
+import { locate, parseStructure } from '../src/structure.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
 const SERVICE = 'Про вигадану службу';
 const MARKET = 'Про вигаданий ринок';
 const FAIR = 'Про вигадані ярмарки';
+const YARD = 'Про вигаданий двір';
 const ACTS = [
   // Старий ще чинний, новий ухвалено йому на заміну.
   { nreg: '9401-14', title: SERVICE, num: '9401-III', date: 20010607, status: 5, body: ['Стаття 1. Служба', '1. Служба є вигаданою.', 'Стаття 2. Облік', '1. Облік веде рада.'] },
@@ -23,6 +26,8 @@ const ACTS = [
   { nreg: '9404-20', title: MARKET, num: '9404-IX', date: 20260527, status: 5, body: ['Стаття 1. Ринок', '1. Ринок є новим.'] },
   // Старий втратив чинність.
   { nreg: '9405-12', title: FAIR, num: '9405-XII', date: 19930316, status: 1, body: ['Стаття 9. Ярмарок', '1. Ярмарок проводить рада.'] },
+  { nreg: '9407-19', title: YARD, num: '9407-VIII', date: 20150610, status: 5, body: ['Стаття 1. Двір', '1. Двір є вигаданим.'] },
+  { nreg: '9408-20', title: YARD, num: '9408-IX', date: 20260110, status: 6, body: ['Стаття 1. Двір', '1. Двір є новим.'] },
   { nreg: '9406-19', title: FAIR, num: '9406-VIII', date: 20151210, status: 5, body: ['Стаття 1. Ярмарок', '1. Ярмарок проводить громада.'] },
 ];
 const byNreg = new Map(ACTS.map((a) => [a.nreg, a]));
@@ -56,12 +61,13 @@ test('«(Відомості …, 2023 р., № 72, ст. 249)» — закон 2
 });
 
 test('лише назва — «законів із такою назвою два», обидва названо, елементи не перевірено', async () => {
-  for (const [title, a, b] of [[SERVICE, '9401-III', '9402-IX'], [MARKET, '9403-VIII', '9404-IX']]) {
+  for (const [title, a, b] of [[SERVICE, '9401-III', '9402-IX'], [MARKET, '9403-VIII', '9404-IX'], [YARD, '9407-VIII', '9408-IX']]) {
     const { view, el, out } = await check(`Відповідно до статті 40 ${law(title)} рада звітує.`);
     assert.deepEqual(el, [], out);
     assert.match(view.unresolved[0].reason, /законів із такою назвою два/);
     for (const num of [a, b]) assert.ok(view.unresolved[0].reason.includes(`№ ${num}`), out);
     assert.doesNotMatch(out, /НЕМАЄ/);
+    assert.match(out, /Не перевірено:.*нерозпізнаних згадок: 1/);
   }
 });
 
@@ -79,7 +85,8 @@ test('рік «Відомостей» не збігається з роком з
   assert.equal(await nregOf(SERVICE, 2006), '9401-14'); // нова редакція старого закону
   assert.equal(await nregOf(MARKET, 2016), '9403-19');
   assert.match(await nregOf(SERVICE, 1999), /законів із такою назвою два.*1999/); // обидва пізніші за публікацію
-  assert.equal(await nregOf(FAIR, 1990), '9406-19'); // чинний лише один — як і раніше
+  assert.match(await nregOf(FAIR, 1990), /законів із такою назвою два.*1990/);
+  assert.match(await nregOf(SERVICE, 2030), /законів із такою назвою два.*2030/); // могли надрукувати й старий, і новий
 });
 
 test('дата чи номер закону вирішують, як і раніше, навіть якщо «Відомості» не ті', async () => {
@@ -93,7 +100,24 @@ test('перевірка проєкту: два закони з такою на�
   const text = ['КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'Про вигадану звітність', `Відповідно до статті 40 ${law(SERVICE)} Кабінет Міністрів України постановляє:`, '1. Раді звітувати щороку.', '2. Ця постанова набирає чинності з дня її опублікування.'].join('\n');
   const out = projectText(projectView(await checkProject({ text, ...deps() })));
   assert.match(out, /Акти, які сервер не розпізнав.*законів із такою назвою два.*№ 9401-III.*№ 9402-IX/u);
-  assert.doesNotMatch(out, /«Про вигадану службу»[;,] «Про вигадану службу»|НЕМАЄ/);
+  assert.doesNotMatch(out, /можливо: «Про вигадану службу»|НЕМАЄ/);
+});
+
+test('«зазначеного Закону» після такої згадки — теж не визначено, а не закон, названий раніше', async () => {
+  const before = `Відповідно до ${law(FAIR)} та ${law(SERVICE)} рада звітує.`;
+  const { view, el, out } = await check(`${before} Згідно зі статтею 1 зазначеного Закону звіт оприлюднюють.`);
+  assert.deepEqual(el, [], out);
+  assert.match(view.unresolved.at(-1).reason, /законів із такою назвою два/);
+  // Закон після неї визначено — «зазначений» знову він.
+  assert.deepEqual((await check(`Відповідно до ${law(SERVICE)} та ${law(FAIR)} рада звітує. Згідно зі статтею 1 зазначеного Закону звіт оприлюднюють.`)).el, [['9406-19', 'статтею 1', 'є']]);
+});
+
+test('наслідки змін: посилання іншого акта лише за назвою не губиться, хоч законів із такою назвою два', () => {
+  const doc = parseStructure(['ЗАКОН УКРАЇНИ', SERVICE, ...byNreg.get('9401-14').body].join('\r\n'));
+  const at = locate(doc, 'стаття 2').node;
+  const text = ['ЗАКОН УКРАЇНИ', 'Про вигаданий звіт', 'Стаття 1. Звіт', `1. Рада звітує відповідно до статті 2 ${law(SERVICE)}.`].join('\r\n');
+  const hits = externalHits({ text, doc, nreg: '9401-14', targets: [{ eId: at.eId, node: at }], index: makeIndex(), dicts: DICTS, codes: [] });
+  assert.equal(hits.length, 1);
 });
 
 test('розбір змін поки бере акт, як і раніше: рік «Відомостей» читає лише перевірка посилань', () => {

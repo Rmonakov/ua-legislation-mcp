@@ -296,6 +296,8 @@ const noDot = (s) => flat(s).replace(/[.;,\s]+$/u, '');
 const inner = (s) => flat(s).replace(/[«"](?=[\p{L}\d„(])/gu, '„').replace(/[»"”]/gu, '“');
 const inQuotes = (s, n = 120) => `«${inner(short(s, n))}»`;
 const uniq = (xs) => [...new Set(xs)];
+/** Закони з тією самою назвою: повторювати її в дужках немає сенсу — дати й номери вже в причині. */
+const sameTitles = (docs) => docs.length > 1 && new Set(docs.map((d) => d.title)).size === 1;
 const plural = (n, one, few, many) => {
   const d = n % 10;
   const h = n % 100;
@@ -1397,7 +1399,7 @@ export function projectView(res) {
     const base = references.indexDate ? `. Перелік документів бази — станом на ${fmtDate(references.indexDate.replace(/-/g, ''))}: новіших актів у ньому ще немає` : '';
     addSelf({
       kind: 'unresolved', lines: uniq(unknown.map(({ m }) => m.line)), title: 'Акти, які сервер не розпізнав',
-      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${r.candidates?.length ? ` (можливо: ${firstOf(uniq(r.candidates.map((d) => inQuotes(d.title, 70))), 2)})` : ''}`, (x) => x.m.line) + base,
+      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${r.candidates?.length && !sameTitles(r.candidates) ? ` (можливо: ${firstOf(r.candidates.map((d) => inQuotes(d.title, 70)), 2)})` : ''}`, (x) => x.m.line) + base,
       all: unknown.map(({ m, r }) => ({ line: m.line, mention: m.raw, reason: r.reason })),
     });
   }
