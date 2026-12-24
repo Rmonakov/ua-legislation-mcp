@@ -1152,12 +1152,12 @@ function tornRomans(text, m, src, map) {
   return { join, ones };
 }
 
-/** Чи стоїть позиція в лапках, відкритих і закритих у тому самому рядку. Незакрита лапка («Про «Пасіки» …) решти рядка не накриває. */
-function quotedInLine(text) {
+/** Чи стоїть позиція в лапках, відкритих і закритих у тому самому рядку (across — хоч у різних). Незакрита лапка («Про «Пасіки» …) решти не накриває. */
+function quotedIn(text, across = false) {
   const depth = new Int32Array(text.length + 1);
   let open = [];
   for (let k = 0; k < text.length; k++) {
-    if (text[k] === '\n') open = [];
+    if (text[k] === '\n' && !across) open = [];
     if (!isQuote(text[k])) continue;
     if (quoteOpens(text, k)) open.push(k);
     else if (open.length) {
@@ -1173,17 +1173,19 @@ function quotedInLine(text) {
 function joinTorn(text, map, src) {
   const cut = [];
   let quoted = null;
-  const inQuote = (at) => (quoted ??= quotedInLine(text))(at); // цитата: слова людини лишаються, як є
+  const inQuote = (at) => (quoted ??= quotedIn(text))(at); // цитата: слова людини лишаються, як є
   const join = (at, s) => {
     if (!s.includes(' ') || inQuote(at)) return;
     for (let k = 0; k < s.length; k++) if (s[k] === ' ') cut.push(at + k);
   };
   for (const m of text.matchAll(TORN_APPROVED)) join(m.index, m[0]);
   const ones = new Set();
+  let own = null;
+  const inOwn = (at) => (own ??= quotedIn(text, true))(at); // нова редакція, хоч на кілька рядків: літер людини не міняємо, вони йдуть у таблицю
   for (const m of text.matchAll(SECTION_WORD)) {
     const roman = tornRomans(text, m, src, map);
     for (const { at, run } of roman.join) join(at, run);
-    for (const at of roman.ones) if (!inQuote(at)) ones.add(at);
+    for (const at of roman.ones) if (!inQuote(at) && !inOwn(at)) ones.add(at);
   }
   if (!cut.length && !ones.size) return { text, map };
   const drop = new Set(cut);
