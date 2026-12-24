@@ -7,7 +7,7 @@ import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
 import { currentKey, currentPortalErrors } from './request-context.js';
-import { conflictMessage, copyConflict, isOutage, uncheckedMessage } from './saved-copy.js';
+import { NO_COPY, conflictMessage, copyConflict, isOutage, uncheckedMessage } from './saved-copy.js';
 
 export class RadaError extends Error {
   constructor(kind, message, status = 0) {
@@ -663,17 +663,18 @@ export class RadaClient {
     const index = this._catalog?.known(nreg) ?? null;
     const feed = this._savedFeed();
     const rows = (feed?.rows || []).filter((r) => r.nreg === nreg);
-    if (!index?.doc && !rows.length) throw this._outageError(err, nreg, null, { noCopy: 'unchecked', message: uncheckedMessage(nreg, saved.card, saved.savedAt) });
-    const conflict = copyConflict(saved.card, { index, feed: feed && { asOf: feed.asOf, rows } });
+    if (!index?.doc && !rows.length) throw this._outageError(err, nreg, null, { noCopy: 'unchecked', noIndex: !index, message: uncheckedMessage(nreg, saved.card, saved.savedAt, { index, feed }) });
+    const conflict = copyConflict(saved.card, { index, feed: feed && { asOf: feed.asOf, rows }, savedAt: saved.savedAt });
     if (conflict) throw this._outageError(err, nreg, conflict.edition, { conflict, message: conflictMessage(nreg, saved.card, saved.savedAt, conflict) });
-    const savedCopy = { savedAt: saved.savedAt, indexDate: index?.doc ? new Date(index.asOf).getTime() : null, feedDate: feed?.asOf ?? null };
+    const savedCopy = { savedAt: saved.savedAt, indexDate: index?.doc ? new Date(index.asOf).getTime() : null, feedDate: feed?.asOf ?? null, noIndex: !index };
     return { ...saved.card, savedCopy };
   }
 
   /** Та сама помилка порталу, але про конкретний акт і з поясненням, чому копії не показано. */
-  _outageError(err, nreg, edition, { message = err.message, conflict = null, noCopy = null, ...extra } = {}) {
-    const e = new RadaError(err.kind, message, err.status);
-    return withDoc(Object.assign(e, { retried: err.retried, conflict, noCopy }), nreg, edition, extra);
+  _outageError(err, nreg, edition, { message = null, conflict = null, noCopy = null, noIndex = false, ...extra } = {}) {
+    const reason = err.reason ?? err.message;
+    const e = new RadaError(err.kind, message ?? [reason, NO_COPY[noCopy]].filter(Boolean).join(' '), err.status);
+    return withDoc(Object.assign(e, { reason: message ?? reason, retried: err.retried, conflict, noCopy, noIndex }), nreg, edition, extra);
   }
 
   // ---------- кінцеві точки ----------
@@ -765,7 +766,10 @@ export class RadaClient {
     try {
       card = await this.getCard(nreg, { mayRetry, copies });
     } catch (err) {
-      if (err instanceof RadaError && err.conflict) throw err; // акт і новіша редакція в поясненні вже є
+      if (err instanceof RadaError && err.conflict) {
+        if (edition) err.doc.asked = edition; // акт і новіша редакція в поясненні вже є; посилання — на ту, яку просили
+        throw err;
+      }
       throw withDoc(err, nreg, edition, edition ? { editionUnknown: true } : {}); // картки немає, але редакцію, про яку питали, у поясненні назвемо
     }
     const ed = edition || (card.poddat ? String(card.poddat) : null);
@@ -819,7 +823,7 @@ export class RadaClient {
   _textError(err, nreg, edition, listed) {
     const e = textError(err, nreg, edition, listed);
     if (e?.doc?.editionListed) this._notePortal('text', 'HTTP 404');
-    if (isOutage(e)) e.noCopy = 'text';
+    if (isOutage(e)) Object.assign(e, { noCopy: 'text', reason: e.message, message: `${e.message} ${NO_COPY.text}` });
     return e;
   }
 

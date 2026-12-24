@@ -8,7 +8,7 @@ import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-tabl
 import { editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
 import { RadaError, retryInBudget } from './rada-client.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy } from './saved-copy.js';
+import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
@@ -270,11 +270,11 @@ export function reportView(rep) {
     future: (a.future || []).map((f) => (f.more ? { more: f.more } : { edition: f.label, changed: f.changed.length, missing: f.missing.length, error: f.error })),
     ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
   }));
-  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition)).filter(Boolean);
+  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results })).filter(Boolean);
   const count = (st) => rep.results.filter((x) => x.r.status === st).length;
   return {
     date: rep.date,
-    ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: copied.length, items: items.filter((x) => x.copy).length } }),
+    ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: fullCopies(copied), items: items.filter((x) => x.copy).length } }),
     total: rep.results.length,
     ok: count('ok'),
     warnings: count('check_element'),
@@ -381,7 +381,7 @@ export function reportText(v) {
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {
-      const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося перевірити: ${a.error}` : 'редакції на дату немає';
+      const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}${a.copy && a.error ? `; тексту не перевірено: ${a.error}` : ''}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося перевірити: ${a.error}` : 'редакції на дату немає';
       out.push(`• ${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}; ${ed}${a.issues.length ? `; ${a.issues.join('; ')}` : ''}`);
     }
   }

@@ -8,7 +8,7 @@ import { checkAmendments } from './check-amendments.js';
 import { COLUMN_NEW, COLUMN_OLD } from './compare-table.js';
 import { fmtDate, siteLink } from './format.js';
 import { KIND_LABEL } from './references.js';
-import { copiedAct, copiesLine, copyCount, copyMark, copyView } from './saved-copy.js';
+import { copiedAct, copiesLine, copyCount, copyMark, copyView, fullCopies } from './saved-copy.js';
 import { comparableText, displayNum, locate, nodePath } from './structure.js';
 
 export const NOT_PRESENT = 'Положення відсутнє';
@@ -586,11 +586,11 @@ export function tableReportView(rep) {
       ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
     });
   }
-  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition)).filter(Boolean);
+  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results })).filter(Boolean);
   return {
     title: rep.title || null,
     date: rep.date,
-    ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: copied.length, applied: rep.results.filter((x) => x.r.status === 'ok' && rep.acts.get(x.nreg)?.summary?.copy).length } }),
+    ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: fullCopies(copied), applied: rep.results.filter((x) => x.r.status === 'ok' && rep.acts.get(x.nreg)?.summary?.copy).length } }),
     total: rep.results.length,
     // Застосовано — зокрема «вважати відповідно …» (у таблиці — новий номер).
     applied: rep.results.filter((x) => x.r.status === 'ok').length,

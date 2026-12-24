@@ -6,7 +6,7 @@ import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, st
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy } from './saved-copy.js';
+import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { fusedSup, locate, lostSup, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
@@ -602,7 +602,7 @@ function rowView(row, acts) {
   else if (a.noEditionAtDate) {
     edition = 'на цю дату акта ще не було';
     issues.push('на дату перевірки акт ще не було прийнято');
-  } else if (a.conflict?.edition) edition = `${fmtDate(a.conflict.edition)} ${siteLink(r.doc.nreg, a.conflict.edition)} (${a.conflict.source})`;
+  } else if (a.conflict?.edition && !a.conflict.future) edition = `${fmtDate(a.conflict.edition)} ${siteLink(r.doc.nreg, a.conflict.edition)} (${a.conflict.source})`;
   else if (r.doc.edition) edition = `${fmtDate(r.doc.edition)} ${siteLink(r.doc.nreg, r.doc.edition)} (за переліком документів)`;
   // Усе, що знайдено за карткою чи текстом зі збереженої копії, — з позначкою; розбіжності реквізитів (r.issues) — з переліку документів.
   if (mark) for (let k = r.issues.length; k < issues.length; k++) issues[k] = `${issues[k].replace(/\.$/, '')}${mark}`;
@@ -821,11 +821,12 @@ function summaryOf(rep, items, unresolved) {
   // стаття знайдеться й не в тому законі — людина має звірити з контекстом.
   const viaAlias = items.filter((x) => x.via === 'alias');
   // Портал не відповідає: акти, які перевірено за збереженою копією, — і скільки з них згадок, елементів і цитат.
-  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition)).filter(Boolean);
+  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: a.error })).filter(Boolean);
   const isCopied = (nreg) => Boolean(rep.acts.get(nreg)?.summary?.copy);
   const copies = copied.length && {
     line: copiesLine(copied, rep.acts.size),
-    acts: copied.length,
+    acts: fullCopies(copied),
+    cards: copied.length, // разом із тими, від яких є лише картка
     mentions: items.filter((x) => isCopied(x.nreg)).length,
     elements: rep.rows.filter((row) => row.r.state === 'found' && isCopied(row.r.doc.nreg)).reduce((n, row) => n + (row.elements || []).filter((e) => e.found || !e.unverifiable).length, 0),
     quotes: (rep.quotes || []).filter((q) => q.act?.summary?.copy && q.result.status !== 'not_checked').length,
@@ -933,7 +934,7 @@ export function summaryText(sm) {
     out.push(`${mark} Цитати: ${q.total}${parts.length ? ` — ${parts.join('; ')}` : ''}${copyCount(cp.quotes)}.`);
   }
   const not = [];
-  if (cp.acts) not.push(`чи немає новіших редакцій актів, які взято зі збереженої копії: ${cp.acts}`);
+  if (cp.cards) not.push(`чи немає новіших редакцій актів, які взято зі збереженої копії: ${cp.cards}`);
   if (sm.skippedTime) not.push(`актів у цьому виклику: ${sm.skippedTime} — викличте check_references ще раз з тим самим текстом`);
   if (sm.skippedOther) not.push(`актів: ${sm.skippedOther} — ${sm.skippedReason}`);
   if (a.unchecked) not.push(`згадок, які не вдалося перевірити: ${a.unchecked}`);
@@ -955,7 +956,7 @@ export function reportText(v) {
   if (v.summaryText) out.push(v.summaryText, '');
   out.push('Перевірка посилань на акти України — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
   out.push(editionsLine(v.date, v.summary?.copies));
-  out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}${copyCount(v.summary?.copies?.acts)}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
+  out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}${copyCount(v.summary?.copies?.cards)}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
   if (!v.mentions) {
     out.push('', 'У тексті не знайдено згадок актів України з реквізитами (вид, дата, номер, назва в лапках) чи назв кодексів.');
   }

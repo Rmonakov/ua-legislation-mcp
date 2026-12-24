@@ -12,7 +12,7 @@ import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, fromCopy } from './saved-copy.js';
+import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -624,10 +624,12 @@ export function effectsView(res) {
       : null;
     const copy = e.a?.summary?.copy;
     // «Посилань не знайдено» — лише якщо переглянуто всі акти повного переліку, і жодного — за збереженою копією (портал не відповідає).
-    const complete = Boolean(
+    const byCopy = Boolean(copy || linked?.reviewed.some((r) => r.copy));
+    const seenAll = Boolean(
       linked && linked.state === 'ready' && !linked.cardUnknown && !linked.listIncomplete && !linked.notInIndex &&
-        linked.reviewed.length === linked.eligible && !linked.errors.length && !copy && !linked.reviewed.some((r) => r.copy),
+        linked.reviewed.length === linked.eligible && !linked.errors.length,
     );
+    const complete = seenAll && !byCopy;
     return {
       nreg: e.nreg,
       title: e.title,
@@ -638,19 +640,21 @@ export function effectsView(res) {
       targets,
       linked,
       complete,
+      ...(byCopy && { byCopy, seenAll }),
       ...(copy && { copy: copyView(copy) }),
     };
   });
-  // Акти зі збереженої копії: змінювані й пов'язані; той самий акт — один раз.
+  // Акти зі збереженої копії: змінювані й пов'язані; той самий акт — один раз. Акти, яких не отримано, — теж у загальному числі.
   const seen = new Map();
-  for (const e of res.acts) if (e.a?.summary) seen.set(e.nreg, copiedAct(e.a.summary, e.edition));
-  for (const r of res.acts.flatMap((e) => e.linked?.reviewed || [])) if (!seen.has(r.nreg)) seen.set(r.nreg, copiedAct(r));
+  for (const e of res.acts) seen.set(e.nreg, copiedAct(e.a?.summary, e.edition, { cardOnly: e.notChecked }));
+  for (const r of res.acts.flatMap((e) => e.linked?.reviewed || [])) if (!seen.has(r.nreg)) seen.set(r.nreg, copiedAct(r, r.edition));
+  for (const x of res.acts.flatMap((e) => e.linked?.errors || [])) if (!seen.has(x.nreg)) seen.set(x.nreg, null);
   const copied = [...seen.values()].filter(Boolean);
   const all = acts.flatMap((a) => a.targets);
   const hits = all.flatMap((t) => t.hits);
   return {
     date: res.date,
-    ...(copied.length && { copies: { line: copiesLine(copied, seen.size), acts: copied.length } }),
+    ...(copied.length && { copies: { line: copiesLine(copied, seen.size), acts: fullCopies(copied) } }),
     targets: all.length,
     hits: hits.length,
     selfHits: hits.filter((h) => h.self).length,
@@ -749,7 +753,7 @@ export function effectsText(v, { stopKind = null } = {}) {
       if (a.complete) {
         out.push(`У самому акті і в усіх чинних і ще не чинних актах (${n}), що за офіційним набором зв'язків посилаються на нього, посилань не знайдено на: ${list}.`);
       } else {
-        out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, `Це не означає, що посилань немає: ${v.copies ? 'частину актів переглянуто за збереженими копіями, а їхніх новіших редакцій сервер не бачив' : 'переглянуто не все (див. «Не переглянуто»)'}.`);
+        out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, `Це не означає, що посилань немає: ${[a.byCopy && 'частину актів переглянуто за збереженими копіями, а їхніх новіших редакцій сервер не бачив', !a.seenAll && 'переглянуто не все (див. «Не переглянуто»)'].filter(Boolean).join('; ')}.`);
       }
     }
     out.push(...notReviewed(a, v.limits, stopKind));

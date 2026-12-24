@@ -13,7 +13,7 @@ import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
 import { RadaClient } from '../src/rada-client.js';
 import { runWithKey } from '../src/request-context.js';
-import { Copies, OUTAGE_ASSISTANT, copyConflict, dayOf } from '../src/saved-copy.js';
+import { Copies, OUTAGE_ASSISTANT, conflictMessage, copyConflict, dayOf } from '../src/saved-copy.js';
 import { safeName } from '../src/format.js';
 import { SERVER_INSTRUCTIONS, createMcpServer } from '../src/server.js';
 import { DOC_TXT, R_TSV, startFakeRada } from './fake-rada.js';
@@ -32,7 +32,7 @@ const MARK = `за збереженою копією від ${SAVED}`;
 const FIRST = `Портал Ради зараз не відповідає. Це збережена копія: редакція від 28.08.2025, отримано ${SAVED}. Чи немає новішої редакції, не перевірено (за переліком від ${TODAY} і стрічкою оновлень від ${TODAY} — немає).`;
 
 const PAGE = `https://zakon.rada.gov.ua/laws/show/${LAW}`; // поточна сторінка — без дати
-const CHECK = `Щоб звірити, чи немає новішої редакції, відкрийте поточну сторінку акта й подивіться дату редакції в шапці: ${PAGE}`;
+const CHECK = `Щоб звірити, чи немає новішої редакції, відкрийте поточну сторінку акта й подивіться дату редакції та статус у шапці: ${PAGE}`;
 
 let fake;
 let tmp;
@@ -183,6 +183,17 @@ test('попередня редакція за датою, під час збо�
   await s.close();
 });
 
+test('просили редакцію за датою, а акт уже має новішу за копію: посилання — на ту редакцію, яку просили', async () => {
+  const call = ['get_act_text', { nreg: LAW, edition: '19.04.2020', article: '23' }];
+  fake.state.rTsv = R_TSV.replace(`${LAW}/ed20250828`, `${LAW}/ed20261220`);
+  const s = await worked([call]);
+  fake.state.down = 500;
+  const t = await s.text(...call);
+  assert.match(t, /є новіша редакція — від 20\.12\.2026/);
+  assert.ok(t.includes(`відкрийте потрібну редакцію самі за посиланням ${PAGE}/ed20200419 і вставте`), t);
+  await s.close();
+});
+
 test('редакція, якої в збереженій картці немає: «перевірити не зміг», а не «такої редакції немає»', async () => {
   const s = await worked([['get_act_card', { nreg: LAW }]]);
   fake.state.down = 500;
@@ -274,6 +285,29 @@ test('акта немає ні в переліку, ні в стрічці: зв
   await s.close();
 });
 
+test('переліку документів на сервері ще немає: так і сказано, а не «акта в переліку немає»', async () => {
+  const noIndex = (s) => {
+    fs.rmSync(path.join(s.dir, 'index'), { recursive: true, force: true });
+    Object.assign(s.index, { docs: null, loadedFrom: null });
+  };
+  // Ні переліку, ні стрічки: звірити нема з чим — відмова, а асистентові — як завантажити перелік.
+  const a = await worked([['get_act_card', { nreg: LAW }]], { feed: false });
+  noIndex(a);
+  fake.state.down = 500;
+  const none = await a.text('get_act_card', { nreg: LAW });
+  assert.match(none, /^Портал Ради не відповідає, а звірити збережену копію нема з чим: ні переліку документів, ні стрічки оновлень на сервері ще немає \(/);
+  assert.match(none, /Асистентові: викличте search_acts/);
+  assert.doesNotMatch(none, /цього акта немає|Статус:/);
+  await a.close();
+  // Є лише стрічка, і акт у ній є: копію показано, але про перелік — правду.
+  const b = await worked([['get_act_card', { nreg: LAW }]]);
+  noIndex(b);
+  fake.state.down = 500;
+  const t = await b.text('get_act_card', { nreg: LAW });
+  assert.ok(t.split('\n')[0].endsWith(`не перевірено (за стрічкою оновлень від ${TODAY} — немає; переліку документів на сервері ще немає).`), t);
+  await b.close();
+});
+
 test('стрічки оновлень на сервері немає: копію звірено лише з переліком — так і сказано, запиту по стрічку немає', async () => {
   const s = await worked([['get_act_card', { nreg: LAW }]], { feed: false });
   fake.state.down = 500;
@@ -295,9 +329,24 @@ test('copyConflict: майбутня редакція, яку картка вж�
   assert.equal(at('20261224', { index: index('20261220') }).edition, '20261220');
   assert.equal(at('20261224', { index: index('20270301') }).edition, '20270301', 'майбутня, але картка її не знає');
   assert.equal(at('20270102', { index: index('20260101') }).edition, '20270101', 'дата редакції з картки вже настала');
+  assert.equal(at('20261224', { index: index('20270301') }).future, true);
+  assert.equal(at('20261224', { index: index('20261220') }).future, undefined);
+  assert.deepEqual(at('20261224', { index: index('20270301'), feed: { asOf: +asOf, rows: [{ edition: '20261221', status: 'Чинний' }] } }).edition, '20261221', 'чинна новіша важить більше за майбутню');
   assert.equal(at('20261224', { index: index('20260101', 1) }).status, 'Втратив чинність');
+  // Статус — лише з джерела, свіжішого за картку: старіша стрічка чи перелік про зміну ще не знали.
+  const old = { edition: '20260101', status: 'Не набрав чинності' };
+  assert.equal(at('20261224', { savedAt: +asOf + 1, index: index('20260101', 6), feed: { asOf: +asOf, rows: [old] } }), null);
+  assert.equal(at('20261224', { savedAt: +asOf - 1, feed: { asOf: +asOf, rows: [old] } }).status, 'Не набрав чинності');
   assert.equal(at('20261224', { feed: { asOf: +asOf, rows: [{ edition: '20260101', status: 'чинний ' }] } }), null, 'регістр і пробіли — не розбіжність');
   assert.equal(at('20261224', { feed: { asOf: +asOf, rows: [{ edition: '20261221', status: 'Чинний' }] }, index: index('20261220') }).edition, '20261221', 'з двох новіших — найновіша');
+});
+
+test('новіша редакція без визначеної дати: не «від 01.01.3000» і не «застаріла»', () => {
+  const card = { nreg: LAW, status: 5, poddat: 20250828 };
+  const m = (edition) => conflictMessage(LAW, card, +OLD, { edition, future: true, source: 'за переліком документів від 24.12.2026' });
+  assert.match(m('30000101'), /збережена копія неповна: за переліком документів від 24\.12\.2026 є нова редакція, дату набрання чинності якої ще не визначено \(/);
+  assert.match(m('20270301'), /є майбутня редакція — від 01\.03\.2027/);
+  for (const ed of ['30000101', '20270301']) assert.doesNotMatch(m(ed), /від 01\.01\.3000|застаріла/);
 });
 
 // ─── 403, 429, ліміт, квота: як і раніше, відмова без копії ────────────────
@@ -403,7 +452,7 @@ test('check_references на копії: кожне «є», «дослівно»,
   const r = await s.call('check_references', { text });
   const t = textOf(r);
   assert.match(t, /^Портал Ради зараз не відповідає\. За збереженою копією перевірено актів: 2 з 2 — «Про стандартизацію» \(1315-18; редакція від 28\.08\.2025, отримано /);
-  assert.equal(t.split('\n')[1], `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції в шапці: ${LAW} — ${PAGE}; ${REG} — https://zakon.rada.gov.ua/laws/show/${REG}`);
+  assert.equal(t.split('\n')[1], `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції та статус у шапці: ${LAW} — ${PAGE}; ${REG} — https://zakon.rada.gov.ua/laws/show/${REG}`);
   assert.ok(t.includes(`статті 23: є — ${MARK}`), t);
   assert.ok(t.includes(`Чинний — ${MARK}`));
   assert.ok(t.includes(`дослівно — ${MARK}`), t);
@@ -451,6 +500,42 @@ test('check_project на копії: перший рядок, лічильник
     assert.deepEqual(withoutMark(t, [/^Зміни сервер упізнає/, /^Сервер також не звіряв/, /^Отримано текст/, /^\*Можна попросити/]), [], t);
     await s.close();
   }
+});
+
+test('зі збереженої копії є лише картка, тексту немає: жодна перевірка не каже, що акт перевірено', async () => {
+  const s = await worked([['get_act_card', { nreg: LAW }], ['get_act_card', { nreg: REG }]]);
+  const lead = /^Портал Ради зараз не відповідає\. Є лише збережена картка, тексту редакції не отримано — статей, пунктів і змін не перевірено: «Про стандартизацію» \(1315-18; /;
+  for (const [tool, args] of [
+    ['check_references', { text: REFS.split('\n')[0] }],
+    ['check_amendments', { text: LAW_PROJECT }],
+    ['check_amendment_effects', { text: LAW_PROJECT }],
+    ['check_project', { text: LAW_PROJECT }],
+    ['make_comparison_table', { text: LAW_PROJECT }],
+  ]) {
+    fake.state.down = 500;
+    const t = await s.text(tool, args);
+    assert.match(t, lead, `${tool}\n${t}`);
+    assert.doesNotMatch(t, /копією перевірено актів|актів за збереженою копією|можна застосувати —|статті 23: є/, `${tool}\n${t}`);
+    assert.match(t, /Збереженого тексту цієї редакції на сервері немає|збереженого тексту цієї редакції на сервері немає/, `${tool}\n${t}`);
+  }
+  // Один акт — з текстом, другий — лише картка: названо окремо.
+  fake.state.down = 0;
+  await s.text('get_act_text', { nreg: LAW });
+  age(s.dir);
+  fake.state.down = 500;
+  const both = await s.text('check_references', { text: REFS });
+  assert.match(both, /^Портал Ради зараз не відповідає\. За збереженою копією перевірено актів: 1 з 2 — «Про стандартизацію» \(.*?\)\. Є лише збережена картка, .*: «Про затвердження Порядку ведення /);
+  assert.match(both, /перевірено за карткою: 2; з них за збереженою копією: 2\)/);
+  await s.close();
+});
+
+test('check_project: в одного акта немає копії, у другого — лише тексту: причини не переплутано', async () => {
+  const s = await worked([['get_act_card', { nreg: REG }]]);
+  fake.state.down = 500;
+  const t = await s.text('check_project', { text: PROJECT });
+  assert.match(t, /збереженого тексту цієї редакції на сервері немає/, t);
+  assert.match(t, /збереженої копії на сервері немає/, t);
+  await s.close();
 });
 
 test('check_project: частина актів — за копією, частина — ні: позначка каже, які саме', async () => {

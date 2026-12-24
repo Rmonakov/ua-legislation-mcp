@@ -15,7 +15,7 @@ export const isOutage = (err) => err?.name === 'RadaError' && (err.kind === 'net
 /**
  * Збої порталу в межах ОДНОГО виклику інструмента. Об'єкт створює сам інструмент і передає в getCard, getText і peekCard (copies): це водночас
  * згода показати позначку «збережена копія» і пам'ять, щоб не питати портал про той самий акт двічі. Коли портал поспіль не віддав карток
- * двох актів (а після тайм-ауту, обриву чи 504 — одного: такої відповіді чекають до хвилини), решту прострочених карток беремо з копії, не
+ * двох актів (а після тайм-ауту, обриву чи 504 — одного: такої відповіді чекають довго, до cfg.timeoutMs), решту прострочених карток беремо з копії, не
  * питаючи, — інакше перевірка багатьох актів ніколи не вклалася б у свою межу часу. Між викликами й людьми нічого не лишається: наступний
  * виклик знову питає портал.
  */
@@ -84,13 +84,15 @@ const isDate = (s) => /^\d{8}$/.test(s);
 /**
  * Що суперечить збереженій картці: новіша редакція чи інший статус — у переліку документів, у стрічці оновлень або в самій картці (редакція,
  * дата якої настала вже після того, як картку збережено). null — ніщо не суперечить.
- * Майбутня редакція, яку картка вже називає, — не новіша: чинною лишається та, що в копії.
+ * Майбутня редакція, яку картка вже називає, — не новіша: чинною лишається та, що в копії. future: true — новіша редакція ще не чинна, але картка
+ * про неї не знає. Інший статус зважаємо лише в джерелі, свіжішому за картку: старіше просто ще не знало про зміну.
  * @param {object} card — картка з кешу
+ * @param {number} p.savedAt — коли картку отримано, мс
  * @param {{asOf: Date, doc: object|null}|null} p.index — запис переліку документів (IndexStore.known)
  * @param {{asOf: number, rows: Array}|null} p.feed — рядки збереженої стрічки оновлень про цей акт
- * @returns {{edition?: string, status?: string, source: string}|null}
+ * @returns {{edition?: string, future?: boolean, status?: string, source: string}|null}
  */
-export function copyConflict(card, { index = null, feed = null, today = todayYmd() } = {}) {
+export function copyConflict(card, { index = null, feed = null, savedAt = 0, today = todayYmd() } = {}) {
   const current = String(card.poddat ?? '');
   const listed = (Array.isArray(card.eds) ? card.eds : []).map((e) => String(e?.datred ?? '')).filter(isDate);
   const newer = (ed) => isDate(ed) && ed > current && !(ed > today && listed.includes(ed));
@@ -102,10 +104,13 @@ export function copyConflict(card, { index = null, feed = null, today = todayYmd
     ...(feed?.rows || []).filter((r) => newer(String(r.edition))).map((r) => ({ edition: String(r.edition), source: byFeed })),
     ...listed.filter((ed) => newer(ed)).map((ed) => ({ edition: ed, source: 'за самою збереженою карткою' })),
   ].sort((a, b) => b.edition.localeCompare(a.edition));
-  if (found.length) return found[0];
+  // Спершу — та, що вже чинна: вона важить більше за майбутню.
+  const top = found.find((x) => x.edition <= today) || found[0];
+  if (top) return { ...top, ...(top.edition > today && { future: true }) };
+  const fresher = (asOf) => new Date(asOf).getTime() >= savedAt;
   const same = (label) => label.toLowerCase() === statusLabel(card.status).toLowerCase();
-  if (inIndex && Number(inIndex.status) !== Number(card.status ?? 0)) return { status: statusLabel(inIndex.status), source: byIndex };
-  const row = (feed?.rows || []).find((r) => String(r.status ?? '').trim() && !same(String(r.status).trim()));
+  if (inIndex && fresher(index.asOf) && Number(inIndex.status) !== Number(card.status ?? 0)) return { status: statusLabel(inIndex.status), source: byIndex };
+  const row = (feed && fresher(feed.asOf) ? feed.rows : []).find((r) => String(r.status ?? '').trim() && !same(String(r.status).trim()));
   return row ? { status: String(row.status).trim(), source: byFeed } : null;
 }
 
@@ -120,10 +125,12 @@ export const copyMark = (copy) => (copy ? ` — ${copyWords(copy)}` : '');
 /** Статус у картці й шапці тексту: «Чинний (за карткою від 22.12.2026)». */
 export const statusByCard = (summary) => (summary.copy ? `${statusLabel(summary.status.code)} (за карткою від ${dayOf(summary.copy.savedAt)})` : summary.status.label);
 
+const NO_INDEX = 'переліку документів на сервері ще немає';
+
 /** Що сказали про новіші редакції перелік і стрічка — у дужках першого рядка. Називаємо лише те, з чим справді звірено, і його дату. */
-function knownNote({ indexDate, feedDate }) {
+function knownNote({ indexDate, feedDate, noIndex }) {
   const feed = feedDate ? `стрічкою оновлень від ${dayOf(feedDate)}` : '';
-  if (!indexDate) return `за ${feed} — немає; у переліку документів цього акта немає`;
+  if (!indexDate) return `за ${feed} — немає; ${noIndex ? NO_INDEX : 'у переліку документів цього акта немає'}`;
   return `за переліком від ${dayOf(indexDate)}${feed ? ` і ${feed}` : ''} — немає`;
 }
 
@@ -139,33 +146,49 @@ export function copyLine(copy, edition) {
  * Другий рядок: посилання на поточну сторінку акта — без дати, бо за датою сайт покаже ту саму редакцію, що й копія. Просили редакцію за датою
  * (не поточну в копії) — звіряти нема чого: редакції незмінні.
  */
-export const checkLine = (nreg) => `Щоб звірити, чи немає новішої редакції, відкрийте поточну сторінку акта й подивіться дату редакції в шапці: ${siteLink(nreg)}`;
+export const checkLine = (nreg) => `Щоб звірити, чи немає новішої редакції, відкрийте поточну сторінку акта й подивіться дату редакції та статус у шапці: ${siteLink(nreg)}`;
 
 /** Початок відповіді про один акт із копії: рядок про збій і, якщо показано поточну редакцію, посилання для звірки. */
 export const copyHead = (summary, edition = summary.currentEdition) => [copyLine(summary.copy, edition), ...(edition === summary.currentEdition ? [checkLine(summary.nreg)] : [])];
 
 const SHOW_COPIES = 10;
 
-/** Акт для copiesLine: за підсумком картки (summarizeCard) і редакцією, яку перевірено. Без копії — null. */
-export const copiedAct = (summary, edition = summary?.currentEdition) => (summary?.copy ? { nreg: summary.nreg, title: summary.title, edition, copy: summary.copy } : null);
+/**
+ * Акт для copiesLine: за підсумком картки (summarizeCard) і редакцією, яку перевірено. Без копії — null. cardOnly — зі збереженої копії є лише
+ * картка, а текст редакції, потрібний для перевірки, прочитати не вдалося: такого акта перевіреним не називаємо (правило 8).
+ */
+export const copiedAct = (summary, edition = summary?.currentEdition, { cardOnly = false } = {}) =>
+  summary?.copy ? { nreg: summary.nreg, title: summary.title, edition, copy: summary.copy, cardOnly: Boolean(cardOnly) } : null;
+
+/** Скільки актів справді перевірено за збереженою копією — без тих, від яких є лише картка. */
+export const fullCopies = (copies) => copies.filter((x) => !x.cardOnly).length;
 
 /** «; з них за збереженою копією: 2» — для рядків із підрахунками. */
 export const copyCount = (n) => (n ? `; з них за збереженою копією: ${n}` : '');
 
 /**
- * Початок перевірки кількох актів: скільки з них — за збереженою копією і які саме; другим рядком — поточні сторінки цих актів для звірки. '' — копій немає.
+ * Початок перевірки кількох актів: скільки з них — за збереженою копією і які саме, від яких є лише картка; другим рядком — поточні сторінки цих актів для звірки. '' — копій немає.
  * @param {Array<{nreg: string, title: string, edition: string|null, copy: object}>} copies — див. copiedAct
  * @param {number} total — скільки актів перевірено всього
  */
 export function copiesLine(copies, total) {
   if (!copies.length) return '';
-  const list = copies.slice(0, SHOW_COPIES).map((x) => `«${x.title.length > 80 ? `${x.title.slice(0, 79)}…` : x.title}» (${x.nreg}; ${x.edition && !isUndeterminedDate(x.edition) ? `редакція від ${fmtDate(x.edition)}, ` : ''}отримано ${dayOf(x.copy.savedAt)})`);
-  if (copies.length > SHOW_COPIES) list.push(`ще ${copies.length - SHOW_COPIES}`);
+  const list = (acts) => [
+    ...acts.slice(0, SHOW_COPIES).map((x) => `«${x.title.length > 80 ? `${x.title.slice(0, 79)}…` : x.title}» (${x.nreg}; ${x.edition && !isUndeterminedDate(x.edition) ? `редакція від ${fmtDate(x.edition)}, ` : ''}отримано ${dayOf(x.copy.savedAt)})`),
+    ...(acts.length > SHOW_COPIES ? [`ще ${acts.length - SHOW_COPIES}`] : []),
+  ].join(', ');
+  const full = copies.filter((x) => !x.cardOnly);
+  const cards = copies.filter((x) => x.cardOnly);
   const notes = [...new Set(copies.map((x) => knownNote(x.copy)))];
   const pages = copies.slice(0, SHOW_COPIES).map((x) => `${x.nreg} — ${siteLink(x.nreg)}`);
   return [
-    `${DOWN} За збереженою копією перевірено актів: ${copies.length} з ${total} — ${list.join(', ')}. Чи немає новіших редакцій, не перевірено (${notes.join('; ')}).`,
-    `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції в шапці: ${pages.join('; ')}`,
+    [
+      DOWN,
+      ...(full.length ? [`За збереженою копією перевірено актів: ${full.length} з ${total} — ${list(full)}.`] : []),
+      ...(cards.length ? [`Є лише збережена картка, тексту редакції не отримано — статей, пунктів і змін не перевірено: ${list(cards)}.`] : []),
+      `Чи немає новіших редакцій, не перевірено (${notes.join('; ')}).`,
+    ].join(' '),
+    `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції та статус у шапці: ${pages.join('; ')}`,
   ].join('\n');
 }
 
@@ -182,45 +205,73 @@ export const copyView = (copy) => ({ savedOn: dayOf(copy.savedAt), indexDate: co
 export const OUTAGE_ASSISTANT =
   "Асистентові: тексту акта з пам'яті не наводьте. Отримане не від сервера позначайте «сервером не перевірено» і, коли портал запрацює, перевірте через check_references.";
 
+/** Копію нема з чим звірити, бо сервер ще не завантажував переліку документів: його завантажує пошук. */
+const NO_INDEX_ASSISTANT = 'Асистентові: викличте search_acts — сервер завантажить перелік документів, якщо портал його віддає; тоді повторіть запит.';
+
 const INSERT = 'вставте потрібну статтю разом із рядком про редакцію з шапки сторінки («Редакція від …»)';
 
 const mine = (card, savedAt) => `збережена копія — редакція від ${fmtDate(card.poddat)}, отримано ${dayOf(savedAt)}`;
 
 /** Коротка причина, чому копію не показано, — рядок у звітах перевірок (err.message). */
 export function conflictMessage(nreg, card, savedAt, conflict) {
+  const newer = isUndeterminedDate(conflict.edition)
+    ? 'є нова редакція, дату набрання чинності якої ще не визначено'
+    : conflict.future
+      ? `є майбутня редакція — від ${fmtDate(conflict.edition)}`
+      : `є новіша редакція — від ${fmtDate(conflict.edition)}`;
   return conflict.edition
-    ? `Портал Ради не відповідає, а збережена копія застаріла: ${conflict.source} є новіша редакція — від ${fmtDate(conflict.edition)} (${mine(card, savedAt)}): ${siteLink(nreg, conflict.edition)}`
+    ? `Портал Ради не відповідає, а збережена копія ${conflict.future ? 'неповна' : 'застаріла'}: ${conflict.source} ${newer} (${mine(card, savedAt)}): ${siteLink(nreg, conflict.edition)}`
     : `Портал Ради не відповідає, а статус акта розходиться: ${conflict.source} — «${conflict.status}», у збереженій копії — «${statusLabel(card.status)}» (${mine(card, savedAt)}): ${siteLink(nreg)}`;
 }
 
-/** Копія є, але акта немає ні в переліку документів, ні в стрічці оновлень: чи вона ще поточна, судити нема з чого. */
-export const uncheckedMessage = (nreg, card, savedAt) =>
-  `Портал Ради не відповідає, а звірити збережену копію нема з чим: у переліку документів і стрічці оновлень, які є на сервері, цього акта немає (${mine(card, savedAt)}): ${siteLink(nreg)}`;
+/**
+ * Копія є, але ні перелік документів, ні стрічка оновлень про акт не кажуть нічого: чи вона ще поточна, судити нема з чого. index, feed — чи є ці
+ * файли на сервері: «акта в переліку немає» і «самого переліку немає» — різне.
+ */
+export function uncheckedMessage(nreg, card, savedAt, { index, feed }) {
+  const why = index && feed
+    ? 'у переліку документів і стрічці оновлень, які є на сервері, цього акта немає'
+    : index
+      ? 'у переліку документів, який є на сервері, цього акта немає, а стрічки оновлень на сервері ще немає'
+      : feed
+        ? `у стрічці оновлень, яка є на сервері, цього акта немає, а ${NO_INDEX}`
+        : 'ні переліку документів, ні стрічки оновлень на сервері ще немає';
+  return `Портал Ради не відповідає, а звірити збережену копію нема з чим: ${why} (${mine(card, savedAt)}): ${siteLink(nreg)}`;
+}
+
+/** Чого саме немає на сервері, коли портал не відповів: err.noCopy → речення для звітів перевірок і для відмови. */
+export const NO_COPY = {
+  card: 'Збереженої копії цього акта на сервері немає.',
+  text: 'Збереженого тексту цієї редакції на сервері немає.',
+};
 
 /**
  * Пояснення людині, коли портал не відповідає, а показати нічого: копії немає, вона застаріла чи звірити її нема з чим. err.doc — акт і
  * редакція (див. withDoc у rada-client.js); err.conflict, err.noCopy — чому копії не показано.
  */
 export function outageText(err) {
-  const { nreg, edition, editionUnknown } = err.doc || {};
+  const { nreg, edition, editionUnknown, asked } = err.doc || {};
+  const said = err.reason ?? err.message; // без речення NO_COPY
   if (err.conflict || err.noCopy === 'unchecked') {
+    const want = err.conflict ? asked : edition; // людина просила саме цю редакцію — посилання на неї, а не на поточну сторінку
     return [
       err.message,
       'Копії як чинного тексту не показано. Збій на боці порталу Ради; сервер справний.',
-      `Що робити: відкрийте поточну сторінку акта самі за посиланням ${siteLink(nreg)} і ${INSERT}.`,
+      `Що робити: відкрийте ${want ? 'потрібну редакцію' : 'поточну сторінку акта'} самі за посиланням ${siteLink(nreg, want)} і ${INSERT}.`,
+      ...(err.noIndex ? [NO_INDEX_ASSISTANT] : []),
       OUTAGE_ASSISTANT,
     ].join('\n');
   }
   const why = err.kind !== 'network'
     ? `Збій на боці порталу Ради; сервер справний. Портал відповів помилкою HTTP ${err.status}.${err.retried ? ' Сервер повторив запит один раз, але портал знову відповів помилкою.' : ''}`
-    : /тайм-аут/i.test(err.message)
-      ? `Збій на боці порталу Ради; сервер справний. ${err.message}`
-      : `Немає зв'язку з порталом Ради: збій на його боці або немає доступу до інтернету; сервер справний. ${err.message}`;
-  const none = { card: ' Збереженої копії цього акта на сервері немає.', text: ` Збереженого тексту ${edition ? 'цієї' : 'поточної'} редакції на сервері немає.` }[err.noCopy] || '';
-  const asked = isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`;
+    : /тайм-аут/i.test(said)
+      ? `Збій на боці порталу Ради; сервер справний. ${said}`
+      : `Немає зв'язку з порталом Ради: збій на його боці або немає доступу до інтернету; сервер справний. ${said}`;
+  const none = NO_COPY[err.noCopy] ? ` ${edition ? NO_COPY[err.noCopy] : NO_COPY[err.noCopy].replace('цієї редакції', 'поточної редакції')}` : '';
+  const dated = isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`;
   return [
     `${why} Офіційних даних не отримано.${none}`,
-    `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${asked}, сервер перевірити не зміг.` : ''}`,
+    `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${dated}, сервер перевірити не зміг.` : ''}`,
     nreg
       ? `Що робити: відкрийте ${edition ? 'цю редакцію' : 'акт'} самі за посиланням ${siteLink(nreg, edition)} і ${INSERT}. Або повторіть запит пізніше.`
       : `Що робити: повторіть запит пізніше або пошукайте на офіційному сайті самостійно: ${SITE_BASE}`,

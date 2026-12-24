@@ -489,7 +489,7 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
   const card = await client.getCard(nreg, { mayRetry: mayRetry(1), copies });
   const s = summarizeCard(card, { dicts });
   const edition = date ? editionAt(s.editions, date) : s.currentEdition;
-  const rep = { nreg, title: s.title, status: s.status?.label || null, date, edition, link: edition ? siteLink(nreg, edition) : null, items: [], groups: [], text: '', rows: [], future: [], ...(s.copy && { copy: s.copy }) };
+  const rep = { nreg, title: s.title, status: s.status?.label || null, date, edition, link: edition ? siteLink(nreg, edition) : null, items: [], groups: [], text: '', rows: [], future: [], ...(s.copy && { copy: s.copy, currentEdition: s.currentEdition }) };
   if (!edition) {
     rep.error = date ? `на ${fmtDate(date)} акта ще не було` : 'у картці акта немає поточної редакції';
     return rep;
@@ -677,7 +677,7 @@ export function draftView(rep) {
     })),
     rows: rep.rows,
     future: rep.future,
-    ...(rep.copy && { copies: { line: copyHead({ copy: rep.copy, nreg: rep.nreg, currentEdition: rep.edition }).join('\n'), ...copyView(rep.copy) } }),
+    ...(rep.copy && { copies: { line: copyHead(rep, rep.edition).join('\n'), ...copyView(rep.copy) } }),
   };
 }
 

@@ -12,7 +12,7 @@ import { titleKey } from './index-store.js';
 import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { RadaError } from './rada-client.js';
-import { Copies, copiedAct, copiesLine, copyMark, copyWords, isOutage } from './saved-copy.js';
+import { Copies, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage } from './saved-copy.js';
 import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
@@ -435,8 +435,14 @@ export function projectView(res) {
   const touched = new Set();
   // Портал не відповідає: акти, картку й текст яких узято зі збереженої копії. Кожен рядок звіту, що спирається на них, — з позначкою.
   const checkedActs = new Map();
-  for (const a of [...rep.acts.values(), ...refs.acts.values()]) if (!checkedActs.get(a.nreg)) checkedActs.set(a.nreg, copiedAct(a.summary, a.edition));
-  for (const r of eff.acts.flatMap((e) => e.linked?.reviewed || [])) if (!checkedActs.get(r.nreg)) checkedActs.set(r.nreg, copiedAct(r));
+  const keep = (nreg, act) => {
+    const had = checkedActs.get(nreg);
+    checkedActs.set(nreg, had && act ? { ...had, cardOnly: had.cardOnly || act.cardOnly } : had || act); // хоч одна перевірка не мала тексту — «лише картка»
+  };
+  for (const a of rep.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: !a.results }));
+  for (const a of refs.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: a.error }));
+  for (const r of eff.acts.flatMap((e) => e.linked?.reviewed || [])) keep(r.nreg, copiedAct(r, r.edition));
+  for (const x of eff.acts.flatMap((e) => e.linked?.errors || [])) keep(x.nreg, null);
   const copied = [...checkedActs.values()].filter(Boolean);
   const copyOf = (nreg) => checkedActs.get(nreg)?.copy || null;
   /** «за збереженою копією від …», а якщо з копії взято лише частину актів — ще й які саме; копій немає — ''. */
@@ -1719,7 +1725,7 @@ export function projectView(res) {
   const paraphrase = uniq(found.filter(({ m }) => m.elements.length && !quoted.has(m) && !lineOfMissing.has(m.line) && !(total && /:\s*$/u.test(srcLines[m.line - 1] ?? '')) && !changes.some((c) => c.line === m.line)).map(({ m }) => m.line));
   return {
     date,
-    ...(copied.length && { copies: { line: copiesLine(copied, checkedActs.size), acts: copied.length } }),
+    ...(copied.length && { copies: { line: copiesLine(copied, checkedActs.size), acts: fullCopies(copied) } }),
     incomplete,
     // missed — рядки, схожі на зміни, яких розбір не показав: total їх не містить, а підсумок для людини рахує.
     counts: { fix: fix.length, self: self.length, clean: clean.length, total, unparsed, missed: missed.length, mentions: references.mentions, acts: mentioned.length },
@@ -1751,7 +1757,7 @@ export function projectText(v) {
   } else {
     const all = c.total + c.missed;
     const third = all ? `без зауважень — ${changesWord(c.clean)} з ${all}` : 'змін до інших актів сервер не впізнав';
-    const saved = v.copies ? `; актів за збереженою копією — ${v.copies.acts}` : '';
+    const saved = v.copies?.acts ? `; актів за збереженою копією — ${v.copies.acts}` : '';
     out.push(!c.fix && !c.self && !v.incomplete.length ? `**Перевірка проєкту: зауважень у сервера немає; ${third}${saved}**` : `**Перевірка проєкту: виправити — ${c.fix}, перевірити самостійно — ${c.self}, ${third}${saved}**`);
   }
   if (c.unparsed + c.missed > 1) out.push('', `Сервер не розібрав ${changesWord(c.unparsed + c.missed).replace(/ зміна$/u, ' зміну')} із ${c.total + c.missed} — їх перевіряє людина.`);
