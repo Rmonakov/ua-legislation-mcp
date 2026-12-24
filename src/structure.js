@@ -941,7 +941,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     // «5) … . / Абзац. / {Підпункт 6 … виключено} / 7) …», «5) … . / Абзац. / 5-1) …» — перелік теж триває. Рядки після «{Підпункт 6 … виключено}»
     // не беремо (markCut).
     const excluded = new Set([...prev.notes, ...parent.notes].flatMap((x) => excludedPoints(x.text)));
-    // Поза статтями «б)» після «а)» розбір вкладає в «а)» (#187): рядок — абзац останньої літери, а не «а)».
+    // «1) …: / а) …; / б) … . / Абзац. / в) …»: рядок — абзац останньої літери під «1)», а не самого «1)».
     const last = prev.children[prev.children.length - 1];
     const node = isLetterNum(raw) && last && isLetterNum(last.rawNum) && continuesList(last, raw, excluded) ? last : prev;
     // «а) …; / б) …: / 1) …: / а) …; / б) … . / Абзац. / в) …»: «в)» продовжує і вкладений перелік, і старший — чий абзац, не видно.
@@ -1001,10 +1001,10 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     for (let x = parent.children[parent.children.length - 1]; x && ['point', 'subpoint', 'item'].includes(x.type) && x.rawNum != null && !x.dotted; x = x.children[x.children.length - 1]) {
       path.push(x);
       if (namesNode(steps, x)) {
-        // «…;» — перелік у ньому триває. Поза статтями літера після відкритої літери стала б вкладеною (#187), тож літер не відкриваємо.
+        // «…;» — перелік у ньому триває.
         const moved = moveTail(parent, x);
         if (moved) sure(x);
-        if (moved && ENDS_LIST.test(x.lastText) && (inArticle() || !isLetterNum(x.rawNum))) chain.push(...path);
+        if (moved && ENDS_LIST.test(x.lastText)) chain.push(...path);
         return;
       }
       // Після вкладеного елемента вже є рядки вищого — межі між ними не видно.
@@ -1073,6 +1073,29 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       opens = OPENS_LIST.test(t);
     }
     return 'unsure';
+  };
+
+  // Поза статтями: літера raw після відкритого підпункту sub («а)» чи «1)»; item — літера, відкрита під ним) — наступний підпункт пункту, а не
+  // перелік усередині sub (#187). «б) міряє: / а) …» — вкладений перелік. «а) …: / 1) …; / 2) …; / б) …» — «б)» іде за «а)», бо під «2)» літер немає.
+  const letterGoesOut = (sub, item, raw) => {
+    if (isLetterNum(sub.rawNum)) return item ? !continuesList(item, raw, new Set()) : !(raw === 'а' && /:$/.test(sub.lastText || ''));
+    if (item || raw === 'а' || sub.notes.some((x) => excludedPoints(noteText(x)).some((k) => typeof k === 'string'))) return false;
+    const older = sub.parent.children.findLast((x) => x.type === 'subpoint' && isLetterNum(x.rawNum));
+    return Boolean(older) && continuesList(older, raw, new Set());
+  };
+
+  // Поза статтями: «2) …: / а) … . / Абзац. / б) …» — абзац закрив «2)», але «б)» продовжує «а)» саме під ним (#187): відкриваємо «2)» знову.
+  // Лише коли абзаци вже стали абзацами «а)» (adoptBetween) і жодна старша літера пункту на «б)» не претендує.
+  const numberedOwner = (parent, raw) => {
+    const sub = parent.children[parent.children.length - 1];
+    const last = sub?.children[sub.children.length - 1];
+    if (parent.type !== 'point' || sub?.type !== 'subpoint' || sub.dotted || sub.rawNum == null || isLetterNum(sub.rawNum) || !last || !isLetterNum(last.rawNum)) return parent;
+    if (parent.items[parent.items.length - 1].node !== sub) return parent;
+    const excluded = new Set([...parent.notes, ...sub.notes, ...last.notes].flatMap((x) => excludedPoints(noteText(x))));
+    if (!continuesList(last, raw, excluded) || skippedLetters(last.rawNum, raw).some((x) => !excluded.has(x))) return parent;
+    if (olderLetters(parent).some((x) => continuesList(x, raw, excluded))) return parent;
+    chain.push(sub);
+    return sub;
   };
 
   // ─── Абзац посеред переліку ───
@@ -1553,8 +1576,11 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       continue;
     }
     if ((m = letterLine.match(LETTER_RE)) && chain.some((x) => x.type === 'point')) {
-      const parent = popTo((x) => x.type === 'subpoint' || x.type === 'point');
+      const item = chain.find((x) => x.type === 'item');
+      let parent = popTo((x) => x.type === 'subpoint' || x.type === 'point');
+      if (parent.type === 'subpoint' && letterGoesOut(parent, item, m[1])) parent = popTo((x) => x.type === 'point');
       adoptBetween(parent, m[1]);
+      parent = numberedOwner(parent, m[1]);
       addLine(open(parent.type === 'subpoint' ? 'item' : 'subpoint', m[1], l.n, parent), l);
       continue;
     }
