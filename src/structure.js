@@ -723,7 +723,9 @@ function shortPoint(lines, i) {
     return null;
   };
   const next = look(1);
-  return next !== 'other' && (next === 'point' || look(-1) === 'point');
+  const before = look(-1);
+  // «1. ЗАГАЛЬНІ …» / «1. …» / «2. …» / «2. ЗАВДАННЯ» / «3. …» — наскрізна нумерація: перед заголовком уже був пункт 2.
+  return next !== 'other' && before !== 'other' && (next === 'point' || before === 'point');
 }
 
 /** Чи має стаття (від рядка i) нумеровані частини «1.», «2.». */
@@ -1096,6 +1098,16 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     if (olderLetters(parent).some((x) => continuesList(x, raw, excluded))) return parent;
     chain.push(sub);
     return sub;
+  };
+
+  // «III. …:» / «1) …: / а) …; / б) …. / 2) …» (parenPoints): «2)» — наступний пункт розділу, хоч би що було відкрито під «1)». «1)» під
+  // відкритим пунктом і номер, що продовжує перелік чисел усередині нього (ще не закінчений крапкою), — його підпункти.
+  const isParenPoint = (raw) => {
+    const at = chain.findLastIndex((x) => x.parenPoints);
+    if (at < 0 || at === chain.length - 1) return at >= 0;
+    const inner = chain.slice(at + 2).findLast((x) => x.rawNum != null && !isLetterNum(x.rawNum));
+    const over = inner && continuesList(chain[at + 1], raw, new Set()) && /\.$/.test(inner.lastText || '');
+    return raw !== '1' && (over || !(inner && continuesList(inner, raw, new Set())));
   };
 
   // ─── Абзац посеред переліку ───
@@ -1565,7 +1577,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       addLine(open('point', m[1], l.n, parent), l);
       continue;
     }
-    if ((m = t.match(POINT_RE)) && (top().parenPoints || (top().parent?.parenPoints && m[1] !== '1'))) {
+    if ((m = t.match(POINT_RE)) && isParenPoint(m[1])) {
       addLine(open('point', m[1], l.n, popTo((x) => x.parenPoints)), l);
       continue;
     }
@@ -2713,6 +2725,8 @@ function fusedArticle(doc, parsed, title = null) {
 export function locateFused(doc, ref) {
   const r = locate(doc, ref);
   const parsed = parseReference(ref);
+  const head = !r.found && !r.ambiguous && parsed.ok ? headAsPoint(doc, parsed) : null;
+  if (head) return { ...head.loc, scopeNote: [`${goneHead(head)}.`, head.loc.scopeNote].filter(Boolean).join(' ') };
   const alt = !r.found && !r.ambiguous && parsed.ok ? fusedArticle(doc, parsed) : null;
   if (!alt) return r;
   const note = `Номер «${alt.step.num}» прочитано як ${displayNum(alt.read.num)}: у тексті — «${alt.read.num}.».`;
@@ -2854,27 +2868,34 @@ export function bareScope(doc, node) {
 }
 
 /**
- * «Пункт 2.2 глави 2» (чи розділу 2), а глав у тексті немає: порядок поділено на пункти «2. Порядок розгляду заяви» з «2.1.», «2.2.» (#228). Номер
- * «2.2» сам каже, що це той самий елемент. → відповідь locate з поясненням або null.
+ * «Пункт 2.2 глави 2» (чи розділу 2), а глав і розділів у документі немає зовсім: його поділено на пункти «2. Порядок розгляду заяви» з «2.1.»,
+ * «2.2.» (#228). → { loc, gone, host } — знайдений 2.2, «глави 2» і пункт 2 — або null. Чи саме його названо, вирішує людина: get_act_text
+ * показує елемент з поясненням (locateFused), перевірки (locate) кажуть «перевірте», а не «є».
  */
 function headAsPoint(doc, parsed, title) {
-  const at = parsed.id ? -1 : parsed.steps.findIndex((s) => ['chapter', 'section'].includes(s.type));
+  const at = parsed.steps.findIndex((s) => ['chapter', 'section'].includes(s.type));
   const step = parsed.steps[at];
   const head = step && containerValue(normalizeNum(step.num));
   const next = parsed.steps[at + 1];
   if (head == null || !['point', 'subpoint'].includes(next?.type) || !String(next.num).startsWith(`${head}.`)) return null;
-  const r = locateAsWritten(doc, { ...parsed, steps: parsed.steps.filter((s) => s !== step) }, title);
-  let host = r.found ? r.node : null;
+  // «Пункт 2.1 розділу 2» в акті з главами — мабуть, глава 2, а не пункт 2 глави 1.
+  if ([doc.root, ...doc.attachments].some((x) => x.children.some((y) => isContainer(y.type)))) return null;
+  const loc = locateAsWritten(doc, { ...parsed, steps: parsed.steps.filter((s) => s !== step) }, title);
+  let host = loc.found ? loc.node : null;
   while (host && !(host.type === 'point' && !host.dotted && normalizeNum(host.num) === String(head))) host = host.parent;
-  if (!host || [doc.root, ...doc.attachments].some((x) => descendantsOfType(x, step.type).length)) return null;
-  const label = `${LABEL_GEN[step.type]} ${displayNum(step.num)}`;
-  const note = `${label.charAt(0).toUpperCase()}${label.slice(1)} у тексті немає: «${snippetOf(host.own[0]?.text)}» — пункт ${displayNum(host.num)}.`;
-  return { ...r, scopeNote: [r.scopeNote, note].filter(Boolean).join(' ') };
+  return host ? { loc, host, gone: `${LABEL_GEN[step.type]} ${displayNum(step.num)}` } : null;
 }
+const upFirst = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+const goneHead = ({ gone, host }) => `${upFirst(gone)} у тексті немає: «${snippetOf(host.own[0]?.text)}» — пункт ${displayNum(host.num)}`;
 
 function locateParsed(doc, parsed, title) {
-  const written = locateAsWritten(doc, parsed, title);
-  const r = written.found || written.ambiguous ? written : headAsPoint(doc, parsed, title) || written;
+  const r = locateAsWritten(doc, parsed, title);
+  const head = r.found || r.ambiguous ? null : headAsPoint(doc, parsed, title);
+  if (head) {
+    const { gone, host, loc } = head;
+    const num = displayNum(loc.node.num);
+    return { found: false, unverifiable: true, at: r.at, error: `${goneHead(head)}, і «${num}» є в ньому. Звірте, чи саме його названо.`, noArticles: `${gone} у тексті немає, «${num}» є в пункті ${displayNum(host.num)}` };
+  }
   if (!parsed.steps.some((s) => s.type === 'article')) return r;
   // art_2 — стаття основного тексту, а не затвердженого документа (там — att_1__art_2).
   const elsewhere = r.found && parsed.id && parsed.steps[0].type === 'article' && !r.eId.startsWith('art_');
