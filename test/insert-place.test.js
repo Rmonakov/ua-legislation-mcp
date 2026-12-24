@@ -463,9 +463,12 @@ test('разом із #234: «після пункту 2 розділу І V до
   assert.equal(torn.status, 'ok', show([torn]));
   assert.match(torn.newText, /звіряють щороку\.\n3\. Записи не видаляють\.$/u);
   // Два розділи чи один — не видно: не вгадуємо.
-  for (const s of ['розділів І, V', 'розділів І V']) {
-    const [r] = run(doc, KMU, `1) після пункту 2 ${s} ${add}`);
-    assert.equal(r.status, 'unrecognized', show([r]));
+  const para = 'доповнити абзацом такого змісту: «Записи не видаляють.».';
+  for (const s of ['розділів І, V', 'розділів І V', 'розділів I V', 'розділів І та V', 'РОЗДІЛУ V І']) {
+    for (const line of [`після пункту 2 ${s} ${add}`, `після абзацу першого пункту 2 ${s} ${para}`]) {
+      const [r] = run(doc, KMU, `1) ${line}`);
+      assert.equal(r.status, 'unrecognized', `${line}: ${show([r])}`);
+    }
   }
 });
 

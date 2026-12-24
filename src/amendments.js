@@ -659,6 +659,8 @@ function parseInsert(rest) {
   }
   let after = null;
   if (afterWords.length) {
+    // «Після пункту 2 розділів І V» — розділ IV чи I і V, не видно, а «І» parseTargets пропускає як сполучник: лишився б один розділ V.
+    if (afterWords.some((w) => /^І[,;]?$/u.test(w))) return { error: `не вдалося прочитати, після якого елемента: у «${afterWords.join(' ')}» не видно, «І» — номер розділу чи сполучник` };
     const p = parseTargets(afterWords.join(' '));
     if (!p.ok || p.list.length !== 1) return { error: p.error || 'не вдалося прочитати, після якого елемента' };
     if (p.list[0].lostSup) return { error: LOST_SUP };
