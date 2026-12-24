@@ -845,7 +845,7 @@ export function projectView(res) {
     addSelf({
       kind: 'check_element', changes: [c.n], lines: [c.line], acts: [c.nreg], title: cap(c.where),
       text: [
-        `зміну можна внести, але сервер не певен, що це той елемент: ${(c.r.problems || []).map((p) => human(p, c)).join('; ')}`,
+        `зміну можна внести, але сервер не певен, що це ${c.r.placeDoubt ? 'те місце' : 'той елемент'}: ${(c.r.problems || []).map((p) => human(p, c)).join('; ')}`,
         c.it.currentText ? `. Чинний текст: ${inQuotes(c.it.currentText, 350)}` : '', c.it.newText ? `. Після зміни: ${inQuotes(c.it.newText, 350)}` : '', unseenTail([c]),
       ].join(''),
     });

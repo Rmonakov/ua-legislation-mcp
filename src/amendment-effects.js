@@ -236,7 +236,7 @@ function unverifiedChanges(res) {
       if (r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
       if (r.status === 'ok') return unsearched.has(ins.n);
       // Вставка посередині з документа «перевірте, чи це той документ» (#168, #172): номери наступних зсуваються, а посилань на них не шукали.
-      // Так само — коли непевна лише лічба абзаців (#197) чи частин (#208) або місце нового абзацу після пункту (placeDoubt, #190).
+      // Так само — коли непевна лише лічба абзаців (#197) чи частин (#208) або місце нового абзацу після пункту (placeDoubt, #233).
       if (r.status === 'check_element' && (ins.docUnsure || r.docUnsure || r.wholeCount || r.partsCount || r.placeDoubt) && ins.op === 'insert_element') {
         return Boolean(r.info?.mid || r.wholeCount || r.placeDoubt || (r.info?.type === 'subpara' && r.info.pos < r.info.total)) && !res.rep.results.some((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === ins.n);
       }

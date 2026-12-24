@@ -448,6 +448,19 @@ function unverifiedBlock(text) {
   return lines.slice(at, end);
 }
 
+test('наслідки змін: новий абзац після пункту, за яким є ще пункти, — «перевірте місце»: названо в переліку неперевіреного', async () => {
+  const key = '9001-2023-п@20250605';
+  const keep = TEXTS[key];
+  TEXTS[key] = keep.replace('7. Відомості реєстру відкриті.', ['7. Відомості реєстру:', '1) відкриті;', '2) оновлюються щодня.'].join('\n'));
+  try {
+    const v = effectsView(await run({ text: [ORDER_HEAD, '1. Пункт 5 виключити.', '2. Пункт 7 після підпункту 1 доповнити абзацом такого змісту: «Їх оприлюднюють.».'].join('\n') }));
+    assert.deepEqual(v.unverified.map((u) => [u.instruction, u.status, u.label]), [[2, 'check_element', 'перевірте місце']]);
+    assert.match(effectsText(v), /• зміна № 2, рядок 3 \(9001-2023-п\) — пункт 7: перевірте місце/);
+  } finally {
+    TEXTS[key] = keep;
+  }
+});
+
 test('наслідки змін: два виключення, одне — «перевірте лічбу абзаців»: його названо в переліку неперевіреного з номером рядка', async () => {
   const key = '9001-2023-п@20250605';
   const keep = TEXTS[key];
