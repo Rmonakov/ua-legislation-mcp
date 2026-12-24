@@ -2139,7 +2139,7 @@ function findDotted(node, want) {
 }
 
 /** Номер розділу, глави, книги як число: «III» і «3» → 3; «3-1» → null. */
-const containerValue = (num) => (/^\d+$/.test(num) ? Number(num) : romanValue(String(num).toUpperCase()));
+export const containerValue = (num) => (/^\d+$/.test(num) ? Number(num) : romanValue(String(num).toUpperCase()));
 
 function findChild(node, step) {
   const want = normalizeNum(step.num);
@@ -2161,14 +2161,14 @@ function findChild(node, step) {
 
 /** Пункт частини статті (а не порядку чи положення). */
 const inPart = (point) => point?.parent?.type === 'para';
-const unsureText = (x) => x.unsureTail ? `З тексту не видно, до чого належить рядок без номера після «${displayNum(x.num)})» у «${nodePath(x.parent)}»: до цього підпункту чи до вищого пункту. Перевірте за офіційним текстом` : `З тексту не видно, до чого належить «${displayNum(x.num)})»: це підпункт у «${nodePath(x.parent)}» чи ${inPart(x.parent.parent) ? `пункт у «${nodePath(x.parent.parent.parent)}»` : `у «${nodePath(x.parent.parent)}»`}. Перевірте за офіційним текстом`;
+export const unsureText = (x) => x.unsureTail ? `З тексту не видно, до чого належить рядок без номера після «${displayNum(x.num)})» у «${nodePath(x.parent)}»: до цього підпункту чи до вищого пункту. Перевірте за офіційним текстом` : `З тексту не видно, до чого належить «${displayNum(x.num)})»: це підпункт у «${nodePath(x.parent)}» чи ${inPart(x.parent.parent) ? `пункт у «${nodePath(x.parent.parent.parent)}»` : `у «${nodePath(x.parent.parent)}»`}. Перевірте за офіційним текстом`;
 /** Непевні літери підпункту (nestedLetter) чи числа пункту (parenPlace): якщо «б)» — може, вже пункт частини, то й «в)» після неї теж. */
 const unsureItems = (sub) => {
   const at = sub.children.findIndex((x) => x.unsure);
   return at < 0 ? [] : sub.children.slice(at);
 };
-/** Літери, про які з тексту не видно, пункт це частини чи підпункт глибшого переліку: шукаємо серед них пункт step. */
-export const unsureLetters = (node, step) => descendantsOfType(node, 'point').flatMap((p) => [p, ...p.children].flatMap((s) => unsureItems(s).filter((x) => normalizeNum(x.num) === normalizeNum(step.num))));
+/** Літери, про які з тексту не видно, пункт це частини чи підпункт глибшого переліку: шукаємо серед них пункт step (без step — усі). */
+export const unsureLetters = (node, step = null) => descendantsOfType(node, 'point').flatMap((p) => [p, ...p.children].flatMap((s) => unsureItems(s).filter((x) => !step || normalizeNum(x.num) === normalizeNum(step.num))));
 
 /**
  * Непевна літера, через яку не видно, де кінчається чи чий сам елемент: він (чи вищий) — така літера; літерний пункт чи підпункт, у якому

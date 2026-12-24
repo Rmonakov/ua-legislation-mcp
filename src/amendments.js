@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits } from './references.js';
-import { bareScope, childrenNamed, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unsureLetters, excludedRows, wholeLines } from './structure.js';
+import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -3684,6 +3684,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
   }
   // Проєкт міг рахувати лише чинні частини, а номерів у тексті немає: помилку не доведено (#208).
   if (problems.length && gone && !proven) return result(ins, 'unrecognized', { ...base, problems: [...problems, `але частини цієї статті в тексті не пронумеровано, а серед них є виключені («${snippetOf([...gone.values()][0])}») — перевірте нумерацію за офіційним текстом`] });
+  // У розділі є «3)», про який не видно, пункт це розділу чи підпункт пункту 2: який номер останній, теж не видно.
+  const doubt = problems.length && !proven && type === 'point' ? unsureLetters(parent)[0] : null;
+  if (doubt) return result(ins, 'unrecognized', { ...base, problems: [...problems, unsureText(doubt)] });
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
   if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
   // Новий стає перед першим чинним з більшим номером («статтею 4¹» — між статтями 4 і 5; відновлений на місці
@@ -3795,7 +3798,9 @@ const nodePathOf = (path) => String(path).replace(/ → (?:абзац|пункт
  * @param {{edition?: string}} [opts] — дата редакції (РРРРММДД), на якій перевіряли; додається до кожного результату
  */
 const ERROR_STATUS = new Set(['no_element', 'no_words', 'many_words', 'numbering']);
-const pathKey = (steps) => steps.map((s) => `${s.type}:${normalizeNum(s.num ?? '')}`).join('/');
+/** Номер кроку для порівняння шляхів: «розділ I», «розділ перший» і «розділ 1» — той самий розділ. */
+const stepNum = (s) => (['section', 'subsection', 'chapter', 'book'].includes(s.type) && containerValue(normalizeNum(s.num ?? ''))) || normalizeNum(s.num ?? '');
+const pathKey = (steps) => steps.map((s) => `${s.type}:${stepNum(s)}`).join('/');
 
 const dottedNumsCache = new WeakMap();
 /** Номери крапкових елементів і статей акта — щоб пробувати лише наявні варіанти з надрядковим номером. */
@@ -4776,6 +4781,8 @@ function checkRenumber(ins, byN, renumbers = []) {
   if (whole && typeOk && !countBad.length && shiftOk && prev.ins.op !== 'insert_element' && deleted?.length !== 1) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але в «${nodePath(info.parent)}» є ще й рядки пунктів: можливо, проєкт рахує абзаци разом із ними — перевірте вручну`] });
   }
+  const doubt = info.type === 'point' && !countBad.length ? unsureLetters(info.parent)[0] : null;
+  if (doubt) return result(ins, 'unrecognized', { path: prev.r.path, problems: [...problems, unsureText(doubt)] });
   problems.push(...countBad);
   const remap = expFrom.length && prev.ins.op === 'insert_element' ? { type: info.type, from: expFrom, to: expTo } : null;
   return { ...result(ins, 'numbering', { path: prev.r.path, problems, ...(several ? { info: { asWritten: true } } : {}) }), remap };
