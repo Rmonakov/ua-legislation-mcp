@@ -299,6 +299,8 @@ function markBareSections(out) {
     const last = run[run.length - 1];
     // «I. …; / II. …:» переліку в розділі I, а далі справжній «II. Ставки»; довга назва — лише коли є й наступний розділ.
     if (c.unsure && c.v > 1 && (laterSure(k, c.v) || (c.long && !laterSure(k, c.v + 1)))) continue;
+    // «I. …; / II. …; / III. Для інших осіб: / ставка …» — рядок переліку: під розділом із двокрапкою одразу «1.» чи «1)».
+    if (c.unsure && !c.long && c.v > 1 && !/^1[.)]\s/.test(near(c.i, 1))) continue;
     if (!c.unsure) inList = false;
     else if (inList) continue;
     if (c.v === 1) {

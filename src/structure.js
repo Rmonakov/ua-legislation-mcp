@@ -1101,13 +1101,18 @@ export function parseStructure(text, { bareArticles = null } = {}) {
   };
 
   // «III. …:» / «1) …: / а) …; / б) …. / 2) …» (parenPoints): «2)» — наступний пункт розділу, хоч би що було відкрито під «1)». «1)» під
-  // відкритим пунктом і номер, що продовжує перелік чисел усередині нього (ще не закінчений крапкою), — його підпункти.
-  const isParenPoint = (raw) => {
+  // відкритим пунктом і номер, що продовжує перелік чисел усередині нього, — його підпункти. Продовжує обидва: той самий номер є в розділі ще
+  // раз — цей рядок вкладений; немає — пункт розділу, коли вкладений перелік закінчено крапкою.
+  const isParenPoint = (raw, i) => {
     const at = chain.findLastIndex((x) => x.parenPoints);
     if (at < 0 || at === chain.length - 1) return at >= 0;
     const inner = chain.slice(at + 2).findLast((x) => x.rawNum != null && !isLetterNum(x.rawNum));
-    const over = inner && continuesList(chain[at + 1], raw, new Set()) && /\.$/.test(inner.lastText || '');
-    return raw !== '1' && (over || !(inner && continuesList(inner, raw, new Set())));
+    if (raw === '1' || !inner || !continuesList(inner, raw, new Set())) return raw !== '1';
+    if (!continuesList(chain[at + 1], raw, new Set()) || !/\.$/.test(inner.lastText || '')) return false;
+    for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind) && !isDocStart(lines, j); j++) {
+      if (lines[j].kind === 'text' && !lines[j].quoted && lines[j].text.trim().match(POINT_RE)?.[1] === raw) return false;
+    }
+    return true;
   };
 
   // ─── Абзац посеред переліку ───
@@ -1577,7 +1582,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       addLine(open('point', m[1], l.n, parent), l);
       continue;
     }
-    if ((m = t.match(POINT_RE)) && isParenPoint(m[1])) {
+    if ((m = t.match(POINT_RE)) && isParenPoint(m[1], i)) {
       addLine(open('point', m[1], l.n, popTo((x) => x.parenPoints)), l);
       continue;
     }
@@ -2883,7 +2888,7 @@ function headAsPoint(doc, parsed, title) {
   const loc = locateAsWritten(doc, { ...parsed, steps: parsed.steps.filter((s) => s !== step) }, title);
   let host = loc.found ? loc.node : null;
   while (host && !(host.type === 'point' && !host.dotted && normalizeNum(host.num) === String(head))) host = host.parent;
-  return host ? { loc, host, gone: `${LABEL_GEN[step.type]} ${displayNum(step.num)}` } : null;
+  return host ? { loc, host, num: displayNum(next.num), gone: `${LABEL_GEN[step.type]} ${displayNum(step.num)}` } : null;
 }
 const upFirst = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 const goneHead = ({ gone, host }) => `${upFirst(gone)} у тексті немає: «${snippetOf(host.own[0]?.text)}» — пункт ${displayNum(host.num)}`;
@@ -2892,9 +2897,9 @@ function locateParsed(doc, parsed, title) {
   const r = locateAsWritten(doc, parsed, title);
   const head = r.found || r.ambiguous ? null : headAsPoint(doc, parsed, title);
   if (head) {
-    const { gone, host, loc } = head;
-    const num = displayNum(loc.node.num);
-    return { found: false, unverifiable: true, at: r.at, error: `${goneHead(head)}, і «${num}» є в ньому. Звірте, чи саме його названо.`, noArticles: `${gone} у тексті немає, «${num}» є в пункті ${displayNum(host.num)}` };
+    // at не даємо: за ним перевірка змін рахувала б абзаци всього документа.
+    const { gone, host, num } = head;
+    return { found: false, unverifiable: true, error: `${goneHead(head)}, і «${num}» є в ньому. Звірте, чи саме його названо.`, noArticles: `${gone} у тексті немає, «${num}» є в пункті ${displayNum(host.num)}` };
   }
   if (!parsed.steps.some((s) => s.type === 'article')) return r;
   // art_2 — стаття основного тексту, а не затвердженого документа (там — att_1__art_2).
@@ -3199,10 +3204,12 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
     for (const x of xs) attempt(new Map([[i, x]]));
     for (let j = i + 1; j < options.length; j++) for (const x of xs) for (const y of options[j]) attempt(new Map([[i, x], [j, y]]));
   });
-  // Перевірка змін шукає крапковий номер сама (dottedSupHits) — підказка потрібна лише посиланням.
-  if (!hits.length && absentOnly) {
-    const alt = own.at(-1).found ? null : fusedArticle(doc, parsed, title);
-    if (alt) hits.push({ path: alt.loc.path, count: alt.loc.count, sign: false, changed: [alt.read] });
+  // «Пункт 421.2 статті 421» → 42¹.2. changed — останній крок посилання, як і в dottedSupHits (перевірка змін шукає крапковий номер ще й сама):
+  // інакше для «абзацу другого пункту 421.1» той самий елемент названо було б двічі.
+  const fused = hits.length || own.at(-1).found ? null : fusedArticle(doc, parsed, title);
+  if (fused) {
+    const last = steps.at(-1) === fused.step ? fused.read : steps.at(-1);
+    return { label: supVariantsLabel([{ changed: [fused.read] }]), hits: [{ path: fused.loc.path, count: fused.loc.count, sign: false, changed: [last] }], byDigits: [], rest: '' };
   }
   if (!hits.length) return null;
   const near = hits.filter((h) => h.sign);
