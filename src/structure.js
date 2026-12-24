@@ -36,7 +36,8 @@ const isContainer = (t) => t in CONTAINER_RANK;
 
 const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
 // Крапкова нумерація (Податковий кодекс, накази): «73.1.», «73.3.1.», «14.1.286.1.» — номер сам каже, де елемент.
-const DOTTED_RE = /^(\d+(?:\.\d+)+)\.?(?=\s|$)/;
+// Маленьку цифру портал пише злито («421.2.») або через дефіс («42-1.2.», «14.1.1-1.») — чи це не проміжок «5.3-5.5.», вирішує supFits.
+const DOTTED_RE = /^(\d+(?:[-‐-―]\d+)*(?:\.\d+(?:[-‐-―]\d+)*)+)\.?(?=\s|$)/;
 const POINT_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\)\s*/;
 const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
 const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф|§)\s*([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
@@ -482,10 +483,12 @@ const alreadyListed = (node, k) => (typeof k === 'number' ? k <= Math.min(...lis
 
 // «{Підпункт 73.2.4 пункту 73.2 … виключено}», «{Пункт 8-1 …}» — крапкові й надрядкові номери, яких excludedPoints не бере.
 const EXCLUDED_ODD_NOTE = /^\{\s*(?:під)?пункт(и)?\s+(\d[\d.-]*(?:\s*(?:,|[-–—]|\s[ійта]{1,2}\s)\s*\d[\d.-]*)*)\s+(?=\p{L}|§)[^}]*?(?:виключ|(?<!№[^}]*)втрати\p{L}+\s+чинн)/iu;
-/** Усі виключені за приміткою пункти: числа, літери, «8-1», «73.2.4». */
+// Крапковий номер у примітці, теж із маленькою цифрою: «19-1.1.12», «57.1-1.3», «14.1.1-1»; «14.1.5-14.1.7» — два номери (проміжок).
+const ODD_NUMS = /(?<first>\d+(?:-\d+)?)(?:\.\d+(?:-(?!\k<first>\.)\d+)?)+|\d+-\d+/gu;
+/** Усі виключені за приміткою пункти: числа, літери, «8-1», «73.2.4», «19-1.1.12». */
 function gonePoints(note) {
   const m = cyrillicLook(note.trim()).match(EXCLUDED_ODD_NOTE);
-  const odd = m ? m[2].match(/\d+(?:\.\d+)+(?:-\d+(?![\d.]))?|\d+-\d+/gu) || [] : [];
+  const odd = m ? m[2].match(ODD_NUMS) || [] : [];
   // «{Пункти 3-5 …}» — проміжок, його розгортає excludedPoints; «{Пункти 8-1, 8-2 …}» — надрядкові.
   return [...excludedPoints(note), ...odd.filter((x) => /\./.test(x) || !m[1] || Number(x.split('-')[1]) <= Number(x.split('-')[0]))];
 }
@@ -1102,14 +1105,26 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       if (own && x.rawNum != null && num.startsWith(`${normalizeNum(x.rawNum)}.`)) return { parent: x, viaPrefix: true };
     }
     if (article) return { parent: article, viaPrefix: num.split('.').length === 2 };
+    if (num.split('.')[0].includes('-')) return null; // «2-3.1 відсотка»: місцевий номер починається з числа без маленької цифри
     const dot = deepestDotted();
     if (dot && !dot.viaPrefix && prefixOf(dot.rawNum) === prefixOf(num)) return { parent: dot.parent, viaPrefix: false };
     const point = chain.slice().reverse().find((x) => x.type === 'point' && !x.dotted);
     if (point && num.split('.').length === 2 && /\.1$/.test(num)) return { parent: point, viaPrefix: false };
     return null;
   };
-  const openDotted = (num, l) => {
-    const r = dottedParent(num);
+  // «57.1-1.2.» — підпункт 57.1¹.2, лише коли відкрито пункт 57.1¹: «5.3-5.5.» — проміжок. Так само остання частина: «3.5-7» може бути проміжком 5–7,
+  // тож маленька цифра, більша за сам номер, — лише після сусіда з меншою («14.1.4-4.», далі «14.1.4-5.»). Перша — номер статті чи пункту (dottedParent).
+  const supFits = (num) => {
+    const parts = num.split('.');
+    const isOpen = (n) => chain.some((x) => x.dotted && normalizeNum(x.rawNum) === n);
+    if (parts.slice(1, -1).some((p, k) => p.includes('-') && !isOpen(parts.slice(0, k + 2).join('.')))) return false;
+    const [base, sup] = parts.at(-1).split('-').map(Number);
+    const before = `${prefixOf(num)}.${base}-`;
+    return sup == null || sup <= base || [...chain, ...chain.flatMap((x) => x.children.slice(-1))].some((x) => x.dotted && normalizeNum(x.rawNum).startsWith(before));
+  };
+  const openDotted = (raw, l) => {
+    const num = normalizeNum(raw);
+    const r = supFits(num) ? dottedParent(num) : null;
     if (!r) return false;
     const { parent } = r;
     popTo((x) => x === parent);
@@ -1922,6 +1937,30 @@ export function dottedDescendants(node) {
 export const isDottedStub = (c) => c.own.length === 1 && !c.children.length && /^\S+\s+виключено\s*[.;]?$/iu.test(c.own[0].text);
 
 /**
+ * «421.2», а в тексті «42-1.2.» (пункт 42¹.2): людина чи PDF злили маленьку цифру з номером статті (#227). Лише коли статті 421 в акті немає й не
+ * було або шукаємо вже в самій статті 42¹. Останню частину («14.1.11» — 14.1.1¹?) так не читаємо: звичайний підпункт 14.1.11 могли виключити.
+ */
+function fusedHead(node, want) {
+  const [first, ...rest] = want.split('.');
+  if (first.includes('-')) return [];
+  if (node.type !== 'article' && !node.dotted) {
+    let top = node;
+    while (top.parent) top = top.parent;
+    const taken = [...descendantsOfType(top, 'article'), ...dottedDescendants(top)].some((c) => [c.num, c.rawNum].some((v) => normalizeNum(v).split('.')[0] === first));
+    if (taken || isExcludedStep(top, { type: 'article', num: first })) return [];
+  }
+  return dottedDescendants(node).filter((c) => {
+    const [head, ...tail] = c.num.split('.');
+    return head.includes('-') && head.replace(/-/g, '') === first && tail.join('.') === rest.join('.');
+  });
+}
+/** Як записано в тексті елемент, знайдений за злитим номером («421.2» — «42-1.2.»), — для людини; номер той самий — null. */
+const fusedHeadNote = (node, step) => {
+  const [want, raw] = [normalizeNum(step.num), normalizeNum(node.rawNum)];
+  return !want.includes('-') && raw.split('.')[0].includes('-') && raw !== want ? `Номер «${step.num}» прочитано як ${displayNum(node.num)}: у тексті — «${raw}.».` : null;
+};
+
+/**
  * Крапковий номер («73.3.1», «14.1.144») сам визначає місце елемента: шукаємо на будь-якій глибині й незалежно від того,
  * як його названо («пункт 97.1» чи «підпункт 97.1»). Для підказки — сусіди з тим самим початком номера.
  */
@@ -1936,6 +1975,7 @@ function findDotted(node, want) {
     const live = found.filter((c) => !isDottedStub(c));
     if (live.length === 1) found = live;
   }
+  if (!found.length) found = fusedHead(node, want);
   const prefix = want.slice(0, want.lastIndexOf('.') + 1);
   const depth = want.split('.').length;
   const near = all.filter((c) => c.num.startsWith(prefix) && c.num.split('.').length === depth);
@@ -2490,7 +2530,14 @@ function locateIn(scopeNode, steps) {
     const unsure = step.type === 'point' && found.length < 2 ? unsureLetters(cur, step) : [];
     if (found.length === 1 && !unsure.length) {
       cur = found[0];
+      if (cur.dotted) note = fusedHeadNote(cur, step) || note;
       continue;
+    }
+    // «пункт 421.2 статті 421», а в тексті «Стаття 42-1.» і «42-1.2.»: злито обидва номери (#227).
+    if (!found.length && step.type === 'article' && /^\d+$/.test(step.num) && String(steps[si + 1]?.num).startsWith(`${step.num}.`) && !isExcludedStep(cur, step)) {
+      const fused = all.filter((c) => c.num.includes('-') && c.num.replace(/-/g, '') === step.num);
+      const r = fused.length === 1 ? locateIn(fused[0], steps.slice(si + 1)) : null;
+      if (r?.found) return r;
     }
     // «2) …; / {Пункт 3 … виключено} / Абзац: / а) …»: «підпункт «а» пункту 2» стоїть під рядком, про який не видно, чий він (#213).
     const under = !found.length ? tailLines(cur) : null;
@@ -2963,6 +3010,8 @@ export const supNumbers = (doc, num) => [...(supNumsOf(doc).get(String(num)) || 
 /** Елемент знайдено за злитим записом бази («статті 312» — «Стаття 312.», тобто 31²): назва з маленькою цифрою («стаття 31²») або null. */
 export function fusedSup(ref, node) {
   const { steps = [] } = parseReference(ref);
+  const dotted = node?.dotted && steps.findLast((s) => /\./.test(s.num));
+  if (dotted && fusedHeadNote(node, dotted)) return lowLabel({ type: lawType(node), num: node.num });
   const out = [];
   for (let x = node; x; x = x.parent) {
     const num = normalizeNum(x.num);
