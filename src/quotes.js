@@ -4,6 +4,7 @@
 // Що вважається цитатою і як звіряється — форму погодив власник 10.12.2026 (docs/DEVELOPMENT.md, етап 0.2д).
 
 import { nodePath } from './structure.js';
+import { foldSigns } from './text.js';
 
 // ─── Слова й розділові знаки ───────────────────────────────────────────────
 
@@ -17,17 +18,11 @@ const isWordTok = (raw) => /^[\p{L}\d⁰¹²³⁴⁵⁶⁷⁸⁹]/u.test(raw);
  * дефіс усередині слова теж (з PDF «інженерно-технічні» приходить як «інженернотехнічні»).
  */
 function keyOf(raw) {
-  if (!isWordTok(raw)) {
-    if (/^[«»„“”‟"]$/.test(raw)) return '"';
-    if (/^[–—―‒-]$/.test(raw)) return '-';
-    return raw;
-  }
-  return raw
+  if (!isWordTok(raw)) return foldSigns(raw);
+  return foldSigns(raw)
     .toLowerCase()
     .replace(/[⁰¹²³⁴⁵⁶⁷⁸⁹]/g, (c) => SUP[c])
-    .replace(/[‐‑⁻]/g, '-')
-    .replace(/-/g, '')
-    .replace(/[’ʼ`]/g, "'");
+    .replace(/-/g, '');
 }
 
 /**

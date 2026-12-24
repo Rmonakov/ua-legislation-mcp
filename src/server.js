@@ -635,7 +635,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           .boolean()
           .optional()
           .describe('Для element: порівняти елемент з майбутніми редакціями (типово так; перший раз — по одному запиту до порталу на кожну редакцію)'),
-        find: z.string().optional().describe('Фрагмент тексту для пошуку в акті'),
+        find: z.string().optional().describe('Фрагмент тексту для пошуку в акті (у межах одного рядка; регістр, вид апострофа, лапок, тире й пробілів не важать)'),
         outline: z.boolean().optional().describe('Повернути зміст (розділи, глави, статті) замість тексту'),
         offset: z.number().int().min(0).optional().describe('З якого символу продовжити вивід'),
         max_chars: z.number().int().min(1000).max(150000).optional().describe('Максимум символів у відповіді (типово 30000)'),
