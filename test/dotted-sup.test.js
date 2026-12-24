@@ -102,7 +102,7 @@ test('той самий пункт, як його записала людина:
   for (const doc of [both, was]) for (const ref of ['пункт 421.2', 'пункт 421.2 статті 421']) assert.equal(locateFused(doc, ref).found, false, ref);
   assert.match(locateFused(both, 'пункт 421.1 статті 421').text, /Вигадана норма/);
   // Остання частина номера: «14.1.11» — не 14.1.1¹ (звичайний підпункт 14.1.11 могли виключити).
-  assert.equal(locateFused(CODE, 'підпункт 14.1.11 пункту 14.1 статті 14').found, false);
+  for (const ref of ['підпункт 14.1.11 пункту 14.1 статті 14', 'підпункт 19¹.1.521 пункту 19¹.1 статті 19¹']) assert.equal(locateFused(CODE, ref).found, false, ref);
 });
 
 test('злитий «421.2» у проєкті чи посиланні — «перевірте номер», а не «є» чи «можна застосувати»', () => {
@@ -118,6 +118,7 @@ test('злитий «421.2» у проєкті чи посиланні — «п�
   for (const r of rs) {
     assert.equal(r.status, 'unrecognized', r.problems.join('; '));
     assert.match(r.problems.join(' '), /42¹\.[12][^]*перевірте номер/);
+    assert.doesNotMatch(r.problems.join(' '), /за іншим номером/); // той самий пункт — не «ще один»
   }
 });
 

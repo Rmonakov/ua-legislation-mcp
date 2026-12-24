@@ -2002,8 +2002,9 @@ function findDotted(node, want) {
   const all = dottedDescendants(node);
   let found = all.filter((c) => c.num === want);
   if (!found.length) found = all.filter((c) => normalizeNum(c.rawNum) === want);
-  // «14.1.71¹» = «14.1.71-1», а портал пише «14.1.711»; якщо номер не вдалося відновити — шукаємо злитий.
-  if (!found.length && /-/.test(want)) found = all.filter((c) => c.num.replace(/-/g, '') === want.replace(/-/g, ''));
+  // «14.1.71¹» = «14.1.71-1», а портал пише «14.1.711»; якщо номер не вдалося відновити — шукаємо злитий. Записаний через дефіс уже точний:
+  // «19-1.1.521» — не «19-1.1.52-1.».
+  if (!found.length && /-/.test(want)) found = all.filter((c) => !/[-‐-―]/.test(c.rawNum) && c.num.replace(/-/g, '') === want.replace(/-/g, ''));
   // Портал лишає і виключений, і новий елемент з тим самим номером: «14.1.167. виключено;» / «14.1.167. операція РЕПО …».
   if (found.length > 1) {
     const live = found.filter((c) => !isDottedStub(c));
@@ -3151,7 +3152,8 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
     for (const x of xs) attempt(new Map([[i, x]]));
     for (let j = i + 1; j < options.length; j++) for (const x of xs) for (const y of options[j]) attempt(new Map([[i, x], [j, y]]));
   });
-  if (!hits.length) {
+  // Перевірка змін шукає крапковий номер сама (dottedSupHits) — підказка потрібна лише посиланням.
+  if (!hits.length && absentOnly) {
     const alt = own.at(-1).found ? null : fusedArticle(doc, parsed, title);
     if (alt) hits.push({ path: alt.loc.path, count: alt.loc.count, sign: false, changed: [alt.read] });
   }
