@@ -271,6 +271,25 @@ const RELATIVE = /^(?:(?:як|котр)(?:ий|а|е|і|ого|ої|ому|ій|
 const CLAUSE_START = /^(?:якщо|щоб|коли|поки|доки|оскільки|бо)$/iu;
 // «Пункту 2 Порядку, що …, правила …, затверджені постановою»: затверджено не «Порядку», а щось у множині чи іншому відмінку.
 const NOT_OF_DOC = /^затверджен(?:і|ими|ою|а|е)$/iu;
+// «Положення про …, яке було затверджене», «Правил …, що затверджені»: рід і число ті самі — затверджено саме цей документ.
+const PLURAL_DOC = (doc) => !/(?:у|ю|нн[яюі]|ії|и)$/iu.test(doc);
+const AGREES = { е: (doc) => /нн[яюі]$/iu.test(doc), а: (doc) => /(?:ії|и)$/iu.test(doc), і: PLURAL_DOC };
+// «Керуються правилами», «Положенням та Інструкцією», «вихідними даними», «ДБН», «„Нормами …“» — документ, який міг би бути затверджений.
+const INSTRUMENT = /(?:(?:[ая]|ь)ми|[оеєя]м|[оеє]ю)$|^даними$|^[«„“"]/iu;
+/** «Затверджен…» (tokens[to]) після підрядної частини, що почалася з tokens[j], — не про документ tokens[from]. */
+function approvesOther(tokens, from, j, to) {
+  const part = stripEdge(tokens[to].t);
+  if (!NOT_OF_DOC.test(part)) return false;
+  // «Пункту 2 Змін до Правил …, які затверджені …»: пункт — Змін, а не Правил.
+  if (/^до$/iu.test(tokens[from - 1]?.t || '') && /^змін\p{L}*$/iu.test(tokens[from - 2]?.t || '')) return true;
+  // «Типового положення», «Типової інструкції» — рід за іменником.
+  const word = stripEdge(tokens[from].t);
+  const doc = /(?:ого|ої|их)$/iu.test(word) ? stripEdge(tokens[from + 1].t) : word;
+  if (tokens.slice(j + 1, to).every((x) => /^(?:бул[аои]|раніше|вже|уже)$/iu.test(x.t))) return !AGREES[part.slice(-1).toLowerCase()]?.(doc);
+  // «Вимог …, за якими …, затвердженими постановою»: документ у множині, а іншого, що могли б затвердити, у реченні немає.
+  const other = (x) => INSTRUMENT.test(x.t) || INSTRUMENT.test(stripEdge(x.t)) || /^\p{Lu}{2,}$/u.test(stripEdge(x.t));
+  return !/ими$/iu.test(part) || !PLURAL_DOC(doc) || tokens.slice(from + 1, to).some(other);
+}
 // «Централізовано закуплених», «автоматизовано зібраної»: слово на «-но» перед дієприкметником у родовому — прислівник, а не присудок
 // («визначено його обов'язки», «не передбачено встановлених вимог» — присудок).
 const adverb = (tokens, j) => /[нт]о$/iu.test(tokens[j].t) && !/^не$/iu.test(tokens[j - 1]?.t || '') && /^\p{Ll}+(?:[аеєя]н|[уия]т)(?:их|ого|ої)$/u.test(tokens[j + 1]?.t || '');
@@ -278,7 +297,7 @@ function hasPredicate(tokens, from, to) {
   if (/,$/u.test(tokens[from].t) && CLAUSE_START.test(stripEdge(tokens[from + 1].t))) return true;
   for (let j = from + 1; j < to; j++) {
     const w = stripEdge(tokens[j].t);
-    if (RELATIVE.test(w)) return NOT_OF_DOC.test(stripEdge(tokens[to].t));
+    if (RELATIVE.test(w)) return approvesOther(tokens, from, j, to);
     if (PREDICATE.test(w) && !NOT_VERB.test(w) && !adverb(tokens, j)) return true;
   }
   return false;
