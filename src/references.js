@@ -271,12 +271,14 @@ const RELATIVE = /^(?:(?:як|котр)(?:ий|а|е|і|ого|ої|ому|ій|
 const CLAUSE_START = /^(?:якщо|щоб|коли|поки|доки|оскільки|бо)$/iu;
 // «Пункту 2 Порядку, що …, правила …, затверджені постановою»: затверджено не «Порядку», а щось у множині чи іншому відмінку.
 const NOT_OF_DOC = /^затверджен(?:і|ими|ою|а|е)$/iu;
+// «Централізовано закуплених», «автоматизовано зібраної»: слово на «-но» перед означенням у родовому — прислівник, а не присудок.
+const adverb = (tokens, j) => /[нт]о$/iu.test(tokens[j].t) && /^\p{Ll}+(?:[иі]х|ого|ої)$/u.test(tokens[j + 1]?.t || '');
 function hasPredicate(tokens, from, to) {
   if (/,$/u.test(tokens[from].t) && CLAUSE_START.test(stripEdge(tokens[from + 1].t))) return true;
   for (let j = from + 1; j < to; j++) {
     const w = stripEdge(tokens[j].t);
     if (RELATIVE.test(w)) return NOT_OF_DOC.test(stripEdge(tokens[to].t));
-    if (PREDICATE.test(w) && !NOT_VERB.test(w)) return true;
+    if (PREDICATE.test(w) && !NOT_VERB.test(w) && !adverb(tokens, j)) return true;
   }
   return false;
 }
