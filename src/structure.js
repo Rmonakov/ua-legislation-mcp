@@ -2809,7 +2809,7 @@ function fusedArticle(doc, parsed, title = null) {
 
 /**
  * locate для того, хто просить один елемент і читає відповідь (get_act_text): «421.2» — це 42¹.2, і відповідь каже, як прочитано номер (scopeNote).
- * Перевірки змін і посилань беруть locate: там злитий номер — «перевірте номер» (lostSup), а не «є».
+ * Перевірка змін бере locate: там злитий номер — «перевірте номер» (lostSup), а не «є». check_references крапкових номерів не читає.
  */
 export function locateFused(doc, ref) {
   const r = locate(doc, ref);
@@ -2959,7 +2959,7 @@ export function bareScope(doc, node) {
 /**
  * «Пункт 2.2 глави 2» (чи розділу 2), а глав і розділів у документі немає зовсім: його поділено на пункти «2. Порядок розгляду заяви» з «2.1.»,
  * «2.2.» (#228). → { loc, gone, host } — знайдений 2.2, «глави 2» і пункт 2 — або null. Чи саме його названо, вирішує людина: get_act_text
- * показує елемент з поясненням (locateFused), перевірки (locate) кажуть «перевірте», а не «є».
+ * показує елемент з поясненням (locateFused), перевірка змін (locate) каже «перевірте», а не «є».
  */
 function headAsPoint(doc, parsed, title) {
   const at = parsed.steps.findIndex((s) => ['chapter', 'section'].includes(s.type));

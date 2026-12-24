@@ -70,3 +70,11 @@ test('check_amendments: зміна в пункті 42¹.2 і в «б)» Поря
     assert.match(letter, /можна застосувати/i, letter);
   });
 });
+
+test('check_references: пункт розділу «ІІ. …:», «2. МОН» і «б)» Порядку — «є»; відсутні — «НЕМАЄ»', async () => {
+  await withServer(async (tool) => {
+    const refs = async (ref) => tool('check_references', { text: `Рада діє відповідно до ${ref} розділу II Порядку обліку хмар, затвердженого Законом України від 1 січня 2020 р. № 9227-IX.` });
+    for (const ref of ['пункту 1', 'пункту 2', 'підпункту «б» пункту 3']) assert.match(await refs(ref), new RegExp(`${ref} розділу II Порядку: є \\|`), ref);
+    for (const ref of ['пункту 9', 'підпункту «в» пункту 3']) assert.match(await refs(ref), new RegExp(`${ref} розділу II Порядку: НЕМАЄ`), ref);
+  });
+});

@@ -108,7 +108,7 @@ test('той самий пункт, як його записала людина:
 test('злитий «421.2» у проєкті чи посиланні — «перевірте номер», а не «є» чи «можна застосувати»', () => {
   for (const ref of ['пункт 421.2 статті 421', 'пункт 421.2 статті 42¹', 'абзац другий пункту 421.1 статті 421']) {
     assert.equal(locate(CODE, ref).found, false, ref);
-    assert.match(lostSup(CODE, ref, { absentOnly: true })?.label || '', /пункт 42¹\.[12]/, ref); // підказка check_references
+    assert.match(lostSup(CODE, ref, { absentOnly: true })?.label || '', /пункт 42¹\.[12]/, ref); // підказка «перевірте номер»
   }
   assert.equal(lostSup(CODE, 'пункт 42.9 статті 42', { absentOnly: true }), null);
   const rs = run([
