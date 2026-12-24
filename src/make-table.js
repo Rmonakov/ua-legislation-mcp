@@ -586,7 +586,7 @@ export function tableReportView(rep) {
       ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
     });
   }
-  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results })).filter(Boolean);
+  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results && !a.noEdition })).filter(Boolean);
   return {
     title: rep.title || null,
     date: rep.date,

@@ -485,6 +485,18 @@ test('check_amendment_effects на копії: «посилань немає» �
   await s.close();
 });
 
+test('check_amendment_effects: частина актів — за копією, частини не отримано — названо обидві причини, а в «з N» — усі акти', async () => {
+  const s = await worked([['check_amendment_effects', { text: LAW_PROJECT }]]);
+  const linked = fs.readdirSync(path.join(s.dir, 'cards')).filter((f) => f !== path.basename(cardFile(s.dir, LAW)));
+  assert.equal(linked.length, 1, 'передумова: переглянуто один пов’язаний акт');
+  fs.rmSync(path.join(s.dir, 'cards', linked[0]));
+  fake.state.down = 500;
+  const t = await s.text('check_amendment_effects', { text: LAW_PROJECT });
+  assert.match(t, /^Портал Ради зараз не відповідає\. За збереженою копією перевірено актів: 1 з 2 /);
+  assert.match(t, /Це не означає, що посилань немає: частину актів переглянуто за збереженими копіями, .*; переглянуто не все \(див\. «Не переглянуто»\)\./);
+  await s.close();
+});
+
 test('check_project на копії: перший рядок, лічильник у підсумку, позначка в кожному рядку про чинний текст', async () => {
   for (const text of [PROJECT, LAW_PROJECT, `${QUOTE}\n${LAW_PROJECT}`]) {
     const s = await worked([['check_project', { text }]]);
@@ -496,6 +508,7 @@ test('check_project на копії: перший рядок, лічильник
     const body = t.split('\n').filter((l) => /^(?:- |\| \d)/.test(l));
     assert.ok(body.length >= 4, t);
     assert.deepEqual(body.filter((l) => !l.includes(MARK) && !l.includes('сервер не визначив, чи це зміна')), [], t);
+    assert.doesNotMatch(t, /сервер має до цього застереження/, 'усі поля копії звіт знає');
     // Без позначки — лише незмінні пояснення, що сервер робить і чого ні.
     assert.deepEqual(withoutMark(t, [/^Зміни сервер упізнає/, /^Сервер також не звіряв/, /^Отримано текст/, /^\*Можна попросити/]), [], t);
     await s.close();
@@ -535,6 +548,18 @@ test('check_project: в одного акта немає копії, у друг
   const t = await s.text('check_project', { text: PROJECT });
   assert.match(t, /збереженого тексту цієї редакції на сервері немає/, t);
   assert.match(t, /збереженої копії на сервері немає/, t);
+  await s.close();
+});
+
+test('check_project на копії: справна зміна — у «Без зауважень», з позначкою; підсумок — той самий, що й за роботи порталу', async () => {
+  const s = await worked([['check_project', { text: PROJECT }]]);
+  const summary = (t) => t.match(/\*\*Перевірка проєкту: (.*?)(?:; актів за збереженою копією — \d+)?\*\*/)[1];
+  const plain = summary(await s.text('check_project', { text: PROJECT }));
+  age(s.dir);
+  fake.state.down = 500;
+  const t = await s.text('check_project', { text: PROJECT });
+  assert.equal(summary(t), plain);
+  assert.match(t.split('### Без зауважень')[1], new RegExp(`пункт 3 — замінити слова\\) — ${MARK}: слова є в чинному тексті рівно один раз`));
   await s.close();
 });
 

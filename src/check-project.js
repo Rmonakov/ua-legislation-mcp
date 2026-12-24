@@ -87,6 +87,7 @@ export const REPORT_FIELDS = {
   },
   effectAct: {
     nreg: '—', title: '—', status: '—', edition: '«За якими текстами перевірено»', link: '—', notChecked: '«Не перевірено»', targets: 'посилання на елементи', linked: '«Посилання з інших актів»', complete: '«без зауважень» лише коли так', copy: 'позначки «за збереженою копією»',
+    byCopy: 'позначки «за збереженою копією»', seenAll: '«Посилання з інших актів» (повноту рахує сам звіт)',
   },
   // check_amendment_effects
   linked: {
@@ -439,7 +440,7 @@ export function projectView(res) {
     const had = checkedActs.get(nreg);
     checkedActs.set(nreg, had && act ? { ...had, cardOnly: had.cardOnly || act.cardOnly } : had || act); // хоч одна перевірка не мала тексту — «лише картка»
   };
-  for (const a of rep.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: !a.results }));
+  for (const a of rep.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: !a.results && !a.noEdition }));
   for (const a of refs.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: a.error }));
   for (const r of eff.acts.flatMap((e) => e.linked?.reviewed || [])) keep(r.nreg, copiedAct(r, r.edition));
   for (const x of eff.acts.flatMap((e) => e.linked?.errors || [])) keep(x.nreg, null);

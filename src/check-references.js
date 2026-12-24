@@ -603,7 +603,7 @@ function rowView(row, acts) {
     edition = 'на цю дату акта ще не було';
     issues.push('на дату перевірки акт ще не було прийнято');
   } else if (a.conflict?.edition && !a.conflict.future) edition = `${fmtDate(a.conflict.edition)} ${siteLink(r.doc.nreg, a.conflict.edition)} (${a.conflict.source})`;
-  else if (r.doc.edition) edition = `${fmtDate(r.doc.edition)} ${siteLink(r.doc.nreg, r.doc.edition)} (за переліком документів)`;
+  else if (r.doc.edition && !(a.conflict?.future && r.doc.edition >= a.conflict.edition)) edition = `${fmtDate(r.doc.edition)} ${siteLink(r.doc.nreg, r.doc.edition)} (за переліком документів)`;
   // Усе, що знайдено за карткою чи текстом зі збереженої копії, — з позначкою; розбіжності реквізитів (r.issues) — з переліку документів.
   if (mark) for (let k = r.issues.length; k < issues.length; k++) issues[k] = `${issues[k].replace(/\.$/, '')}${mark}`;
   if (a.error) issues.push(`не вдалося перевірити: ${a.error}`);

@@ -180,7 +180,9 @@ export function copiesLine(copies, total) {
   const full = copies.filter((x) => !x.cardOnly);
   const cards = copies.filter((x) => x.cardOnly);
   const notes = [...new Set(copies.map((x) => knownNote(x.copy)))];
-  const pages = copies.slice(0, SHOW_COPIES).map((x) => `${x.nreg} — ${siteLink(x.nreg)}`);
+  const shown = [...full.slice(0, SHOW_COPIES), ...cards.slice(0, SHOW_COPIES)]; // ті самі, що названо вище
+  const pages = shown.map((x) => `${x.nreg} — ${siteLink(x.nreg)}`);
+  if (copies.length > shown.length) pages.push(`ще ${copies.length - shown.length} — за посиланнями нижче, без частини «/ed…»`);
   return [
     [
       DOWN,
