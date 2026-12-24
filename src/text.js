@@ -268,7 +268,12 @@ function markBareSections(out) {
   for (const [i, l] of out.entries()) {
     if (l.kind !== 'text') continue;
     const m = l.text.trim().match(BARE_SECTION_RE);
-    if (!m || /[;,]$/.test(m[2])) continue;
+    if (!m) continue;
+    // «I. Для дітей - 1 відсоток;» — рядок переліку: і «III. Для інших осіб:» після нього (до певного заголовка) — той самий перелік.
+    if (/[;,]$/.test(m[2])) {
+      if (!l.quoted && romanValue(m[1])) cand.push({ list: true });
+      continue;
+    }
     const long = m[2].length > 300;
     if (long && (m[2].length > 600 || /[.:]$/.test(m[2]))) continue;
     const v = romanValue(m[1]);
@@ -278,6 +283,12 @@ function markBareSections(out) {
   const near = (i, step) => {
     for (let j = i + step; j >= 0 && j < out.length; j += step) if (out[j].kind !== 'meta' && out[j].text.trim()) return out[j].text.trim();
     return '';
+  };
+  // «III. …: / {Пункт 1 розділу III виключено …} / 2. …» — примітка сама називає цей розділ.
+  const firstGone = (c) => {
+    const note = out.slice(c.i + 1).find((l) => l.text.trim());
+    const m = note?.kind === 'meta' && note.text.trim().match(/^\{\s*Пункт 1 розділу ([IVXLІХ]+)\s[^}]*виключ/iu);
+    return Boolean(m) && romanValue(m[1]) === c.v && /^2[.)]\s/.test(near(c.i, 1));
   };
   let run = [];
   let inList = false; // «I. Для фізичних осіб:» усередині розділу: «II. …:», «III. …:» після нього — той самий перелік
@@ -290,17 +301,21 @@ function markBareSections(out) {
   // Певний заголовок з номером v далі в цій самій послідовності (до нового «I. …»).
   const laterSure = (k, v) => {
     for (const x of cand.slice(k + 1)) {
-      if (x.unsure) continue;
+      if (x.unsure || x.list) continue;
       if (x.v === v || x.v === 1) return x.v === v;
     }
     return false;
   };
   for (const [k, c] of cand.entries()) {
+    if (c.list) {
+      inList = true;
+      continue;
+    }
     const last = run[run.length - 1];
     // «I. …; / II. …:» переліку в розділі I, а далі справжній «II. Ставки»; довга назва — лише коли є й наступний розділ.
     if (c.unsure && c.v > 1 && (laterSure(k, c.v) || (c.long && !laterSure(k, c.v + 1)))) continue;
     // «I. …; / II. …; / III. Для інших осіб: / ставка …» — рядок переліку: під розділом із двокрапкою одразу «1.» чи «1)».
-    if (c.unsure && !c.long && c.v > 1 && !/^1[.)]\s/.test(near(c.i, 1))) continue;
+    if (c.unsure && !c.long && c.v > 1 && !/^1[.)]\s/.test(near(c.i, 1)) && !firstGone(c)) continue;
     if (!c.unsure) inList = false;
     else if (inList) continue;
     if (c.v === 1) {
