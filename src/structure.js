@@ -1979,7 +1979,7 @@ function findDotted(node, want) {
   const prefix = want.slice(0, want.lastIndexOf('.') + 1);
   const depth = want.split('.').length;
   const near = all.filter((c) => c.num.startsWith(prefix) && c.num.split('.').length === depth);
-  return { all: near, found };
+  return { all: near.length ? near : found, found }; // за злитим «421.2» сусідів не видно, але пункт є
 }
 
 function findChild(node, step) {
