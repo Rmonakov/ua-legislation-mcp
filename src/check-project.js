@@ -33,12 +33,12 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців» чи «Лічба частин»', count: '«Лічба абзаців» чи «Лічба частин» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', cutTail: '«Цитати, які сервер не звірив» (лише коли цитата — з рядка після пункту)', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців» чи «Лічба частин»', count: '«Лічба абзаців» чи «Лічба частин» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', cutTail: '«Цитати, які сервер не звірив» (лише коли цитата — з рядка після пункту)', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', unclear: '«Посилання, які сервер не перевірив» (докладно — в error)', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
   },
   // check_references: згадка акта
   mention: {
     kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
-    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»', elementsDigits: '—',
+    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»', elementsDigits: '—', elementsStray: '—', elementsStrayNote: '«число … не перевірено»', unsure: '«не розпізнав» (причина — в reason)',
     elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
   },
   // check_references: який це акт
@@ -1112,12 +1112,13 @@ export function projectView(res) {
     const a = refs.acts.get(nreg);
     const say = (element, why) => doubtful.push({ line: m.line, nreg, element, why });
     if (m.elements.length) openElements.add(nreg);
-    elementsAll += m.elements.length + (m.elementsMore || 0) + (m.elementsAnnex ? 1 : 0);
+    elementsAll += m.elements.length + (m.elementsMore || 0) + (m.elementsAnnex ? 1 : 0) + (m.elementsStrayNote ? 1 : 0);
     const odd = [unknownNote('mention', m), unknownNote('resolved', r)].filter(Boolean).join('; ');
     if (odd) say(m.elementsRaw || m.raw, odd);
     if (m.elementsUncertain) say(m.elements.map((x) => refWords(x)).join('; '), human(m.elementsUncertain));
     if (m.elementsMore) say(m.elementsRaw || m.raw, `перелік довгий: перевірено перші ${m.elements.length}, ще ${m.elementsMore} — ні`);
     if (m.elementsAnnex) say(m.elementsAnnex, 'додатків у посиланнях сервер не шукає');
+    if (m.elementsStrayNote) say(m.elementsStrayNote, 'з тексту не видно, чи це окремий номер, чи зайва цифра');
     for (const e of row.elements || []) {
       const steps = elementSteps(e.ref) || [];
       const twin = asChange(nreg, m.line, steps);
@@ -1147,7 +1148,7 @@ export function projectView(res) {
       }
       if (twin && e.unverifiable) continue; // елемент знайдено, коли перевіряли саму зміну
       // «Пункт 21», який додає сам проєкт, — не загублена цифра номера 2¹.
-      if (e.unverifiable && !(e.lostSup && newElement(nreg, steps))) {
+      if (e.unverifiable && !((e.lostSup || e.unclear) && newElement(nreg, steps))) {
         say(refWords(e.ref), human(low(e.error)));
         continue;
       }

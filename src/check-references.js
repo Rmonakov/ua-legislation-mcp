@@ -8,7 +8,7 @@ import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { fusedSup, locate, lostSup, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { descendantsOfType, fusedSup, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -235,7 +235,7 @@ export function editionAt(editions, date) {
 
 /**
  * Визначає документи для всіх згадок: власні реквізити, «зазначений …» (попередня згадка того самого виду),
- * скорочення «(далі – Закон № 771)» (згадка, після якої його визначено).
+ * скорочення «(далі – Закон № 771)» (згадка, після якої його визначено). Згадка з unsure — акта не видно з самого тексту.
  * @returns {Array<{m, r}>}
  */
 export function resolveAll(mentions, index, dicts) {
@@ -244,7 +244,8 @@ export function resolveAll(mentions, index, dicts) {
   const byMention = new Map();
   for (const m of mentions) {
     let r;
-    if (m.aliasOf) {
+    if (m.unsure) r = { state: 'not_found', reason: m.unsure, issues: [] };
+    else if (m.aliasOf) {
       const t = byMention.get(m.aliasOf);
       r = t?.state === 'found'
         ? { state: 'found', doc: t.doc, via: 'alias', issues: [] }
@@ -286,6 +287,38 @@ function lostSupNote(doc, ref, { title, digits = [], error }) {
   return { label: lost.label, error: `Можливо, ${lost.label}: ${why}. За номером, як його написано, — ${error.charAt(0).toLowerCase()}${error.slice(1)}${lost.rest ? ` З іншою маленькою цифрою такий елемент є ще тут: ${lost.rest}.` : ''} Звірте з оригіналом документа` };
 }
 
+const LAW_KINDS = ['law', 'code', 'constitution'];
+const DIVISIONS = { book: 'книги', section: 'розділи', subsection: 'підрозділи', chapter: 'глави', paragraph: 'параграфи' };
+
+/**
+ * Елемента немає, але з тексту не видно, що саме чи в якому акті шукати, тож «немає» було б неправдою → {unclear: коротко, error}, інакше null:
+ * - «частиною другою Закону …» — не названо статті (у законі зі статтями частини й пункти — у них);
+ * - «пункт 3 розділу II Закону», а в розділі II закону, скорочено названого «Закон», самі статті (або розділів у ньому немає зовсім), і в тексті
+ *   вище названо й інші закони: можливо, мова про інший. Є такі самі елементи з іншими номерами — помилка в номері, тобто «немає».
+ */
+function unclearRef(doc, row, ref, loc, rows) {
+  const { m, r } = row;
+  if (!LAW_KINDS.includes(m.kind)) return null;
+  const { ok, steps } = parseReference(ref);
+  if (!ok || steps.some((s) => ['article', 'attachment', 'body', 'note'].includes(s.type))) return null;
+  if (!steps.some((s) => s.type in DIVISIONS)) {
+    return descendantsOfType(doc.root, 'article').length
+      ? { unclear: 'не названо статті', error: 'Не названо статті (чи розділу), у якій шукати: частини, пункти й абзаци тут — у статтях. Допишіть номер статті або звірте вручну.' }
+      : null;
+  }
+  if (!(m.anaphor || (m.aliasOf && !/[\s\d]/u.test(m.aliasName))) || !loc.at) return null;
+  const next = steps[loc.at.type === 'body' ? 0 : steps.findIndex((s) => s.type === loc.at.type) + 1];
+  if (!next || !descendantsOfType(loc.at, 'article').length || descendantsOfType(loc.at, next.type).length) return null;
+  // Закон, якого сервер не знайшов у базі, — теж інший закон.
+  const others = rows.slice(0, rows.indexOf(row)).some((x) => x.m.kind === m.kind && (x.r.state === 'found' ? x.r.doc.nreg !== r.doc.nreg : !x.m.aliasOf && !x.m.anaphor));
+  if (!others) return null;
+  const [what, many] = m.kind === 'code' ? ['кодекс', 'кодекси'] : ['закон', 'закони'];
+  const unclear = `не вдалося визначити, про який ${what} мова`;
+  const there = loc.at.type === 'body' ? `${DIVISIONS[next.type] || 'пункти'} там не виділено` : `у «${nodePath(loc.at)}» там самі статті`;
+  const by = m.anaphor ? 'найближчий названий вище —' : `за скороченням «${m.aliasName}» це`;
+  return { unclear, error: `Не вдалося визначити, про який ${what} мова: ${by} «${r.doc.title}», але ${there}, а вище в тексті названо й інші ${many}. Звірте, чи не про них мова.` };
+}
+
 /** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
 const NAME_REQUESTS = 2;
 
@@ -319,7 +352,7 @@ function nameDocuments(rows, doc) {
 export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, mayOverrun = null, copies = new Copies(), onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
-  const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true });
+  const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true, unsure: true });
   const rows = resolveAll(found.mentions, index, dicts);
 
   // Цитати норм: до якої згадки належить кожна (етап 0.2д). Без згадки чи з невизначеним актом — «не перевірено».
@@ -411,11 +444,14 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             const lost = !loc.found && !loc.unverifiable && !loc.ambiguous ? lostSupNote(doc, ref, { title, digits: row.m.elementsDigits, error: loc.error }) : null;
             if (lost) return { ref, found: false, error: lost.error, unverifiable: true, lostSup: lost.label };
             // Стаття без слова «Стаття» є, але поруч стоїть відірвана цифра, і стаття з нею теж є («2.» і «21.», тобто 2¹): котра — не видно.
-            const near = loc.bare && row.m.elementsDigits?.length ? lostSup(doc, ref, { title, digits: row.m.elementsDigits }) : null;
+            // Так само, коли цифра стоїть між двома посиланнями («пункту 1 та 1 абзацом першим пункту 2», а в акті є й пункт 1¹).
+            const near = loc.found && (loc.bare || row.m.elementsStray) && row.m.elementsDigits?.length ? lostSup(doc, ref, { title, digits: row.m.elementsDigits }) : null;
             if (near?.byDigits.length) {
               const error = `Біля посилання в тексті окремо стоїть ${near.byDigits.map((d) => `«${d}»`).join(', ')} — схоже, це маленька цифра номера, а в акті є й ${near.label}.`;
               return { ref, found: false, error, unverifiable: true, lostSup: near.label, lostSupBoth: true };
             }
+            const unclear = !loc.found && !loc.unverifiable && !loc.ambiguous ? unclearRef(doc, row, ref, loc, rows) : null;
+            if (unclear) return { ref, found: false, unverifiable: true, ...unclear };
             return loc.found
               ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, ...(loc.cutTail && { cutTail: loc.cutTail.text }), suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous), ...(loc.noArticles && { noArticles: loc.noArticles }) };
@@ -430,7 +466,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             q.targetLabels = targets.map((t) => t.label);
             if (!actOnly && !targets.length) {
               const unsure = row.elements?.some((e) => e.unverifiable);
-              q.result = { status: 'not_checked', reason: row.m.elementsUncertain ? 'номер згаданого елемента неоднозначний (див. посилання)' : unsure ? 'згаданий елемент не перевірено (див. посилання)' : 'згаданого елемента в акті немає' };
+              q.result = { status: 'not_checked', reason: /номер/u.test(row.m.elementsUncertain || '') ? 'номер згаданого елемента неоднозначний (див. посилання)' : unsure || row.m.elementsUncertain ? 'згаданий елемент не перевірено (див. посилання)' : 'згаданого елемента в акті немає' };
               continue;
             }
             toks ??= docTokens(doc);
@@ -577,10 +613,10 @@ function rowView(row, acts) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
       // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.fusedSup ? ` — це ${e.fusedSup}` : ''}${e.bareArticle ? ` — у тексті це «${e.bareArticle}.», слова «Стаття» немає` : ''}${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте${e.count?.kind === 'note' ? '' : ' лічбу'}: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}${mark}` : e.noArticles ? `${e.ref}: перевірте — ${short(e.noArticles, 160)}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ${mark}`)).join('; ');
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.fusedSup ? ` — це ${e.fusedSup}` : ''}${e.bareArticle ? ` — у тексті це «${e.bareArticle}.», слова «Стаття» немає` : ''}${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте${e.count?.kind === 'note' ? '' : ' лічбу'}: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}${mark}` : e.noArticles || e.unclear ? `${e.ref}: перевірте — ${short(e.noArticles || e.unclear, 160)}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ${mark}`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
-        if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.noArticles ? '— перевірте: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
+        if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.noArticles || e.unclear ? '— перевірте: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
         else if (e.countNote) issues.push(`елемент «${e.ref}» — перевірте${e.count?.kind === 'note' ? '' : ' лічбу'}: ${low(e.countNote)}`);
       }
     } else if (m.elementsUncertain) {
@@ -593,6 +629,11 @@ function rowView(row, acts) {
     if (m.elementsMore) {
       elements += `; ще ${m.elementsMore}: не перевірено`;
       issues.push(`елемент «${m.elementsRaw}» — перевірено перші ${m.elements.length} елементів переліку, ще ${m.elementsMore} не перевірено — звірте вручну`);
+    }
+    // «Пунктом 3 та 4 абзацом другим …»: чи «4» — окремий пункт, з тексту не видно.
+    if (m.elementsStrayNote) {
+      elements += `; ${m.elementsStrayNote}: не перевірено`;
+      issues.push(`${m.elementsStrayNote}: не перевірено — з тексту не видно, чи це окремий номер, чи зайва цифра; звірте вручну`);
     }
   } else if (row.documents) elements = `документ ${row.documents.map((x) => `«${short(x, 120)}»`).join(', ')}`;
   // «… статті 3 і додатка до Закону»: чи є в акті додаток, сервер у посиланні не перевіряє — так і пишемо, а не мовчимо.
@@ -796,7 +837,7 @@ function summaryOf(rep, items, unresolved) {
       elUnchecked.push(row.m.line);
     }
     if (!row.m.elements.length) continue;
-    elTotal += row.m.elements.length + (row.m.elementsMore || 0);
+    elTotal += row.m.elements.length + (row.m.elementsMore || 0) + (row.m.elementsStrayNote ? 1 : 0);
     if (row.elements) {
       for (const e of row.elements) if (!e.found && !e.unverifiable) elMissing.push(row.m.line);
       for (const e of row.elements) if (e.unverifiable) (e.lostSup ? elLostSup : elUnchecked).push(row.m.line);
@@ -808,6 +849,7 @@ function summaryOf(rep, items, unresolved) {
       for (const e of row.elements) if (e.fusedSup) elFused.push(`«${e.ref}» — ${e.fusedSup} (рядок ${row.m.line})`);
     } else elUnchecked.push(row.m.line);
     if (row.m.elementsMore && row.elements) elUnchecked.push(row.m.line);
+    if (row.m.elementsStrayNote && row.elements) elUnchecked.push(row.m.line);
     if (!quoted.has(row.m)) paraphrase.push(row.m.line);
   }
   const qs = (rep.quotes || []).map((q) => ({ line: q.line, status: q.result.status }));
