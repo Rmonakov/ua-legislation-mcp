@@ -3685,11 +3685,14 @@ function applyInsert(doc, ins, draft, renumber = null) {
   // Проєкт міг рахувати лише чинні частини, а номерів у тексті немає: помилку не доведено (#208).
   if (problems.length && gone && !proven) return result(ins, 'unrecognized', { ...base, problems: [...problems, `але частини цієї статті в тексті не пронумеровано, а серед них є виключені («${snippetOf([...gone.values()][0])}») — перевірте нумерацію за офіційним текстом`] });
   // У розділі є «3)», про який не видно, пункт це розділу чи підпункт пункту 2: який номер останній, теж не видно.
-  const doubt = problems.length && !proven && type === 'point' ? unsureNums(parent).find((x) => nums.some((num) => {
-    const [base, sup] = String(num).split('-').map(Number);
-    return Number(x.num) === (sup ? base : base - 1); // номер, після якого став би новий пункт
-  })) : null;
-  if (doubt) return result(ins, 'unrecognized', { ...base, problems: [...problems, unsureText(doubt)] });
+  const doubts = problems.length && !proven && type === 'point' ? unsureNums(parent) : [];
+  if (doubts.length) {
+    const after = (num) => { const [n, sup] = String(num).split('-').map(Number); return String(sup ? n : n - 1); }; // пункт, після якого став би новий
+    const doubt = doubts.find((x) => nums.some((num) => after(num) === x.num));
+    const fits = doubt && nums.every((num) => has(after(num)) || nums.includes(after(num)) || doubts.some((x) => x.num === after(num)));
+    // Номер хибний за будь-якої лічби — помилка, але котрий правильний, не видно.
+    return result(ins, fits ? 'unrecognized' : 'numbering', { ...base, problems: [...problems, unsureText(doubt || doubts[0])] });
+  }
   if (problems.length) return result(ins, 'numbering', { ...base, problems });
   if (!all.length) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
   // Новий стає перед першим чинним з більшим номером («статтею 4¹» — між статтями 4 і 5; відновлений на місці
@@ -4613,7 +4616,7 @@ function checkRenumber(ins, byN, renumbers = []) {
   // Чинні абзаци пораховано однозначно й так само, як у проєкті: непевно лише, скільки їх додано, — номери, які називає проєкт, певні. Проєкт
   // називає всі чинні абзаци й ще такі, яких у тексті немає, — це вже його помилка, а не інша лічба.
   const addedUnsure = (olds) => (info.type === 'subpara' && prev.r.ok && olds.length && sameList(from.slice(0, olds.length).map((x) => x.num), olds) && !wholeLines(info.parent) && !excludedRows(info.parent).length
-    && !excludedSubparas(info.parent).length && !trailingLines(info.parent)?.length ? { info: { addedUnsure: true } } : {});
+    && !excludedSubparas(info.parent).length && !trailingLines(info.parent)?.length && !info.parent.items?.some((it) => it.sample) ? { info: { addedUnsure: true } } : {});
   const expFrom = [];
   const expTo = [];
   let deleted = null;
@@ -4791,7 +4794,9 @@ function checkRenumber(ins, byN, renumbers = []) {
   if (whole && typeOk && !countBad.length && shiftOk && prev.ins.op !== 'insert_element' && deleted?.length !== 1) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`${problems[0]}; але в «${nodePath(info.parent)}» є ще й рядки пунктів: можливо, проєкт рахує абзаци разом із ними — перевірте вручну`] });
   }
-  const doubt = typeOk && shiftOk && !countBad.length ? unsureAfter : null;
+  const goneAll = deletedAll?.list?.length; // «пункт 1 виключити», «пункт 2 виключити» — зсув на два
+  const shiftAll = shiftOk || (goneAll > 0 && from.every((x, k) => Number(x.num) - Number(to[k]?.num) === goneAll));
+  const doubt = typeOk && shiftAll && !countBad.length ? unsureAfter : null;
   if (doubt) return result(ins, 'unrecognized', { path: prev.r.path, problems: [...problems, unsureText(doubt)] });
   problems.push(...countBad);
   const remap = expFrom.length && prev.ins.op === 'insert_element' ? { type: info.type, from: expFrom, to: expTo } : null;
