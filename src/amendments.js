@@ -4558,19 +4558,25 @@ function deletedBefore(prev, byN, renumbers) {
  * Додано чи виключено підпункти, а перенумеровано абзаци: чи збігаються названі номери з лічбою разом із рядками підпунктів — від якогось
  * рядка після місця зміни й до останнього. → {count} (рядків у тексті акта) або null: так не порахувати, це помилка проєкту.
  */
-function rowsShifted(info, change, deleted, from) {
+function rowsShifted(info, change, edit, deleted, from) {
   const host = info.parent;
   if (!['para', 'point', 'subpoint', 'item', 'article'].includes(host?.type)) return null;
   const list = wholeLines(host) || (host.children.length ? null : host.own);
   if (!list) return null;
   const nums = from.map((x) => Number(x.num));
   if (nums.some((x, k) => k && x !== nums[k - 1] + 1)) return null;
-  // Рядок, перед яким номери не змінюються: підпункт, після якого додано новий, або перший виключений чи замінений.
-  const first = change.op === 'insert_element' ? plainInt(info.nums?.[0]) - 1 : deleted ? Math.min(...deleted.map((x) => Number(x.r.info.num))) : info.replaced?.from;
-  const kept = childrenNamed(host, info.type).filter((c) => plainInt(c.num) != null && plainInt(c.num) <= first).at(-1);
-  const at = kept ? list.findIndex((x) => x.n === nodeLines(kept)[0]) + 1 : 1;
+  // Рядки, номери яких не змінюються: до місця вставки або до останнього рядка елемента — того, після якого додано, чи першого з виключених або замінених.
+  const sibs = childrenNamed(host, info.type);
+  const olds = deleted ? deleted.map((x) => normalizeNum(x.r.info.num)) : info.replaced ? [String(info.replaced.from)] : null;
+  const kept = change.op === 'insert_element' ? sibs.at(-1) : olds && sibs.find((c) => olds.includes(normalizeNum(c.num)));
+  const lastRow = (x) => { const c = x.children.filter((y) => y.type !== 'note').at(-1); return c ? lastRow(c) : nodeLines(x)[0]; };
+  const before = change.op === 'insert_element' && edit?.kind === 'before';
+  if (!kept && !before) return null;
+  const at = list.filter((x) => (before ? x.n < edit.line : x.n <= lastRow(kept))).length;
+  // Виключені рядки, від яких лишилася примітка, проєкт міг рахувати теж.
+  const gone = excludedRows(host).length || (host.items || []).some((it) => it.kind === 'note' && EXCLUDED_SUBPARA.test(noteText(it.note)));
   const last = nums.at(-1);
-  return nums[0] > at && (last === list.length || (last > list.length && excludedRows(host).length)) ? { count: list.length } : null;
+  return nums[0] > at && (last === list.length || (last > list.length && gone)) ? { count: list.length } : null;
 }
 
 /** «… вважати відповідно …» — чи збігається з тим, що дає попередня вставка чи виключення. renumbers — номери змін, після яких є перенумерація. */
@@ -4685,7 +4691,7 @@ function checkRenumber(ins, byN, renumbers = []) {
   const by = Number(to[0]?.num) - Number(from[0]?.num);
   const step = from.length === to.length && by && from.every((x, k) => Number(to[k].num) - Number(x.num) === by) ? by : null;
   // «доповнити пункт підпунктами 9–11 … абзаци десятий – тринадцятий вважати …»: абзаци пораховано разом із рядками підпунктів.
-  const rows = step && info.type !== 'subpara' && [...from, ...to].every((x) => x.type === 'subpara') ? rowsShifted(info, prev.ins, deleted, from) : null;
+  const rows = step && info.type !== 'subpara' && [...from, ...to].every((x) => x.type === 'subpara') ? rowsShifted(info, prev.ins, prev.r.edit, deleted, from) : null;
   if (rows && (prev.ins.op === 'insert_element' ? step >= info.count : prev.ins.op === 'delete_element' ? step <= -(deleted?.length || 1) : true)) {
     return result(ins, 'unrecognized', { path: prev.r.path, problems: [`у зміні № ${prev.ins.n} — ${nomMany(info.type)}, а перенумеровано абзаци ${spans(from.map((x) => x.num))} → ${spans(to.map((x) => x.num))}: якщо рахувати абзаци разом із рядками пунктів («1) …», «а) …»), таких рядків у тексті акта ${rows.count}, і помилки може й не бути — перевірте лічбу абзаців`] });
   }
