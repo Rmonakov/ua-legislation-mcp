@@ -194,6 +194,8 @@ const RANGE_DASH = /^[–—-]$/;
 
 const stripEdge = (t) => t.replace(/^[(\[]+/, '').replace(/[,;:)\]]+$/, '');
 
+const isRoman = (num) => /^[IVXL]+$/.test(num ?? '');
+
 function numToken(tok) {
   const t = stripEdge(tok);
   if (/^\d+(?:[-‐]\d+|[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:⁻[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*)*(?:-[а-яієїґ])?$/iu.test(t)) return { num: t };
@@ -406,7 +408,7 @@ function namedInMention(m, alias) {
   return m.elementsDoc?.split(/\s+/u).slice(0, 3).some((w) => sameWord(w.toLowerCase(), lead.toLowerCase())) ? m.elementsDoc : null;
 }
 
-export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, acts = null } = {}) {
+export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, acts = null, unsure = false } = {}) {
   const none = { refs: [], raw: '', start: null };
   const from = Math.max(0, pos - 500);
   let pre = text.slice(from, pos);
@@ -444,7 +446,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       if (startsDoc(tokens, k, pre)) {
         if (hasPredicate(tokens, k, i)) {
           const word = stripEdge(tokens[k].t);
-          const own = numToken(tokens[k - 1]?.t || '') && !closesOtherAct(tokens, k - 1, pre, endsAct) ? elementsBefore(text, preStart + tokens[k].at, { limit, annexes, acts }) : none;
+          const own = numToken(tokens[k - 1]?.t || '') && !closesOtherAct(tokens, k - 1, pre, endsAct) ? elementsBefore(text, preStart + tokens[k].at, { limit, annexes, acts, unsure }) : none;
           if (own.refs.length) loose = { ...own, refs: own.refs.map((r) => `${r} ${word}`), word, end: preStart + tokens[k].at + tokens[k].t.indexOf(word) + word.length };
           break;
         }
@@ -583,9 +585,17 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     // Два номери поспіль без сполучника («пункту 3 1 § 33») — у PDF так розпадається надрядковий номер (3¹): котрий елемент
     // мав на увазі автор, однозначно не визначити — такий елемент не перевіряємо, а пояснюємо чому.
     // Так само «частині першій 1 статті 52». Лише слова («частин першої другої», пропущена кома) — звичайний перелік.
-    // «Розділів І V» (#234) — розділ IV, розірваний у PDF, або розділи I і V без коми.
-    if (t.num && chain[k - 1]?.num && (/^\d/.test(t.num) || /^\d/.test(chain[k - 1].num) || (/^[IVXL]+$/.test(t.num) && romanValue(chain[k - 1].num + t.num))) && !g.split) {
+    if (t.num && chain[k - 1]?.num && (/^\d/.test(t.num) || /^\d/.test(chain[k - 1].num)) && !g.split) {
       g.split = `${chain[k - 1].num} ${t.num}`;
+      continue;
+    }
+    // «Розділів І V» (#234) — розділ IV, розірваний у PDF, або розділи I і V без коми.
+    if (unsure && t.num && !g.split && chain[k - 1]?.num && isRoman(t.num) && romanValue(chain[k - 1].num + t.num)) {
+      const parts = [chain[k - 1].num];
+      while (isRoman(chain[k]?.num)) parts.push(chain[k++].num);
+      k--;
+      g.split = parts.join(' ');
+      g.splitAt = g.nums.length;
       continue;
     }
     if (t.tens) {
@@ -644,12 +654,14 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   const split = used.find((g) => g.split);
   if (split) {
     // Одне посилання так, як його написано («пункту 3 1 параграфа 33»), і пояснення — locate його не шукає.
-    const ref = used.map((g) => `${g.elem} ${g.split && g === split ? g.split : g.nums.join(', ')}`).join(' ');
-    const [a, b] = split.split.split(' ');
+    const asWritten = (g) => (g.splitAt ? [...g.nums.slice(0, g.splitAt - 1), g.split, ...g.nums.slice(g.splitAt)].join(', ') : g.split);
+    const ref = used.map((g) => `${g.elem} ${g.split && g === split ? asWritten(g) : g.nums.join(', ')}`).join(' ');
+    const parts = split.split.split(' ');
+    const [a, b] = parts;
     const why = /^\d/.test(a) && /^\d/.test(b)
       ? `у номері «${split.split}» між числами лише пробіл — можливо, це ${a}${supDigits(b)} (надрядковий номер, розірваний у PDF) або ${a} і ${b} — звірте вручну`
-      : /^[IVXL]+$/.test(a) && /^[IVXL]+$/.test(b)
-      ? `«${split.split}» — або один номер ${a}${b}, розірваний у PDF пробілом, або два (${a} і ${b}), між якими пропущено кому, — звірте вручну`
+      : split.splitAt
+      ? `«${split.split}» — ${romanValue(parts.join('')) ? `або один номер ${parts.join('')}, розірваний у PDF пробілом, або ` : ''}кілька номерів, між якими пропущено кому (${parts.join(', ')}), — звірте вручну`
       : `«${split.split}» — два номери поспіль без коми чи «і», можливо, розірваний у PDF надрядковий номер — звірте вручну`;
     return { refs: [attachment ? `${ref} ${attachment}` : ref], raw, start, uncertain: why };
   }
@@ -1122,7 +1134,12 @@ function tornRomans(text, m, src, map) {
   const clear = plural ? runs.length > 1 && !rising(runs.flatMap((r) => r.parts.map(romanValue))) && rising(whole) : new Set(whole).size === whole.length;
   const join = clear && !whole.includes(null) && !torn.some((r) => foreign(r) || (caps && r.parts.slice(1).some((p) => /^[IІ]$/.test(p)))) ? torn : [];
   const ones = [];
-  for (const r of caps ? [] : runs) {
+  // Заголовок із назвою акта («У розділах І, V Порядку …:»): розбір змін бере з нього область, лише коли розділ один, а два губить мовчки —
+  // новий пункт приміряли б до всього Порядку. Доки так, лишаємо «І», як є.
+  const last = runs.at(-1).at + runs.at(-1).run.length;
+  const nl = text.indexOf('\n', last);
+  const headed = !/^(?:(?:під)?розділи?|глави|книги)$/iu.test(word) && text.slice(last, nl < 0 ? text.length : nl).trimStart().indexOf(':') > 0;
+  for (const r of caps || headed ? [] : runs) {
     if (join.includes(r) || foreign(r)) continue;
     for (const p of r.run.matchAll(/(?<![^ ])І(?![^ ])/gu)) ones.push(r.at + p.index);
   }
@@ -1314,7 +1331,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       return null;
     }
     const anaphor = ANAPHOR_WORDS.has(near) && !m.num && !m.date && !m.title;
-    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit, annexes, acts: knownActs });
+    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit, annexes, acts: knownActs, unsure });
     if (el.loose) loose.push(el.loose);
     // «Пункті 2 зазначеного Законом», «пункту 2 розділу I постановою …»: елемент — з іншої колонки таблиці.
     const kindWord = text.slice(kindStart, m.end);
@@ -1567,7 +1584,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         // Вид документа в скороченні: «Порядком», «Технічним регламентом», але не «Переліку систем».
         const docWord = words.slice(k, k + a.stems.length).find((x) => DOC_WORD.test(x.w))?.w || words[k].w;
         const inWrongCase = ALIAS_INSTRUMENTAL.test(docWord) ? docWord : null;
-        const el = elementsBefore(text, s, { limit: elementLimit, annexes, acts: knownActs });
+        const el = elementsBefore(text, s, { limit: elementLimit, annexes, acts: knownActs, unsure });
         if (el.loose) loose.push(el.loose);
         if (a.unsure) {
           if (unsure && el.refs.length) mentions.push(unsureMention(a.target.kind, { ...el, end: e }, a.unsure));
