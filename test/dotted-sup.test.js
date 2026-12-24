@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyAll, parseInstructions } from '../src/amendments.js';
-import { fusedSup, locate, nodePath, parseStructure } from '../src/structure.js';
+import { locate, locateFused, lostSup, nodePath, parseStructure } from '../src/structure.js';
 
 const CODE_TEXT = `ПОДАТКОВИЙ КОДЕКС УКРАЇНИ
 Розділ I. ЗАГАЛЬНІ ПОЛОЖЕННЯ
@@ -85,22 +85,40 @@ test('«42-1.2.» — пункт 42¹.2 статті 42¹, «42-1.2.1.» — й�
 });
 
 test('той самий пункт, як його записала людина: «42-1.2», «42¹.2», «421.2»', () => {
-  for (const ref of ['пункт 42-1.2 статті 42-1', 'пункт 42¹.2', 'пункт 421.2 статті 42¹', 'пункт 421.2', 'пункт 421.2 статті 421']) assert.match(find(ref).path, /пункт 42¹\.2$/, ref);
-  assert.match(find('підпункт 191.1.52 пункту 191.1 статті 191').path, /підпункт 19¹\.1\.52$/);
+  for (const ref of ['пункт 42-1.2 статті 42-1', 'пункт 42¹.2', 'пункт 42¹.2 статті 42¹']) assert.match(find(ref).path, /пункт 42¹\.2$/, ref);
   assert.match(find('пункт 42.2 статті 42').text, /друга норма про листування/);
-  // Людині сказано, як номер прочитано: у відповіді get_act_text і в переліку check_references.
-  const fused = find('пункт 421.2 статті 421');
-  assert.equal(fused.scopeNote, 'Номер «421.2» прочитано як 42¹.2: у тексті — «42-1.2.».');
-  assert.equal(fusedSup('пункт 421.2 статті 421', fused.node), 'пункт 42¹.2');
-  assert.equal(find('пункт 42¹.2 статті 42¹').scopeNote, undefined);
-  assert.equal(fusedSup('пункт 42¹.2 статті 42¹', fused.node), null);
-  // «421.2», коли в кодексі є і справжня стаття 421 (навіть без такого пункту), — не 42¹.2.
+  // Злитий номер читає лише get_act_text (locateFused) і каже, як прочитав.
+  for (const ref of ['пункт 421.2 статті 42¹', 'пункт 421.2', 'пункт 421.2 статті 421']) {
+    const r = locateFused(CODE, ref);
+    assert.match(r.path || '', /пункт 42¹\.2$/, ref);
+    assert.equal(r.scopeNote, 'Номер «421.2» прочитано як 42¹.2: у тексті — «42-1.2.».');
+  }
+  assert.match(locateFused(CODE, 'абзац другий пункту 421.1 статті 421').path, /пункт 42¹\.1 → абзац другий$/);
+  assert.match(locateFused(CODE, 'підпункт 191.1.52 пункту 191.1 статті 191').path, /підпункт 19¹\.1\.52$/);
+  assert.equal(locateFused(CODE, 'пункт 42¹.2 статті 42¹').scopeNote, undefined);
+  // «421.2», коли в кодексі є чи була справжня стаття 421 (навіть без такого пункту), — не 42¹.2.
   const both = parseStructure(`${CODE_TEXT}Розділ XXI. ІНШЕ\nСтаття 421. Вигадана стаття\n421.1. Вигадана норма.\n`);
-  assert.equal(locate(both, 'пункт 421.2').found, false);
-  assert.equal(locate(both, 'пункт 421.2 статті 421').found, false);
-  assert.match(locate(both, 'пункт 421.1 статті 421').text, /Вигадана норма/);
+  const was = parseStructure(`${CODE_TEXT}Розділ XXI. ІНШЕ\nСтаття 420. Вигадана стаття\n420.1. Вигадана норма.\n{Статтю 421 виключено на підставі Закону № 2-IX від 01.02.2021}\n`);
+  for (const doc of [both, was]) for (const ref of ['пункт 421.2', 'пункт 421.2 статті 421']) assert.equal(locateFused(doc, ref).found, false, ref);
+  assert.match(locateFused(both, 'пункт 421.1 статті 421').text, /Вигадана норма/);
   // Остання частина номера: «14.1.11» — не 14.1.1¹ (звичайний підпункт 14.1.11 могли виключити).
-  assert.equal(locate(CODE, 'підпункт 14.1.11 пункту 14.1 статті 14').found, false);
+  assert.equal(locateFused(CODE, 'підпункт 14.1.11 пункту 14.1 статті 14').found, false);
+});
+
+test('злитий «421.2» у проєкті чи посиланні — «перевірте номер», а не «є» чи «можна застосувати»', () => {
+  for (const ref of ['пункт 421.2 статті 421', 'пункт 421.2 статті 42¹', 'абзац другий пункту 421.1 статті 421']) {
+    assert.equal(locate(CODE, ref).found, false, ref);
+    assert.match(lostSup(CODE, ref, { absentOnly: true })?.label || '', /пункт 42¹\.[12]/, ref); // підказка check_references
+  }
+  assert.equal(lostSup(CODE, 'пункт 42.9 статті 42', { absentOnly: true }), null);
+  const rs = run([
+    '1. У пункті 421.2 статті 421 слова «вигадані можливості» замінити словами «інші можливості».',
+    '2. Абзац другий пункту 421.1 статті 421 виключити.',
+  ].join('\n'));
+  for (const r of rs) {
+    assert.equal(r.status, 'unrecognized', r.problems.join('; '));
+    assert.match(r.problems.join(' '), /42¹\.[12][^]*перевірте номер/);
+  }
 });
 
 test('маленька цифра всередині й наприкінці номера: 14.1.1¹, 57.1¹.2; пункт 9¹ поза статтями', () => {
@@ -121,6 +139,9 @@ test('проміжок номерів («5.3-5.5.») і діапазон чис�
   assert.deepEqual(doc.root.children[0].children.map((c) => c.num), ['3.1', '3.2']);
   const order = parseStructure('ПОРЯДОК\n1. Вигаданий пункт:\n2-3.1 відсотка;\n1.5-2.5 метра;\n2. Другий пункт.\n');
   assert.deepEqual(order.root.children.map((c) => [c.num, c.children.length]), [['1', 0], ['2', 0]]);
+  // Проміжок у переліку статті без нумерованих частин не обриває переліку.
+  const list = parseStructure('Стаття 7. Смуги\nВигаданий перелік смуг:\n1) перша смуга;\n2) друга смуга.\nВона охоплює:\n3.5-7 МГц;\n3) третя смуга.\n');
+  assert.match(locate(list, 'пункт 3 частини першої статті 7').text, /третя смуга/);
 });
 
 test('абзаци й примітки: «{Підпункт 19-1.1.3 … виключено}» — про той самий перелік', () => {

@@ -38,6 +38,11 @@ const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
 // Крапкова нумерація (Податковий кодекс, накази): «73.1.», «73.3.1.», «14.1.286.1.» — номер сам каже, де елемент.
 // Маленьку цифру портал пише злито («421.2.») або через дефіс («42-1.2.», «14.1.1-1.») — чи це не проміжок «5.3-5.5.», вирішує supFits.
 const DOTTED_RE = /^(\d+(?:[-‐-―]\d+)*(?:\.\d+(?:[-‐-―]\d+)*)+)\.?(?=\s|$)/;
+/** Рядок статті article — її крапковий елемент: «42.1.», а з дефісом — лише від номера самої статті («42-1.1.»; «3.5-7 МГц» — проміжок). */
+const isDottedRow = (t, article) => {
+  const num = t.match(DOTTED_RE)?.[1];
+  return num != null && (!/[-‐-―]/.test(num) || (article?.includes('-') && normalizeNum(num).startsWith(`${normalizeNum(article)}.`)));
+};
 const POINT_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\)\s*/;
 const LETTER_RE = /^([а-щьюяєіїґ](?:-\d+)?)\)\s*/;
 const CONTAINER_RE = /^(книга|розділ|підрозділ|глава|параграф|§)\s*([IVXLCDM]+|\d+(?:\s*[-‐-―]\s*[\dА-ЯҐЄІЇа-яґєії]+)?)(?:[.\s]+(.*))?$/i;
@@ -684,7 +689,7 @@ function articleHasNumberedParts(lines, i) {
     if (NOTE_RE.test(t)) return false;
     if (APPROVED_RE.test(t)) return false;
     // Стаття з крапковою нумерацією («73.1.») — без частин «1.»: «1.» у тексті пункту — рядок переліку.
-    if (DOTTED_RE.test(t)) return false;
+    if (isDottedRow(t, lines[i].articleId)) return false;
     if (PARA_RE.test(t)) return true;
   }
   return false;
@@ -1051,7 +1056,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       const kind = lead ? lead.kind : l.kind;
       const t = lead ? lead.text : l.text.trim();
       if (!t || (!lead && (l.quoted || samples.has(j) || skip.has(j)))) continue;
-      if (kind !== 'text' || isDocStart(lines, j) || NOTE_RE.test(t) || isUpperHeading(t) || DOTTED_RE.test(t) || (numberedParts && PARA_RE.test(t))) return null;
+      if (kind !== 'text' || isDocStart(lines, j) || NOTE_RE.test(t) || isUpperHeading(t) || isDottedRow(t, chain.find((x) => x.type === 'article')?.rawNum) || (numberedParts && PARA_RE.test(t))) return null;
       const raw = t.match(POINT_RE)?.[1] ?? (latin.get(j) || t.match(LETTER_RE)?.[1]);
       if (raw == null) continue;
       const at = levels.findIndex((x) => isLetterNum(x.rawNum) === isLetterNum(raw));
@@ -1937,30 +1942,6 @@ export function dottedDescendants(node) {
 export const isDottedStub = (c) => c.own.length === 1 && !c.children.length && /^\S+\s+виключено\s*[.;]?$/iu.test(c.own[0].text);
 
 /**
- * «421.2», а в тексті «42-1.2.» (пункт 42¹.2): людина чи PDF злили маленьку цифру з номером статті (#227). Лише коли статті 421 в акті немає й не
- * було або шукаємо вже в самій статті 42¹. Останню частину («14.1.11» — 14.1.1¹?) так не читаємо: звичайний підпункт 14.1.11 могли виключити.
- */
-function fusedHead(node, want) {
-  const [first, ...rest] = want.split('.');
-  if (first.includes('-')) return [];
-  if (node.type !== 'article' && !node.dotted) {
-    let top = node;
-    while (top.parent) top = top.parent;
-    const taken = [...descendantsOfType(top, 'article'), ...dottedDescendants(top)].some((c) => [c.num, c.rawNum].some((v) => normalizeNum(v).split('.')[0] === first));
-    if (taken || isExcludedStep(top, { type: 'article', num: first })) return [];
-  }
-  return dottedDescendants(node).filter((c) => {
-    const [head, ...tail] = c.num.split('.');
-    return head.includes('-') && head.replace(/-/g, '') === first && tail.join('.') === rest.join('.');
-  });
-}
-/** Як записано в тексті елемент, знайдений за злитим номером («421.2» — «42-1.2.»), — для людини; номер той самий — null. */
-const fusedHeadNote = (node, step) => {
-  const [want, raw] = [normalizeNum(step.num), normalizeNum(node.rawNum)];
-  return !want.includes('-') && raw.split('.')[0].includes('-') && raw !== want ? `Номер «${step.num}» прочитано як ${displayNum(node.num)}: у тексті — «${raw}.».` : null;
-};
-
-/**
  * Крапковий номер («73.3.1», «14.1.144») сам визначає місце елемента: шукаємо на будь-якій глибині й незалежно від того,
  * як його названо («пункт 97.1» чи «підпункт 97.1»). Для підказки — сусіди з тим самим початком номера.
  */
@@ -1975,11 +1956,10 @@ function findDotted(node, want) {
     const live = found.filter((c) => !isDottedStub(c));
     if (live.length === 1) found = live;
   }
-  if (!found.length) found = fusedHead(node, want);
   const prefix = want.slice(0, want.lastIndexOf('.') + 1);
   const depth = want.split('.').length;
   const near = all.filter((c) => c.num.startsWith(prefix) && c.num.split('.').length === depth);
-  return { all: near.length ? near : found, found }; // за злитим «421.2» сусідів не видно, але пункт є
+  return { all: near, found };
 }
 
 function findChild(node, step) {
@@ -2530,14 +2510,7 @@ function locateIn(scopeNode, steps) {
     const unsure = step.type === 'point' && found.length < 2 ? unsureLetters(cur, step) : [];
     if (found.length === 1 && !unsure.length) {
       cur = found[0];
-      if (cur.dotted) note = fusedHeadNote(cur, step) || note;
       continue;
-    }
-    // «пункт 421.2 статті 421», а в тексті «Стаття 42-1.» і «42-1.2.»: злито обидва номери (#227).
-    if (!found.length && step.type === 'article' && /^\d+$/.test(step.num) && String(steps[si + 1]?.num).startsWith(`${step.num}.`) && !isExcludedStep(cur, step)) {
-      const fused = all.filter((c) => c.num.includes('-') && c.num.replace(/-/g, '') === step.num);
-      const r = fused.length === 1 ? locateIn(fused[0], steps.slice(si + 1)) : null;
-      if (r?.found) return r;
     }
     // «2) …; / {Пункт 3 … виключено} / Абзац: / а) …»: «підпункт «а» пункту 2» стоїть під рядком, про який не видно, чий він (#213).
     const under = !found.length ? tailLines(cur) : null;
@@ -2622,6 +2595,43 @@ export function renderNode(node) {
 export function locate(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
   return parsed.ok ? locateParsed(doc, parsed, title) : { found: false, error: parsed.error };
+}
+
+/**
+ * «Пункт 421.2 статті 421», а в тексті «Стаття 42-1.», «42-1.2.»: людина чи PDF злили маленьку цифру з номером статті — це пункт 42¹.2 (#227).
+ * Лише коли статті 421 в акті немає й не було або названо саму статтю 42¹. Останню частину («14.1.11» — 14.1.1¹?) так не читаємо: звичайний
+ * підпункт 14.1.11 могли виключити.
+ * @returns {{loc, step, read}|null} loc — знайдене, step — крок посилання з крапковим номером, read — той самий крок із прочитаним номером
+ */
+function fusedArticle(doc, parsed, title = null) {
+  const step = parsed.steps.findLast((x) => /\./.test(x.num));
+  if (parsed.id || !step) return null;
+  const first = normalizeNum(step.num).split('.')[0];
+  const scopes = [doc.root, ...doc.attachments];
+  const nodes = scopes.flatMap((x) => [...descendantsOfType(x, 'article'), ...dottedDescendants(x)]);
+  const heads = [...new Set(nodes.map((c) => normalizeNum(c.rawNum).split('.')[0]))].filter((h) => h.includes('-') && h.replace(/-/g, '') === first);
+  if (heads.length !== 1) return null;
+  const article = parsed.steps.find((x) => x.type === 'article');
+  const named = article && normalizeNum(article.num) === heads[0];
+  const taken = nodes.some((c) => [c.num, c.rawNum].some((v) => normalizeNum(v).split('.')[0] === first)) || scopes.some((x) => isExcludedStep(x, { type: 'article', num: first }));
+  if (!named && (taken || (article && normalizeNum(article.num) !== first))) return null;
+  const read = (x) => ({ ...x, num: [heads[0], ...normalizeNum(x.num).split('.').slice(1)].join('.') });
+  const steps = parsed.steps.map((x) => ((x === article || /\./.test(x.num)) && normalizeNum(x.num).split('.')[0] === first ? read(x) : x));
+  const loc = locateParsed(doc, { ...parsed, steps }, title);
+  return loc.found ? { loc, step, read: read(step) } : null;
+}
+
+/**
+ * locate для того, хто просить один елемент і читає відповідь (get_act_text): «421.2» — це 42¹.2, і відповідь каже, як прочитано номер (scopeNote).
+ * Перевірки змін і посилань беруть locate: там злитий номер — «перевірте номер» (lostSup), а не «є».
+ */
+export function locateFused(doc, ref) {
+  const r = locate(doc, ref);
+  const parsed = parseReference(ref);
+  const alt = !r.found && !r.ambiguous && parsed.ok ? fusedArticle(doc, parsed) : null;
+  if (!alt) return r;
+  const note = `Номер «${alt.step.num}» прочитано як ${displayNum(alt.read.num)}: у тексті — «${alt.read.num}.».`;
+  return { ...alt.loc, scopeNote: [note, alt.loc.scopeNote].filter(Boolean).join(' ') };
 }
 
 // ─── Статті без слова «Стаття» (#203) ────────────────────────────────
@@ -3010,8 +3020,6 @@ export const supNumbers = (doc, num) => [...(supNumsOf(doc).get(String(num)) || 
 /** Елемент знайдено за злитим записом бази («статті 312» — «Стаття 312.», тобто 31²): назва з маленькою цифрою («стаття 31²») або null. */
 export function fusedSup(ref, node) {
   const { steps = [] } = parseReference(ref);
-  const dotted = node?.dotted && steps.findLast((s) => /\./.test(s.num));
-  if (dotted && fusedHeadNote(node, dotted)) return lowLabel({ type: lawType(node), num: node.num });
   const out = [];
   for (let x = node; x; x = x.parent) {
     const num = normalizeNum(x.num);
@@ -3065,6 +3073,10 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
     for (const x of xs) attempt(new Map([[i, x]]));
     for (let j = i + 1; j < options.length; j++) for (const x of xs) for (const y of options[j]) attempt(new Map([[i, x], [j, y]]));
   });
+  if (!hits.length) {
+    const alt = own.at(-1).found ? null : fusedArticle(doc, parsed, title);
+    if (alt) hits.push({ path: alt.loc.path, count: alt.loc.count, sign: false, changed: [alt.read] });
+  }
   if (!hits.length) return null;
   const near = hits.filter((h) => h.sign);
   return {
