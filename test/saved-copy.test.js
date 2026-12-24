@@ -31,6 +31,9 @@ const TODAY = dayOf(Date.now());
 const MARK = `за збереженою копією від ${SAVED}`;
 const FIRST = `Портал Ради зараз не відповідає. Це збережена копія: редакція від 28.08.2025, отримано ${SAVED}. Чи немає новішої редакції, не перевірено (за переліком від ${TODAY} і стрічкою оновлень від ${TODAY} — немає).`;
 
+const PAGE = `https://zakon.rada.gov.ua/laws/show/${LAW}`; // поточна сторінка — без дати
+const CHECK = `Щоб звірити, чи немає новішої редакції, відкрийте поточну сторінку акта й подивіться дату редакції в шапці: ${PAGE}`;
+
 let fake;
 let tmp;
 before(async () => {
@@ -111,11 +114,12 @@ test('500, копія є: get_act_card, get_act_text і fetch дають її з
   assert.equal(textOf(card).split('\n')[0], FIRST);
   assert.match(textOf(card), new RegExp(`^Статус: Чинний \\(за карткою від ${SAVED}\\)$`, 'm'));
   assert.ok(textOf(card).includes(LINK));
+  assert.equal(textOf(card).split('\n')[1], CHECK, 'посилання для звірки — на поточну сторінку, без дати');
   assert.deepEqual(paths(), [CARD, CARD], 'лише запит і наявний повтор: нових запитів копія не додає');
 
   fake.requests.length = 0;
   const text = textOf(await s.call(...ELEMENT));
-  assert.equal(text.split('\n')[0], FIRST);
+  assert.deepEqual(text.split('\n').slice(0, 2), [FIRST, CHECK]);
   assert.match(text, new RegExp(`Редакція від 28\\.08\\.2025 \\| Статус: Чинний \\(за карткою від ${SAVED}\\)`));
   assert.ok(text.includes(`Офіційний текст: ${LINK}`));
   assert.match(text, /2\. Друга частина тестової статті\./);
@@ -124,7 +128,7 @@ test('500, копія є: get_act_card, get_act_text і fetch дають її з
   assert.deepEqual(paths(), [CARD, CARD]);
 
   const doc = JSON.parse(textOf(await s.call('fetch', { id: LAW })));
-  assert.equal(doc.text.split('\n')[0], FIRST);
+  assert.deepEqual(doc.text.split('\n').slice(0, 2), [FIRST, CHECK]);
   assert.equal(doc.metadata.saved_copy, `портал не відповідає; збережена копія, отримано ${SAVED}`);
   await s.close();
 });
@@ -160,8 +164,22 @@ test('картка ще свіжа, а тексту редакції порта�
   // Картка — з копії, тексту немає: запиту тексту вже не робимо.
   age(s.dir);
   fake.requests.length = 0;
-  assert.match(await s.text('get_act_text', { nreg: LAW }), /Збереженого тексту цієї редакції на сервері немає/);
+  const t = await s.text('get_act_text', { nreg: LAW });
+  assert.match(t, /Збереженого тексту поточної редакції на сервері немає/);
+  assert.ok(t.includes(`відкрийте акт самі за посиланням ${PAGE} і вставте`), t);
   assert.deepEqual(paths(), [CARD, CARD]);
+  await s.close();
+});
+
+test('попередня редакція за датою, під час збою: текст незмінний, тож звіряти на сайті не просимо', async () => {
+  const call = ['get_act_text', { nreg: LAW, edition: '19.04.2020', article: '23' }];
+  const s = await worked([call]);
+  fake.state.down = 500;
+  const t = await s.text(...call);
+  assert.match(t, /^Портал Ради зараз не відповідає\. Це збережена копія: редакція від 19\.04\.2020, /);
+  assert.ok(t.includes(`(не поточна; поточна ${MARK} — від 28.08.2025)`), t);
+  assert.ok(t.includes(`${PAGE}/ed20200419`));
+  assert.doesNotMatch(t, /Щоб звірити/);
   await s.close();
 });
 
@@ -222,7 +240,8 @@ test('перелік або стрічка знають новішу редак�
       const t = textOf(r);
       assert.equal(r.isError, true, name);
       assert.ok(t.includes(why), `${name}\n${t}`);
-      assert.ok(t.includes(`https://zakon.rada.gov.ua/laws/show/${LAW}${ed} і вставте`), `${name}\n${t}`);
+      assert.ok(t.includes(`відкрийте поточну сторінку акта самі за посиланням ${PAGE} і вставте`), `${name}\n${t}`);
+      assert.ok(t.split('\n')[0].endsWith(`: ${PAGE}${ed}`), 'новіша редакція — першим рядком, із посиланням');
       assert.match(t, /Копії як чинного тексту не показано\. Збій на боці порталу Ради; сервер справний\./);
       assert.doesNotMatch(t, /Друга частина тестової статті|Статус:/, name);
       assert.ok(t.endsWith(OUTAGE_ASSISTANT), name);
@@ -384,6 +403,7 @@ test('check_references на копії: кожне «є», «дослівно»,
   const r = await s.call('check_references', { text });
   const t = textOf(r);
   assert.match(t, /^Портал Ради зараз не відповідає\. За збереженою копією перевірено актів: 2 з 2 — «Про стандартизацію» \(1315-18; редакція від 28\.08\.2025, отримано /);
+  assert.equal(t.split('\n')[1], `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції в шапці: ${LAW} — ${PAGE}; ${REG} — https://zakon.rada.gov.ua/laws/show/${REG}`);
   assert.ok(t.includes(`статті 23: є — ${MARK}`), t);
   assert.ok(t.includes(`Чинний — ${MARK}`));
   assert.ok(t.includes(`дослівно — ${MARK}`), t);
@@ -470,6 +490,7 @@ test('make_comparison_table і draft_amendments на копії: рядок пр
   assert.ok(table.includes(`(Чинний — ${MARK})`), table);
   const t = await s.text('draft_amendments', draft);
   assert.equal(t.split('\n')[0], FIRST.replace('28.08.2025', '11.10.2025'));
+  assert.ok(t.split('\n')[1].endsWith(`: https://zakon.rada.gov.ua/laws/show/${REG}`), t);
   assert.match(t, new RegExp(`результат збігається з наданою редакцією[^\\n]* — ${MARK}\\.`));
   await s.close();
 });

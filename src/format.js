@@ -1,5 +1,5 @@
 import { SITE_BASE } from './config.js';
-import { copyLine, copyMark, statusByCard } from './saved-copy.js';
+import { copyHead, copyMark, statusByCard } from './saved-copy.js';
 
 /** Довідник станів документа (#stan) бази «Законодавство України». */
 export const STATUS_LABELS = {
@@ -253,7 +253,7 @@ export function summarizeCard(card, { dicts = null, today = todayYmd() } = {}) {
 }
 
 export function cardToText(s) {
-  const lines = s.copy ? [copyLine(s.copy, s.currentEdition)] : [];
+  const lines = s.copy ? copyHead(s) : [];
   lines.push(s.title || '(без назви)');
   lines.push(`nreg: ${s.nreg}`);
   lines.push(`Статус: ${statusByCard(s)}`);

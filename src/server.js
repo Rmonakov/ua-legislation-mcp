@@ -14,7 +14,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, copiedAct, copiesLine, copyLine, copyWords, dayOf, isOutage, outageText, portalStateLine, statusByCard } from './saved-copy.js';
+import { Copies, copiedAct, copiesLine, copyHead, copyWords, dayOf, isOutage, outageText, portalStateLine, statusByCard } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -189,7 +189,7 @@ function textHeader(summary, edition) {
     edNote = edition > today ? ' (майбутня редакція, ще не набрала чинності)' : ` (не поточна; поточна${summary.copy ? ` ${copyWords(summary.copy)}` : ''} — від ${fmtDate(summary.currentEdition)})`;
   }
   const lines = [
-    ...(summary.copy ? [copyLine(summary.copy, edition)] : []),
+    ...(summary.copy ? copyHead(summary, edition) : []),
     summary.title,
     `nreg: ${summary.nreg} | Редакція від ${fmtDate(edition)}${edNote} | Статус: ${statusByCard(summary)}`,
     `Офіційний текст: ${siteLink(summary.nreg, edition)}`,
@@ -1301,7 +1301,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           const { text, edition, card } = await client.getText(ref.nreg, ref.edition, { copies: new Copies() });
           const s = summarizeCard(card);
           const LIMIT = 400000;
-          const lead = s.copy ? `${copyLine(s.copy, edition)}\n---\n` : '';
+          const lead = s.copy ? `${copyHead(s, edition).join('\n')}\n---\n` : '';
           const body = text.length > LIMIT ? `${text.slice(0, LIMIT)}\n[Текст обрізано: ${text.length} символів. Для окремих статей використовуйте get_act_text.]` : text;
           return json({
             id: edition ? `${s.nreg}@${edition}` : s.nreg,

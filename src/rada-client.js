@@ -784,7 +784,8 @@ export class RadaClient {
       const cached = this._readCached(file, Infinity);
       if (cached) return { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
     }
-    if (card.savedCopy) throw this._outageError(copies.failure(nreg), nreg, ed, { noCopy: 'text' });
+    // Редакції не просили — у поясненні посилання на поточну сторінку: дата з копії могла застаріти.
+    if (card.savedCopy) throw this._outageError(copies.failure(nreg), nreg, edition, { noCopy: 'text' });
     // Текст завжди запитуємо за датою редакції, щоб дата в відповіді точно відповідала тексту.
     let usedEd = ed;
     let res;

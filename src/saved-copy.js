@@ -135,6 +135,15 @@ export function copyLine(copy, edition) {
   return `${DOWN} Це збережена копія: ${ed}, отримано ${dayOf(copy.savedAt)}. Чи немає новішої редакції, не перевірено (${knownNote(copy)}).`;
 }
 
+/**
+ * Другий рядок: посилання на поточну сторінку акта — без дати, бо за датою сайт покаже ту саму редакцію, що й копія. Просили редакцію за датою
+ * (не поточну в копії) — звіряти нема чого: редакції незмінні.
+ */
+export const checkLine = (nreg) => `Щоб звірити, чи немає новішої редакції, відкрийте поточну сторінку акта й подивіться дату редакції в шапці: ${siteLink(nreg)}`;
+
+/** Початок відповіді про один акт із копії: рядок про збій і, якщо показано поточну редакцію, посилання для звірки. */
+export const copyHead = (summary, edition = summary.currentEdition) => [copyLine(summary.copy, edition), ...(edition === summary.currentEdition ? [checkLine(summary.nreg)] : [])];
+
 const SHOW_COPIES = 10;
 
 /** Акт для copiesLine: за підсумком картки (summarizeCard) і редакцією, яку перевірено. Без копії — null. */
@@ -144,7 +153,7 @@ export const copiedAct = (summary, edition = summary?.currentEdition) => (summar
 export const copyCount = (n) => (n ? `; з них за збереженою копією: ${n}` : '');
 
 /**
- * Перший рядок перевірки кількох актів: скільки з них — за збереженою копією і які саме. '' — копій немає.
+ * Початок перевірки кількох актів: скільки з них — за збереженою копією і які саме; другим рядком — поточні сторінки цих актів для звірки. '' — копій немає.
  * @param {Array<{nreg: string, title: string, edition: string|null, copy: object}>} copies — див. copiedAct
  * @param {number} total — скільки актів перевірено всього
  */
@@ -153,7 +162,11 @@ export function copiesLine(copies, total) {
   const list = copies.slice(0, SHOW_COPIES).map((x) => `«${x.title.length > 80 ? `${x.title.slice(0, 79)}…` : x.title}» (${x.nreg}; ${x.edition && !isUndeterminedDate(x.edition) ? `редакція від ${fmtDate(x.edition)}, ` : ''}отримано ${dayOf(x.copy.savedAt)})`);
   if (copies.length > SHOW_COPIES) list.push(`ще ${copies.length - SHOW_COPIES}`);
   const notes = [...new Set(copies.map((x) => knownNote(x.copy)))];
-  return `${DOWN} За збереженою копією перевірено актів: ${copies.length} з ${total} — ${list.join(', ')}. Чи немає новіших редакцій, не перевірено (${notes.join('; ')}).`;
+  const pages = copies.slice(0, SHOW_COPIES).map((x) => `${x.nreg} — ${siteLink(x.nreg)}`);
+  return [
+    `${DOWN} За збереженою копією перевірено актів: ${copies.length} з ${total} — ${list.join(', ')}. Чи немає новіших редакцій, не перевірено (${notes.join('; ')}).`,
+    `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції в шапці: ${pages.join('; ')}`,
+  ].join('\n');
 }
 
 /** Рядок «Редакції: …» у перевірках. «Поточні» про акти з копії сказати не можна: лише на день, коли її отримано. */
@@ -191,11 +204,10 @@ export const uncheckedMessage = (nreg, card, savedAt) =>
 export function outageText(err) {
   const { nreg, edition, editionUnknown } = err.doc || {};
   if (err.conflict || err.noCopy === 'unchecked') {
-    const newer = err.conflict?.edition || null;
     return [
       err.message,
       'Копії як чинного тексту не показано. Збій на боці порталу Ради; сервер справний.',
-      `Що робити: відкрийте ${newer ? 'новішу редакцію' : 'акт'} самі за посиланням ${siteLink(nreg, newer)} і ${INSERT}.`,
+      `Що робити: відкрийте поточну сторінку акта самі за посиланням ${siteLink(nreg)} і ${INSERT}.`,
       OUTAGE_ASSISTANT,
     ].join('\n');
   }
@@ -204,7 +216,7 @@ export function outageText(err) {
     : /тайм-аут/i.test(err.message)
       ? `Збій на боці порталу Ради; сервер справний. ${err.message}`
       : `Немає зв'язку з порталом Ради: збій на його боці або немає доступу до інтернету; сервер справний. ${err.message}`;
-  const none = { card: ' Збереженої копії цього акта на сервері немає.', text: ' Збереженого тексту цієї редакції на сервері немає.' }[err.noCopy] || '';
+  const none = { card: ' Збереженої копії цього акта на сервері немає.', text: ` Збереженого тексту ${edition ? 'цієї' : 'поточної'} редакції на сервері немає.` }[err.noCopy] || '';
   const asked = isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`;
   return [
     `${why} Офіційних даних не отримано.${none}`,

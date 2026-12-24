@@ -9,7 +9,7 @@ import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, siteLink, summarizeCard } from './format.js';
 import { buildRows } from './make-table.js';
 import { retryInBudget } from './rada-client.js';
-import { Copies, copyLine, copyMark, copyView } from './saved-copy.js';
+import { Copies, copyHead, copyMark, copyView } from './saved-copy.js';
 import { comparableText, displayNum, lawType, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
 import { cyrillicLook, cyrillicNum } from './text.js';
 
@@ -677,7 +677,7 @@ export function draftView(rep) {
     })),
     rows: rep.rows,
     future: rep.future,
-    ...(rep.copy && { copies: { line: copyLine(rep.copy, rep.edition), ...copyView(rep.copy) } }),
+    ...(rep.copy && { copies: { line: copyHead({ copy: rep.copy, nreg: rep.nreg, currentEdition: rep.edition }).join('\n'), ...copyView(rep.copy) } }),
   };
 }
 
