@@ -1145,20 +1145,26 @@ export function parseStructure(text, { bareArticles = null } = {}) {
 
   // «III. …:» / «1) …: / а) …; / б) …. / 2) …» (parenPoints): чиє число raw — 'outer' (наступний пункт розділу, хоч би що було відкрито під «1)»)
   // чи 'inner' (підпункт останнього пункту: «1)» під ним або номер, що продовжує лише перелік чисел під ним). Продовжує обидва — дивимося вперед:
-  // той самий номер є ще раз до нового переліку — цей рядок вкладений; вкладений перелік закінчено крапкою («1) …; / 2) … .») — пункт розділу.
-  // Доказу немає — 'unsure'. Виключені номери рахуємо в обох переліках: чия примітка, не розбираємо.
+  // той самий номер є ще раз до нового переліку — цей рядок вкладений, інакше — 'unsure' (крапка перед ним нічого не доводить: підпункт могли
+  // дописати). Виключені номери рахуємо в обох переліках: чия примітка, не розбираємо.
   const parenPlace = (raw, i) => {
     const host = chain.findLast((x) => x.parenPoints);
     if (!host) return null;
     const point = host.children.findLast((x) => x.type === 'point');
-    const nums = (point?.children || []).filter((x) => x.rawNum != null && !isLetterNum(x.rawNum));
-    if (!point || (raw !== '1' && !nums.length)) return 'outer';
+    if (!point) return 'outer';
+    const listed = point.children.findLast((x) => x.rawNum != null);
+    const last = listed && !isLetterNum(listed.rawNum) ? listed : null; // «б)» після «1)», «2)» закінчує перелік чисел
+    // «1) …: / {Підпункт 1 пункту 1 … виключено} / 2) …» — «2)» може бути вкладеним, хоч чисел під «1)» ще немає.
+    const goneFirst = () => {
+      const gone = new Set(point.notes.flatMap((x) => excludedPoints(noteText(x))));
+      return Array.from({ length: leadingInt(raw) - 1 }, (_, k) => k + 1).every((k) => gone.has(k));
+    };
+    if (raw !== '1' && !last && !goneFirst()) return 'outer';
     const notes = (x) => [...x.notes, ...x.children.flatMap(notes)];
     const excluded = new Set(notes(host).flatMap((x) => excludedPoints(noteText(x))));
     const place = () => {
       if (raw === '1') return chain.includes(point) ? 'inner' : 'unsure';
-      const last = nums[nums.length - 1];
-      const inner = continuesList(last, raw, excluded);
+      const inner = !last || continuesList(last, raw, excluded);
       const outer = continuesList(point, raw, excluded);
       if (!inner || !outer) return inner ? 'inner' : outer ? 'outer' : 'unsure';
       let broken = false; // виключено номер, який тут уже був: далі може бути новий перелік без «1)»
@@ -1168,7 +1174,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
         if (num === raw) return broken ? 'unsure' : 'inner';
         if (num === '1') break;
       }
-      return /\.$/.test(last.lastText || '') && /[;,]$/.test(nums[nums.length - 2]?.lastText || '') ? 'outer' : 'unsure';
+      return 'unsure';
     };
     const res = place();
     // Пункт уже закрито, а рядок може бути його — відкриваємо знову.
@@ -1673,7 +1679,9 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     }
     // Підзаголовок у порядку чи положенні («Загальні положення», «Склад Реєстру»): короткий, без розділового знака в кінці, далі — пункт.
     const nx = nextContent(lines, i);
-    if (!ENDS_SENTENCE.test(t) && t.length < 150 && nx && (PARA_RE.test(nx.text.trim()) || nx.kind === 'section' || nx.kind === 'article')) {
+    // Рядок під «5. МОН» — зміст цього пункту (#228), а не підзаголовок.
+    const short = ['para', 'point'].includes(top().type) && ABBR_ROW_RE.test(top().lastText || '');
+    if (!short && !ENDS_SENTENCE.test(t) && t.length < 150 && nx && (PARA_RE.test(nx.text.trim()) || nx.kind === 'section' || nx.kind === 'article')) {
       popTo((x) => x === scope || isContainer(x.type));
       continue;
     }
