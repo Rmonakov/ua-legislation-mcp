@@ -1143,26 +1143,41 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     return sub;
   };
 
-  // «III. …:» / «1) …: / а) …; / б) …. / 2) …» (parenPoints): «2)» — наступний пункт розділу, хоч би що було відкрито під «1)». «1)» під
-  // відкритим пунктом і номер, що продовжує перелік чисел усередині нього, — його підпункти. Продовжує обидва: той самий номер є в розділі ще
-  // раз (до нового «1)») — цей рядок вкладений; вкладений перелік закінчено крапкою («1) …; / 2) … .») — пункт розділу; інакше — 'unsure'.
+  // «III. …:» / «1) …: / а) …; / б) …. / 2) …» (parenPoints): чиє число raw — 'outer' (наступний пункт розділу, хоч би що було відкрито під «1)»)
+  // чи 'inner' (підпункт останнього пункту: «1)» під ним або номер, що продовжує лише перелік чисел під ним). Продовжує обидва — дивимося вперед:
+  // той самий номер є ще раз до нового переліку — цей рядок вкладений; вкладений перелік закінчено крапкою («1) …; / 2) … .») — пункт розділу.
+  // Доказу немає — 'unsure'. Виключені номери рахуємо в обох переліках: чия примітка, не розбираємо.
   const parenPlace = (raw, i) => {
-    const at = chain.findLastIndex((x) => x.parenPoints);
-    if (at < 0) return null;
-    if (at === chain.length - 1) return 'outer';
-    const inner = chain.slice(at + 2).findLast((x) => x.rawNum != null && !isLetterNum(x.rawNum));
-    if (raw === '1') return 'inner';
-    if (!inner || !continuesList(inner, raw, new Set())) return 'outer';
-    if (!continuesList(chain[at + 1], raw, new Set())) return 'inner';
-    for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind) && !isDocStart(lines, j); j++) {
-      const num = lines[j].kind === 'text' && !lines[j].quoted ? lines[j].text.trim().match(POINT_RE)?.[1] : null;
-      if (num === raw) return 'inner';
-      if (num === '1') break;
+    const host = chain.findLast((x) => x.parenPoints);
+    if (!host) return null;
+    const point = host.children.findLast((x) => x.type === 'point');
+    const nums = (point?.children || []).filter((x) => x.rawNum != null && !isLetterNum(x.rawNum));
+    if (!point || (raw !== '1' && !nums.length)) return 'outer';
+    const notes = (x) => [...x.notes, ...x.children.flatMap(notes)];
+    const excluded = new Set(notes(host).flatMap((x) => excludedPoints(noteText(x))));
+    const place = () => {
+      if (raw === '1') return chain.includes(point) ? 'inner' : 'unsure';
+      const last = nums[nums.length - 1];
+      const inner = continuesList(last, raw, excluded);
+      const outer = continuesList(point, raw, excluded);
+      if (!inner || !outer) return inner ? 'inner' : outer ? 'outer' : 'unsure';
+      let broken = false; // виключено номер, який тут уже був: далі може бути новий перелік без «1)»
+      for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind) && !isDocStart(lines, j); j++) {
+        if (lines[j].kind === 'meta' && excludedPoints(lines[j].text).some((k) => typeof k === 'number' && k <= leadingInt(raw))) broken = true;
+        const num = lines[j].kind === 'text' && !lines[j].quoted ? lines[j].text.trim().match(POINT_RE)?.[1] : null;
+        if (num === raw) return broken ? 'unsure' : 'inner';
+        if (num === '1') break;
+      }
+      return /\.$/.test(last.lastText || '') && /[;,]$/.test(nums[nums.length - 2]?.lastText || '') ? 'outer' : 'unsure';
+    };
+    const res = place();
+    // Пункт уже закрито, а рядок може бути його — відкриваємо знову.
+    if (res !== 'outer' && !chain.includes(point)) {
+      popTo((x) => x === host);
+      chain.push(point);
     }
-    const prev = inner.parent.children[inner.parent.children.indexOf(inner) - 1];
-    return /\.$/.test(inner.lastText || '') && /[;,]$/.test(prev?.lastText || '') ? 'outer' : 'unsure';
+    return res;
   };
-
 
   // ─── Абзац посеред переліку ───
   // «2) … . / Дія абзацу першого цього пункту не поширюється … . / 3) …»: рядок без номера належить пункту 2, а не починає нову
@@ -1426,7 +1441,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
         if (!heading && nx?.kind === 'section_title') heading = nx.text.trim();
         node.heading = heading || null;
         // «III. Органи, діяльність яких координують:» / «1) …» — «1)» тут пункт розділу («{Пункт 2 розділу III виключено}»), а не рядок переліку.
-        node.parenPoints = Boolean(l.bareSection) && /:$/.test(t) && !/^[ВУ]нести\s/u.test(heading) && /^1\)/.test(nx?.text.trim() || '');
+        node.parenPoints = Boolean(l.bareSection) && /:$/.test(t) && !/^[ВУ]нести\s/u.test(heading) && /^[12]\)/.test(nx?.text.trim() || ''); // «2)» — коли «{Пункт 1 розділу III виключено}» (firstGone)
         chain.push(node);
         touch(l.n);
         inNote = false;

@@ -267,6 +267,7 @@ function markBareSections(out) {
   const cand = [];
   for (const [i, l] of out.entries()) {
     if (l.kind !== 'text') continue;
+    if (/^(?:затверджен(?:о|е|і|ий|а)|Додаток(?:\s*(?:№\s*)?\d+(?:-\d+)?)?)$/iu.test(l.text.trim())) cand.push({ list: false }); // новий документ — новий перелік
     const m = l.text.trim().match(BARE_SECTION_RE);
     if (!m) continue;
     // «I. Для дітей - 1 відсоток;» — рядок переліку: і «III. Для інших осіб:» після нього (до певного заголовка) — той самий перелік.
@@ -301,14 +302,14 @@ function markBareSections(out) {
   // Певний заголовок з номером v далі в цій самій послідовності (до нового «I. …»).
   const laterSure = (k, v) => {
     for (const x of cand.slice(k + 1)) {
-      if (x.unsure || x.list) continue;
+      if (x.unsure || !x.v) continue;
       if (x.v === v || x.v === 1) return x.v === v;
     }
     return false;
   };
   for (const [k, c] of cand.entries()) {
-    if (c.list) {
-      inList = true;
+    if (!c.v) {
+      inList = c.list;
       continue;
     }
     const last = run[run.length - 1];
