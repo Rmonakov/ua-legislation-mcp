@@ -617,7 +617,7 @@ test('скорочення: акт, до якого воно належить, �
   const rows = resolveAll(findReferences(t, { codes: idx.codes() }).mentions, idx, DICTS);
   const alias = rows.find(({ m }) => m.aliasOf);
   assert.equal(alias.r.state, 'not_found');
-  assert.match(alias.r.reason, /скорочено названий «Закон» \(кілька документів/);
+  assert.match(alias.r.reason, /скорочено названий «Закон» \(законів із такою назвою два: .*№ 922-VIII.* і .*№ 4888-IX/);
 });
 
 test('скорочення: запобіжники — частина іншої згадки, власна назва після слова, «цього Закону», «(надалі – …)», документ після закону', () => {

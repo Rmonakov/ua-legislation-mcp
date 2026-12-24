@@ -39,7 +39,7 @@ export const REPORT_FIELDS = {
   mention: {
     kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
     elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»', elementsDigits: '—', elementsStray: '—', elementsStrayNote: '«число … не перевірено»', unsure: '«не розпізнав» (причина — в reason)',
-    elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
+    elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—', gazette: '—',
   },
   // check_references: який це акт
   resolved: { state: '«не розпізнав»', doc: '—', via: '«Скорочені назви актів»', candidates: '«можливо: …»', reason: '«не розпізнав»', issues: '«Виправити» або «Реєстрація в Мін’юсті»' },
@@ -1397,7 +1397,7 @@ export function projectView(res) {
     const base = references.indexDate ? `. Перелік документів бази — станом на ${fmtDate(references.indexDate.replace(/-/g, ''))}: новіших актів у ньому ще немає` : '';
     addSelf({
       kind: 'unresolved', lines: uniq(unknown.map(({ m }) => m.line)), title: 'Акти, які сервер не розпізнав',
-      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${r.candidates?.length ? ` (можливо: ${firstOf(r.candidates.map((d) => inQuotes(d.title, 70)), 2)})` : ''}`, (x) => x.m.line) + base,
+      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${r.candidates?.length ? ` (можливо: ${firstOf(uniq(r.candidates.map((d) => inQuotes(d.title, 70))), 2)})` : ''}`, (x) => x.m.line) + base,
       all: unknown.map(({ m, r }) => ({ line: m.line, mention: m.raw, reason: r.reason })),
     });
   }

@@ -774,6 +774,11 @@ function readIssuer(t) {
   return { issuer: words.slice(0, capCount).join(' '), len: lastCapEnd };
 }
 
+// Перше опублікування закону після його назви: «(Відомості Верховної Ради України, 2023 р., № 72, ст. 249)». Рік відрізняє два закони з
+// тією самою назвою — старий і новий (check-references.js, sameTitleLaw).
+const GAZETTE_AT = /^\s*\(\s*(?:Відомост\p{L}*\s+Верховної\s+Ради(?:\s+(?:України|УРСР|Української\s+РСР))?(?:\s*\(ВВР\))?|ВВР)\s*,?\s*((?:19|20)\d{2})(?!\d)/iu;
+const gazetteYear = (text, at) => Number(text.slice(at, at + 200).match(GAZETTE_AT)?.[1]) || null;
+
 function readRequisites(text, at, { issuer: withIssuer = true } = {}) {
   const r = { date: null, num: null, title: null, minjust: null, issuer: null, end: at };
   let pos = at;
@@ -1129,7 +1134,7 @@ const ALIAS_ABBR = /^(?=(?:[^\p{Lu}]*\p{Lu}){2})\p{Lu}\p{L}{1,6}$/u;
  *   Регламент КМУ за назвою, unsure — і згадки, акт яких визначити не можна (mention.unsure — чому); усі три — для check_references.
  * @returns {{mentions: Array, selfRefs: Array, drafts: Array, euActs: Array, text: string, lineAt: (pos:number)=>number}}
  *   text — текст після prepareText (у його координатах start/end згадок), lineAt — номер рядка вихідного тексту за позицією в text
- *   mention: {kind, start, end, line, raw, issuer, date, num, title, minjust, elements, elementsRaw, anaphor, aliasOf?, codeCandidates?}
+ *   mention: {kind, start, end, line, raw, issuer, date, num, title, minjust, elements, elementsRaw, anaphor, aliasOf?, codeCandidates?, gazette? — рік «Відомостей»}
  */
 const KMU_REGULATION = /(?<![\p{L}])Регламент(?:у|ом|і)?\s+(?:Кабінету\s+Міністрів\s+України|КМУ|Кабміну)(?![\p{L}])/gu;
 const KMU_REGULATION_NREG = '950-2007-п';
@@ -1318,7 +1323,8 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       continue;
     }
     const issuer = kind === 'law' ? null : req.issuer;
-    const first = addMention({ kind, end: req.end, issuer, date: req.date, num: req.num, title: req.title, minjust: req.minjust }, kindStart);
+    const gazette = kind === 'law' && req.title ? gazetteYear(text, req.end) : null;
+    const first = addMention({ kind, end: req.end, issuer, date: req.date, num: req.num, title: req.title, minjust: req.minjust, ...(gazette && { gazette }) }, kindStart);
     if (first) kindMentions.push({ m: first, kindStart });
     let pos = req.end;
     // «постанов Кабінету Міністрів України від … № 1500 і від … № 205» — ще одні реквізити того самого виду й видавця.
@@ -1347,6 +1353,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       mentions.push({
         kind, start: s, end: pos + q.end, line: lineOf(text, s), raw: t.slice(sep[0].length, q.end),
         issuer: null, date: null, num: null, title: q.title, minjust: null, elements: [], elementsRaw: '', anaphor: false,
+        ...(kind === 'law' && gazetteYear(text, pos + q.end) ? { gazette: gazetteYear(text, pos + q.end) } : {}),
       });
       pos += q.end;
     }

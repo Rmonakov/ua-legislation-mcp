@@ -134,9 +134,10 @@ const reqLabel = (date, num) => [date ? `від ${fmtDate(date)}` : '', num ? `�
 
 /**
  * Визначає документ для згадки за реквізитами.
+ * twins — розрізняти закони з тією самою назвою (лише check_references; розбір змін року «Відомостей» ще не читає).
  * @returns {{state: 'found'|'ambiguous'|'not_found', doc?, via?, candidates?, reason?, issues: string[]}}
  */
-export function resolveMention(m, index, dicts) {
+export function resolveMention(m, index, dicts, { twins = false } = {}) {
   const types = KIND_TYPES[m.kind];
   const typeOk = (d) => !types || !d.types.length || d.types.some((t) => types.includes(t));
   const issuerOk = (d) => issuerMatches(d, m.issuer, dicts) !== false;
@@ -184,6 +185,10 @@ export function resolveMention(m, index, dicts) {
     list = narrow(list, issuerOk);
     if (m.date) list = narrow(list, dateOk);
     if (m.num) list = narrow(list, numOk);
+    if (twins && m.kind === 'law' && !m.date && !m.num && list.length > 1) {
+      const { doc, laws, reason } = sameTitleLaw(list, m.gazette);
+      return doc ? found(doc, 'title') : many(laws, reason);
+    }
     list = preferActive(list);
     if (list.length === 1) return found(list[0], 'title');
     if (list.length > 1) return many(list, 'кілька документів з такою назвою');
@@ -205,6 +210,31 @@ export function resolveMention(m, index, dicts) {
 }
 
 /** Розбіжності реквізитів у тексті з переліком документів. */
+/**
+ * Кілька законів з тією самою назвою («Про …» 2001 року і новий, 2023-го, ухвалений йому на заміну) → {doc} або {laws, reason}: з тексту не
+ * видно, котрий. Рік «Відомостей Верховної Ради» — рік опублікування: закон того самого чи попереднього року, інакше (нова редакція старого
+ * закону) — найближчий попередній. Без року — єдиний чинний; є ще чинний чи такий, що набирає чинності, — сервер не вгадує.
+ */
+function sameTitleLaw(list, year) {
+  const adopted = (d) => Math.min(...d.organs.map((o) => Number(String(o.date).slice(0, 4))).filter(Boolean));
+  if (year) {
+    const before = list.filter((d) => adopted(d) <= year);
+    const near = before.filter((d) => adopted(d) >= year - 1);
+    const latest = before.filter((d) => adopted(d) === Math.max(...before.map(adopted)));
+    const picked = near.length ? near : latest;
+    if (picked.length === 1) return { doc: picked[0] };
+    // Обидва могли бути опубліковані того року: вибираємо лише з них.
+    if (picked.length) list = picked;
+  }
+  const best = preferActive(list);
+  const laws = [...best, ...(rank(best[0]) === 0 ? list.filter((d) => d.status === 2) : [])].sort((a, b) => adopted(a) - adopted(b));
+  if (laws.length === 1) return { doc: laws[0] };
+  const name = (d) => `${reqLabel(String(d.organs[0]?.date || ''), d.organs[0]?.num)} (${statusLabel(d.status).toLowerCase()})`;
+  const count = laws.length === 2 ? 'два' : String(laws.length);
+  const why = year ? `; за роком «Відомостей Верховної Ради» (${year}) котрий із них, не видно` : '';
+  return { laws, reason: `законів із такою назвою ${count}: ${laws.slice(0, 3).map(name).join(laws.length === 2 ? ' і ' : ', ')}${laws.length > 3 ? ` та ще ${laws.length - 3}` : ''}${why}. Допишіть дату й номер закону` };
+}
+
 function requisiteIssues(m, d) {
   const issues = [];
   if (m.codeCandidates) return issues;
@@ -256,7 +286,7 @@ export function resolveAll(mentions, index, dicts) {
         ? { state: 'found', doc: prev.doc, via: 'context', issues: [] }
         : { state: 'not_found', reason: 'не вдалося визначити, на який акт вказує «зазначений»', issues: [] };
     } else {
-      r = resolveMention(m, index, dicts);
+      r = resolveMention(m, index, dicts, { twins: true });
     }
     if (r.state === 'found' && !m.anaphor && !m.aliasOf) lastByKind[m.kind] = r;
     byMention.set(m, r);
