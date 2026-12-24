@@ -43,6 +43,8 @@ export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 
           resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks), wireBytes: Number(res.headers['content-length']) || size }),
         );
         stream.on('error', reject);
+        // Зв'язок обірвано посеред стиснутої відповіді: розпакувальник про це не дізнається, і без цього рядка запит (а з ним черга) завис би назавжди.
+        if (stream !== res) res.on('error', reject);
       },
     );
     req.setTimeout(timeoutMs, () => req.destroy(new Error(`Тайм-аут ${Math.round(timeoutMs / 1000)} с`)));

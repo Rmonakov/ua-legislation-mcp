@@ -142,6 +142,13 @@ function portal(w, { paceMs = 0, fail = null } = {}) {
   };
 }
 
+/** Портал не відповідає: усі картки — зі збережених копій (позначка savedCopy, як її ставить RadaClient). */
+function savedPortal(w) {
+  const base = portal(w);
+  const at = Date.UTC(2026, 11, 22, 10);
+  return { ...base, getCard: async (n) => ({ ...(await base.getCard(n)), savedCopy: { savedAt: at, indexDate: at, feedDate: at, noIndex: false } }) };
+}
+
 const common = (w, client) => ({ client, index: indexOf(w), dicts: DICTS, now: () => client.clock.t });
 async function check(w, text, { table = null, date = null, client = portal(w), linksState = 'ready', budgetMs = 40000 } = {}) {
   const v = projectView(await checkProject({ ...common(w, client), text, table, date, links: w.links, linksState, budgetMs }));
@@ -1068,6 +1075,7 @@ test('нове поле в елементі, зміні, цитаті, акті 
   for (const [w, text, o] of [
     [REGISTER, REGISTER_PROJECT, { table: REGISTER_TABLE }], [SAMPLES, MIXED, { table: MIXED_TABLE }], [CAVEATS, WITH_CAVEATS], [CAVEATS, QUOTES], [SAMPLES, MIXED, { date: '20251001' }], [SAMPLES, MIXED, { date: '20200101' }],
     [SAMPLES, MIXED, { client: portal(SAMPLES, { paceMs: 6000 }), budgetMs: 10000 }], [SAMPLES, MIXED, { client: portal(SAMPLES, { fail: () => new RadaError('network', 'немає зв’язку') }) }],
+    [SAMPLES, MIXED, { client: savedPortal(SAMPLES), table: MIXED_TABLE }], [CAVEATS, WITH_CAVEATS, { client: savedPortal(CAVEATS) }],
     [CAVEATS, [ORDER_HEAD, '1) пункт 4 виключити.', 'У зв’язку з цим пункти 5–12 вважати відповідно пунктами 4–11;', '2) пункт 20 виключити;', '3) пункт 5 переставити;', '4) у пункті 10 слова «немає таких» виключити.'].join('\n')],
   ]) {
     for (const [kind, list] of Object.entries(recordsOf(await run(w, text, o)))) for (const x of list) for (const k of Object.keys(x)) (seen[kind] ||= new Set()).add(k);

@@ -92,7 +92,7 @@ test('другого повтору немає: дві помилки поспі
     assert.equal(e.status, 502, 'код останньої відповіді');
     assert.equal(e.retried, true);
     assert.deepEqual(e.doc, { nreg: '1315-18', edition: '20250828' });
-    assert.equal(e.message, 'Портал повернув помилку HTTP 502, повторний запит теж не вдався.');
+    assert.equal(e.message, 'Портал повернув помилку HTTP 502, повторний запит теж не вдався. Збереженого тексту цієї редакції на сервері немає.');
     return true;
   });
   assert.equal(count(TEXT), 2);
@@ -186,10 +186,10 @@ test('get_act_text: повтор не вдався — код, «не означ
   const r = await s.call('get_act_text', { nreg: '1315-18', article: '23' });
   assert.equal(r.isError, true);
   assert.equal(textOf(r), [
-    'Портал Ради відповів помилкою HTTP 500. Сервер повторив запит один раз, але портал знову відповів помилкою. Офіційних даних не отримано.',
+    'Збій на боці порталу Ради; сервер справний. Портал відповів помилкою HTTP 500. Сервер повторив запит один раз, але портал знову відповів помилкою. Офіційних даних не отримано. Збереженого тексту цієї редакції на сервері немає.',
     'Це не означає, що акта чи редакції немає: портал лише не віддав даних.',
-    `Що робити: повторіть запит за кілька хвилин або відкрийте цю редакцію на офіційному сайті самостійно: ${LINK}`,
-    "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
+    `Що робити: відкрийте цю редакцію самі за посиланням ${LINK} і вставте потрібну статтю разом із рядком про редакцію з шапки сторінки («Редакція від …»). Або повторіть запит пізніше.`,
+    "Асистентові: тексту акта з пам'яті не наводьте. Отримане не від сервера позначайте «сервером не перевірено» і, коли портал запрацює, перевірте через check_references.",
   ].join('\n'));
   // Збій минув — той самий виклик дає текст; повтор, що вдався, людина не помічає.
   fake.state.fail[TEXT] = [503];
@@ -205,12 +205,12 @@ test('get_act_text з датою редакції і get_act_card: посила�
   fake.state.fail = { [CARD]: [502, 502, 504, 504] };
   const byDate = textOf(await s.call('get_act_text', { nreg: '1315-18', edition: '19.04.2020' }));
   assert.match(byDate, /HTTP 502\. Сервер повторив запит один раз/);
-  assert.ok(byDate.includes('відкрийте цю редакцію на офіційному сайті самостійно: https://zakon.rada.gov.ua/laws/show/1315-18/ed20200419\n'), byDate);
+  assert.ok(byDate.includes('відкрийте цю редакцію самі за посиланням https://zakon.rada.gov.ua/laws/show/1315-18/ed20200419 і вставте'), byDate);
   // Картки не отримано, тож дату назвала лише людина — сервер не вдає, що така редакція є.
   assert.match(byDate, /^Це не означає, що акта чи редакції немає: .+ Чи є в акта редакція від 19\.04\.2020, сервер перевірити не зміг\.$/m);
   const card = textOf(await s.call('get_act_card', { nreg: '1315-18' }));
   assert.match(card, /HTTP 504/);
-  assert.ok(card.includes('відкрийте акт на офіційному сайті самостійно: https://zakon.rada.gov.ua/laws/show/1315-18\n'), card);
+  assert.ok(card.includes('відкрийте акт самі за посиланням https://zakon.rada.gov.ua/laws/show/1315-18 і вставте'), card);
   await s.close();
 });
 
@@ -284,7 +284,7 @@ test('get_act_text з element: текст майбутньої редакції 
   fake.state.fail[future] = [500, 500];
   const t = textOf(await s.call('get_act_text', { nreg: '1315-18', element: 'частина перша статті 23' }));
   assert.equal(count(future), 2);
-  assert.match(t, /не вдалося перевірити \(Портал повернув помилку HTTP 500, повторний запит теж не вдався\.\)/);
+  assert.match(t, /не вдалося перевірити \(Портал повернув помилку HTTP 500, повторний запит теж не вдався\. Збереженого тексту цієї редакції на сервері немає\.\)/);
   assert.doesNotMatch(t, /цього елемента в редакції немає/);
   await s.close();
 });
@@ -330,7 +330,7 @@ test('check_references: портал відмовив — «не вдалося 
   const v = reportView(await checkReferences({ text: REFS, ...w, budgetMs: 40000, now: () => w.clock.t }));
   const law = v.items.find((x) => x.nreg === '1315-18');
   assert.match(law.elements, /не вдалося перевірити$/);
-  assert.ok(law.issues.includes('не вдалося перевірити: Портал повернув помилку HTTP 500, повторний запит теж не вдався.'), law.issues.join('\n'));
+  assert.ok(law.issues.includes('не вдалося перевірити: Портал повернув помилку HTTP 500, повторний запит теж не вдався. Збереженого тексту цієї редакції на сервері немає.'), law.issues.join('\n'));
   assert.equal(count(TEXT), 2, 'один повтор');
   assert.equal(v.summary.elements.missing, 0, 'неперевірене не рахується як «немає»');
   assert.ok(v.summary.elements.unchecked >= 1);
@@ -355,7 +355,7 @@ test('check_references: повтор — лише в межах часу; не �
   failing(CARD, TEXT, REG_CARD);
   const v = reportView(await checkReferences({ text: REFS, ...w, budgetMs: 5000, now: () => w.clock.t }));
   assert.equal(w.clock.starts.length, 1);
-  assert.ok(v.items.some((x) => x.issues.includes('не вдалося перевірити: Портал повернув помилку HTTP 500.')), JSON.stringify(v.items.map((x) => x.issues)));
+  assert.ok(v.items.some((x) => x.issues.includes('не вдалося перевірити: Портал повернув помилку HTTP 500. Збереженої копії цього акта на сервері немає.')), JSON.stringify(v.items.map((x) => x.issues)));
 });
 
 test('документ, згаданий цілком (#184): повтор заради його назви — теж лише в межах часу', async () => {

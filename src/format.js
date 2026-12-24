@@ -1,4 +1,5 @@
 import { SITE_BASE } from './config.js';
+import { copyHead, copyMark, statusByCard } from './saved-copy.js';
 
 /** Довідник станів документа (#stan) бази «Законодавство України». */
 export const STATUS_LABELS = {
@@ -225,10 +226,13 @@ export function summarizeCard(card, { dicts = null, today = todayYmd() } = {}) {
     }))
     .filter((b) => b.number && b.number !== '0');
 
+  // Портал не відповідає, і картку взято зі збереженої копії: позначка — у самому статусі, тож «Чинний» без неї не покаже жоден інструмент.
+  const copy = card.savedCopy || null;
   return {
     nreg: card.nreg,
     title: String(card.nazva ?? '').trim(),
-    status: { code: Number(card.status ?? 0), label: statusLabel(card.status) },
+    status: { code: Number(card.status ?? 0), label: `${statusLabel(card.status)}${copyMark(copy)}` },
+    ...(copy && { copy }),
     number: (card.orgnum ?? '').toString().trim() || null,
     adopted: card.orgdat ? String(card.orgdat) : null,
     currentEdition: current,
@@ -249,10 +253,10 @@ export function summarizeCard(card, { dicts = null, today = todayYmd() } = {}) {
 }
 
 export function cardToText(s) {
-  const lines = [];
+  const lines = s.copy ? copyHead(s) : [];
   lines.push(s.title || '(без назви)');
   lines.push(`nreg: ${s.nreg}`);
-  lines.push(`Статус: ${s.status.label}`);
+  lines.push(`Статус: ${statusByCard(s)}`);
   if (s.types.length) lines.push(`Вид: ${s.types.join(', ')}`);
   if (s.publisher) lines.push(`Видавник: ${s.publisher}`);
   const adopted = [s.adopted ? `від ${fmtDate(s.adopted)}` : null, s.number ? `№ ${s.number}` : null].filter(Boolean);
@@ -265,7 +269,7 @@ export function cardToText(s) {
     for (const p of s.publications) lines.push(`  • ${publicationLabel(p)}`);
   }
   if (s.currentEdition) {
-    let line = `Поточна редакція: від ${fmtDate(s.currentEdition)}`;
+    let line = `Поточна редакція${copyMark(s.copy)}: від ${fmtDate(s.currentEdition)}`;
     if (s.currentBasis) line += `, підстава ${basisLabel(s.currentBasis)}`;
     lines.push(line);
   }

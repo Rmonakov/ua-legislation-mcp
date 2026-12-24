@@ -8,6 +8,7 @@ import { checkAmendments } from './check-amendments.js';
 import { COLUMN_NEW, COLUMN_OLD } from './compare-table.js';
 import { fmtDate, siteLink } from './format.js';
 import { KIND_LABEL } from './references.js';
+import { copiedAct, copiesLine, copyCount, copyMark, copyView, fullCopies } from './saved-copy.js';
 import { comparableText, displayNum, locate, nodePath } from './structure.js';
 
 export const NOT_PRESENT = 'Положення відсутнє';
@@ -552,11 +553,12 @@ export function tableReportView(rep) {
   }
   for (const { ins, r, nreg } of rep.results) {
     const a = nreg ? rep.acts.get(nreg) : null;
+    const copy = a?.results && a.summary?.copy ? { copy: copyView(a.summary.copy) } : {}; // портал не відповідає: застосовано до копії
     // Застосовано, але сервер має зауваження (як у check_amendments): у таблиці зміна є — зауваження під таблицею.
-    if (r.status === 'ok' && r.problems?.length) remarks.push({ n: ins.n, line: ins.line, element: r.ref || r.path || (ins.target ? toRef(ins.target) : ''), problems: r.problems });
+    if (r.status === 'ok' && r.problems?.length) remarks.push({ n: ins.n, line: ins.line, element: r.ref || r.path || (ins.target ? toRef(ins.target) : ''), problems: r.problems, ...copy });
     if (ins.op === 'renumber' && r.status === 'ok') continue;
     if (a?.table && r.status !== 'ok' && ins.op !== 'renumber' && !a.table.unplaced.includes(ins.n)) {
-      notMade.push({ n: ins.n, line: ins.line, element: r.ref || r.path || (ins.target ? toRef(ins.target) : ''), label: r.label || r.status, problems: r.problems || [] });
+      notMade.push({ n: ins.n, line: ins.line, element: r.ref || r.path || (ins.target ? toRef(ins.target) : ''), label: r.label || r.status, problems: r.problems || [], ...copy });
     } else if (r.status !== 'ok') {
       unplaced.push({ n: ins.n, line: ins.line, instruction: short(ins.raw, 200).replace(/[\s.;:,]+$/u, ''), label: r.label || r.status, problems: r.problems || [], notChecked: r.status === 'not_checked' });
     }
@@ -581,11 +583,14 @@ export function tableReportView(rep) {
         error: f.error,
       })),
       moreFuture: (a.future || []).some((f) => f.more),
+      ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
     });
   }
+  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results, noEdition: a.noEdition })).filter(Boolean);
   return {
     title: rep.title || null,
     date: rep.date,
+    ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: fullCopies(copied), applied: rep.results.filter((x) => x.r.status === 'ok' && rep.acts.get(x.nreg)?.summary?.copy).length } }),
     total: rep.results.length,
     // Застосовано — зокрема «вважати відповідно …» (у таблиці — новий номер).
     applied: rep.results.filter((x) => x.r.status === 'ok').length,
@@ -606,7 +611,7 @@ const short = (s, n = 140) => {
 const cellOf = (paras) => paras.join('<br>');
 
 export function tableReportText(v) {
-  const out = [];
+  const out = v.copies ? [v.copies.line, ''] : [];
   out.push('ПОРІВНЯЛЬНА ТАБЛИЦЯ', `до проєкту ${v.title ? v.title.replace(/^проєкту\s+/iu, '') : 'акта'}`, '');
   const rows = v.blocks.reduce((s, b) => s + b.rows.length, 0);
   if (!rows) {
@@ -624,7 +629,7 @@ export function tableReportText(v) {
     const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося отримати текст: ${a.error}` : 'редакції на дату немає';
     out.push(`• ${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}; ${ed}`);
   }
-  out.push('', `Змін у тексті: ${v.total}; застосовано й показано в таблиці: ${v.applied}.`);
+  out.push('', `Змін у тексті: ${v.total}; застосовано й показано в таблиці: ${v.applied}${copyCount(v.copies?.applied)}.`);
   if (v.notMade.length) {
     out.push('', `${NOT_MADE} (у таблиці позначено — заповніть ці рядки вручну):`);
     // Причина, що вже містить підпис («перевірте, чи це той документ: …», #168), — без повтору і з назвами повністю.
@@ -633,12 +638,12 @@ export function tableReportText(v) {
       // Помилка в документі «перевірте, чи це той документ»: застереження (останнє) — повністю, після обрізаної причини.
       const note = !own ? x.problems.find((p) => /^(?:назву прочитано не повністю; )?перевірте, чи це той документ:/u.test(p)) : null;
       const rest = note ? x.problems.filter((p) => p !== note) : x.problems;
-      out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${own ? short(x.problems.join('; '), 700) : `${x.label}${rest.length ? ` — ${short(rest.join('; '), 240)}` : ''}${note ? `; ${short(note, 700)}` : ''}`}`);
+      out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${own ? short(x.problems.join('; '), 700) : `${x.label}${rest.length ? ` — ${short(rest.join('; '), 240)}` : ''}${note ? `; ${short(note, 700)}` : ''}`}${copyMark(x.copy)}`);
     }
   }
   if (v.remarks?.length) {
     out.push('', 'Застосовано, але перевірте (зауваження сервера до цих змін):');
-    for (const x of v.remarks) out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${short(x.problems.join('; '), 240)}`);
+    for (const x of v.remarks) out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${short(x.problems.join('; '), 240)}${copyMark(x.copy)}`);
   }
   const notChecked = v.unplaced.filter((x) => x.notChecked);
   // Зміни до невизначеного акта — один раз, у рядку «Акт не визначено» нижче.
