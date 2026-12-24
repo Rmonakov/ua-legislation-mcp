@@ -55,7 +55,7 @@ export const REPORT_FIELDS = {
   // check_amendments: результат зміни
   change: {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
-    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', remap: '—',
+    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', placeDoubt: 'текст пункту (problems)', remap: '—',
     docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
     shadowApplied: '«їх уже змінює попередня зміна»',
   },
@@ -76,7 +76,7 @@ export const REPORT_FIELDS = {
   },
   amendments: { date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
   amendmentsView: {
-    date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
+    date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', placeWarnings: '«не певен, що це те місце» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
     unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', copies: 'перший рядок і позначки «за збереженою копією»',
   },
   table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', pdfLike: '«скопійована з PDF»' },
@@ -845,7 +845,7 @@ export function projectView(res) {
     addSelf({
       kind: 'check_element', changes: [c.n], lines: [c.line], acts: [c.nreg], title: cap(c.where),
       text: [
-        `зміну можна внести, але сервер не певен, що це той елемент: ${(c.r.problems || []).map((p) => human(p, c)).join('; ')}`,
+        `зміну можна внести, але сервер не певен, що це ${c.r.placeDoubt ? 'те місце' : 'той елемент'}: ${(c.r.problems || []).map((p) => human(p, c)).join('; ')}`,
         c.it.currentText ? `. Чинний текст: ${inQuotes(c.it.currentText, 350)}` : '', c.it.newText ? `. Після зміни: ${inQuotes(c.it.newText, 350)}` : '', unseenTail([c]),
       ].join(''),
     });
