@@ -209,7 +209,6 @@ export function resolveMention(m, index, dicts, { twins = false } = {}) {
   return { state: 'not_found', reason: `${what || 'за наведеними даними'} документ не знайдено`, issues: [] };
 }
 
-/** Розбіжності реквізитів у тексті з переліком документів. */
 /**
  * Кілька законів з тією самою назвою («Про …» 2001 року і новий, 2023-го, ухвалений йому на заміну) → {doc} або {laws, reason}: з тексту не
  * видно, котрий. Рік «Відомостей Верховної Ради» — рік опублікування: закон того самого чи попереднього року, інакше (нова редакція старого
@@ -235,6 +234,7 @@ function sameTitleLaw(list, year) {
   return { laws, reason: `законів із такою назвою ${count}: ${laws.slice(0, 3).map(name).join(laws.length === 2 ? ' і ' : ', ')}${laws.length > 3 ? ` та ще ${laws.length - 3}` : ''}${why}. Допишіть дату й номер закону` };
 }
 
+/** Розбіжності реквізитів у тексті з переліком документів. */
 function requisiteIssues(m, d) {
   const issues = [];
   if (m.codeCandidates) return issues;
