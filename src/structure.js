@@ -947,7 +947,8 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     const last = prev.children[prev.children.length - 1];
     const node = isLetterNum(raw) && last && isLetterNum(last.rawNum) && continuesList(last, raw, excluded) ? last : prev;
     // «а) …; / б) …: / 1) …: / а) …; / б) … . / Абзац. / в) …»: «в)» продовжує і вкладений перелік, і старший — чий абзац, не видно.
-    if (node !== prev && !isLetterNum(prev.rawNum) && olderLetters(parent).some((x) => continuesList(x, raw, excluded))) return;
+    if (node !== prev && (isLetterNum(prev.rawNum) ? continuesList(prev, raw, excluded) : olderLetters(parent).some((x) => continuesList(x, raw, excluded)))) return;
+    if (node !== prev && parent.type === 'point' && letterRestarts(parent, node)) return;
     if (!continuesList(node, raw, excluded) || (isLetterNum(raw) && skippedLetters(node.rawNum, raw).some((x) => !excluded.has(x)))) return;
     moveTail(parent, node, Math.min(prev.cutAt ?? Infinity, node.cutAt ?? Infinity));
   };
@@ -1077,14 +1078,39 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     return 'unsure';
   };
 
-  // Поза статтями: літера raw після відкритого підпункту sub («а)» чи «1)»; item — літера, відкрита під ним) — наступний підпункт пункту, а не
-  // перелік усередині sub (#187). «б) міряє: / а) …» — вкладений перелік. «а) …: / 1) …; / 2) …; / б) …» — «б)» іде за «а)», бо під «2)» літер немає.
-  const letterGoesOut = (sub, item, raw) => {
-    if (isLetterNum(sub.rawNum)) return item ? !continuesList(item, raw, new Set()) : !(raw === 'а' && /:$/.test(sub.lastText || ''));
-    if (item || raw === 'а' || sub.notes.some((x) => excludedPoints(noteText(x)).some((k) => typeof k === 'string'))) return false;
-    const older = sub.parent.children.findLast((x) => x.type === 'subpoint' && isLetterNum(x.rawNum));
-    return Boolean(older) && continuesList(older, raw, new Set());
+  // Поза статтями: чия літера raw після відкритого підпункту sub («а)» чи «1)») з літерою item під ним (#187): 'inner' — перелік усередині sub,
+  // 'outer' — наступний підпункт пункту. «б) міряє: / а) …» — вкладений перелік; «а) …: / 1) …; / 2) …; / б) …» — «б)» іде за «а)». Літера
+  // продовжує обидва переліки («б) …: / а) …; / б) …; / в) …») — дивимося вперед; доказу немає — 'unsure': locate не каже ні «є», ні «немає».
+  const letterPlace = (i, sub, item, raw) => {
+    const own = isLetterNum(sub.rawNum);
+    // Старша літера — остання літера пункту, під якою числа йдуть від «1)»: «г) … / 12) … / 16) …: / а) …» — числа не її, переліку «г)» розбір не впізнав.
+    const kids = sub.parent.children;
+    const senior = own ? sub : olderLetters(sub.parent).findLast((x) => x.parent === sub.parent);
+    const first = senior && kids.slice(kids.indexOf(senior) + 1).find((x) => !isLetterNum(x.rawNum));
+    const older = Boolean(senior) && continuesList(senior, raw, new Set()) && (own || normalizeNum(first?.rawNum) === '1');
+    if (!item) {
+      if (raw === 'а') return own && !/:$/.test(sub.lastText || '') ? 'outer' : 'inner';
+      // «1) …: / {Підпункт "а" підпункту 1 … виключено} / б) …» — перелік під «1)», якщо примітка не називає самого пункту.
+      const gone = sub.notes.filter((x) => excludedPoints(noteText(x)).some(isLetterNum));
+      return own || (older && gone.every((x) => letterOf(x, sub.parent))) ? 'outer' : 'inner';
+    }
+    if (!continuesList(item, raw, new Set())) return own || older ? 'outer' : 'inner';
+    if (!older) return 'inner';
+    for (let j = i + 1; j < lines.length && ['text', 'meta'].includes(lines[j].kind) && !isDocStart(lines, j); j++) {
+      const t = lines[j].text.trim();
+      if (!t || lines[j].kind === 'meta' || lines[j].quoted) continue;
+      const letter = latin.get(j) || t.match(LETTER_RE)?.[1];
+      const num = t.match(POINT_RE)?.[1];
+      if (letter === raw || (num && !own && Number(num) === Number(sub.rawNum) + 1)) return 'inner'; // «в)» є ще раз; «1) …: / в) … / 2) …»
+      if (num || letter === 'а' || PARA_RE.test(t)) break;
+    }
+    return 'unsure';
   };
+  // «{Підпункт "а" пункту 4 виключено …}» — літера самого пункту point.
+  const letterOf = (note, point) => namesNode(noteOwners(noteText(note)).slice(1).reverse(), point);
+  // Після літери last (під «1)») виключено літеру самого пункту або ту, що під «1)» уже була: далі — новий перелік пункту.
+  const letterRestarts = (point, last) => [...point.notes, ...last.parent.notes, ...last.notes].some((x) => x.n > last.lineStart
+    && excludedPoints(noteText(x)).some((k) => isLetterNum(k) && (alreadyListed(last, k) || letterOf(x, point))));
 
   // Поза статтями: «2) …: / а) … . / Абзац. / б) …» — абзац закрив «2)», але «б)» продовжує «а)» саме під ним (#187): відкриваємо «2)» знову.
   // Лише коли абзаци вже стали абзацами «а)» (adoptBetween) і жодна старша літера пункту на «б)» не претендує.
@@ -1095,7 +1121,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     if (parent.items[parent.items.length - 1].node !== sub) return parent;
     const excluded = new Set([...parent.notes, ...sub.notes, ...last.notes].flatMap((x) => excludedPoints(noteText(x))));
     if (!continuesList(last, raw, excluded) || skippedLetters(last.rawNum, raw).some((x) => !excluded.has(x))) return parent;
-    if (olderLetters(parent).some((x) => continuesList(x, raw, excluded))) return parent;
+    if (letterRestarts(parent, last) || olderLetters(parent).some((x) => continuesList(x, raw, excluded))) return parent;
     chain.push(sub);
     return sub;
   };
@@ -1595,10 +1621,13 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     if ((m = letterLine.match(LETTER_RE)) && chain.some((x) => x.type === 'point')) {
       const item = chain.find((x) => x.type === 'item');
       let parent = popTo((x) => x.type === 'subpoint' || x.type === 'point');
-      if (parent.type === 'subpoint' && letterGoesOut(parent, item, m[1])) parent = popTo((x) => x.type === 'point');
-      adoptBetween(parent, m[1]);
+      const place = parent.type === 'subpoint' ? letterPlace(i, parent, item, m[1]) : null;
+      if (place === 'outer') parent = popTo((x) => x.type === 'point');
+      if (place !== 'unsure') adoptBetween(parent, m[1]);
       parent = numberedOwner(parent, m[1]);
-      addLine(open(parent.type === 'subpoint' ? 'item' : 'subpoint', m[1], l.n, parent), l);
+      const node = open(parent.type === 'subpoint' ? 'item' : 'subpoint', m[1], l.n, parent);
+      if (place === 'unsure') node.unsure = true;
+      addLine(node, l);
       continue;
     }
     // Підзаголовок у порядку чи положенні («Загальні положення», «Склад Реєстру»): короткий, без розділового знака в кінці, далі — пункт.
@@ -2080,7 +2109,9 @@ function findChild(node, step) {
   return { all, found };
 }
 
-const unsureText = (x) => x.unsureTail ? `З тексту не видно, до чого належить рядок без номера після «${displayNum(x.num)})» у «${nodePath(x.parent)}»: до цього підпункту чи до вищого пункту. Перевірте за офіційним текстом` : `З тексту не видно, до чого належить «${displayNum(x.num)})»: це підпункт у «${nodePath(x.parent)}» чи пункт у «${nodePath(x.parent.parent.parent)}». Перевірте за офіційним текстом`;
+/** Пункт частини статті (а не порядку чи положення). */
+const inPart = (point) => point?.parent?.type === 'para';
+const unsureText = (x) => x.unsureTail ? `З тексту не видно, до чого належить рядок без номера після «${displayNum(x.num)})» у «${nodePath(x.parent)}»: до цього підпункту чи до вищого пункту. Перевірте за офіційним текстом` : `З тексту не видно, до чого належить «${displayNum(x.num)})»: це підпункт у «${nodePath(x.parent)}» чи ${inPart(x.parent.parent) ? `пункт у «${nodePath(x.parent.parent.parent)}»` : `у «${nodePath(x.parent.parent)}»`}. Перевірте за офіційним текстом`;
 /** Непевні літери підпункту (nestedLetter): якщо «б)» — може, вже пункт частини, то й «в)» після неї теж. */
 const unsureItems = (sub) => {
   const at = sub.children.findIndex((x) => x.unsure);
@@ -2100,7 +2131,8 @@ function unsureIn(node) {
     const before = x.parent.children.slice(0, Math.max(0, x.parent.children.indexOf(x))).flatMap(unsureItems);
     if (before.length) return before[0];
   }
-  const subs = node.type === 'point' ? node.children : node.type === 'subpoint' ? [node] : [];
+  // Поза статтями пункт сам певен: непевна літера в будь-якому разі всередині нього.
+  const subs = node.type === 'point' && inPart(node) ? node.children : node.type === 'subpoint' ? [node] : [];
   return subs.flatMap((s) => s.children).find((x) => x.unsure) || null;
 }
 
@@ -2609,7 +2641,9 @@ function locateIn(scopeNode, steps) {
       }
     }
     // «Пункт «б» статті 28» без частини: в одній частині «б)» є, а в іншій — непевна: теж «неоднозначно».
-    const unsure = step.type === 'point' && found.length < 2 ? unsureLetters(cur, step) : [];
+    // Так само «підпункт «в» пункту 9» поза статтями: «в)» може бути й під «б)» (letterPlace).
+    const outside = step.type === 'subpoint' && cur.type === 'point' && !inPart(cur);
+    const unsure = found.length > 1 ? [] : step.type === 'point' ? unsureLetters(cur, step) : outside ? cur.children.flatMap(unsureItems).filter((x) => normalizeNum(x.num) === normalizeNum(step.num)) : [];
     if (found.length === 1 && !unsure.length) {
       cur = found[0];
       continue;
