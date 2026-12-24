@@ -3178,10 +3178,12 @@ export function lostSup(doc, ref, { title = null, digits = [], absentOnly = fals
     for (const x of xs) attempt(new Map([[i, x]]));
     for (let j = i + 1; j < options.length; j++) for (const x of xs) for (const y of options[j]) attempt(new Map([[i, x], [j, y]]));
   });
-  // Перевірка змін шукає крапковий номер сама (dottedSupHits) — підказка потрібна лише посиланням.
-  if (!hits.length && absentOnly) {
-    const alt = own.at(-1).found ? null : fusedArticle(doc, parsed, title);
-    if (alt) hits.push({ path: alt.loc.path, count: alt.loc.count, sign: false, changed: [alt.read] });
+  // «Пункт 421.2 статті 421» → 42¹.2. changed — останній крок посилання, як і в dottedSupHits (перевірка змін шукає крапковий номер ще й сама):
+  // інакше для «абзацу другого пункту 421.1» той самий елемент названо було б двічі.
+  const fused = hits.length || own.at(-1).found ? null : fusedArticle(doc, parsed, title);
+  if (fused) {
+    const last = steps.at(-1) === fused.step ? fused.read : steps.at(-1);
+    return { label: supVariantsLabel([{ changed: [fused.read] }]), hits: [{ path: fused.loc.path, count: fused.loc.count, sign: false, changed: [last] }], byDigits: [], rest: '' };
   }
   if (!hits.length) return null;
   const near = hits.filter((h) => h.sign);
