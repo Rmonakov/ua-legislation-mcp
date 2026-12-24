@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Draft, applyAll, nodeLines, parseInstructions } from '../src/amendments.js';
-import { checkAmendments, reportView } from '../src/check-amendments.js';
+import { checkAmendments, reportText as amendmentsText, reportView } from '../src/check-amendments.js';
 import { compareBlock, parseTable } from '../src/compare-table.js';
 import { IndexStore } from '../src/index-store.js';
 import { buildRows, makeComparisonTable, tableReportText, tableReportView } from '../src/make-table.js';
@@ -177,10 +177,15 @@ test('таблиця: незастосовану зміну не вигадан�
 });
 
 test('таблиця: новий абзац після пункту, за яким є ще пункт, — «Не складено автоматично: … перевірте місце»', async () => {
-  const v = await make(['Внести до Закону України «Про вигадані пасіки» такі зміни:',
-    '1) частину першу статті 2 після пункту 1 доповнити абзацом такого змісту: «Пасіка може бути кочовою.».'].join('\n'));
+  const PLACE = ['Внести до Закону України «Про вигадані пасіки» такі зміни:',
+    '1) частину першу статті 2 після пункту 1 доповнити абзацом такого змісту: «Пасіка може бути кочовою.».'].join('\n');
+  const v = await make(PLACE);
   const [row] = v.blocks[0].rows;
   assert.equal(row.notMade, true);
+  // Так само в check_amendments: окремий розділ, а не «чи це той елемент».
+  const amendments = reportView(await checkAmendments({ text: PLACE, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  assert.equal(amendments.placeWarnings, 1);
+  assert.match(amendmentsText(amendments), /перевірте, чи це той елемент: 0; перевірте місце: 1;[^]*\nПеревірте місце \(зміну можна внести[^]*Чому: після пункту 1 /);
   assert.match(row.right[0], /Не складено автоматично: зміна № 1 — перевірте місце \(після пункту 1 .*стоїть «2\) пасічник/);
   assert.doesNotMatch(row.right.join(' '), /кочовою/);
 });

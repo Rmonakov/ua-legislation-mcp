@@ -251,6 +251,7 @@ export function reportView(rep) {
     // Заголовок документа змін назвав документ лише схоже на назву з постанови (#168) чи з офіційного тексту акта (r.docUnsure, inAct,
     // #172): {head, doc, truncated, inAct?}.
     if (ins.docUnsure || r.docUnsure) it.docUnsure = ins.docUnsure || r.docUnsure;
+    if (r.placeDoubt) it.placeDoubt = true;
     if (r.status === 'check_element') {
       it.currentText = short(r.oldText, SHOW_TEXT);
       it.newText = short(r.newText, SHOW_TEXT);
@@ -280,6 +281,8 @@ export function reportView(rep) {
     warnings: count('check_element'),
     // З них — «перевірте, чи це той документ» (#168, #172).
     docWarnings: rep.results.filter((x) => x.r.status === 'check_element' && (x.ins.docUnsure || x.r.docUnsure)).length,
+    // «Перевірте місце» (#233): елемент той, а куди саме вставити новий абзац, не видно.
+    placeWarnings: rep.results.filter((x) => x.r.placeDoubt && !(x.ins.docUnsure || x.r.docUnsure)).length,
     errors: ['no_element', 'no_words', 'many_words', 'numbering'].reduce((s, st) => s + count(st), 0),
     notChecked: count('not_checked'),
     unrecognizedCount: unrecognized.length,
@@ -377,7 +380,8 @@ export function reportText(v) {
     return out.join('\n');
   }
   const docWarnings = v.docWarnings || 0;
-  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено в цьому виклику: ${v.notChecked}` : ''}${copyCount(v.copies?.items)}.`);
+  const placeWarnings = v.placeWarnings || 0;
+  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено в цьому виклику: ${v.notChecked}` : ''}${copyCount(v.copies?.items)}.`);
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {
@@ -418,9 +422,13 @@ export function reportText(v) {
       out.push(`• ${names}: ${list.length === 1 ? 'зміна' : 'зміни'} № ${list.map((x) => x.n).join(', ')} (${lines.length === 1 ? 'рядок' : 'рядки'} ${lines.join(', ')}).`);
     }
   }
-  const warn = v.items.filter((x) => x.status === 'check_element');
-  if (warn.length) {
-    out.push('', `Перевірте, чи це той елемент (зміна виконується, але сервер не певен, що проєкт мав на увазі саме його${docPairs.size ? ' чи саме цей документ' : ''}):`);
+  const doubted = v.items.filter((x) => x.status === 'check_element');
+  for (const [warn, head] of [
+    [doubted.filter((x) => !x.placeDoubt), `Перевірте, чи це той елемент (зміна виконується, але сервер не певен, що проєкт мав на увазі саме його${docPairs.size ? ' чи саме цей документ' : ''}):`],
+    [doubted.filter((x) => x.placeDoubt), 'Перевірте місце (зміну можна внести, але куди саме, з тексту змін не видно):'],
+  ]) {
+    if (!warn.length) continue;
+    out.push('', head);
     for (const x of warn) {
       out.push(`• № ${x.n} (рядок ${x.line}) — ${x.element}${x.eId ? ` (${x.eId})` : ''}:`);
       // Причину «не той документ» (першу) сказано вище — тут лише посилання на неї.
