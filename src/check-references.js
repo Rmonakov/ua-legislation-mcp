@@ -8,7 +8,7 @@ import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { fusedSup, locate, lostSup, namesNode, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { descendantsOfType, fusedSup, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -134,9 +134,10 @@ const reqLabel = (date, num) => [date ? `від ${fmtDate(date)}` : '', num ? `�
 
 /**
  * Визначає документ для згадки за реквізитами.
+ * twins — розрізняти закони з тією самою назвою (лише check_references; розбір змін року «Відомостей» ще не читає, наслідки змін — див. resolveAll).
  * @returns {{state: 'found'|'ambiguous'|'not_found', doc?, via?, candidates?, reason?, issues: string[]}}
  */
-export function resolveMention(m, index, dicts) {
+export function resolveMention(m, index, dicts, { twins = false } = {}) {
   const types = KIND_TYPES[m.kind];
   const typeOk = (d) => !types || !d.types.length || d.types.some((t) => types.includes(t));
   const issuerOk = (d) => issuerMatches(d, m.issuer, dicts) !== false;
@@ -184,6 +185,10 @@ export function resolveMention(m, index, dicts) {
     list = narrow(list, issuerOk);
     if (m.date) list = narrow(list, dateOk);
     if (m.num) list = narrow(list, numOk);
+    if (twins && m.kind === 'law' && !m.date && !m.num && list.length > 1) {
+      const { doc, laws, reason } = sameTitleLaw(list, m.gazette);
+      return doc ? found(doc, 'title') : many(laws, reason);
+    }
     list = preferActive(list);
     if (list.length === 1) return found(list[0], 'title');
     if (list.length > 1) return many(list, 'кілька документів з такою назвою');
@@ -205,6 +210,31 @@ export function resolveMention(m, index, dicts) {
 }
 
 /** Розбіжності реквізитів у тексті з переліком документів. */
+/**
+ * Кілька законів з тією самою назвою («Про …» 2001 року і новий, 2023-го, ухвалений йому на заміну) → {doc} або {laws, reason}: з тексту не
+ * видно, котрий. Рік «Відомостей Верховної Ради» — рік опублікування: закон того самого чи попереднього року, інакше (нова редакція старого
+ * закону) — єдиний, ухвалений до того. Без року — єдиний чинний; є ще чинний чи такий, що ще не набрав чинності, — сервер не вгадує.
+ */
+function sameTitleLaw(list, year) {
+  const adopted = (d) => Math.min(...d.organs.map((o) => Number(String(o.date).slice(0, 4))).filter(Boolean));
+  if (year) {
+    const before = list.filter((d) => adopted(d) <= year);
+    const near = before.filter((d) => adopted(d) >= year - 1);
+    const picked = near.length ? near : before;
+    if (picked.length === 1) return { doc: picked[0] };
+    // Кілька могли бути опубліковані того року: вибираємо лише з них.
+    if (picked.length) list = picked;
+  }
+  const best = preferActive(list);
+  const early = year && list.every((d) => adopted(d) > year); // рік раніший за всі закони — жоден не підходить
+  const laws = (early ? [...list] : [...best, ...(rank(best[0]) === 0 ? list.filter((d) => d.status === 2 || d.status === 6) : [])]).sort((a, b) => adopted(a) - adopted(b));
+  if (laws.length === 1) return { doc: laws[0] };
+  const name = (d) => `${reqLabel(String(d.organs[0]?.date || ''), d.organs[0]?.num)} (${statusLabel(d.status).toLowerCase()})`;
+  const count = laws.length === 2 ? 'два' : String(laws.length);
+  const why = year ? `; за роком «Відомостей Верховної Ради» (${year}) котрий із них, не видно` : '';
+  return { laws, reason: `законів із такою назвою ${count}: ${laws.slice(0, 3).map(name).join(laws.length === 2 ? ' і ' : ', ')}${laws.length > 3 ? ` та ще ${laws.length - 3}` : ''}${why}. Допишіть дату й номер закону` };
+}
+
 function requisiteIssues(m, d) {
   const issues = [];
   if (m.codeCandidates) return issues;
@@ -235,29 +265,33 @@ export function editionAt(editions, date) {
 
 /**
  * Визначає документи для всіх згадок: власні реквізити, «зазначений …» (попередня згадка того самого виду),
- * скорочення «(далі – Закон № 771)» (згадка, після якої його визначено).
+ * скорочення «(далі – Закон № 771)» (згадка, після якої його визначено). Згадка з unsure — акта не видно з самого тексту.
+ * twins — розрізняти закони з тією самою назвою (resolveMention): для check_references. Наслідки змін шукають згадки змінюваного акта в
+ * інших актах — там згадку лише за назвою не відкидаємо, інакше посилання мовчки зникло б.
  * @returns {Array<{m, r}>}
  */
-export function resolveAll(mentions, index, dicts) {
+export function resolveAll(mentions, index, dicts, { twins = false } = {}) {
   const rows = [];
   const lastByKind = {};
   const byMention = new Map();
   for (const m of mentions) {
     let r;
-    if (m.aliasOf) {
+    if (m.unsure) r = { state: 'not_found', reason: m.unsure, issues: [] };
+    else if (m.aliasOf) {
       const t = byMention.get(m.aliasOf);
       r = t?.state === 'found'
         ? { state: 'found', doc: t.doc, via: 'alias', issues: [] }
         : { state: 'not_found', reason: `не вдалося визначити акт, скорочено названий «${m.aliasName}»${t?.reason ? ` (${t.reason})` : ''}`, issues: [] };
     } else if (m.anaphor) {
       const prev = lastByKind[m.kind];
-      r = prev
+      r = prev?.state === 'found'
         ? { state: 'found', doc: prev.doc, via: 'context', issues: [] }
-        : { state: 'not_found', reason: 'не вдалося визначити, на який акт вказує «зазначений»', issues: [] };
+        : { state: 'not_found', reason: `не вдалося визначити, на який акт вказує «зазначений»${prev?.reason ? ` (${prev.reason})` : ''}`, issues: [] };
     } else {
-      r = resolveMention(m, index, dicts);
+      r = resolveMention(m, index, dicts, { twins });
     }
-    if (r.state === 'found' && !m.anaphor && !m.aliasOf) lastByKind[m.kind] = r;
+    // «Зазначений Закон» — останній названий, навіть якщо котрий він, не видно: елемента іншого закону не перевіряємо.
+    if ((r.state === 'found' || (twins && r.state === 'ambiguous')) && !m.anaphor && !m.aliasOf) lastByKind[m.kind] = r;
     byMention.set(m, r);
     rows.push({ m, r });
   }
@@ -284,6 +318,38 @@ function lostSupNote(doc, ref, { title, digits = [], error }) {
   const torn = lost.byDigits.map((d) => `«${d}»`).join(', ');
   const why = torn ? `біля посилання в тексті окремо стоїть ${torn} — схоже, це маленька цифра номера` : 'схоже, у тексті загублено маленьку цифру номера або її злито з номером';
   return { label: lost.label, error: `Можливо, ${lost.label}: ${why}. За номером, як його написано, — ${error.charAt(0).toLowerCase()}${error.slice(1)}${lost.rest ? ` З іншою маленькою цифрою такий елемент є ще тут: ${lost.rest}.` : ''} Звірте з оригіналом документа` };
+}
+
+const LAW_KINDS = ['law', 'code', 'constitution'];
+const DIVISIONS = { book: 'книги', section: 'розділи', subsection: 'підрозділи', chapter: 'глави', paragraph: 'параграфи' };
+
+/**
+ * Елемента немає, але з тексту не видно, що саме чи в якому акті шукати, тож «немає» було б неправдою → {unclear: коротко, error}, інакше null:
+ * - «частиною другою Закону …» — не названо статті (у законі зі статтями частини й пункти — у них);
+ * - «пункт 3 розділу II Закону», а в розділі II закону, скорочено названого «Закон», самі статті (або розділів у ньому немає зовсім), і в тексті
+ *   вище названо й інші закони: можливо, мова про інший. Є такі самі елементи з іншими номерами — помилка в номері, тобто «немає».
+ */
+function unclearRef(doc, row, ref, loc, rows) {
+  const { m, r } = row;
+  if (!LAW_KINDS.includes(m.kind)) return null;
+  const { ok, steps } = parseReference(ref);
+  if (!ok || steps.some((s) => ['article', 'attachment', 'body', 'note'].includes(s.type))) return null;
+  if (!steps.some((s) => s.type in DIVISIONS)) {
+    return descendantsOfType(doc.root, 'article').length
+      ? { unclear: 'не названо статті', error: 'Не названо статті (чи розділу), у якій шукати: частини, пункти й абзаци тут — у статтях. Допишіть номер статті або звірте вручну.' }
+      : null;
+  }
+  if (!(m.anaphor || (m.aliasOf && !/[\s\d]/u.test(m.aliasName))) || !loc.at) return null;
+  const next = steps[loc.at.type === 'body' ? 0 : steps.findIndex((s) => s.type === loc.at.type) + 1];
+  if (!next || !descendantsOfType(loc.at, 'article').length || descendantsOfType(loc.at, next.type).length) return null;
+  // Закон, якого сервер не знайшов у базі, — теж інший закон.
+  const others = rows.slice(0, rows.indexOf(row)).some((x) => x.m.kind === m.kind && (x.r.state === 'found' ? x.r.doc.nreg !== r.doc.nreg : !x.m.aliasOf && !x.m.anaphor && !x.m.unsure));
+  if (!others) return null;
+  const [what, many] = m.kind === 'code' ? ['кодекс', 'кодекси'] : ['закон', 'закони'];
+  const unclear = `не вдалося визначити, про який ${what} мова`;
+  const there = loc.at.type === 'body' ? `${DIVISIONS[next.type] || 'пункти'} там не виділено` : `у «${nodePath(loc.at)}» там самі статті`;
+  const by = m.anaphor ? 'найближчий названий вище —' : `за скороченням «${m.aliasName}» це`;
+  return { unclear, error: `Не вдалося визначити, про який ${what} мова: ${by} «${r.doc.title}», але ${there}, а вище в тексті названо й інші ${many}. Звірте, чи не про них мова.` };
 }
 
 /** Скільки текстів за виклик завантажувати лише заради назви затвердженого документа. */
@@ -319,8 +385,8 @@ function nameDocuments(rows, doc) {
 export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, mayOverrun = null, copies = new Copies(), onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
-  const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true });
-  const rows = resolveAll(found.mentions, index, dicts);
+  const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true, unsure: true });
+  const rows = resolveAll(found.mentions, index, dicts, { twins: true });
 
   // Цитати норм: до якої згадки належить кожна (етап 0.2д). Без згадки чи з невизначеним актом — «не перевірено».
   const rowOf = new Map(rows.map((row) => [row.m, row]));
@@ -411,11 +477,14 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             const lost = !loc.found && !loc.unverifiable && !loc.ambiguous ? lostSupNote(doc, ref, { title, digits: row.m.elementsDigits, error: loc.error }) : null;
             if (lost) return { ref, found: false, error: lost.error, unverifiable: true, lostSup: lost.label };
             // Стаття без слова «Стаття» є, але поруч стоїть відірвана цифра, і стаття з нею теж є («2.» і «21.», тобто 2¹): котра — не видно.
-            const near = loc.bare && row.m.elementsDigits?.length ? lostSup(doc, ref, { title, digits: row.m.elementsDigits }) : null;
+            // Так само, коли цифра стоїть між двома посиланнями («пункту 1 та 1 абзацом першим пункту 2», а в акті є й пункт 1¹).
+            const near = loc.found && (loc.bare || row.m.elementsStray) && row.m.elementsDigits?.length ? lostSup(doc, ref, { title, digits: row.m.elementsDigits }) : null;
             if (near?.byDigits.length) {
               const error = `Біля посилання в тексті окремо стоїть ${near.byDigits.map((d) => `«${d}»`).join(', ')} — схоже, це маленька цифра номера, а в акті є й ${near.label}.`;
               return { ref, found: false, error, unverifiable: true, lostSup: near.label, lostSupBoth: true };
             }
+            const unclear = !loc.found && !loc.unverifiable && !loc.ambiguous ? unclearRef(doc, row, ref, loc, rows) : null;
+            if (unclear) return { ref, found: false, unverifiable: true, ...unclear };
             return loc.found
               ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, ...(loc.cutTail && { cutTail: loc.cutTail.text }), suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous), ...(loc.noArticles && { noArticles: loc.noArticles }) };
@@ -430,7 +499,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             q.targetLabels = targets.map((t) => t.label);
             if (!actOnly && !targets.length) {
               const unsure = row.elements?.some((e) => e.unverifiable);
-              q.result = { status: 'not_checked', reason: row.m.elementsUncertain ? 'номер згаданого елемента неоднозначний (див. посилання)' : unsure ? 'згаданий елемент не перевірено (див. посилання)' : 'згаданого елемента в акті немає' };
+              q.result = { status: 'not_checked', reason: /номер/u.test(row.m.elementsUncertain || '') ? 'номер згаданого елемента неоднозначний (див. посилання)' : unsure || row.m.elementsUncertain ? 'згаданий елемент не перевірено (див. посилання)' : 'згаданого елемента в акті немає' };
               continue;
             }
             toks ??= docTokens(doc);
@@ -577,10 +646,10 @@ function rowView(row, acts) {
     if (row.elements) {
       // unverifiable — документа не визначено, його тексту в базі немає чи елемент неоднозначний: не «НЕМАЄ», а «не перевірено».
       // Назва документа — через тире, не в дужках: «є (…)» означає застереження.
-      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.fusedSup ? ` — це ${e.fusedSup}` : ''}${e.bareArticle ? ` — у тексті це «${e.bareArticle}.», слова «Стаття» немає` : ''}${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте${e.count?.kind === 'note' ? '' : ' лічбу'}: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}${mark}` : e.noArticles ? `${e.ref}: перевірте — ${short(e.noArticles, 160)}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ${mark}`)).join('; ');
+      elements = row.elements.map((e) => (e.found ? `${e.ref}: є${e.fusedSup ? ` — це ${e.fusedSup}` : ''}${e.bareArticle ? ` — у тексті це «${e.bareArticle}.», слова «Стаття» немає` : ''}${e.suspended ? ` (примітка бази: «${e.suspended}»)` : ''}${e.countNote ? ` (перевірте${e.count?.kind === 'note' ? '' : ' лічбу'}: ${e.count?.short || 'перед ним є виключені абзаци'})` : ''}${e.inDoc ? ` — у документі «${short(e.inDoc, 120)}»` : ''}${mark}` : e.noArticles || e.unclear ? `${e.ref}: перевірте — ${short(e.noArticles || e.unclear, 160)}` : e.lostSup ? `${e.ref}: перевірте — можливо, ${e.lostSup}` : e.unverifiable ? `${e.ref}: не перевірено` : `${e.ref}: НЕМАЄ${mark}`)).join('; ');
       const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
       for (const e of row.elements) {
-        if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.noArticles ? '— перевірте: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
+        if (!e.found) issues.push(`елемент «${e.ref}» ${e.lostSup ? '— перевірте номер: ' : e.noArticles || e.unclear ? '— перевірте: ' : e.unverifiable ? 'не перевірено: ' : '— '}${low(e.error)}`);
         else if (e.countNote) issues.push(`елемент «${e.ref}» — перевірте${e.count?.kind === 'note' ? '' : ' лічбу'}: ${low(e.countNote)}`);
       }
     } else if (m.elementsUncertain) {
@@ -593,6 +662,11 @@ function rowView(row, acts) {
     if (m.elementsMore) {
       elements += `; ще ${m.elementsMore}: не перевірено`;
       issues.push(`елемент «${m.elementsRaw}» — перевірено перші ${m.elements.length} елементів переліку, ще ${m.elementsMore} не перевірено — звірте вручну`);
+    }
+    // «Пунктом 3 та 4 абзацом другим …»: чи «4» — окремий пункт, з тексту не видно.
+    if (m.elementsStrayNote) {
+      elements += `; ${m.elementsStrayNote}: не перевірено`;
+      issues.push(`${m.elementsStrayNote}: не перевірено — з тексту не видно, чи це окремий номер, чи зайва цифра; звірте вручну`);
     }
   } else if (row.documents) elements = `документ ${row.documents.map((x) => `«${short(x, 120)}»`).join(', ')}`;
   // «… статті 3 і додатка до Закону»: чи є в акті додаток, сервер у посиланні не перевіряє — так і пишемо, а не мовчимо.
@@ -796,7 +870,7 @@ function summaryOf(rep, items, unresolved) {
       elUnchecked.push(row.m.line);
     }
     if (!row.m.elements.length) continue;
-    elTotal += row.m.elements.length + (row.m.elementsMore || 0);
+    elTotal += row.m.elements.length + (row.m.elementsMore || 0) + (row.m.elementsStrayNote ? 1 : 0);
     if (row.elements) {
       for (const e of row.elements) if (!e.found && !e.unverifiable) elMissing.push(row.m.line);
       for (const e of row.elements) if (e.unverifiable) (e.lostSup ? elLostSup : elUnchecked).push(row.m.line);
@@ -808,6 +882,7 @@ function summaryOf(rep, items, unresolved) {
       for (const e of row.elements) if (e.fusedSup) elFused.push(`«${e.ref}» — ${e.fusedSup} (рядок ${row.m.line})`);
     } else elUnchecked.push(row.m.line);
     if (row.m.elementsMore && row.elements) elUnchecked.push(row.m.line);
+    if (row.m.elementsStrayNote && row.elements) elUnchecked.push(row.m.line);
     if (!quoted.has(row.m)) paraphrase.push(row.m.line);
   }
   const qs = (rep.quotes || []).map((q) => ({ line: q.line, status: q.result.status }));
@@ -975,7 +1050,7 @@ export function reportText(v) {
   if (v.unresolved.length) {
     out.push('', 'Нерозпізнані згадки (перевірте вручну):');
     for (const u of v.unresolved) {
-      const c = u.candidates.length ? ` Можливо: ${u.candidates.map((d) => `${d.nreg} — ${short(d.title, 90)} (${d.status})`).join('; ')}.` : '';
+      const c = u.candidates.length ? ` Можливо:${u.candidates.map((d) => `\n  – ${d.nreg} — ${short(d.title, 90)} (${d.status}) ${siteLink(d.nreg)}`).join('')}` : '';
       out.push(`• рядок ${u.line} — ${short(u.mention, 160)}: ${u.reason}.${c}`);
     }
   }
