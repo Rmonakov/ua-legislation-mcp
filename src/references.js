@@ -4,6 +4,7 @@
 
 import { DOC_WORD_CAP, ordinalValue } from './structure.js';
 import { sameWord } from './stem.js';
+import { romanValue } from './text.js';
 
 // ─── Дати ──────────────────────────────────────────────────────────────────
 
@@ -192,6 +193,8 @@ const CONNECT = new Set(['і', 'та', 'й', ',', 'або', 'чи']);
 const RANGE_DASH = /^[–—-]$/;
 
 const stripEdge = (t) => t.replace(/^[(\[]+/, '').replace(/[,;:)\]]+$/, '');
+
+const isRoman = (num) => /^[IVXL]+$/.test(num ?? '');
 
 function numToken(tok) {
   const t = stripEdge(tok);
@@ -405,7 +408,7 @@ function namedInMention(m, alias) {
   return m.elementsDoc?.split(/\s+/u).slice(0, 3).some((w) => sameWord(w.toLowerCase(), lead.toLowerCase())) ? m.elementsDoc : null;
 }
 
-export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, acts = null } = {}) {
+export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, acts = null, unsure = false } = {}) {
   const none = { refs: [], raw: '', start: null };
   const from = Math.max(0, pos - 500);
   let pre = text.slice(from, pos);
@@ -443,7 +446,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       if (startsDoc(tokens, k, pre)) {
         if (hasPredicate(tokens, k, i)) {
           const word = stripEdge(tokens[k].t);
-          const own = numToken(tokens[k - 1]?.t || '') && !closesOtherAct(tokens, k - 1, pre, endsAct) ? elementsBefore(text, preStart + tokens[k].at, { limit, annexes, acts }) : none;
+          const own = numToken(tokens[k - 1]?.t || '') && !closesOtherAct(tokens, k - 1, pre, endsAct) ? elementsBefore(text, preStart + tokens[k].at, { limit, annexes, acts, unsure }) : none;
           if (own.refs.length) loose = { ...own, refs: own.refs.map((r) => `${r} ${word}`), word, end: preStart + tokens[k].at + tokens[k].t.indexOf(word) + word.length };
           break;
         }
@@ -586,6 +589,15 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       g.split = `${chain[k - 1].num} ${t.num}`;
       continue;
     }
+    // «Розділів І V» (#234) — розділ IV, розірваний у PDF, або розділи I і V без коми.
+    if (unsure && t.num && !g.split && chain[k - 1]?.num && isRoman(t.num) && romanValue(chain[k - 1].num + t.num)) {
+      const parts = [chain[k - 1].num];
+      while (isRoman(chain[k]?.num)) parts.push(chain[k++].num);
+      k--;
+      g.split = parts.join(' ');
+      g.splitAt = g.nums.length;
+      continue;
+    }
     if (t.tens) {
       const next = chain[k + 1];
       const v = next?.num && ordinalValue(stripEdge(next.num));
@@ -642,10 +654,14 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   const split = used.find((g) => g.split);
   if (split) {
     // Одне посилання так, як його написано («пункту 3 1 параграфа 33»), і пояснення — locate його не шукає.
-    const ref = used.map((g) => `${g.elem} ${g.split && g === split ? g.split : g.nums.join(', ')}`).join(' ');
-    const [a, b] = split.split.split(' ');
+    const asWritten = (g) => (g.splitAt ? [...g.nums.slice(0, g.splitAt - 1), g.split, ...g.nums.slice(g.splitAt)].join(', ') : g.split);
+    const ref = used.map((g) => `${g.elem} ${g.split && g === split ? asWritten(g) : g.nums.join(', ')}`).join(' ');
+    const parts = split.split.split(' ');
+    const [a, b] = parts;
     const why = /^\d/.test(a) && /^\d/.test(b)
       ? `у номері «${split.split}» між числами лише пробіл — можливо, це ${a}${supDigits(b)} (надрядковий номер, розірваний у PDF) або ${a} і ${b} — звірте вручну`
+      : split.splitAt
+      ? `«${split.split}» — ${romanValue(parts.join('')) ? `або один номер ${parts.join('')}, розірваний у PDF пробілом, або ` : ''}кілька номерів, між якими пропущено кому (${parts.join(', ')}), — звірте вручну`
       : `«${split.split}» — два номери поспіль без коми чи «і», можливо, розірваний у PDF надрядковий номер — звірте вручну`;
     return { refs: [attachment ? `${ref} ${attachment}` : ref], raw, start, uncertain: why };
   }
@@ -959,7 +975,7 @@ export function stripStamps(text) {
  * - перенос слова в кінці рядка («інформа-\nції») зшивається;
  * - розрив рядка всередині речення (PDF ламає рядки за шириною сторінки) стає пробілом, якщо рядок не закінчується
  *   «.», «;», «:», «!», «?» і наступний не починається як пункт переліку. Абзаци після крапки лишаються абзацами;
- * - дієприкметник «за твердженого», розірваний пробілом, зшивається (joinApproved).
+ * - дієприкметник «за твердженого» і римський номер «розділу І V», розірвані пробілом, зшиваються (joinTorn).
  * @returns {{text: string, map: number[]}} map[i] — позиція i-го символу у вихідному тексті
  */
 export function prepareText(input) {
@@ -1059,9 +1075,9 @@ export function prepareText(input) {
     }
   }
   if (keepCh.includes(false)) {
-    return joinApproved(out.filter((_, i) => keepCh[i]).join(''), map.filter((_, i) => keepCh[i]));
+    return joinTorn(out.filter((_, i) => keepCh[i]).join(''), map.filter((_, i) => keepCh[i]), src);
   }
-  return joinApproved(out.join(''), map);
+  return joinTorn(out.join(''), map, src);
 }
 
 // Дієприкметник «затвердженого», розірваний пробілом («Порядку …, за твердженого постановою», «затвердже ному»): за ним упізнають документ,
@@ -1070,19 +1086,110 @@ export function prepareText(input) {
 const spaced = (word) => [...word].join(' {0,2}');
 const TORN_APPROVED = new RegExp(`(?<!\\p{L})[Зз] {0,2}${spaced('атверджен')}(?: {0,2}(?:${['ий', 'ого', 'ому', 'им', 'их', 'ими', 'ої', 'ою'].map(spaced).join('|')}|(?<! )(?:ій|[аіеу])))(?!\\p{L})`, 'gu');
 
-/** Зшиває розірване «за твердженого» поза лапками свого рядка; map — позиції у вихідному тексті, як у prepareText. */
-function joinApproved(text, map) {
-  const cut = [];
-  for (const m of text.matchAll(TORN_APPROVED)) {
-    if (!m[0].includes(' ')) continue;
-    const before = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index);
-    const count = (re) => (before.match(re) || []).length;
-    if (count(/[«„“]/gu) > count(/[»”]/gu) || count(/"/gu) % 2) continue; // цитата: слова людини лишаються, як є
-    for (let k = 0; k < m[0].length; k++) if (m[0][k] === ' ') cut.push(m.index + k);
+// Римський номер розділу, глави чи книги, розірваний пробілом: «розділу І V» — IV, «розділі Х І І» — XII (#234). Без цього «пункт 3
+// розділу І V» — два посилання, на розділи I і V. Зшиваємо, лише коли всі частини разом — правильне римське число.
+const SECTION_WORD = /(?<!\p{L})(?:(?:під)?розділ(?:у|і|ом|и|ів|ами?|ах)?|глав(?:а|и|і|у|ою|ами?|ах)?|книг(?:а|и|у|ою|ами?|ах)?|книзі|розд\.) {1,3}(?=[IVXLІХ])/giu;
+const SECTIONS_WORD = /^(?:(?:під)?розділ(?:и|ів|ами?|ах)|(?:глав|книг)(?:ами?|ах)?)$/iu; // множина: «розділів І V та V І», «розділи V І – V ІІ»
+const ROMAN_RUN = /[IVXLІХ]{1,7}(?: {1,3}[IVXLІХ]{1,7})*(?![\p{L}\d'’ʼ])/uy;
+const NEXT_ROMAN = /(?: *, *(?:(?:та|і|й|або|чи) +)?| +(?:та|і|й|або|чи) +| *\n? *[–—-] *)(?=[IVXLІХ])/uy;
+// Після переліку розділів: «: …», «виключити», «слова «…» …», «пункт 1 …» (і далі не названо документа: «пункт 1 Порядку …»), «Закону України …»,
+// «Податкового кодексу …».
+const AFTER_SECTIONS = / *(?:$|[:;.](?!\p{L})|,? *(?:виключити|викласти|доповнити|замінити|слов(?:а|о|ами)|цифр[иу]|числ[оа]|знаки?|після|перед|відповідно|[ув]важати|(?:(?:і|й|та) +)?(?:під)?(?:пункт|абзац)\p{L}*)(?!\p{L})(?![^\n:;.«“„"]*\p{Lu}\p{Ll})|Закон(?:у|ів) |(?:\p{Lu}[\p{L}-]+ого ){1,3}кодексу )/uy;
+const IN_HEAD = /^\s*(?:(?:[\d.]+\)?|[а-щьюяєіїґ]\))\s+)*(?:внести\s+(?:зміни\s+)?)?(?:у|в|до)\s/iu;
+
+/**
+ * Римські номери після «розділу …» (m — збіг SECTION_WORD), які треба поправити: join — [{at, run}], номери, розірвані пробілом («Х І І»);
+ * ones — позиції української «І», що сама є номером у переліку: «розділи І, V» розбір змін читав би як «розділи і, V».
+ * Перелік («розділів І V та V І») зшивається цілком або зовсім ні: наполовину зшитий назвав би чужі розділи.
+ */
+function tornRomans(text, m, src, map) {
+  const none = { join: [], ones: [] };
+  const word = m[0].trim();
+  const read = (re, at) => {
+    re.lastIndex = at;
+    return re.exec(text)?.[0] ?? null;
+  };
+  const runs = [];
+  for (let at = m.index + m[0].length; ; ) {
+    const run = read(ROMAN_RUN, at);
+    if (!run) break;
+    runs.push({ at, run, parts: run.split(/ +/) });
+    const link = read(NEXT_ROMAN, at + run.length);
+    if (!link) break;
+    at += run.length + link.length;
   }
-  if (!cut.length) return { text, map };
+  const torn = runs.filter((r) => r.parts.length > 1);
+  if (runs.length < 2 && !torn.length) return none;
+  const caps = word === word.toUpperCase(); // «ЗМІНИ ДО РОЗДІЛУ ІІ І ДОДАТКА»: у заголовку великими літерами «І» — ще й сполучник
+  const foreign = ({ at, run, parts }) => {
+    const end = at + run.length;
+    // «автор розділу V І. Петренко» — ініціал; «… розділу І» + новий рядок «V. Прикінцеві положення» — заголовок наступного розділу.
+    if (/^\. {0,3}\p{Lu}/u.test(text.slice(end, end + 5))) return /^[IІXХ]$/.test(parts.at(-1)) || /[\r\n\f]/.test(src.slice(map[at], map[end - 1]));
+    // «у розділі V» + «І) слова …» — позначка пункту; «(пункт 3 розділу V І)» — номер.
+    if (text[end] !== ')') return false;
+    const line = text.slice(text.lastIndexOf('\n', at) + 1, at);
+    return line.lastIndexOf('(') <= line.lastIndexOf(')');
+  };
+  // «Глави І V» на початку зміни — множина, «пункт 3 глави І V» — однина.
+  const plural = SECTIONS_WORD.test(word) || (/^(?:глави|книги)$/iu.test(word) && (runs.length > 1 || /(?:^|[\n.:;,)]) *$/u.test(text.slice(Math.max(0, m.index - 3), m.index))));
+  const whole = runs.map((r) => romanValue(r.parts.join('')));
+  const rising = (list) => list.every((v, i) => !i || v > list[i - 1]);
+  // Після множини «І ІІ та V» — радше пропущено кому: номери й так ідуть за зростанням, тож це три розділи, а не III і V.
+  const clear = plural ? runs.length > 1 && !rising(runs.flatMap((r) => r.parts.map(romanValue))) && rising(whole) : new Set(whole).size === whole.length;
+  const join = clear && !whole.includes(null) && !torn.some((r) => foreign(r) || (caps && r.parts.slice(1).some((p) => /^[IІ]$/.test(p)))) ? torn : [];
+  const ones = [];
+  // Лише де перевірено, що від цього не гірше: далі дія, двокрапка чи назва закону. «У розділах І, V Порядку …, затвердженого …:» — ні: область
+  // зміни розбір бере лише з одного розділу, а два губить мовчки, і новий пункт приміряли б до всього Порядку.
+  const last = runs.at(-1);
+  const next = read(AFTER_SECTIONS, last.at + last.run.length);
+  // «1) у розділах І, V:» — заголовок, який розбір змін чесно не читає; «розділи І, V:» чи «пункт 1 розділів І, V:» він пропускає, і область губиться.
+  const from = Math.max(...['\n', ';', ':'].map((c) => text.lastIndexOf(c, m.index))) + 1;
+  const plain = next != null && (next.trim() !== ':' || IN_HEAD.test(text.slice(from, m.index)));
+  for (const r of caps || !plain ? [] : runs) {
+    if (join.includes(r) || foreign(r)) continue;
+    for (const p of r.run.matchAll(/(?<![^ ])І(?![^ ])/gu)) ones.push(r.at + p.index);
+  }
+  return { join, ones };
+}
+
+/** Чи стоїть позиція в лапках, відкритих і закритих у тому самому рядку (across — хоч у різних). Незакрита лапка («Про «Пасіки» …) решти не накриває. */
+function quotedIn(text, across = false) {
+  const depth = new Int32Array(text.length + 1);
+  let open = [];
+  for (let k = 0; k < text.length; k++) {
+    if (text[k] === '\n' && !across) open = [];
+    if (!isQuote(text[k])) continue;
+    if (quoteOpens(text, k)) open.push(k);
+    else if (open.length) {
+      depth[open.pop()]++;
+      depth[k]--;
+    }
+  }
+  for (let k = 1; k <= text.length; k++) depth[k] += depth[k - 1];
+  return (at) => depth[at] > 0;
+}
+
+/** Зшиває розірвані пробілом «за твердженого» і «розділу І V» поза лапками, «І» в переліку розділів пише латинською; map — позиції у вихідному тексті (src), як у prepareText. */
+function joinTorn(text, map, src) {
+  const cut = [];
+  let quoted = null;
+  const inQuote = (at) => (quoted ??= quotedIn(text))(at); // цитата: слова людини лишаються, як є
+  const join = (at, s) => {
+    if (!s.includes(' ') || inQuote(at)) return;
+    for (let k = 0; k < s.length; k++) if (s[k] === ' ') cut.push(at + k);
+  };
+  for (const m of text.matchAll(TORN_APPROVED)) join(m.index, m[0]);
+  const ones = new Set();
+  let own = null;
+  const inOwn = (at) => (own ??= quotedIn(text, true))(at); // нова редакція, хоч на кілька рядків: літер людини не міняємо, вони йдуть у таблицю
+  for (const m of text.matchAll(SECTION_WORD)) {
+    const roman = tornRomans(text, m, src, map);
+    for (const { at, run } of roman.join) join(at, run);
+    for (const at of roman.ones) if (!inQuote(at) && !inOwn(at)) ones.add(at);
+  }
+  if (!cut.length && !ones.size) return { text, map };
   const drop = new Set(cut);
-  return { text: [...Array(text.length).keys()].filter((k) => !drop.has(k)).map((k) => text[k]).join(''), map: map.filter((_, k) => !drop.has(k)) };
+  return { text: [...Array(text.length).keys()].filter((k) => !drop.has(k)).map((k) => (ones.has(k) ? 'I' : text[k])).join(''), map: map.filter((_, k) => !drop.has(k)) };
 }
 
 /** Текст для розбору (без відповідності позицій). */
@@ -1232,7 +1339,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
       return null;
     }
     const anaphor = ANAPHOR_WORDS.has(near) && !m.num && !m.date && !m.title;
-    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit, annexes, acts: knownActs });
+    const el = elementsBefore(text, anaphor ? pw.s : kindStart, { limit: elementLimit, annexes, acts: knownActs, unsure });
     if (el.loose) loose.push(el.loose);
     // «Пункті 2 зазначеного Законом», «пункту 2 розділу I постановою …»: елемент — з іншої колонки таблиці.
     const kindWord = text.slice(kindStart, m.end);
@@ -1485,7 +1592,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         // Вид документа в скороченні: «Порядком», «Технічним регламентом», але не «Переліку систем».
         const docWord = words.slice(k, k + a.stems.length).find((x) => DOC_WORD.test(x.w))?.w || words[k].w;
         const inWrongCase = ALIAS_INSTRUMENTAL.test(docWord) ? docWord : null;
-        const el = elementsBefore(text, s, { limit: elementLimit, annexes, acts: knownActs });
+        const el = elementsBefore(text, s, { limit: elementLimit, annexes, acts: knownActs, unsure });
         if (el.loose) loose.push(el.loose);
         if (a.unsure) {
           if (unsure && el.refs.length) mentions.push(unsureMention(a.target.kind, { ...el, end: e }, a.unsure));
