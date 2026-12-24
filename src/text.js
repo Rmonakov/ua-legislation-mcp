@@ -272,7 +272,8 @@ function markBareSections(out) {
     const long = m[2].length > 300;
     if (long && (m[2].length > 600 || /[.:]$/.test(m[2]))) continue;
     const v = romanValue(m[1]);
-    if (v) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X'), unsure: long || (/:$/.test(m[2]) && !AMEND_SECTION_RE.test(m[2])) });
+    const unsure = long || (/:$/.test(m[2]) && !AMEND_SECTION_RE.test(m[2]));
+    if (v && !(unsure && l.quoted)) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X'), unsure, long });
   }
   const near = (i, step) => {
     for (let j = i + step; j >= 0 && j < out.length; j += step) if (out[j].kind !== 'meta' && out[j].text.trim()) return out[j].text.trim();
@@ -281,12 +282,23 @@ function markBareSections(out) {
   let run = [];
   let inList = false; // «I. Для фізичних осіб:» усередині розділу: «II. …:», «III. …:» після нього — той самий перелік
   const flush = () => {
-    const sure = run.some((c) => !c.unsure) || (!/:$/.test(near(run[0]?.i ?? 0, -1)) && run.every((c) => /^1\.\s/.test(near(c.i, 1))));
+    // Починається з «I. …:» — розділи, лише коли під кожним таким рядком пункти від «1.», а сам перелік не відкрито рядком із двокрапкою.
+    const sure = run[0] && (!run[0].unsure || (!/:$/.test(near(run[0].i, -1)) && run.every((c) => !c.unsure || /^1\.\s/.test(near(c.i, 1)))));
     if (run.length >= 2 && sure) for (const c of run) Object.assign(out[c.i], { kind: 'section', bareSection: c.num });
     run = [];
   };
-  for (const c of cand) {
+  // Певний заголовок з номером v далі в цій самій послідовності (до нового «I. …»).
+  const laterSure = (k, v) => {
+    for (const x of cand.slice(k + 1)) {
+      if (x.unsure) continue;
+      if (x.v === v || x.v === 1) return x.v === v;
+    }
+    return false;
+  };
+  for (const [k, c] of cand.entries()) {
     const last = run[run.length - 1];
+    // «I. …; / II. …:» переліку в розділі I, а далі справжній «II. Ставки»; довга назва — лише коли є й наступний розділ.
+    if (c.unsure && c.v > 1 && (laterSure(k, c.v) || (c.long && !laterSure(k, c.v + 1)))) continue;
     if (!c.unsure) inList = false;
     else if (inList) continue;
     if (c.v === 1) {
