@@ -1,0 +1,103 @@
+// Римський номер, розірваний у PDF пробілом (#234): «розділу І V» — це розділ IV, а не розділи I і V. Без мережі; акт вигаданий.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { applyAll, parseInstructions } from '../src/amendments.js';
+import { checkReferences, reportText, reportView } from '../src/check-references.js';
+import { IndexStore } from '../src/index-store.js';
+import { findReferences, prepareText } from '../src/references.js';
+import { parseStructure } from '../src/structure.js';
+import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
+
+const ROMAN = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX', 'X', 'XI', 'XII', 'XIII', 'XIV', 'XV', 'XVI'];
+const NREG = '9601-2020-п';
+const TITLE = 'Про затвердження Порядку обліку вигаданих пасік';
+// У розділі I один пункт, в інших — по три: «пункту 3 розділу I» немає, а «пункт 3 розділу IV» і «пункт 3 розділу V» — різні.
+const TEXT = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'від 1 червня 2020 р. № 9601', 'Київ', TITLE, 'Кабінет Міністрів України постановляє:', '1. Затвердити Порядок обліку вигаданих пасік, що додається.',
+  'ЗАТВЕРДЖЕНО', 'постановою Кабінету Міністрів України', 'від 1 червня 2020 р. № 9601', 'ПОРЯДОК', 'обліку вигаданих пасік',
+  ...ROMAN.flatMap((r, i) => [`${r}. Вигадана частина ${r}`, ...(i ? [1, 2, 3] : [1]).map((n) => `${n}. Правило ${r}-${n} про облік.`)]),
+].join('\r\n');
+const RQ = 'Кабінету Міністрів України від 1 червня 2020 р. № 9601';
+const OF = `Порядку обліку вигаданих пасік, затвердженого постановою ${RQ}`;
+const elementsOf = (text) => findReferences(text, { unsure: true }).mentions.flatMap((m) => m.elements);
+
+const CARD = { nreg: NREG, nazva: TITLE, status: 5, orgdat: 20200601, orgnum: '9601', poddat: 20200601, types: '2', org: 2, eds: [{ datred: 20200601 }] };
+const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+const check = async (text) => {
+  const index = new IndexStore(null, { cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-roman-')), indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251([DOC_TXT, `9300001\t${NREG}\t${TITLE}\t5\t2\t2:20200601:9601\t\t1\t20200601`].join('\r\n')));
+  const client = { peekCard: () => null, hasText: () => true, getCard: async () => CARD, getText: async (n, ed) => ({ text: TEXT, edition: String(ed), card: CARD }) };
+  const rep = await checkReferences({ text, client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) }, date: '20260601' });
+  return { el: rep.rows.flatMap((r) => r.elements || []), out: reportText(reportView(rep)) };
+};
+const change = (text) => {
+  const { instructions } = parseInstructions(text, { codes: [] });
+  const results = applyAll(parseStructure(TEXT), instructions);
+  return instructions.map((ins, k) => `${ins.targetRef ?? '—'}: ${results[k].status}`);
+};
+
+test('«розділу І V» — розділ IV: літери українські, латинські й упереміш, хоч скільки частин', () => {
+  for (const [torn, whole] of [
+    ['І V', 'IV'], ['I V', 'IV'], ['І  V', 'IV'], ['І\u00a0V', 'IV'], ['І\nV', 'IV'], ['V І', 'VI'], ['V I', 'VI'], ['Х І І', 'XII'], ['X I I', 'XII'], ['Х II', 'XII'],
+    ['І І', 'II'], ['ІІ I', 'III'], ['VII І', 'VIII'], ['І Х', 'IX'], ['Х V', 'XV'], ['Х І V', 'XIV'],
+  ]) {
+    const at = (num) => elementsOf(`Згідно з пунктом 3 розділу ${num} ${OF} рада звітує.`);
+    assert.deepEqual(at(whole), [`пунктом 3 розділу ${whole} Порядку`]);
+    assert.deepEqual(at(torn), at(whole), JSON.stringify(torn));
+  }
+  assert.deepEqual(elementsOf(`Згідно з пунктом 3 глави І V ${OF} рада звітує.`), ['пунктом 3 глави IV Порядку']);
+  assert.deepEqual(elementsOf(`Згідно з пунктом 3 підрозділу V І ${OF} рада звітує.`), ['пунктом 3 підрозділу VI Порядку']);
+});
+
+test('перевірка посилань: пункт 3 розділу IV є, його текст — з розділу IV, а не V; слова «НЕМАЄ» немає', async () => {
+  for (const [torn, whole] of [['І V', 'IV'], ['Х І І', 'XII'], ['V I', 'VI']]) {
+    const { el, out } = await check(`Відповідно до пункту 3 розділу ${torn} ${OF} рада звітує.`);
+    assert.deepEqual(el.map((e) => e.found), [true], out);
+    assert.match(el[0].text, new RegExp(`Правило ${whole}-3 `), out);
+    assert.doesNotMatch(out, /НЕМАЄ/);
+  }
+});
+
+test('перевірка змін: «у розділі І V» і «пункт 3 розділу Х І І» — розділи IV і XII', () => {
+  const head = `1. У Порядку обліку вигаданих пасік, затвердженому постановою ${RQ}:`;
+  for (const [iv, xii] of [['IV', 'XII'], ['І V', 'Х І І'], ['I V', 'X I I']]) {
+    assert.deepEqual(change(`${head}\n1) у розділі ${iv}:\nпункт 3 виключити;\nу пункті 2 слова «про облік» замінити словами «про лік»;\n2) пункт 3 розділу ${xii} виключити.`), ['пункт 3 розділу IV: ok', 'пункт 2 розділу IV: ok', 'пункт 3 розділу XII: ok'], iv);
+  }
+});
+
+test('кілька розділів лишаються кількома: «розділів І, V», «І та V», «І V та V І», «V І – V ІІ»', () => {
+  const at = (s) => elementsOf(`Відповідно до ${s} ${OF} рада звітує.`).map((x) => x.match(/[IVX]+/)[0]);
+  for (const [text, nums] of [
+    ['розділів І, V', ['I', 'V']], ['розділів І та V', ['I', 'V']], ['розділів І і V', ['I', 'V']], ['розділів VIII і IX', ['VIII', 'IX']],
+    ['розділів І V та V І', ['IV', 'VI']], ['розділів І V, V І та Х', ['IV', 'VI', 'X']], ['розділу І V та розділу V І', ['IV', 'VI']],
+  ]) assert.deepEqual(at(text), nums, text);
+  assert.equal(prepareText('розділи V І – V ІІ вважати розділами І Х – Х І').text, 'розділи VІ – VІІ вважати розділами ІХ – ХІ');
+  assert.equal(prepareText('вважати розділами І Х\n– Х І;').text, 'вважати розділами ІХ\n– ХІ;'); // рядок обірвано перед тире
+});
+
+test('не склеюється: не римське число, інше слово, лапки, кілька розділів без коми, заголовок великими літерами зі сполучником', () => {
+  const same = (s) => assert.equal(prepareText(s).text, s);
+  for (const s of [
+    'розділу І В', 'розділу І В Порядку', 'розділу I Закону', 'розділу V Х', 'розділу І І І І', 'розділу І V І', 'розділу І Vст', 'розділу І С', 'розділу І. V', 'розділу І, V', 'розділу І та V',
+    'розділів І V Порядку', 'слова «розділу І V» замінити словами «розділу V»', 'за підписом І V', 'розподілу І V', 'розділення І V', 'пункту 3 Х І І',
+    'ЗМІНИ ДО РОЗДІЛУ ІІ І ДОДАТКА',
+  ]) same(s);
+});
+
+test('заголовок наступного розділу з нового рядка — не продовження номера: «… розділу І» + «V. Прикінцеві положення»', () => {
+  assert.equal(prepareText('Зміни до розділу І\nV. Прикінцеві положення').text, 'Зміни до розділу І V. Прикінцеві положення');
+  assert.equal(prepareText('Рада діє за правилами розділу І\r\nV. Прикінцеві положення').text, 'Рада діє за правилами розділу І V. Прикінцеві положення');
+  // Кінець речення в тому самому рядку і номер, перенесений усередині речення, — один номер.
+  assert.equal(prepareText('Рада діє за правилами розділу І V. Громада звітує.').text, 'Рада діє за правилами розділу ІV. Громада звітує.');
+  assert.equal(prepareText('Рада діє за правилами розділу І\nV Порядку').text, 'Рада діє за правилами розділу ІV Порядку');
+});
+
+test('позиції в тексті людини не зсуваються', () => {
+  const src = 'Пункт 3 розділу Х І І Порядку, за твердженого радою';
+  const { text, map } = prepareText(src);
+  assert.equal(text, 'Пункт 3 розділу ХІІ Порядку, затвердженого радою');
+  for (const word of ['розділу', 'Порядку', 'радою']) assert.equal(map[text.indexOf(word)], src.indexOf(word), word);
+});

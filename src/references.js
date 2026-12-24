@@ -4,6 +4,7 @@
 
 import { DOC_WORD_CAP, ordinalValue } from './structure.js';
 import { sameWord } from './stem.js';
+import { romanValue } from './text.js';
 
 // ─── Дати ──────────────────────────────────────────────────────────────────
 
@@ -959,7 +960,7 @@ export function stripStamps(text) {
  * - перенос слова в кінці рядка («інформа-\nції») зшивається;
  * - розрив рядка всередині речення (PDF ламає рядки за шириною сторінки) стає пробілом, якщо рядок не закінчується
  *   «.», «;», «:», «!», «?» і наступний не починається як пункт переліку. Абзаци після крапки лишаються абзацами;
- * - дієприкметник «за твердженого», розірваний пробілом, зшивається (joinApproved).
+ * - дієприкметник «за твердженого» і римський номер «розділу І V», розірвані пробілом, зшиваються (joinTorn).
  * @returns {{text: string, map: number[]}} map[i] — позиція i-го символу у вихідному тексті
  */
 export function prepareText(input) {
@@ -1059,9 +1060,9 @@ export function prepareText(input) {
     }
   }
   if (keepCh.includes(false)) {
-    return joinApproved(out.filter((_, i) => keepCh[i]).join(''), map.filter((_, i) => keepCh[i]));
+    return joinTorn(out.filter((_, i) => keepCh[i]).join(''), map.filter((_, i) => keepCh[i]), src);
   }
-  return joinApproved(out.join(''), map);
+  return joinTorn(out.join(''), map, src);
 }
 
 // Дієприкметник «затвердженого», розірваний пробілом («Порядку …, за твердженого постановою», «затвердже ному»): за ним упізнають документ,
@@ -1070,16 +1071,53 @@ export function prepareText(input) {
 const spaced = (word) => [...word].join(' {0,2}');
 const TORN_APPROVED = new RegExp(`(?<!\\p{L})[Зз] {0,2}${spaced('атверджен')}(?: {0,2}(?:${['ий', 'ого', 'ому', 'им', 'их', 'ими', 'ої', 'ою'].map(spaced).join('|')}|(?<! )(?:ій|[аіеу])))(?!\\p{L})`, 'gu');
 
-/** Зшиває розірване «за твердженого» поза лапками свого рядка; map — позиції у вихідному тексті, як у prepareText. */
-function joinApproved(text, map) {
-  const cut = [];
-  for (const m of text.matchAll(TORN_APPROVED)) {
-    if (!m[0].includes(' ')) continue;
-    const before = text.slice(text.lastIndexOf('\n', m.index) + 1, m.index);
-    const count = (re) => (before.match(re) || []).length;
-    if (count(/[«„“]/gu) > count(/[»”]/gu) || count(/"/gu) % 2) continue; // цитата: слова людини лишаються, як є
-    for (let k = 0; k < m[0].length; k++) if (m[0][k] === ' ') cut.push(m.index + k);
+// Римський номер розділу, глави чи книги, розірваний пробілом: «розділу І V» — IV, «розділі Х І І» — XII (#234). Без цього «пункт 3
+// розділу І V» — два посилання, на розділи I і V. Зшиваємо, лише коли всі частини разом — правильне римське число.
+const SECTION_WORD = /(?<!\p{L})(?:(?:під)?розділ(?:у|і|ом|и|ів|ами?|ах)?|глав(?:а|и|і|у|ою|ами?|ах)?|книг(?:а|и|у|ою|ами?|ах)?|книзі|розд\.) {1,3}(?=[IVXLІХ])/giu;
+const SECTIONS_WORD = /^(?:(?:під)?розділ(?:и|ів|ами?|ах)|(?:глав|книг)(?:ами?|ах)?)$/iu; // множина: «розділів І V та V І», «розділи V І – V ІІ»
+const ROMAN_RUN = /[IVXLІХ]{1,7}(?: {1,3}[IVXLІХ]{1,7})*(?![\p{L}\d'’ʼ])/uy;
+const NEXT_ROMAN = /(?: *, *(?:(?:та|і|й|або|чи) +)?| +(?:та|і|й|або|чи) +| *\n? *[–—-] *)(?=[IVXLІХ])/uy;
+
+/** Пробіли всередині римських номерів після «розділу …»: [{at, run}], де run — номер, як він у тексті («Х І І»). */
+function tornRomans(text, m) {
+  const word = m[0].trim();
+  const runs = [];
+  const read = (re, at) => {
+    re.lastIndex = at;
+    return re.exec(text)?.[0] ?? null;
+  };
+  for (let at = m.index + m[0].length; ; ) {
+    const run = read(ROMAN_RUN, at);
+    if (!run) break;
+    runs.push({ at, run });
+    const link = SECTIONS_WORD.test(word) ? read(NEXT_ROMAN, at + run.length) : null;
+    if (!link) break;
+    at += run.length + link.length;
   }
+  // «Розділів І V» без коми й сполучника — радше два розділи: не вгадуємо.
+  if (SECTIONS_WORD.test(word) && runs.length < 2) return [];
+  return runs.filter(({ run }) => {
+    const parts = run.split(/ +/);
+    // «ЗМІНИ ДО РОЗДІЛУ ІІ І ДОДАТКА»: у заголовку великими літерами «І» — ще й сполучник.
+    return parts.length > 1 && romanValue(parts.join('')) != null && !(word === word.toUpperCase() && parts.slice(1).some((p) => /^[IІ]$/.test(p)));
+  });
+}
+
+/** Зшиває розірвані пробілом «за твердженого» і «розділу І V» поза лапками свого рядка; map — позиції у вихідному тексті, як у prepareText. */
+function joinTorn(text, map, src) {
+  const cut = [];
+  const quoted = (at) => {
+    const before = text.slice(text.lastIndexOf('\n', at) + 1, at);
+    const count = (re) => (before.match(re) || []).length;
+    return count(/[«„“]/gu) > count(/[»”]/gu) || count(/"/gu) % 2 > 0; // цитата: слова людини лишаються, як є
+  };
+  const join = (at, s) => {
+    if (s.includes(' ') && !quoted(at)) for (let k = 0; k < s.length; k++) if (s[k] === ' ') cut.push(at + k);
+  };
+  for (const m of text.matchAll(TORN_APPROVED)) join(m.index, m[0]);
+  // «… розділу І» + новий рядок «V. Прикінцеві положення» — заголовок наступного розділу, а не продовження номера.
+  const nextHead = (at, run) => /^\. +\p{Lu}/u.test(text.slice(at + run.length)) && /[\r\n\f]/.test(src.slice(map[at], map[at + run.length - 1]));
+  for (const m of text.matchAll(SECTION_WORD)) for (const { at, run } of tornRomans(text, m)) if (!nextHead(at, run)) join(at, run);
   if (!cut.length) return { text, map };
   const drop = new Set(cut);
   return { text: [...Array(text.length).keys()].filter((k) => !drop.has(k)).map((k) => text[k]).join(''), map: map.filter((_, k) => !drop.has(k)) };
