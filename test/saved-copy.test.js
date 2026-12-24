@@ -13,7 +13,7 @@ import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
 import { RadaClient } from '../src/rada-client.js';
 import { runWithKey } from '../src/request-context.js';
-import { Copies, OUTAGE_ASSISTANT, conflictMessage, copyConflict, dayOf } from '../src/saved-copy.js';
+import { Copies, OUTAGE_ASSISTANT, conflictMessage, copiedAct, copiesLine, copyConflict, dayOf } from '../src/saved-copy.js';
 import { safeName } from '../src/format.js';
 import { SERVER_INSTRUCTIONS, createMcpServer } from '../src/server.js';
 import { DOC_TXT, R_TSV, startFakeRada } from './fake-rada.js';
@@ -540,6 +540,26 @@ test('зі збереженої копії є лише картка, текст�
   assert.match(both, /^Портал Ради зараз не відповідає\. За збереженою копією перевірено актів: 1 з 2 — «Про стандартизацію» \(.*?\)\. Є лише збережена картка, .*: «Про затвердження Порядку ведення /);
   assert.match(both, /перевірено за карткою: 2; з них за збереженою копією: 2\)/);
   await s.close();
+});
+
+test('на задану дату акта ще не було: на копії його теж не названо перевіреним', async () => {
+  const s = await worked([['get_act_text', { nreg: LAW }]]);
+  fake.state.down = 500;
+  for (const [tool, text] of [['check_references', REFS.split('\n')[0]], ['check_amendments', LAW_PROJECT], ['check_amendment_effects', LAW_PROJECT], ['check_project', LAW_PROJECT], ['make_comparison_table', LAW_PROJECT]]) {
+    const t = await s.text(tool, { text, date: '01.01.2010' });
+    assert.match(t, /^Портал Ради зараз не відповідає\. На задану дату акта ще не було \(за збереженою карткою\), тож змін і посилань не перевірено: «Про стандартизацію» \(1315-18; отримано /, `${tool}\n${t}`);
+    assert.doesNotMatch(t, /копією перевірено актів|актів за збереженою копією/, tool);
+  }
+  await s.close();
+});
+
+test('copiesLine: понад десять актів — решту пораховано, а не загублено', () => {
+  const copy = { savedAt: +OLD, indexDate: Date.now(), feedDate: Date.now(), noIndex: false };
+  const acts = Array.from({ length: 13 }, (_, k) => copiedAct({ nreg: `${k}-20`, title: `Акт ${k}`, currentEdition: '20250828', copy }));
+  const [first, second] = copiesLine(acts, 15).split('\n');
+  assert.match(first, /За збереженою копією перевірено актів: 13 з 15 — .*, ще 3\. /);
+  assert.equal(second.split('/laws/show/').length - 1, 10);
+  assert.ok(second.endsWith('; ще 3 тут не названо'), second);
 });
 
 test('check_project: в одного акта немає копії, у другого — лише тексту: причини не переплутано', async () => {

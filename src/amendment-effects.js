@@ -646,7 +646,7 @@ export function effectsView(res) {
   });
   // Акти зі збереженої копії: змінювані й пов'язані; той самий акт — один раз. Акти, яких не отримано, — теж у загальному числі.
   const seen = new Map();
-  for (const e of res.acts) seen.set(e.nreg, copiedAct(e.a?.summary, e.edition, { cardOnly: e.notChecked && !e.a?.noEdition }));
+  for (const e of res.acts) seen.set(e.nreg, copiedAct(e.a?.summary, e.edition, { cardOnly: e.notChecked, noEdition: e.a?.noEdition }));
   for (const r of res.acts.flatMap((e) => e.linked?.reviewed || [])) if (!seen.has(r.nreg)) seen.set(r.nreg, copiedAct(r, r.edition));
   for (const x of res.acts.flatMap((e) => e.linked?.errors || [])) if (!seen.has(x.nreg)) seen.set(x.nreg, null);
   const copied = [...seen.values()].filter(Boolean);

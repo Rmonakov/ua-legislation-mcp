@@ -438,10 +438,10 @@ export function projectView(res) {
   const checkedActs = new Map();
   const keep = (nreg, act) => {
     const had = checkedActs.get(nreg);
-    checkedActs.set(nreg, had && act ? { ...had, cardOnly: had.cardOnly || act.cardOnly } : had || act); // хоч одна перевірка не мала тексту — «лише картка»
+    checkedActs.set(nreg, had && act ? { ...had, cardOnly: had.cardOnly || act.cardOnly, noEdition: had.noEdition || act.noEdition } : had || act); // хоч одна перевірка не мала тексту — «лише картка»
   };
-  for (const a of rep.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: !a.results && !a.noEdition }));
-  for (const a of refs.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: a.error }));
+  for (const a of rep.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: !a.results, noEdition: a.noEdition }));
+  for (const a of refs.acts.values()) keep(a.nreg, copiedAct(a.summary, a.edition, { cardOnly: a.error, noEdition: a.noEditionAtDate }));
   for (const r of eff.acts.flatMap((e) => e.linked?.reviewed || [])) keep(r.nreg, copiedAct(r, r.edition));
   for (const x of eff.acts.flatMap((e) => e.linked?.errors || [])) keep(x.nreg, null);
   const copied = [...checkedActs.values()].filter(Boolean);

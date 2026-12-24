@@ -155,13 +155,15 @@ const SHOW_COPIES = 10;
 
 /**
  * Акт для copiesLine: за підсумком картки (summarizeCard) і редакцією, яку перевірено. Без копії — null. cardOnly — зі збереженої копії є лише
- * картка, а текст редакції, потрібний для перевірки, прочитати не вдалося: такого акта перевіреним не називаємо (правило 8).
+ * картка, а текст редакції, потрібний для перевірки, прочитати не вдалося; noEdition — на задану дату акта ще не було. Таких актів перевіреними не
+ * називаємо (правило 8).
  */
-export const copiedAct = (summary, edition = summary?.currentEdition, { cardOnly = false } = {}) =>
-  summary?.copy ? { nreg: summary.nreg, title: summary.title, edition, copy: summary.copy, cardOnly: Boolean(cardOnly) } : null;
+export const copiedAct = (summary, edition = summary?.currentEdition, { cardOnly = false, noEdition = false } = {}) =>
+  summary?.copy ? { nreg: summary.nreg, title: summary.title, edition, copy: summary.copy, cardOnly: Boolean(cardOnly) && !noEdition, noEdition: Boolean(noEdition) } : null;
 
-/** Скільки актів справді перевірено за збереженою копією — без тих, від яких є лише картка. */
-export const fullCopies = (copies) => copies.filter((x) => !x.cardOnly).length;
+const isFull = (x) => !x.cardOnly && !x.noEdition;
+/** Скільки актів справді перевірено за збереженою копією — без тих, від яких є лише картка чи яких на дату ще не було. */
+export const fullCopies = (copies) => copies.filter(isFull).length;
 
 /** «; з них за збереженою копією: 2» — для рядків із підрахунками. */
 export const copyCount = (n) => (n ? `; з них за збереженою копією: ${n}` : '');
@@ -177,17 +179,19 @@ export function copiesLine(copies, total) {
     ...acts.slice(0, SHOW_COPIES).map((x) => `«${x.title.length > 80 ? `${x.title.slice(0, 79)}…` : x.title}» (${x.nreg}; ${x.edition && !isUndeterminedDate(x.edition) ? `редакція від ${fmtDate(x.edition)}, ` : ''}отримано ${dayOf(x.copy.savedAt)})`),
     ...(acts.length > SHOW_COPIES ? [`ще ${acts.length - SHOW_COPIES}`] : []),
   ].join(', ');
-  const full = copies.filter((x) => !x.cardOnly);
+  const full = copies.filter(isFull);
   const cards = copies.filter((x) => x.cardOnly);
+  const early = copies.filter((x) => x.noEdition);
   const notes = [...new Set(copies.map((x) => knownNote(x.copy)))];
-  const shown = [...full.slice(0, SHOW_COPIES), ...cards.slice(0, SHOW_COPIES)]; // ті самі, що названо вище
+  const shown = [...full.slice(0, SHOW_COPIES), ...cards.slice(0, SHOW_COPIES), ...early.slice(0, SHOW_COPIES)]; // ті самі, що названо вище
   const pages = shown.map((x) => `${x.nreg} — ${siteLink(x.nreg)}`);
-  if (copies.length > shown.length) pages.push(`ще ${copies.length - shown.length} — за посиланнями нижче, без частини «/ed…»`);
+  if (copies.length > shown.length) pages.push(`ще ${copies.length - shown.length} тут не названо`);
   return [
     [
       DOWN,
       ...(full.length ? [`За збереженою копією перевірено актів: ${full.length} з ${total} — ${list(full)}.`] : []),
       ...(cards.length ? [`Є лише збережена картка, тексту редакції не отримано — статей, пунктів і змін не перевірено: ${list(cards)}.`] : []),
+      ...(early.length ? [`На задану дату акта ще не було (за збереженою карткою), тож змін і посилань не перевірено: ${list(early)}.`] : []),
       `Чи немає новіших редакцій, не перевірено (${notes.join('; ')}).`,
     ].join(' '),
     `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції та статус у шапці: ${pages.join('; ')}`,

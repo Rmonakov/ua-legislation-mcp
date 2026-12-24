@@ -821,7 +821,7 @@ function summaryOf(rep, items, unresolved) {
   // стаття знайдеться й не в тому законі — людина має звірити з контекстом.
   const viaAlias = items.filter((x) => x.via === 'alias');
   // Портал не відповідає: акти, які перевірено за збереженою копією, — і скільки з них згадок, елементів і цитат.
-  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: a.error })).filter(Boolean);
+  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: a.error, noEdition: a.noEditionAtDate })).filter(Boolean);
   const isCopied = (nreg) => Boolean(rep.acts.get(nreg)?.summary?.copy);
   const copies = copied.length && {
     line: copiesLine(copied, rep.acts.size),

@@ -270,7 +270,7 @@ export function reportView(rep) {
     future: (a.future || []).map((f) => (f.more ? { more: f.more } : { edition: f.label, changed: f.changed.length, missing: f.missing.length, error: f.error })),
     ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
   }));
-  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results && !a.noEdition })).filter(Boolean);
+  const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results, noEdition: a.noEdition })).filter(Boolean);
   const count = (st) => rep.results.filter((x) => x.r.status === st).length;
   return {
     date: rep.date,
