@@ -257,13 +257,15 @@ const startsWithSteps = (steps, head) => head.length > 0 && head.length <= steps
 const sameSteps = (a, b) => a.length === b.length && startsWithSteps(a, b);
 /**
  * «Підпункт 14.1.6 пункту 14.1 статті 14» і «підпункт 14.1.6 статті 14» — той самий елемент: номер із крапкою повний, а вищі кроки пишуть не завжди.
- * Названі кроки мають не суперечити йому: «підпункт 14.1.6 пункту 14.2» — інший.
+ * Названі кроки мають не суперечити йому: «підпункт 14.1.6 пункту 14.2» — інший. Глибший номер («42.4.1» у новому 42.4) і крок під ним
+ * («підпункт «а» підпункту 14.1.4») — теж усередині нового елемента: звичайні номери звіряємо лише зі звичайними.
  */
 const inDotted = (steps, head) => {
   const own = normalizeNum(head[head.length - 1]?.num ?? '');
   const along = (n) => n === own || own.startsWith(`${n}.`) || n.startsWith(`${own}.`);
-  return /\d\.\d/.test(own) && steps.some((s) => normalizeNum(s.num) === own)
-    && steps.every((s) => (/\d\.\d/.test(s.num) ? along(normalizeNum(s.num)) : head.every((h) => typeKey(s.type) !== typeKey(h.type) || normalizeNum(s.num) === normalizeNum(h.num))));
+  const inside = (n) => n === own || n.startsWith(`${own}.`);
+  return /\d\.\d/.test(own) && steps.some((s) => inside(normalizeNum(s.num)))
+    && steps.every((s) => (/\d\.\d/.test(s.num) ? along(normalizeNum(s.num)) : head.every((h) => /\d\.\d/.test(h.num) || typeKey(s.type) !== typeKey(h.type) || normalizeNum(s.num) === normalizeNum(h.num))));
 };
 
 // Документ: називний, родовий, місцевий, орудний, рід (p — множина).

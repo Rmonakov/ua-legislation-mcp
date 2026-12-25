@@ -518,10 +518,11 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           row.elements = row.m.elements.map((written) => {
             const ref = chapterNum(written);
             const loc = locate(doc, ref, { title });
-            // «14.1.167. виключено;» — рядок лишився, а підпункту немає.
-            if (loc.found && loc.node.dotted && isDottedStub(loc.node)) {
+            // «14.1.167. виключено;» — рядок лишився, а підпункту немає; немає і його «абзацу першого».
+            const stub = loc.found && (loc.node.type === 'subpara' ? loc.node.parent : loc.node);
+            if (stub && stub.dotted && isDottedStub(stub)) {
               const other = otherAct(row, rows);
-              return { ref, found: false, error: `${nodePath(loc.node).split(' → ').pop()} виключено — у тексті акта на його місці «${loc.node.own[0].text.trim()}»`, ...(other && { unverifiable: true, ...other }) };
+              return { ref, found: false, error: `${nodePath(stub).split(' → ').pop()} виключено — у тексті акта на його місці «${stub.own[0].text.trim()}»`, ...(other && { unverifiable: true, ...other }) };
             }
             // countNote (count) — в елементі є виключені абзаци чи рядки пунктів, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.

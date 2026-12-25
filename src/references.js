@@ -771,7 +771,9 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     const why = used.map(doubtOf).find(Boolean);
     if (why) {
       const ref = used.map((g) => `${g.elem} ${g.nums.join(', ')}`).join(' ');
-      return { refs: [attachment ? `${ref} ${attachment}` : ref], raw, start, uncertain: `${why} — звірте вручну` };
+      // Назва документа лишається: за нею «(далі – Порядок)» знає, про який із кількох порядків постанови йдеться.
+      const named = { ...(docName && { docName }), ...(docUnsure && { docUnsure: true }), ...(docFull && { docFull }) };
+      return { refs: [attachment ? `${ref} ${attachment}` : ref], raw, start, uncertain: `${why} — звірте вручну`, ...named };
     }
   }
   // Ланцюжки переліку: кожен без вищих рівнів бере з наступного (уже доповненого) лише те, що стоїть над обома: «пунктом 2,
