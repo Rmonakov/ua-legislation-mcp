@@ -548,14 +548,14 @@ function labelOf(x) {
 /** Посилання на змінювані елементи в тексті іншого акта (згадки змінюваного акта з елементом). */
 export function externalHits({ text, doc, nreg, targets, index, dicts, codes }) {
   const found = findReferences(text, { codes, elementLimit: Infinity });
-  const rows = resolveAll(found.mentions, index, dicts).filter((x) => x.r.state === 'found' && x.r.doc.nreg === nreg && x.m.elements.length);
+  const rows = resolveAll(found.mentions, index, dicts, { twins: true, prefer: nreg }).filter((x) => x.r.state === 'found' && x.r.doc.nreg === nreg && x.m.elements.length);
   if (!rows.length) return [];
   const other = parseStructure(text);
   const owners = lineOwners(other);
   const meta = noteLines(other);
   const hits = [];
   const seen = new Set();
-  for (const { m } of rows) {
+  for (const { m, r } of rows) {
     if (meta.has(m.line)) continue;
     if (inAmendment(found.text, m.start, m.end)) continue;
     const owner = owners.get(m.line);
@@ -564,7 +564,7 @@ export function externalHits({ text, doc, nreg, targets, index, dicts, codes }) 
         const key = `${t.eId}|${m.start}`;
         if (seen.has(key)) continue;
         seen.add(key);
-        hits.push({ target: t, self: false, where: owner ? nodePathOf(owner) : '', ref, snippet: snippet(found.text, m.start, m.end) });
+        hits.push({ target: t, self: false, where: owner ? nodePathOf(owner) : '', ref, snippet: snippet(found.text, m.start, m.end), ...(r.twin && { twin: true }) });
       }
     }
   }
@@ -603,6 +603,7 @@ export function effectsView(res) {
         link: siteLink(h.self ? e.nreg : h.act.nreg, h.self ? e.edition : h.act.edition),
         where: h.where || null,
         snippet: h.snippet,
+        ...(h.twin && { twin: true }),
       })),
     }));
     const linked = l
@@ -689,7 +690,9 @@ function unverifiedNote(v) {
   ];
 }
 
-const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»`;
+/** Посилання лише за назвою, а законів із нею кілька (#229): чи на змінюваний воно, з тексту не видно. */
+export const twinNote = (h) => (h.twin ? ' (законів із такою назвою кілька — перевірте, чи про цей закон мова)' : '');
+const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»${twinNote(h)}`;
 
 /** stopKind — вид зупинки з checkAmendmentEffects (у effectsView його немає): від нього залежить порада в рядку «після зупинки». */
 export function effectsText(v, { stopKind = null } = {}) {
