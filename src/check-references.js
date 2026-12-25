@@ -8,7 +8,7 @@ import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { descendantsOfType, fusedSup, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { containerValue, descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -352,14 +352,32 @@ function lostSupNote(doc, ref, { title, digits = [], error }) {
 const LAW_KINDS = ['law', 'code', 'constitution'];
 const DIVISIONS = { book: 'книги', section: 'розділи', subsection: 'підрозділи', chapter: 'глави', paragraph: 'параграфи' };
 
+/** «Глави II» → «глави 2»: locate знаходить за таким номером і «Главу 2», і «Главу II», а римського номера глави в посиланні не читає. */
+const chapterNum = (ref) => ref.replace(/(?<=(?<!\p{L})глав\p{L}* )[IVXL]+(?!\p{L})/u, (n) => containerValue(n) ?? n);
+
+/**
+ * Акта з такою датою й номером немає, а за датою знайдено інший: чого в ньому немає, може бути в потрібному → {unclear, error} або null.
+ * Реквізити — там, де введено скорочення «(далі – Порядок)» чи названо «зазначену постанову» (як у resolveAll).
+ */
+function otherAct({ m, r }, rows) {
+  const k = rows.findIndex((x) => x.m === m);
+  const named = m.aliasOf ? rows.find((x) => x.m === m.aliasOf)
+    : m.anaphor ? rows.slice(0, k).findLast((x) => x.m.kind === m.kind && x.r.state === 'found' && !x.m.aliasOf && !x.m.anaphor) : rows[k];
+  if (named?.r.via !== 'date' || !named.m.num || r.doc.organs.some((o) => sameNum(o.num, named.m.num))) return null;
+  return { unclear: 'можливо, це інший акт', error: `Названого в тексті акта (${reqLabel(named.m.date, named.m.num)}) у базі не знайдено, а за датою знайдено № ${(r.doc.organs.find((o) => o.date === named.m.date) || r.doc.organs[0])?.num} — у ньому такого елемента немає, але, можливо, це інший акт. Звірте номер і дату акта.` };
+}
+
 /**
  * Елемента немає, але з тексту не видно, що саме чи в якому акті шукати, тож «немає» було б неправдою → {unclear: коротко, error}, інакше null:
  * - «частиною другою Закону …» — не названо статті (у законі зі статтями частини й пункти — у них);
  * - «пункт 3 розділу II Закону», а в розділі II закону, скорочено названого «Закон», самі статті (або розділів у ньому немає зовсім), і в тексті
  *   вище названо й інші закони: можливо, мова про інший. Є такі самі елементи з іншими номерами — помилка в номері, тобто «немає».
+ * - «пункт 7 Порядку …, затвердженого постановою від … № 2299», а за датою знайдено лише постанову № 21: можливо, це інший акт.
  */
 function unclearRef(doc, row, ref, loc, rows) {
   const { m, r } = row;
+  const other = otherAct(row, rows);
+  if (other) return other;
   if (!LAW_KINDS.includes(m.kind)) return null;
   const { ok, steps } = parseReference(ref);
   if (!ok || steps.some((s) => ['article', 'attachment', 'body', 'note'].includes(s.type))) return null;
@@ -497,8 +515,14 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
             continue;
           }
-          row.elements = row.m.elements.map((ref) => {
+          row.elements = row.m.elements.map((written) => {
+            const ref = chapterNum(written);
             const loc = locate(doc, ref, { title });
+            // «14.1.167. виключено;» — рядок лишився, а підпункту немає.
+            if (loc.found && loc.node.dotted && isDottedStub(loc.node)) {
+              const other = otherAct(row, rows);
+              return { ref, found: false, error: `${nodePath(loc.node).split(' → ').pop()} виключено — у тексті акта на його місці «${loc.node.own[0].text.trim()}»`, ...(other && { unverifiable: true, ...other }) };
+            }
             // countNote (count) — в елементі є виключені абзаци чи рядки пунктів, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
             // fusedSup — «статті 312» знайдено за злитим записом бази («Стаття 312.» — це 31²): Word і PDF теж зливають цифри, тож «є», але сказано, яка це стаття.
@@ -514,6 +538,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             const unclear = !loc.found && !loc.unverifiable && !loc.ambiguous ? unclearRef(doc, row, ref, loc, rows) : null;
             if (unclear) return { ref, found: false, unverifiable: true, ...unclear };
+            const unread = loc.found ? null : dottedUnread(doc, ref, { title });
+            if (unread) return { ref, found: false, error: unread, unverifiable: true };
             return loc.found
               ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, ...(loc.cutTail && { cutTail: loc.cutTail.text }), suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous), ...(loc.noArticles && { noArticles: loc.noArticles }) };
