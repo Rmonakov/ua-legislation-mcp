@@ -851,7 +851,23 @@ function approvalAt(text) {
 }
 
 function parseHeader(head, quotes, codes, ctxAct = null) {
-  const text = head.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
+  const shown = []; // де в text стоять тексти в лапках: from–to, а в head — після якої позиції
+  let grown = 0;
+  const text = head.replace(/⟦(\d+)⟧/g, (m, i, at) => {
+    const q = `«${quotes[Number(i)]}»`;
+    shown.push({ from: at + grown, to: at + grown + q.length, head: at + m.length });
+    grown += q.length - m.length;
+    return q;
+  });
+  // head після позиції p тексту text: «… статті 5 …» після назви акта (elementAfterAct).
+  const restAfter = (p) => {
+    let shift = 0;
+    for (const q of shown) {
+      if (p >= q.to) shift = q.to - q.head;
+      else if (p > q.from) return head.slice(q.head);
+    }
+    return head.slice(p - shift);
+  };
   const all = findReferences(text, { codes }).mentions;
   // «У розпорядженні … № 100 «…» – із змінами, внесеними згідно з розпорядженням … № 200:» — акт, до якого вносяться зміни, —
   // перший; акти після «із змінами, внесеними …» його лише змінювали (#131). Якщо перший не розпізнано — акт не визначено, а не
@@ -874,13 +890,17 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
   // Акт, названий раніше: «…, затвердженому зазначеною постановою», «У пункті 3 зазначеної постанови», або просто «У постанові»
   // (у «ЗМІНАХ, що вносяться до постанови …» — та сама постанова). Вид акта має збігатися.
   let anaphor = null;
+  let nameEnd = act ? act.end : null; // де в text закінчується назва акта
   if (!act && ctxAct) {
     anaphor = all.find((m) => m.anaphor && (!m.kind || !ctxAct.kind || m.kind === ctxAct.kind)) || null;
     const kindOnly = text.trim().match(KIND_ONLY);
     // «У Порядку …, затвердженому цією постановою:» у «ЗМІНАХ, що вносяться до постанови …» — та сама постанова
     // (посилання на себе сервер посилань не вважає згадкою акта).
     const self = text.match(/затвердж\p{L}*\s+(?:цією|цим|даною|даним)\s+(постанов|розпорядженн|наказ|указ)\p{L}*/iu);
-    if (anaphor || (kindOnly && KIND_OF[kindOnly[1].toLowerCase()] === ctxAct.kind) || (self && KIND_OF[self[1].toLowerCase()] === ctxAct.kind)) act = ctxAct;
+    if (anaphor || (kindOnly && KIND_OF[kindOnly[1].toLowerCase()] === ctxAct.kind) || (self && KIND_OF[self[1].toLowerCase()] === ctxAct.kind)) {
+      act = ctxAct;
+      nameEnd = anaphor ? anaphor.end : self ? self.index + self[0].length : null;
+    }
   }
   // «У додатку 2 до Порядку і умов:», «Додаток до Положення» — додаток (форма, примірний договір) до документа, названого раніше.
   const annexM = !act && ctxAct ? text.trim().match(ANNEX_HEAD) : null;
@@ -963,7 +983,77 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
     else if (!act) return null;
   }
   if (!act && !scope.length) return null;
-  return { act, attachment, scope, scopeRaw };
+  // Після назви акта названо ще один акт («У Законі А і Законі Б статтю 5 …») — чий далі елемент, не видно (others).
+  const others = nameEnd != null && refs.filter((m) => m.start >= nameEnd).map((m) => text.slice(nameEnd, m.start)).some((x) => x.split('(').length <= x.split(')').length);
+  return { act, attachment, scope, scopeRaw, rest: nameEnd == null ? '' : restAfter(nameEnd), others };
+}
+
+/** «пункт ⟦3⟧» — літера в лапках є номером, а не словами: «пункт «д»». */
+const letterNums = (s, quotes) => s.replace(/((?:під)?пункт\p{L}*)\s+⟦(\d+)⟧/giu, (m, w, i) => (/^\s*[а-щьюяєіїґ]\s*$/u.test(quotes[Number(i)]) ? `${w} «${quotes[Number(i)].trim()}»` : m));
+
+const ELEMENT_NAMED = /(?<![\p{L}\d'-])(?:(?:у|в|до)\s+)?(?:(?:під)?(?:пункт|розділ)|абзац|статт|стате|частин|глав|параграф|примітк|речен|додат|назв)\p{L}*/iu;
+// «частину першу 3 статті 5» — частина 3 чи номер сторінки, з тексту не видно.
+const STRAY_NUM = /(\p{L}+)[»”"]?\s+\d{1,3}\s+(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав)\p{L}*/giu;
+
+/** Рядок s тієї самої довжини, де замість текстів у лапках (⟦k⟧) і дужок з усім, що в них, — пробіли. */
+function withoutParens(s) {
+  const chars = s.replace(/⟦\d+⟧/gu, (m) => ' '.repeat(m.length)).split('');
+  const open = [];
+  let done = 0; // до цієї позиції дужки вже стерто
+  for (let k = 0; k < s.length; k++) {
+    if (chars[k] === '(') open.push(k);
+    if (chars[k] !== ')' || !open.length) continue;
+    const from = open.pop();
+    if (open.length) continue; // внутрішня пара: зітреться разом із зовнішньою
+    for (let j = Math.max(from, done); j <= k; j++) chars[j] = ' ';
+    done = k + 1;
+  }
+  return chars.join('');
+}
+
+const SOURCES = /\(\s*(?:Офіційн|Відомост|Урядов|Голос|Збірник|ЗП|СЗ|далі|із|зі?|[ув]\s+редакц)(?!\p{Ll}*\s*\))/gu;
+// Між назвою акта й елементом — лише реквізити: «, зареєстрованого в Міністерстві юстиції …», «із змінами, внесеними …».
+const REQUISITES_BETWEEN = /^[\s,.№\d/–-]*(?:$|(?:затверджен|зареєстрован|погоджен|схвален|утворен|прийнят)(?!н)\p{L}*\s|(?:із|зі|з)\s+(?:\p{L}+\s+)?змінами|[ув]\s+редакції\s)/iu;
+// «Внести зміну до пункту 2 постанови … (…), доповнивши абзац четвертий після слів …» — елемент той, а дії в такому записі сервер не читає.
+const PLACE_NAMED = /(?<!\p{L})[ув]\s+(?:(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав)(?:і|ах|ях)|додатк(?:у|ах)|назві)(?!\p{L}).*$/isu;
+const GERUND_BETWEEN = /^[\s,]*(?:(?:зміну|зміни),?\s+)?(?:доповнивши|виклавши|замінивши|виключивши)\s+$/iu;
+/**
+ * Елемент, названий після назви акта (#238): «У Законі України «…» (Відомості …, № 7, ст. 40) частину першу статті 5 доповнити …». h — розбір
+ * заголовка (parseHeader), де h.rest — усе після назви акта: джерела опублікування в дужках і назви в лапках пропускаємо.
+ * @returns {null|{text: string, shown: string, own: boolean, place: string|null, list: Array|null, page: string|null}} null — елемента там немає; own — схоже,
+ *   що змінюють саме його, а не згадано в описі акта («…, передбаченого пунктом 3»); place — далі в заголовку є «у розділі II», «у статті 5»; list — що
+ *   прочитано, null — не прочитано; page — число перед ним (номер сторінки з PDF)
+ */
+function elementAfterAct(h, quotes) {
+  const { rest } = h;
+  if (!rest) return null;
+  let plain = withoutParens(rest);
+  // Лапку назви акта не закрито («… № 10 «Про вигадані … додатка «Пасіка» (Офіційний …)»): назва — до дужки з джерелами, слова в ній — не елемент.
+  const title = plain.search(/[«“„"]/u);
+  const sources = title < 0 ? null : [...rest.matchAll(SOURCES)].find((m) => m.index > title);
+  if (sources) plain = ' '.repeat(sources.index) + plain.slice(sources.index);
+  const at = plain.search(ELEMENT_NAMED);
+  if (at < 0) return null;
+  const text = letterNums(rest.slice(at), quotes).replace(/,?\s+(?:внести\s+)?(?:такі\s+)?зміни$/iu, '').replace(/[\s,]+$/u, '');
+  const p = parseSpecialTargets(text) || parseTargets(text);
+  const words = text.split(/\s+/);
+  // «пункт 5 …», «у пункті 5 …», а не «… згідно з пунктом 3», «… частини першої»; і в тому самому реченні, що й назва акта.
+  const named = PREP.test(words[0]) || accusativeEl(words[0], words[1]) || /^(?:назву|назва|частина|стаття|глава|пункт)$/iu.test(words[0]);
+  const gerund = GERUND_BETWEEN.test(plain.slice(0, at));
+  const apart = (title >= 0 && !sources) || h.others || !(gerund || REQUISITES_BETWEEN.test(plain.slice(0, at))) || /[.;:][»”"]*\s+\p{Lu}/u.test(plain.slice(0, at + 4));
+  const stray = [...text.matchAll(STRAY_NUM)].some((m) => !elemKind(m[1]) && !CONNECT.test(m[1]) && !/^(?:або|чи)$/iu.test(m[1]));
+  const show = (x) => x.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
+  const place = title >= 0 && !sources ? null : plain.match(PLACE_NAMED);
+  // «У статті 4 Закону … (…) частину першу статті 5 …» — статті різні: де зміна, не видно.
+  const clash = p.ok && h.scope?.some((x) => p.list.some((steps) => steps.some((y) => y.type === x.type && y.num !== x.num)));
+  return {
+    text,
+    shown: show(text),
+    own: named && !apart && !gerund,
+    place: place ? show(rest.slice(place.index).trim()) : null,
+    list: p.ok && named && !apart && !stray && !clash ? p.list : null,
+    page: rest.slice(0, at).match(/(?:^|[),⟧])\s*(\d{1,3})\s+$/u)?.[1] ?? null,
+  };
 }
 
 const actView = (m) => (m ? { kind: m.kind, issuer: m.issuer, date: m.date, num: m.num, title: m.title, minjust: m.minjust || null, codeCandidates: m.codeCandidates, raw: m.raw } : null);
@@ -1604,9 +1694,18 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       if (isHeader(c)) {
         if (blockMark) c = c.slice(blockMark[0].length);
         // «3 у пункті 5:» — і цифра, яку прочитав supM: номер сторінки чи пункт 5³, вирішить pageNumberNote.
-        const pages = page ? [page] : sup || [];
+        const pages = page ? [page] : [...(sup || [])];
         const h = parseHeader(c.replace(/:\s*$/, ''), quotes, codes, lastAct || docAct);
         if (h?.act || h?.attachment) {
+          // «У Законі України «…» (…) у статті 5:» — зміни нижче в статті 5; названо, але не прочитано — «не розпізнано» (#238).
+          const named = elementAfterAct(h, quotes);
+          if (named?.list?.length === 1 && !h.scopeRaw) {
+            h.scope = compose(h.scope, named.list[0]);
+            if (named.page) pages.push(named.page);
+          } else if (named?.own || named?.place) {
+            const shown = named.own ? named.shown : named.place;
+            h.scope = [unreadHead(`у ${shown.replace(/^(?:у|в|до)\s+/iu, '')}`, shown) || { type: 'unread', num: '', unread: shown }];
+          }
           // Число перед номером блоку («3 2. У Порядку …:») може належати лише елементу, названому в самому заголовку.
           block = { ...h, digits: tornDigits(srcLines, line), pages: h.scope?.length ? pages.map((d) => ({ d, scope: h.scope })) : [] };
           if (h.act) lastAct = h.act;
@@ -1649,6 +1748,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         pending = null;
         continue;
       }
+      let named = null; // елемент, названий після назви акта: «1. У Законі … (…) частину першу статті 5 доповнити …»
+      let ownScope = null; // … а елемент перед назвою акта («1. У статті 5 Закону … (…) частину першу доповнити …») — область цієї зміни
       let headI = null; // розділ із «1. Розділи І ІІ Порядку …, після …»: область нижче переписано текстом, позначка loneI зникла б
       if (blockMark) {
         // «2. Підпункт 25 пункту 6 Положення …, затвердженого постановою … № 1068, викласти …» — інструкція з номером блоку
@@ -1661,7 +1762,11 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           block = { act: h.act, attachment: h.attachment, scope: [] };
           lastAct = h.act;
           headI = h.scope.find((s) => s.loneI) || null;
-          c = `${h.scope.length ? `${toRef(h.scope)} ` : h.scopeRaw ? `${h.scopeRaw} ` : ''}${c.slice(vm0.index)}`;
+          named = elementAfterAct(h, quotes);
+          if (named && h.scopeRaw) named.list = null; // «У статтях 4 і 5 Закону … частину першу …» — чия це частина, не видно
+          const before = h.scope.length ? `${toRef(h.scope)} ` : h.scopeRaw ? `${h.scopeRaw} ` : '';
+          if (named?.list) ownScope = h.scope;
+          c = `${named?.list ? '' : before}${named ? `${named.text} ` : ''}${c.slice(vm0.index)}`;
         } else block = null;
         sub = null;
         body = c.replace(/[\s.;,]+$/u, '');
@@ -1670,14 +1775,14 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       const act = block?.unknown ? null : block?.act || docAct;
       const base = {
         line,
-        raw: c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`) + (open ? ` «${open.slice(0, 60)}…` : ''),
+        raw: (ownScope?.length ? `${toRef(ownScope)}: ` : '') + c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`) + (open ? ` «${open.slice(0, 60)}…` : ''),
         act: actView(act),
         attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
         ...(column ? { column } : {}),
         // Маленькі цифри, які PDF відірвав від номерів у заголовках вище («12» / «3. У статті 166:»); цифри самої інструкції — наприкінці.
         ...(block?.digits?.length || sub?.digits.length ? { supDigitsAbove: [...(block?.digits || []), ...(sub?.digits || [])] } : {}),
         // Числа, які прочитано як номери сторінок, — біля самої зміни й заголовків над нею (pageNumberNote); scope — елемент, названий у заголовку.
-        ...(page || block?.pages?.length || sub?.pages.length ? { pageNumbers: [...(block?.pages || []), ...(sub?.pages || []), ...(page ? [{ d: page, scope: [] }] : [])] } : {}),
+        ...(page || named?.page || block?.pages?.length || sub?.pages.length ? { pageNumbers: [...(block?.pages || []), ...(sub?.pages || []), ...[page, named?.page].filter(Boolean).map((d) => ({ d, scope: [] }))] } : {}),
         // Акт — той самий об'єкт, що й docAct (блок «1. У Порядку:», «У додатку 1 до Порядку:», «зазначеної постанови»): сумнів щодо
         // документа — і тут.
         ...(docUnsure && act && act === docAct ? { docUnsure } : {}),
@@ -1685,7 +1790,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         // змін, а сумнів стосується всіх його змін (і до додатків).
         ...(docNameCheck && !docUnsure && act && act === docAct ? { docNameCheck } : {}),
       };
-      const scope = compose(block ? block.scope : act === docAct ? docScope : [], sub?.scope) || [];
+      const scope = ownScope || compose(block ? block.scope : act === docAct ? docScope : [], sub?.scope) || [];
       const fail = (status, reason) => {
         // Текст нового змісту нижче («… такого змісту:» у кінці) не повинен стати інструкціями, навіть якщо саму інструкцію
         // не розібрано: його забирає порожній приймач.
@@ -1721,6 +1826,10 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         fail('unrecognized', `не вдалося визначити, до якого акта зміна${conflict}`);
         continue;
       }
+      if (named && !named.list) {
+        fail('unrecognized', `не прочитано, у якому елементі ця зміна: «${shortName(named.shown)}»; перевірте вручну`);
+        continue;
+      }
       // Надрядкові номери загубилися: відновлюємо лише в «доповнити … N такого змісту» (стільки цифр, скільки нових номерів);
       // в інших інструкціях не знаємо, до якого номера цифра, — краще «не розпізнано», ніж перевірка не того елемента.
       if (sup && !(/(?:^|\s)доповнити\s/iu.test(body) && /такого\s+змісту/iu.test(body))) {
@@ -1750,7 +1859,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       };
 
       // «підпункт «а» пункту 8», «у підпункті «г»» — літера в лапках є номером, а не словами.
-      body = body.replace(/((?:під)?пункт\p{L}*)\s+⟦(\d+)⟧/giu, (m, w, i) => (/^\s*[а-щьюяєіїґ]\s*$/u.test(quotes[Number(i)]) ? `${w} «${quotes[Number(i)].trim()}»` : m));
+      body = letterNums(body, quotes);
       // Перенумерація.
       // «… вважати відповідно абзацами …»; «відповідно» іноді пропускають — тоді далі має йти назва елемента («абзацами»).
       // Без назви елемента — «вважати четвертим – шостим».
@@ -2011,12 +2120,14 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         const variants = pageDigit ? r.nums.flatMap((n, k) => (/^\d+(?:\.\d+)*$/.test(n) ? [r.nums.map((x, j) => (j === k ? `${x}-${page}` : x))] : [])) : [];
         const supNums = variants.length ? variants : null;
         const supAsk = pageDigit && page.length === 1 && r.nums.some((n) => /^\p{L}+$/u.test(n));
+        // «У Законі … (…) / 1 частину першу … доповнити пунктом 2», а пункт 2 уже є: 1 — номер сторінки чи новий пункт 2¹, не вгадуємо.
+        const pageAsk = /^[1-9]$/.test(named?.page ?? '') && r.type !== 'subpara' && r.nums.length > 0;
         const ins = add(base, {
           status: 'parsed',
           op: 'insert_element',
           target: parent,
           targetRef: parent.length ? toRef(parent) : null,
-          insert: { type: r.type, nums: r.nums, count: r.count, after: r.after ? compose(parent, r.after) : null, ...(supNums ? { supNums } : {}), ...(supAsk ? { supAsk } : {}) },
+          insert: { type: r.type, nums: r.nums, count: r.count, after: r.after ? compose(parent, r.after) : null, ...(supNums ? { supNums } : {}), ...(supAsk ? { supAsk } : {}), ...(pageAsk ? { pageAsk } : {}) },
           contentRaw: r.contents.map((i) => quotes[i]),
         });
         if (open) ins.contentRaw.push(stripOuter(open));
@@ -2744,6 +2855,7 @@ function find(doc, ins, steps) {
     return loc.found ? { ...loc, sentence: Number(last.num), ref: toRef(steps) } : loc;
   }
   if (last?.type === 'heading') {
+    if (steps.length === 1) return { found: false, error: 'назву самого акта сервер не перевіряє — звірте її вручну', ref: toRef(steps), special: true };
     // Назва статті (глави, розділу) — рядок заголовка «Стаття 292. …».
     const loc = find(doc, ins, steps.slice(0, -1));
     if (!loc.found) return loc;
@@ -3607,6 +3719,18 @@ function insertDotted({ doc, ins, parent, type, nums, contents, draft, base }) {
   return result(ins, 'ok', { ...hostBase, newText: draft.preview(edit, host), edit, problems: notes, info: { type, parent: host, nums, count: nums.length, dotted: true } });
 }
 
+/**
+ * Чи загублено статтю (#238): новий пункт, підпункт, частину чи абзац додають до закону або розділу, де все лежить у статтях, — у кінець закону
+ * його ставити не можна. Крапковий номер («доповнити підпунктом 14.1.3») сам каже, у якій він статті. Пункт розділу, де є свої пункти поза
+ * статтями («Прикінцеві положення»), чи постанови з такими пунктами — на своєму місці.
+ */
+function noArticle(ins, parent) {
+  const { type, nums } = ins.insert;
+  if (RANK[type] <= RANK.article || RANK[parent.type] >= RANK.article || (nums.length && nums.every(isDotted)) || !descendantsOfType(parent, 'article').length) return false;
+  if (!ins.target?.length && ['law', 'code', 'constitution'].includes(ins.act?.kind)) return true;
+  return type === 'subpara' ? Boolean(ins.target?.length) || !ownLines(parent).length : !childrenNamed(parent, type).some((c) => c.parent === parent);
+}
+
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
@@ -3615,6 +3739,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   // «Доповнити статтею 5» указ, де статті записано «1. …» без слова «Стаття»: сусідні статті — з другого розбору.
   const parent = (type === 'article' && bareScope(doc, p.node)) || p.node;
   const base = { ref: p.ref, eId: parent.eId || null, path: p.path, oldText: draft.textOf(parent) };
+  if (noArticle(ins, parent)) return result(ins, 'unrecognized', { ...base, problems: [`${missingHost('article')} належить ${['para', 'note'].includes(type) ? 'нова' : 'новий'} ${NOM[type]}; допишіть статтю (чи розділ, якщо він без статей) у текст змін і повторіть перевірку`] });
   // «Після абзацу шостого», а без рядків пунктів абзаців лише один: рахуємо разом із ними (wholeCount каже про це людині).
   const whole = type === 'subpara' ? wholeLines(parent) : null;
   const all = nodeLines(parent);
@@ -4565,7 +4690,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       } else if (supFits.length && !ERROR_STATUS.has(r.status)) supDoubt = `перевірте номер: «${digit}» на початку рядка сервер прочитав як номер сторінки, але на місце стає й новий ${name}`;
       else if (ERROR_STATUS.has(r.status)) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), `«${digit}» на початку рядка — номер сторінки чи маленька цифра (новий ${name}), з тексту не видно: перевірте номер за оригіналом документа`] });
     }
-    if (ins.insert?.supAsk) {
+    if (ins.insert?.supAsk || (ins.insert?.pageAsk && ERROR_STATUS.has(r.status))) {
       const note = `«${ins.pageNumbers.at(-1)}» на початку рядка — номер сторінки чи маленька цифра (новий ${nameOf(ins.insert.type, ins.insert.nums[0])}), з тексту не видно: перевірте номер за оригіналом документа`;
       if (ERROR_STATUS.has(r.status)) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), note] });
       else supDoubt ||= note;
