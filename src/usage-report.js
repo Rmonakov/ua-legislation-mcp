@@ -37,7 +37,10 @@ function parseLines(text, field) {
 export const parseAccessLog = (text) => parseLines(text, 'result');
 
 /** Рядки того самого файлу про портал: { t, portal: 'card' | 'text', ok, code } (див. UsageLog.note). У stdout їх немає. */
-export const parsePortalLog = (text) => parseLines(text, 'portal').filter((e) => e.portal in VERBS && typeof e.ok === 'boolean');
+export const parsePortalLog = (text) => parseLines(text, 'portal').filter((e) => Object.hasOwn(KINDS, String(e.portal)) && typeof e.ok === 'boolean');
+
+/** Коли востаннє запис у файл загубився (позначки UsageLog), мс; 0 — позначок немає. */
+export const parseLostAt = (text) => parseLines(text, 'lost').at(-1)?.t ?? 0;
 
 // Дати — за київським часом, як і збої порталу.
 const fmtDate = (t) => dayOf(t);
@@ -180,10 +183,8 @@ const GAP_MS = 90 * 60_000;
 const SHORT_MS = 5 * 60_000;
 const OUTAGES_MAX = 20;
 const GAPS_MAX = 5;
-const VERBS = {
-  card: { was: 'портал не відповідав', once: 'портал не відповів', is: 'портал не відповідає' },
-  text: { was: 'портал не віддавав текстів актів', once: 'портал не віддав тексту акта', is: 'портал не віддає текстів актів' },
-};
+/** Що питали в порталу: у називному відмінку і в родовому. */
+const KINDS = { card: ['картки актів', 'карток'], text: ['тексти актів', 'текстів'] };
 
 const hm = (t) => momentOf(t).slice(-5);
 /** «02:16», а якщо день інший, ніж base, — «02:16 25.12». */
@@ -201,52 +202,63 @@ function codesOf(codes) {
 }
 
 /**
- * Проміжки, коли портал не віддавав карток (або текстів). Межі — лише те, що справді бачили: first і last — перша й остання невдала
- * відповідь, before — остання вдала перед збоєм, end — перша вдала після. Мовчання, довше за GAP_MS, збій обриває: чи тривав він далі, невідомо
- * (next — що було, коли перевірили знову). Мовчанням не є відмова на запит іншого виду: портал питали, і він не відповідав (seen).
+ * Проміжки, коли портал не відповідав. Межі — лише те, що справді бачили: first і last — перша й остання невдала відповідь, before — попередня
+ * відповідь на такий самий запит, end — перша вдала після збою. Картки й тексти портал може віддавати нарізно, тому збій закінчує лише вдала
+ * відповідь того виду, який не працював (main): картка, якщо не віддавав і карток, інакше текст. next — перша відповідь після last, яка збою
+ * не закінчує: іншого виду (тоді про свій вид невідомо) або після мовчання, довшого за GAP_MS (чи тривав збій весь цей час, невідомо).
  */
-function outagesOf(list, kind) {
+function outagesOf(list) {
   const out = [];
+  const prev = {};
   let cur = null;
-  let prev = null;
   for (const o of list) {
-    if (o.portal !== kind) {
-      if (cur && !o.ok && o.t - cur.seen <= GAP_MS) cur.seen = o.t;
-      continue;
-    }
-    if (cur && o.t - cur.seen > GAP_MS) {
-      cur.next = o;
+    if (cur && o.t - cur.last > GAP_MS) {
+      cur.next ??= o;
       cur = null;
     }
-    if (o.ok) {
-      if (cur) cur.end = o.t;
-      cur = null;
-    } else {
-      if (!cur) out.push((cur = { kind, first: o.t, before: prev, end: null, next: null, codes: [] }));
-      cur.last = o.t;
-      cur.seen = o.t;
+    // Текстів портал не віддавав, картку віддав, а тепер не віддає й картки — це вже інший збій.
+    if (cur && !o.ok && o.portal === 'card' && cur.main === 'text' && cur.mixed) cur = null;
+    if (!o.ok) {
+      if (!cur) out.push((cur = { first: o.t, before: prev[o.portal] ?? null, main: o.portal, kinds: [], codes: [], mixed: false, end: null, next: null }));
+      if (o.portal === 'card') cur.main = 'card';
+      if (!cur.kinds.includes(o.portal)) cur.kinds.push(o.portal);
       if (!cur.codes.includes(o.code)) cur.codes.push(o.code);
+      Object.assign(cur, { last: o.t, next: null, partly: cur.mixed });
+    } else if (cur && o.portal === cur.main) {
+      cur.end = o.t;
+      cur = null;
+    } else if (cur) {
+      cur.next ??= o;
+      cur.mixed = true;
     }
-    prev = o;
+    prev[o.portal] = o;
   }
   return out;
 }
 
 function outageLine(o, now) {
-  const v = VERBS[o.kind];
   const at = (t) => when(t, o.first);
   const between = (a, b) => (at(a) === at(b) ? `о ${at(b)}` : `між ${at(a)} і ${at(b)}`);
+  const [, whose] = KINDS[o.main];
+  // «Не відповідав» — коли за цей час не віддав нічого; partly — інше тим часом віддавав.
+  const verb = (all, some) => (o.main === 'card' && !o.partly ? all : `${some} ${whose} актів`);
   const started = o.before?.ok
     ? `Збій почався ${between(o.before.t, o.first)}`
-    : `Коли почався збій, невідомо: ${o.before ? `з ${at(o.before.t)} ` : 'до того '}не перевірялося`;
+    : `Коли почався збій, невідомо${o.before ? `: попередня перевірка, о ${at(o.before.t)}, теж показала помилку` : ''}`;
   const line = (what, rest) => `  • ${fmtDay(o.first)}: ${what} (${codesOf(o.codes)}). ${started}${rest}.`;
-  if (o.end) return line(`${v.was} з ${at(o.first)} до ${at(o.end)}`, `, закінчився ${between(o.last, o.end)}`);
-  if (!o.next && now - o.seen <= GAP_MS) return line(`${v.is} з ${at(o.first)} і досі`, `; остання перевірка — ${at(o.last)}`);
+  if (o.end) {
+    const only = o.main === 'card' && o.kinds.includes('text') ? ' (картки; текстів тоді не питали)' : '';
+    return line(`${verb('портал не відповідав', 'портал не віддавав')} з ${at(o.first)} до ${at(o.end)}`, `, закінчився ${between(o.last, o.end)}${only}`);
+  }
+  if (!o.next && now - o.last <= GAP_MS) return line(`${verb('портал не відповідає', 'портал не віддає')} з ${at(o.first)} і досі`, `; остання перевірка — ${at(o.last)}`);
+  const next = o.next && at(o.next.t);
   return line(
-    at(o.first) === at(o.last) ? `${v.once} о ${at(o.first)}` : `${v.was} з ${at(o.first)} щонайменше до ${at(o.last)}`,
-    o.next
-      ? `; далі до ${at(o.next.t)} не перевірялося, о ${at(o.next.t)} портал ${o.next.ok ? 'уже відповідав' : 'знову не відповідав'}`
-      : `; востаннє перевірено о ${at(o.last)}, далі не перевірялося`,
+    at(o.first) === at(o.last) ? `${verb('портал не відповів', 'портал не віддав')} о ${at(o.first)}` : `${verb('портал не відповідав', 'портал не віддавав')} з ${at(o.first)} щонайменше до ${at(o.last)}`,
+    !next
+      ? `; востаннє перевірено о ${at(o.last)}, далі не перевірялося`
+      : o.next.ok && o.next.portal !== o.main
+        ? `; о ${next} ${KINDS[o.next.portal][0]} портал віддавав, а ${whose} тоді не питали`
+        : `; далі до ${next} не перевірялося, о ${next} портал ${o.next.ok ? 'уже відповідав' : 'знову не відповідав'}`,
   );
 }
 
@@ -268,10 +280,7 @@ function outageSection(list, from, to) {
     return ['Портал Ради: не перевірялося — за цей період у журналі немає жодної відповіді порталу на запит картки чи тексту акта. Чи працював портал, невідомо.'];
   }
   const known = list.filter((o) => o.t <= to);
-  const cards = outagesOf(known, 'card');
-  // Тексти, яких портал не віддав, поки не віддавав і карток, — той самий збій.
-  const texts = outagesOf(known, 'text').filter((x) => !cards.some((c) => x.first >= c.first && x.last <= (c.end ?? c.seen)));
-  const all = [...cards, ...texts].filter((o) => (o.end ?? o.last) >= from).sort((x, y) => x.first - y.first);
+  const all = outagesOf(known).filter((o) => (o.end ?? o.last) >= from);
   // Короткий — лише коли це справді видно: між двома вдалими відповідями минуло менше за 5 хвилин.
   const isShort = (o) => o.end !== null && o.before?.ok && o.end - o.before.t < SHORT_MS;
   const long = all.filter((o) => !isShort(o));
@@ -383,11 +392,14 @@ function usageSection(entries, from, to) {
   return out;
 }
 
+const lostSection = (lostAt, from) =>
+  lostAt >= from ? ['', `Частину записів зберегти не вдалося (востаннє — ${momentOf(lostAt)}), тож зведення неповне. Причина — у журналі сервера.`] : [];
+
 /**
  * Текст зведення для команди report. entries — з parseAccessLog; feedback — записи файлу відгуків або null (файл не задано);
- * portal — з parsePortalLog: рядки про збої є лише тоді, коли вони є в журналі (у stdout їх немає).
+ * portal — з parsePortalLog: рядки про збої є лише тоді, коли вони є в журналі (у stdout їх немає); lostAt — з parseLostAt.
  */
-export function buildReport({ entries, feedback = null, days = 7, now = new Date(), portal = [] }) {
+export function buildReport({ entries, feedback = null, days = 7, now = new Date(), portal = [], lostAt = 0 }) {
   const to = now.getTime();
   const from = to - days * DAY_MS;
   return joinLines([
@@ -395,6 +407,7 @@ export function buildReport({ entries, feedback = null, days = 7, now = new Date
     '',
     ...(portal.length ? [...outageSection(portal, from, to), ''] : []),
     ...usageSection(entries, from, to),
+    ...lostSection(lostAt, from),
     '',
     ...feedbackSection(feedback, from, to),
   ]);
@@ -460,7 +473,7 @@ export function usageText({ log, saved, probe, feedbackFile, days, tools, now = 
     else if (entries[0].t > from) out.push(`Перше записане звернення — ${momentOf(entries[0].t)}. Чи були звернення раніше, з журналу не видно.`, '');
     out.push(...usageSection(safeEntries(entries, tools), from, to));
   }
-  if (lostAt >= from) out.push('', `Частину записів зберегти не вдалося (востаннє — ${momentOf(lostAt)}), тож зведення неповне. Причина — у журналі сервера.`);
+  out.push(...lostSection(lostAt, from));
   return joinLines([...out, ...toolFeedback(feedbackFile, from, to)]);
 }
 
@@ -535,7 +548,7 @@ export class UsageLog {
     this.flush();
     try {
       const raw = this._raw();
-      return { entries: parseAccessLog(raw), portal: parsePortalLog(raw), lostAt: Math.max(this._lostAt, parseLines(raw, 'lost').at(-1)?.t ?? 0), unread: false };
+      return { entries: parseAccessLog(raw), portal: parsePortalLog(raw), lostAt: Math.max(this._lostAt, parseLostAt(raw)), unread: false };
     } catch (err) {
       this._fail(err);
       return { entries: [], portal: [], lostAt: this._lostAt, unread: true };

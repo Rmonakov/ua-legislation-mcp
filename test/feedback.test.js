@@ -12,7 +12,7 @@ import { startHttp as startHttpServer } from './http-server.js';
 import { addKey } from '../src/keys.js';
 import { COMMENT_MAX, feedbackRecord, readFeedback, sanitizeComment, writeFeedback } from '../src/feedback.js';
 import { statsOf } from '../src/usage-stats.js';
-import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, usageText } from '../src/usage-report.js';
+import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, parseLostAt, usageText } from '../src/usage-report.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
 let fake;
@@ -411,6 +411,8 @@ test('журнал у файлі: помилка запису — одне по�
   const after = usageText({ log: new UsageLog(file), saved: true, probe: false, feedbackFile: '', days: 7, tools: ['x'] });
   assert.match(after, /Частину записів зберегти не вдалося \(востаннє — .+\), тож зведення неповне/);
   assert.equal(fs.readFileSync(file, 'utf8').split('"lost"').length, 2, 'одна позначка');
+  const raw = fs.readFileSync(file, 'utf8');
+  assert.match(buildReport({ entries: parseAccessLog(raw), lostAt: parseLostAt(raw) }), /тож зведення неповне/, 'і в команді report');
 });
 
 test('зведення для інструмента: без підписів, коментарів, назв помічників і чужих слів замість назв', () => {

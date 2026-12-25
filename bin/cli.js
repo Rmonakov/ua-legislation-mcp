@@ -15,7 +15,7 @@ import { addKey, listKeys, disableKey, parseLimit, setKeyLimit, setKeyReport } f
 import { runWithKey } from '../src/request-context.js';
 import { loadExtraGuides } from '../src/guides.js';
 import { readFeedback } from '../src/feedback.js';
-import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, parsePortalLog, usageText } from '../src/usage-report.js';
+import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, parseLostAt, parsePortalLog, usageText } from '../src/usage-report.js';
 
 const HELP = `ua-legislation-mcp ${VERSION}
 MCP-сервер для офіційної бази «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua).
@@ -178,7 +178,7 @@ async function runReport(argv) {
           process.stdin.on('error', reject);
         });
     const feedback = feedbackFile ? readFeedback(feedbackFile) : null;
-    console.log(buildReport({ entries: parseAccessLog(text), feedback, days, portal: parsePortalLog(text) }));
+    console.log(buildReport({ entries: parseAccessLog(text), feedback, days, portal: parsePortalLog(text), lostAt: parseLostAt(text) }));
     process.exit(0);
   } catch (err) {
     console.error(`Помилка: ${err.message}\nВикористання: ua-legislation-mcp report [--days N] [--feedback <файл відгуків>] [файл журналу]`);
