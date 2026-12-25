@@ -123,8 +123,7 @@ test('квота з файлу ключів: власна (daily_limit) пере
 async function startHttp(extraEnv) {
   const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_KEYS_FILE: _k, RADA_ACCESS_LOG: _l, RADA_KEY_DAILY_LIMIT: _q, ...rest } = process.env;
   const env = { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: newDir(), ...extraEnv };
-  const { child, out, base } = await startHttpServer({ env });
-  return { child, out, base };
+  return startHttpServer({ env });
 }
 
 test('HTTP: квота ключа — зрозуміла відмова, а не тайм-аут; інший ключ працює; стан показує власну квоту', async () => {
@@ -161,6 +160,6 @@ test('HTTP: квота ключа — зрозуміла відмова, а не
     const health = await (await fetch(`${r.base}/health`)).json();
     assert.equal(health.queue, 0);
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });

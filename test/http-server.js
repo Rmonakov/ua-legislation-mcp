@@ -8,9 +8,29 @@ import { fileURLToPath } from 'node:url';
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
 const STARTED = /HTTP-сервер запущено[\s\S]*Стан: http:\/\/127\.0\.0\.1:(\d+)\/health\r?\n/;
 
+/** Стільки чекаємо, доки сервер завершиться сам; далі — SIGKILL. Так само робить `docker stop`. */
+const STOP_MS = 10_000;
+
+/**
+ * Зупиняє процес сервера і чекає, доки він справді завершиться. kill() повертається одразу, а процес живе ще якусь мить: у Linux і macOS
+ * дописує журнал звернень, у Windows тримає відкритим файл, який саме писав. Тека, яку прибирають у цю мить, буває «не порожня» (ENOTEMPTY).
+ * Повертає { code, signal } — чим завершився процес.
+ */
+async function stopServer(child) {
+  if (child.exitCode === null && child.signalCode === null) {
+    const closed = new Promise((resolve) => child.once('close', resolve)); // 'close', а не 'exit': вивід сервера теж дочитано
+    child.kill();
+    const t = setTimeout(() => child.kill('SIGKILL'), STOP_MS);
+    await closed;
+    clearTimeout(t);
+  }
+  return { code: child.exitCode, signal: child.signalCode };
+}
+
 /**
  * Запускає `node bin/cli.js --http --port 0 ...args` і чекає повідомлення про запуск.
- * stdout: 'pipe' (типово) чи 'ignore'. Повертає { port, base, child, out }; out.stderr і out.stdout доповнюються й далі.
+ * stdout: 'pipe' (типово) чи 'ignore'. Повертає { port, base, out, stop }; out.stderr і out.stdout доповнюються й далі.
+ * Зупиняти — лише `await stop()`: самого процесу не віддаємо, щоб тест не послав йому kill() і не пішов далі, не дочекавшись.
  */
 export async function startHttp({ args = [], env = process.env, stdout = 'pipe', timeoutMs = 60000 } = {}) {
   const child = spawn(process.execPath, [CLI, '--http', '--port', '0', ...args], { env, stdio: ['ignore', stdout, 'pipe'] });
@@ -40,5 +60,5 @@ export async function startHttp({ args = [], env = process.env, stdout = 'pipe',
     });
     child.on('exit', onExit);
   });
-  return { port, base: `http://127.0.0.1:${port}`, child, out };
+  return { port, base: `http://127.0.0.1:${port}`, out, stop: () => stopServer(child) };
 }

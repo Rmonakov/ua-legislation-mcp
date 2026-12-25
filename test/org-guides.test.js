@@ -142,7 +142,7 @@ test('stdio: методика органу в get_guide, інструкціях 
 
 test('HTTP: нова методика діє з наступного підключення, без перезапуску; при старті — перелік', async () => {
   const dir = guidesDir({});
-  const { port, child, out } = await startHttpServer({ env: env({ RADA_GUIDES_DIR: dir }) });
+  const { port, stop, out } = await startHttpServer({ env: env({ RADA_GUIDES_DIR: dir }) });
   const topics = async () => {
     const c = new Client({ name: 'q', version: '1.0.0' });
     await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`)));
@@ -157,7 +157,7 @@ test('HTTP: нова методика діє з наступного підкл�
     fs.writeFileSync(path.join(dir, 'zrazok-forma', 'SKILL.md'), SAMPLE);
     assert.deepEqual(await topics(), ['vysnovok', 'perevirka', 'dzherela', 'zrazok-forma']);
   } finally {
-    child.kill();
+    await stop();
   }
 });
 

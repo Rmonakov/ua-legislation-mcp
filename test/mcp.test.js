@@ -366,12 +366,11 @@ test('get_act_text: межі затверджених документів — �
 });
 
 async function startHttp(dir, extraArgs = [], extraEnv = {}) {
-  const { port, child, out } = await startHttpServer({ args: extraArgs, env: { ...env(dir), ...extraEnv }, stdout: 'ignore' });
-  return { port, child, out };
+  return startHttpServer({ args: extraArgs, env: { ...env(dir), ...extraEnv }, stdout: 'ignore' });
 }
 
 test('HTTP: з --port 0 сервер повідомляє справжній порт', async () => {
-  const { port, child, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')));
+  const { port, stop, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')));
   try {
     const mcpPort = Number(out.stderr.match(/MCP: http:\/\/127\.0\.0\.1:(\d+)\/mcp/)?.[1]);
     const healthPort = Number(out.stderr.match(/Стан: http:\/\/127\.0\.0\.1:(\d+)\/health/)?.[1]);
@@ -380,18 +379,18 @@ test('HTTP: з --port 0 сервер повідомляє справжній п�
     assert.equal(port, healthPort);
     assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200);
   } finally {
-    child.kill();
+    await stop();
   }
 });
 
 test('HTTP: секрет не друкується в журналі запуску', async () => {
-  const { child, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 'top-s3cr3t-value']);
+  const { stop, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 'top-s3cr3t-value']);
   try {
     assert.doesNotMatch(out.stderr, /top-s3cr3t-value/);
     assert.match(out.stderr, /MCP: http:\/\/127\.0\.0\.1:\d+\/mcp\/<секрет>/);
     assert.match(out.stderr, /Секрет — значення --secret; у журнал не виводиться/);
   } finally {
-    child.kill();
+    await stop();
   }
   const r = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), [], { RADA_MCP_SECRET: 'env-s3cr3t-value', RADA_DEBUG: '1' });
   try {
@@ -402,7 +401,7 @@ test('HTTP: секрет не друкується в журналі запус�
     assert.doesNotMatch(r.out.stderr, /env-s3cr3t-value/);
     assert.match(r.out.stderr, /Секрет — значення RADA_MCP_SECRET/);
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -422,12 +421,12 @@ test('HTTP з RADA_REQUIRE_SECRET=1 (як в образі Docker): без сек
     assert.equal((await fetch(`http://127.0.0.1:${r.port}/health`)).status, 200);
     assert.doesNotMatch(r.out.stderr, /req-s3cr3t/);
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
 test('HTTP (для ChatGPT): секретний шлях, search/fetch, стан', async () => {
-  const { port, child } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 's3cr3t']);
+  const { port, stop } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 's3cr3t']);
   try {
     const health = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
     assert.equal(health.ok, true);
@@ -467,7 +466,7 @@ test('HTTP (для ChatGPT): секретний шлях, search/fetch, стан
     assert.ok((await c2.listTools()).tools.length >= 8);
     await c2.close();
   } finally {
-    child.kill();
+    await stop();
   }
 });
 
@@ -489,7 +488,7 @@ test('--check повідомляє про доступність порталу'
 });
 
 test('HTTP (як ChatGPT): довгий текст з повідомленнями про хід роботи — цілісна відповідь; завеликий запит — 413 з поясненням', async () => {
-  const { port, child, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 's3cr3t-progress']);
+  const { port, stop, out } = await startHttp(fs.mkdtempSync(path.join(tmp, 'h-')), ['--secret', 's3cr3t-progress']);
   try {
     const client = new Client({ name: 'test-progress', version: '1.0.0' });
     await client.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp/s3cr3t-progress`)));
@@ -517,6 +516,6 @@ test('HTTP (як ChatGPT): довгий текст з повідомленням
     assert.match((await res.json()).error.message, /Запит завеликий \(понад 4 МБ\)/);
     assert.doesNotMatch(out.stderr, /s3cr3t-progress/);
   } finally {
-    child.kill();
+    await stop();
   }
 });

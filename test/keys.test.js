@@ -267,7 +267,7 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     assert.ok(!/\/mcp\/[0-9a-f]{16,}/.test(all), 'шляху з ключем немає в журналі');
     assert.match(r.out.stderr, /Файл ключів прочитано: активних ключів — 1\./, 'перечитування видно в журналі');
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -299,7 +299,7 @@ test('HTTP: службова проба ChatGPT server/discover — у журн�
       ],
     );
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -314,7 +314,7 @@ test('HTTP: спільний секрет і далі працює поруч і
     assert.match(r.out.stdout, /"key":"secret"/);
     assert.ok(!(r.out.stdout + r.out.stderr).includes('shared-s3cr3t'));
   } finally {
-    r.child.kill();
+    await r.stop();
   }
   const s = await startHttp({ RADA_MCP_SECRET: 'only-s3cr3t' });
   try {
@@ -322,7 +322,7 @@ test('HTTP: спільний секрет і далі працює поруч і
     await new Promise((res) => setTimeout(res, 200));
     assert.equal(s.out.stdout, '', 'особистий режим без змін: журналу звернень немає');
   } finally {
-    s.child.kill();
+    await s.stop();
   }
 });
 
@@ -343,8 +343,20 @@ test('HTTP з RADA_REQUIRE_SECRET=1: достатньо файлу з актив
   try {
     assert.equal((await fetch(`${r.base}/health`)).status, 200);
   } finally {
-    r.child.kill();
+    await r.stop();
   }
+});
+
+test('зупинка тестового сервера чекає, доки процес завершиться: його теку можна прибирати', async () => {
+  const dir = newDir();
+  const r = await startHttpServer({ env: env(dir, { RADA_ACCESS_LOG_SAVE: 'on' }) });
+  assert.equal((await post(`${r.base}/mcp`)).status, 200);
+  // Рядок журналу сервер пише в цю теку вже після відповіді. Доки процес живий, прибирання може впасти з ENOTEMPTY.
+  const { code, signal } = await r.stop();
+  assert.ok(Number.isInteger(code) || typeof signal === 'string', 'stop() повернувся, а процес ще живий');
+  assert.notEqual(signal, 'SIGKILL', 'сервер не завершився сам за 10 с після сигналу зупинки');
+  fs.rmSync(dir, { recursive: true });
+  assert.equal(fs.existsSync(dir), false);
 });
 
 // ─── Зведення роботи сервера: лише для ключа з позначкою (задача 218) ──────
@@ -467,7 +479,7 @@ test('зведення бачить лише ключ із позначкою: �
     await assertNoUsageTool(a, 'позначку знято');
     await a.close();
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -487,6 +499,6 @@ test('режим stdio і відкрита адреса зведення не м
     await assertNoUsageTool(o, 'відкрита адреса');
     await o.close();
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
