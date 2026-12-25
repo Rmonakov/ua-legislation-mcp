@@ -268,6 +268,44 @@ const inDotted = (steps, head) => {
     && steps.every((s) => (/\d\.\d/.test(s.num) ? along(normalizeNum(s.num)) : head.every((h) => /\d\.\d/.test(h.num) || typeKey(s.type) !== typeKey(h.type) || normalizeNum(s.num) === normalizeNum(h.num))));
 };
 
+/** Номер, з якого починається рядок нового тексту: «42.4.1. щороку;» → 42.4.1, «а) листом» → а; звичайний рядок — null. */
+const leadNum = (line) => {
+  const [, t] = line.match(/^[«"„“\s]*(\S+)/u) || [];
+  const n = t ? normalizeNum(t.replace(/[.)]+$/u, '')) : '';
+  return /\d\.\d/.test(n) || /^(?:\d+\S{0,3}|\p{L})[.)]$/u.test(t ?? '') ? n : null;
+};
+/**
+ * Чи є в тексті, який додає проєкт, те, що посилання називає глибше за сам новий елемент із номером із крапкою: «підпункт 42.4.1» у новому 42.4,
+ * «підпункт «а» підпункту 14.1.4». Не видно — людина звіряє сама: новий пункт є, а такого підпункту в ньому може й не бути.
+ */
+const writtenInside = (content, own, steps) => {
+  if (!/\d\.\d/.test(own)) return true; // звичайні номери — як і раніше
+  const at = steps.findIndex((s) => normalizeNum(s.num) === own || normalizeNum(s.num).startsWith(`${own}.`));
+  let rows = (content || []).flatMap((t) => String(t).split('\n')).map((t) => t.trim()).filter(Boolean).map((t) => ({ num: leadNum(t) }));
+  /** Рядок із номером num і все під ним: до наступного номера того самого виду, який не починається з num. */
+  const block = (num) => {
+    const from = rows.findIndex((x) => x.num === num);
+    if (from < 0) return null;
+    const kind = (n) => (/\d\.\d/.test(n) ? 'dotted' : /^\d/.test(n) ? 'digit' : 'letter');
+    const len = rows.slice(from + 1).findIndex((x) => x.num && (kind(x.num) === 'dotted' || kind(x.num) === kind(num)) && !x.num.startsWith(`${num}.`));
+    return rows.slice(from, len < 0 ? undefined : from + 1 + len);
+  };
+  const first = block(own);
+  if (first) rows = first;
+  for (const s of steps.slice(at)) {
+    const num = normalizeNum(s.num);
+    if (num === own) continue;
+    if (s.type === 'subpara') {
+      const next = rows.slice(1).findIndex((x) => x.num); // абзаци — рядки до першого вкладеного номера
+      return Number(num) <= (next < 0 ? rows.length : next + 1);
+    }
+    const found = block(num);
+    if (!found) return false;
+    rows = found;
+  }
+  return true;
+};
+
 // Документ: називний, родовий, місцевий, орудний, рід (p — множина).
 const DOC = [
   [/^порядк|^порядок/iu, ['Порядок', 'Порядку', 'Порядку', 'Порядком', 'm']],
@@ -1174,7 +1212,9 @@ export function projectView(res) {
       const fresh = newElement(nreg, steps);
       if (fresh) {
         const sure = fresh.c.r.status === 'ok' && !(fresh.c.ins.attachment && !m.elementsDoc && !parseReference(e.ref).steps?.some((s) => s.type === 'attachment'));
-        if (sure) newOk.push({ line: m.line, nreg, element: refWords(e.ref), change: fresh.c.n });
+        const own = fresh.steps.at(-1);
+        if (!writtenInside(fresh.c.ins.content, normalizeNum(own.num), steps)) say(refWords(e.ref), `${describe([own], 'acc')} додає сам проєкт, але в новому тексті такого елемента сервер не знайшов (${fresh.c.place})`);
+        else if (sure) newOk.push({ line: m.line, nreg, element: refWords(e.ref), change: fresh.c.n });
         else say(refWords(e.ref), `у чинній редакції його немає; проєкт сам додає такий елемент (${fresh.c.place}), але чи це він, сервер не певен`);
         continue;
       }
