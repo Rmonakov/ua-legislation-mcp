@@ -183,8 +183,8 @@ const GAP_MS = 90 * 60_000;
 const SHORT_MS = 5 * 60_000;
 const OUTAGES_MAX = 20;
 const GAPS_MAX = 5;
-/** Що питали в порталу: у називному відмінку і в родовому. */
-const KINDS = { card: ['картки актів', 'карток'], text: ['тексти актів', 'текстів'] };
+/** Що питали в порталу: «на запит …», «на запити …». */
+const KINDS = { card: ['картки акта', 'карток актів'], text: ['тексту акта', 'текстів актів'] };
 
 const hm = (t) => momentOf(t).slice(-5);
 /** «02:16», а якщо день інший, ніж base, — «02:16 25.12». */
@@ -202,63 +202,48 @@ function codesOf(codes) {
 }
 
 /**
- * Проміжки, коли портал не відповідав. Межі — лише те, що справді бачили: first і last — перша й остання невдала відповідь, before — попередня
- * відповідь на такий самий запит, end — перша вдала після збою. Картки й тексти портал може віддавати нарізно, тому збій закінчує лише вдала
- * відповідь того виду, який не працював (main): картка, якщо не віддавав і карток, інакше текст. next — перша відповідь після last, яка збою
- * не закінчує: іншого виду (тоді про свій вид невідомо) або після мовчання, довшого за GAP_MS (чи тривав збій весь цей час, невідомо).
+ * Проміжки, коли портал не відповідав. Картки й тексти рахуємо окремо: портал може віддавати одне й не віддавати іншого, а з відповіді на
+ * картку про тексти нічого не видно. Межі — лише те, що справді бачили на запити цього виду: before — остання відповідь до збою, first і
+ * last — перша й остання невдала, end — перша вдала після збою; next — наступна відповідь після мовчання, довшого за GAP_MS (чи тривав збій
+ * весь цей час, невідомо, тож це вже інший запис).
  */
 function outagesOf(list) {
   const out = [];
-  const prev = {};
-  let cur = null;
-  for (const o of list) {
-    if (cur && o.t - cur.last > GAP_MS) {
-      cur.next ??= o;
-      cur = null;
+  for (const kind of Object.keys(KINDS)) {
+    let before = null;
+    let cur = null;
+    for (const o of list.filter((x) => x.portal === kind)) {
+      if (cur && o.t - cur.last > GAP_MS) {
+        cur.next = o;
+        cur = null;
+      }
+      if (!o.ok) {
+        if (!cur) out.push((cur = { kind, before, first: o.t, codes: [], end: null, next: null }));
+        cur.last = o.t;
+        if (!cur.codes.includes(o.code)) cur.codes.push(o.code);
+      } else if (cur) {
+        cur.end = o.t;
+        cur = null;
+      }
+      before = o;
     }
-    // Текстів портал не віддавав, картку віддав, а тепер не віддає й картки — це вже інший збій.
-    if (cur && !o.ok && o.portal === 'card' && cur.main === 'text' && cur.mixed) cur = null;
-    if (!o.ok) {
-      if (!cur) out.push((cur = { first: o.t, before: prev[o.portal] ?? null, main: o.portal, kinds: [], codes: [], mixed: false, end: null, next: null }));
-      if (o.portal === 'card') cur.main = 'card';
-      if (!cur.kinds.includes(o.portal)) cur.kinds.push(o.portal);
-      if (!cur.codes.includes(o.code)) cur.codes.push(o.code);
-      Object.assign(cur, { last: o.t, next: null, partly: cur.mixed });
-    } else if (cur && o.portal === cur.main) {
-      cur.end = o.t;
-      cur = null;
-    } else if (cur) {
-      cur.next ??= o;
-      cur.mixed = true;
-    }
-    prev[o.portal] = o;
   }
-  return out;
+  return out.sort((a, b) => a.first - b.first);
 }
 
 function outageLine(o, now) {
   const at = (t) => when(t, o.first);
-  const between = (a, b) => (at(a) === at(b) ? `о ${at(b)}` : `між ${at(a)} і ${at(b)}`);
-  const [, whose] = KINDS[o.main];
-  // «Не відповідав» — коли за цей час не віддав нічого; partly — інше тим часом віддавав.
-  const verb = (all, some) => (o.main === 'card' && !o.partly ? all : `${some} ${whose} актів`);
+  const [one, many] = KINDS[o.kind];
   const started = o.before?.ok
-    ? `Збій почався ${between(o.before.t, o.first)}`
-    : `Коли почався збій, невідомо${o.before ? `: попередня перевірка, о ${at(o.before.t)}, теж показала помилку` : ''}`;
-  const line = (what, rest) => `  • ${fmtDay(o.first)}: ${what} (${codesOf(o.codes)}). ${started}${rest}.`;
-  if (o.end) {
-    const only = o.main === 'card' && o.kinds.includes('text') ? ' (картки; текстів тоді не питали)' : '';
-    return line(`${verb('портал не відповідав', 'портал не віддавав')} з ${at(o.first)} до ${at(o.end)}`, `, закінчився ${between(o.last, o.end)}${only}`);
-  }
-  if (!o.next && now - o.last <= GAP_MS) return line(`${verb('портал не відповідає', 'портал не віддає')} з ${at(o.first)} і досі`, `; остання перевірка — ${at(o.last)}`);
+    ? `Збій почався між ${at(o.before.t)} і ${at(o.first)}`
+    : `Коли почався збій, невідомо${o.before ? `: попередній такий запит, о ${at(o.before.t)}, теж не вдався` : ''}`;
+  const line = (what, rest) => `  • ${fmtDay(o.first)}: портал ${what} (${codesOf(o.codes)}). ${started}${rest}.`;
+  if (o.end) return line(`не відповідав на запити ${many} з ${at(o.first)} до ${at(o.end)}`, `, закінчився між ${at(o.last)} і ${at(o.end)}`);
+  if (!o.next && now - o.last <= GAP_MS) return line(`не відповідає на запити ${many} з ${at(o.first)} і досі`, `; остання перевірка — ${at(o.last)}`);
   const next = o.next && at(o.next.t);
   return line(
-    at(o.first) === at(o.last) ? `${verb('портал не відповів', 'портал не віддав')} о ${at(o.first)}` : `${verb('портал не відповідав', 'портал не віддавав')} з ${at(o.first)} щонайменше до ${at(o.last)}`,
-    !next
-      ? `; востаннє перевірено о ${at(o.last)}, далі не перевірялося`
-      : o.next.ok && o.next.portal !== o.main
-        ? `; о ${next} ${KINDS[o.next.portal][0]} портал віддавав, а ${whose} тоді не питали`
-        : `; далі до ${next} не перевірялося, о ${next} портал ${o.next.ok ? 'уже відповідав' : 'знову не відповідав'}`,
+    at(o.first) === at(o.last) ? `не відповів на запит ${one} о ${at(o.first)}` : `не відповідав на запити ${many} з ${at(o.first)} щонайменше до ${at(o.last)}`,
+    next ? `; потім ${many} не питали до ${next}, а о ${next} портал ${o.next.ok ? 'уже відповів' : 'знову не відповів'}` : `; після ${at(o.last)} ${many} не питали`,
   );
 }
 
