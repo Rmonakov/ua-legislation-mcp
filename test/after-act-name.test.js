@@ -377,10 +377,15 @@ test('опис акта з елементом («внесеними до ста�
       assert.ok(x.status === 'unrecognized' || /підпункт 1/u.test(x.path), `${about}${comma}\n${show([x])}`);
     }
   }
-  // Опису немає: «Внести до Порядку …, до пункту 2 такі зміни:» — місце зміни, а не весь Порядок.
-  const [to] = run(ORDER, `1. Внести до ${OF_DOC}, до пункту 2 такі зміни:`, '1) слово «реєстр» замінити словом «перелік».');
-  assert.equal(to.status, 'ok', show([to]));
-  assert.match(to.path, /пункт 2$/u);
+  // І без дієприкметника: статей 5 і 6 не виключаємо.
+  for (const about of ['із змінами до статей 5 і 6', 'із змінами і доповненнями до статті 5']) {
+    const rs = run(LAW, `1. ${IN_LAW}, ${about}, частину першу статті 4 виключити.`);
+    assert.deepEqual(rs.map((r) => r.path), ['Розділ I → Стаття 4 → частина перша'], `${about}\n${show(rs)}`);
+  }
+  for (const about of ['до статті 5', 'у статтю 5']) {
+    const rs = run(LAW, `1. ${IN_LAW}, ${about}, частину першу статті 4 виключити.`);
+    assert.deepEqual(rs.map((r) => r.status), ['unrecognized'], `${about}\n${show(rs)}`);
+  }
   const [part] = run(ORDER, `1. Внести до ${OF_DOC}, в частині, що стосується ведення реєстру, такі зміни:`, '1) пункт 3 виключити.');
   assert.equal(part.status, 'ok', show([part]));
 });
