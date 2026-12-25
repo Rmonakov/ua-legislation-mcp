@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { loadConfig, VERSION } from '../src/config.js';
-import { RadaClient } from '../src/rada-client.js';
+import { PortalProbe, RadaClient } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
 import { createMcpServer } from '../src/server.js';
 import { fmtDate, statusLabel } from '../src/format.js';
 import { createAccess } from '../src/access.js';
-import { addKey, listKeys, disableKey, parseLimit, setKeyLimit } from '../src/keys.js';
+import { addKey, listKeys, disableKey, parseLimit, setKeyLimit, setKeyReport } from '../src/keys.js';
 import { runWithKey } from '../src/request-context.js';
 import { loadExtraGuides } from '../src/guides.js';
 import { readFeedback } from '../src/feedback.js';
-import { buildReport, parseAccessLog } from '../src/usage-report.js';
+import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, parseLostAt, parsePortalLog, usageText } from '../src/usage-report.js';
 
 const HELP = `ua-legislation-mcp ${VERSION}
 MCP-сервер для офіційної бази «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua).
@@ -28,6 +29,7 @@ MCP-сервер для офіційної бази «Законодавство
       keys list              перелік: номер, підпис, дата, стан, квота (без ключів)
       keys disable <номер>   вимкнути ключ (сервер перестає його приймати без перезапуску)
       keys limit <номер> <N> задати ключу добову квоту (0 — типова, RADA_KEY_DAILY_LIMIT)
+      keys report <номер> on|off   дозволити чи заборонити ключу зведення роботи сервера (інструмент usage_report)
   ua-legislation-mcp report [--days N] [--feedback <файл>] [файл журналу]
                                           зведення журналу звернень і відгуків за N днів (типово 7);
                                           без файлу журнал читається з конвеєра (docker logs … | … report)
@@ -43,6 +45,8 @@ RADA_DAILY_MB (типово 150), RADA_CACHE_DIR, RADA_INDEX_MAX_AGE_DAYS (ти�
 RADA_COMPAT_TOOLS (auto|on|off — інструменти search/fetch для ChatGPT),
 RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету чи ключів не запускається; так в образі Docker),
 RADA_ACCESS_LOG (on|off — журнал звернень у stdout; типово on, якщо задано RADA_KEYS_FILE),
+RADA_ACCESS_LOG_SAVE=on (зберігати журнал звернень 35 днів у файлі поруч із кешем; типово вимкнено),
+RADA_PORTAL_PROBE=on (раз на годину перевіряти, чи відповідає портал Ради; типово вимкнено),
 RADA_KEY_DAILY_LIMIT (типова добова квота запитів до порталу на особистий ключ; 0 — без квоти),
 RADA_GUIDES_DIR (тека методик органу для get_guide: <тема>/SKILL.md),
 RADA_FEEDBACK_FILE (файл відгуків людей — вмикає інструмент send_feedback; типово вимкнено), RADA_DEBUG=1.`;
@@ -105,7 +109,7 @@ function runKeys(argv) {
         console.log(`Ключів: ${keys.length}, активних: ${active}.`);
         for (const k of keys) {
           const quota = k.limit ? `квота ${k.limit}` : 'квота типова';
-          console.log(`${k.id.padEnd(5)} ${(k.disabled ? 'вимкнено' : 'активний').padEnd(9)} ${String(k.created).slice(0, 10).padEnd(10)} ${quota.padEnd(13)} ${k.label}`);
+          console.log(`${k.id.padEnd(5)} ${(k.disabled ? 'вимкнено' : 'активний').padEnd(9)} ${String(k.created).slice(0, 10).padEnd(10)} ${quota.padEnd(13)} ${k.label}${k.report ? ' [бачить зведення]' : ''}`);
         }
       }
     } else if (cmd === 'disable') {
@@ -124,8 +128,18 @@ function runKeys(argv) {
           ? `Ключ ${r.id} («${r.label}»): добова квота — ${r.limit} запитів до порталу. Сервер підхопить зміну без перезапуску.`
           : `Ключ ${r.id} («${r.label}»): власну квоту знято, діє типова (RADA_KEY_DAILY_LIMIT).`,
       );
+    } else if (cmd === 'report') {
+      if (rest.length !== 2 || !['on', 'off'].includes(rest[1])) throw new Error('потрібні номер ключа і on або off, наприклад: keys report k1 on');
+      const r = setKeyReport(file, rest[0], rest[1] === 'on');
+      console.log(
+        r.report && r.disabled
+          ? `Ключ ${r.id} («${r.label}») позначено, але його вимкнено: сервер такого ключа не приймає, тож зведення він не побачить.`
+          : r.report
+          ? `Ключ ${r.id} («${r.label}») бачить зведення роботи сервера (інструмент usage_report). Сервер підхопить зміну без перезапуску; у помічнику підключення, можливо, доведеться оновити.`
+          : `Ключ ${r.id} («${r.label}») більше не бачить зведення роботи сервера. Сервер підхопить зміну без перезапуску.`,
+      );
     } else {
-      throw new Error(`невідома команда «${cmd || ''}». Є: keys add "<підпис>" [--limit N], keys list, keys disable <номер>, keys limit <номер> <N>`);
+      throw new Error(`невідома команда «${cmd || ''}». Є: keys add "<підпис>" [--limit N], keys list, keys disable <номер>, keys limit <номер> <N>, keys report <номер> on|off`);
     }
     process.exit(0);
   } catch (err) {
@@ -164,7 +178,7 @@ async function runReport(argv) {
           process.stdin.on('error', reject);
         });
     const feedback = feedbackFile ? readFeedback(feedbackFile) : null;
-    console.log(buildReport({ entries: parseAccessLog(text), feedback, days }));
+    console.log(buildReport({ entries: parseAccessLog(text), feedback, days, portal: parsePortalLog(text), lostAt: parseLostAt(text) }));
     process.exit(0);
   } catch (err) {
     console.error(`Помилка: ${err.message}\nВикористання: ua-legislation-mcp report [--days N] [--feedback <файл відгуків>] [файл журналу]`);
@@ -285,9 +299,25 @@ async function runHttp() {
   // скільки знайдено помилок, не розпізнано тощо — src/usage-stats.js), а якщо портал Ради відмовляв — коди HTTP його
   // відповідей (portalErrors: код → скільки разів). Шляху запиту (у ньому ключ), аргументів, адрес порталу (у них номер акта)
   // і текстів у журналі немає. Зведення за тиждень — команда report.
+  // Той самий рядок — і у файл поруч із кешем, якщо ввімкнено RADA_ACCESS_LOG_SAVE; туди ж — чи відповідав портал (зведення usage_report).
+  const usageLog =
+    cfg.accessLogSave || cfg.portalProbe ? new UsageLog(path.join(client.dir, USAGE_LOG_FILE), { log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) }) : null;
   const writeAccess = (entry) => {
-    if (accessLog) process.stdout.write(JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n');
+    const line = { time: new Date().toISOString(), ...entry };
+    if (accessLog) process.stdout.write(JSON.stringify(line) + '\n');
+    if (cfg.accessLogSave) usageLog.add(line);
   };
+  if (usageLog) client.onPortal = (o) => usageLog.note(o);
+  const probe = cfg.portalProbe ? new PortalProbe(client) : null;
+  if (usageLog) {
+    const tick = () => {
+      usageLog.tick();
+      probe?.tick();
+    };
+    tick();
+    setInterval(tick, 60_000).unref();
+  }
+  const usageReport = ({ days, tools }) => usageText({ log: usageLog, saved: cfg.accessLogSave, probe: cfg.portalProbe, feedbackFile: cfg.feedbackFile, days, tools });
 
   // Службові проби клієнтів, яких сервер не підтримує: ChatGPT перед кожним підключенням надсилає server/discover,
   // отримує 400 і переходить до звичайного initialize. Це не збій — у журналі «unsupported», а не «error».
@@ -386,6 +416,8 @@ async function runHttp() {
           toolResult = result;
           toolStats = stats || null;
         },
+        // Зведення роботи сервера — лише ключу з позначкою; перевіряється на кожне звернення.
+        usageReport: access.mayReport(verdict.key) ? usageReport : null,
       });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on('close', () => {
@@ -419,12 +451,20 @@ async function runHttp() {
         (keysFile ? `  Особисті ключі — з файлу ${keysFile} (активних: ${access.keys.activeCount}); файл перечитується без перезапуску.\n` : '') +
         (keysFile ? `  Квота на ключ за добу: ${cfg.keyDailyLimit ? `${cfg.keyDailyLimit} запитів до порталу` : 'не задано'} (власна — keys limit <номер> <N>).\n` : '') +
         (cfg.guidesDir ? `  Методики органу (get_guide) з теки ${cfg.guidesDir}: ${guidesAtStart || 'немає'}; файли читаються без перезапуску.\n` : '') +
+        (cfg.accessLogSave ? `  Журнал звернень зберігається 35 днів у файлі ${path.join(client.dir, USAGE_LOG_FILE)}.\n` : '') +
+        (cfg.portalProbe ? '  Проба порталу Ради: раз на годину, якщо за цю годину не було запиту картки чи тексту акта.\n' : '') +
         `  Стан: ${base}/health\n` +
         (access.open ? '  Порада: для публічної адреси (тунель, сервер) задайте --secret, щоб ніхто інший не користувався вашим підключенням.\n' : ''),
     );
   });
 
-  const shutdown = () => httpServer.close(() => process.exit(0));
+  const shutdown = () => {
+    usageLog?.flush();
+    httpServer.close(() => {
+      usageLog?.flush();
+      process.exit(0);
+    });
+  };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

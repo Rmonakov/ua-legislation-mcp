@@ -6,7 +6,7 @@ import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
-import { currentKey, currentPortalErrors } from './request-context.js';
+import { currentKey, currentPortalErrors, runInBackground } from './request-context.js';
 import { NO_COPY, conflictMessage, copyConflict, isOutage, uncheckedMessage } from './saved-copy.js';
 
 export class RadaError extends Error {
@@ -164,6 +164,8 @@ export class RadaClient {
     this._savedFeedMemo = null;
     this._stateFile = path.join(this.dir, 'portal-state.json');
     this._state = {};
+    // Чи відповідав портал на запит картки або тексту: { kind, ok, code } — для зведення збоїв (UsageLog.note). Ставить bin/cli.js.
+    this.onPortal = null;
   }
 
   /** Під'єднує перелік документів: { known(nreg) } — що він знає про акт, без запитів до порталу. */
@@ -189,9 +191,13 @@ export class RadaClient {
     return out;
   }
 
-  /** Записує відповідь порталу на картку чи текст. error — '' (віддав дані) або код помилки. */
-  _notePortal(kind, error) {
+  /**
+   * Записує відповідь порталу на картку чи текст. error — '' (віддав дані) або код помилки. outage — чи це збій порталу і який: код HTTP
+   * (5xx, 403), 'none' — не відповів, 'format' — замість даних щось інше; null — не збій і не доказ, що портал працює (429, 404).
+   */
+  _notePortal(kind, error, outage = null) {
     if (!kind) return;
+    if (!error || outage) this.onPortal?.({ kind, ok: !error, code: outage });
     this._state = this.portalState();
     Object.assign(this._state[kind], error ? { errorAt: Date.now(), error } : { okAt: Date.now() });
     try {
@@ -474,7 +480,7 @@ export class RadaClient {
         res = await httpGet(url, { headers: { ...headers, 'User-Agent': USER_AGENT }, timeoutMs: this.cfg.timeoutMs });
       } catch (err) {
         this._addUsage(1);
-        this._notePortal(portalKind(pathname), `немає відповіді: ${err.code || err.message}`);
+        this._notePortal(portalKind(pathname), `немає відповіді: ${err.code || err.message}`, 'none');
         throw new RadaError(
           'network',
           `Сервер ${new URL(this.cfg.baseUrl).host} не відповів (${err.code || err.message}). ` +
@@ -484,7 +490,7 @@ export class RadaClient {
       this._addUsage(1, res.wireBytes || res.body.length);
       // Для журналу звернень — лише код. 404 тут не рахуємо: здебільшого це «такого документа немає», а не відмова (виняток — textError).
       if (res.status >= 400 && res.status !== 404) countPortalError(portalErrors, res.status);
-      if (res.status >= 400 && res.status !== 404) this._notePortal(portalKind(pathname), `HTTP ${res.status}`);
+      if (res.status >= 400 && res.status !== 404) this._notePortal(portalKind(pathname), `HTTP ${res.status}`, res.status >= 500 || res.status === 403 ? res.status : null);
 
       if (res.status === 429) {
         this._cooldownUntil = Date.now() + 60_000;
@@ -716,7 +722,7 @@ export class RadaClient {
     try {
       card = JSON.parse(stripBom(res.body.toString('utf8')));
     } catch {
-      this._notePortal('card', 'відповідь у неочікуваному форматі');
+      this._notePortal('card', 'відповідь у неочікуваному форматі', 'format');
       throw new RadaError('parse', `Портал повернув картку «${nreg}» у неочікуваному форматі.`);
     }
     if (!card || typeof card !== 'object' || !card.nreg) {
@@ -811,7 +817,7 @@ export class RadaClient {
     let text = stripBom(res.body.toString('utf8'));
     if (/windows-1251|cp1251/i.test(ct)) text = decodeCp1251(res.body);
     if (/<html[\s>]/i.test(text.slice(0, 500))) {
-      this._notePortal('text', 'сторінка сайту замість тексту');
+      this._notePortal('text', 'сторінка сайту замість тексту', 'format');
       throw new RadaError('parse', 'Портал повернув HTML-сторінку замість тексту документа.');
     }
     this._notePortal('text', '');
@@ -946,5 +952,41 @@ export class RadaClient {
       candidates.push({ nreg, title });
     }
     return { nreg: null, candidates };
+  }
+}
+
+/** Картка для проби: Конституція — є завжди й невелика (її ж бере --check). */
+const PROBE_NREG = '254к/96-вр';
+const PROBE_EVERY_MS = 3_600_000;
+
+/**
+ * Проба порталу (RADA_PORTAL_PROBE): раз на годину одна картка — повз кеш, бо свіжа картка сховала б збій, і без повтору. Іде спільною
+ * чергою, з тією самою паузою й добовим лімітом. Якщо за останню годину портал уже питали про картку чи текст, проби немає: результат того
+ * запиту вже записано (onPortal). Запити переліків і стрічки не рахуються: 24.12.2026 вони працювали, коли карток портал не віддавав.
+ */
+export class PortalProbe {
+  constructor(client) {
+    this.client = client;
+    this._triedAt = 0;
+    this._busy = false;
+  }
+
+  /** Викликається щохвилини. true — пробу зроблено (зокрема коли її зупинив власний ліміт чи пауза: тоді стан порталу невідомий). */
+  async tick() {
+    const now = Date.now();
+    // Час останнього запиту — з portal-state.json: перезапуск сервера зайвої проби не додає. Час «з майбутнього» (переведений годинник) — не зважаємо.
+    const seen = Object.values(this.client.portalState()).flatMap((s) => [s.okAt, s.errorAt]);
+    const last = Math.max(this._triedAt, ...seen.filter((t) => t <= now));
+    if (this._busy || now - last < PROBE_EVERY_MS) return false;
+    this._busy = true;
+    this._triedAt = now;
+    try {
+      await runInBackground(() => this.client.getCard(PROBE_NREG, { fresh: true, mayRetry: () => false }));
+    } catch (err) {
+      this.client.log(`portal probe: ${err.message}`);
+    } finally {
+      this._busy = false;
+    }
+    return true;
   }
 }

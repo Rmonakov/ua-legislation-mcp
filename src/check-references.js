@@ -8,7 +8,7 @@ import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { descendantsOfType, fusedSup, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { containerValue, descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -134,10 +134,11 @@ const reqLabel = (date, num) => [date ? `від ${fmtDate(date)}` : '', num ? `�
 
 /**
  * Визначає документ для згадки за реквізитами.
- * twins — розрізняти закони з тією самою назвою (лише check_references; розбір змін року «Відомостей» ще не читає, наслідки змін — див. resolveAll).
- * @returns {{state: 'found'|'ambiguous'|'not_found', doc?, via?, candidates?, reason?, issues: string[]}}
+ * twins — розрізняти закони з тією самою назвою (перевірка посилань і змін). prefer — nreg змінюваного закону (наслідки змін): котрий із них, не
+ * видно, але серед можливих є він, — знайдено його, з позначкою twin.
+ * @returns {{state: 'found'|'ambiguous'|'not_found', doc?, via?, twin?, candidates?, reason?, issues: string[]}}
  */
-export function resolveMention(m, index, dicts, { twins = false } = {}) {
+export function resolveMention(m, index, dicts, { twins = false, prefer = null } = {}) {
   const types = KIND_TYPES[m.kind];
   const typeOk = (d) => !types || !d.types.length || d.types.some((t) => types.includes(t));
   const issuerOk = (d) => issuerMatches(d, m.issuer, dicts) !== false;
@@ -186,7 +187,9 @@ export function resolveMention(m, index, dicts, { twins = false } = {}) {
     if (m.date) list = narrow(list, dateOk);
     if (m.num) list = narrow(list, numOk);
     if (twins && m.kind === 'law' && !m.date && !m.num && list.length > 1) {
-      const { doc, laws, reason } = sameTitleLaw(list, m.gazette);
+      const { doc, among, laws, reason } = sameTitleLaw(list, m.gazette);
+      const own = doc?.nreg === prefer ? null : among.find((d) => d.nreg === prefer && d.status !== 1);
+      if (own) return { ...found(own, 'title'), twin: true };
       return doc ? found(doc, 'title') : many(laws, reason);
     }
     list = preferActive(list);
@@ -211,8 +214,9 @@ export function resolveMention(m, index, dicts, { twins = false } = {}) {
 
 /**
  * Кілька законів з тією самою назвою («Про …» 2001 року і новий, 2023-го, ухвалений йому на заміну) → {doc} або {laws, reason}: з тексту не
- * видно, котрий. Рік «Відомостей Верховної Ради» — рік опублікування: закон того самого чи попереднього року, інакше (нова редакція старого
- * закону) — єдиний, ухвалений до того. Без року — єдиний чинний; є ще чинний чи такий, що ще не набрав чинності, — сервер не вгадує.
+ * видно, котрий; among — усі, яких рік не відкидає. Рік «Відомостей Верховної Ради» — рік опублікування: закон того самого чи попереднього року,
+ * інакше (нова редакція старого закону) — єдиний, ухвалений до того. Без року — єдиний, що діє (хоча б частково); є ще один такий чи такий, що ще
+ * не набрав чинності, — сервер не вгадує. Чинний цілком переважує того, що втратив чинність, крім окремих положень.
  */
 function sameTitleLaw(list, year) {
   const adopted = (d) => Math.min(...d.organs.map((o) => Number(String(o.date).slice(0, 4))).filter(Boolean));
@@ -220,18 +224,19 @@ function sameTitleLaw(list, year) {
     const before = list.filter((d) => adopted(d) <= year);
     const near = before.filter((d) => adopted(d) >= year - 1);
     const picked = near.length ? near : before;
-    if (picked.length === 1) return { doc: picked[0] };
+    if (picked.length === 1) return { doc: picked[0], among: picked };
     // Кілька могли бути опубліковані того року: вибираємо лише з них.
     if (picked.length) list = picked;
   }
   const best = preferActive(list);
   const early = year && list.every((d) => adopted(d) > year); // рік раніший за всі закони — жоден не підходить
-  const laws = (early ? [...list] : [...best, ...(rank(best[0]) === 0 ? list.filter((d) => d.status === 2 || d.status === 6) : [])]).sort((a, b) => adopted(a) - adopted(b));
-  if (laws.length === 1) return { doc: laws[0] };
+  const also = rank(best[0]) <= 1 ? list.filter((d) => [2, 4, 6, 8].includes(d.status)) : [];
+  const laws = (early ? [...list] : [...new Set([...best, ...also])]).sort((a, b) => adopted(a) - adopted(b));
+  if (laws.length === 1) return { doc: laws[0], among: list };
   const name = (d) => `${reqLabel(String(d.organs[0]?.date || ''), d.organs[0]?.num)} (${statusLabel(d.status).toLowerCase()})`;
   const count = laws.length === 2 ? 'два' : String(laws.length);
   const why = year ? `; за роком «Відомостей Верховної Ради» (${year}) котрий із них, не видно` : '';
-  return { laws, reason: `законів із такою назвою ${count}: ${laws.slice(0, 3).map(name).join(laws.length === 2 ? ' і ' : ', ')}${laws.length > 3 ? ` та ще ${laws.length - 3}` : ''}${why}. Допишіть дату й номер закону` };
+  return { laws, among: list, reason: `законів із такою назвою ${count}: ${laws.slice(0, 3).map(name).join(laws.length === 2 ? ' і ' : ', ')}${laws.length > 3 ? ` та ще ${laws.length - 3}` : ''}${why}. Допишіть дату й номер закону` };
 }
 
 /** Розбіжності реквізитів у тексті з переліком документів. */
@@ -266,11 +271,11 @@ export function editionAt(editions, date) {
 /**
  * Визначає документи для всіх згадок: власні реквізити, «зазначений …» (попередня згадка того самого виду),
  * скорочення «(далі – Закон № 771)» (згадка, після якої його визначено). Згадка з unsure — акта не видно з самого тексту.
- * twins — розрізняти закони з тією самою назвою (resolveMention): для check_references. Наслідки змін шукають згадки змінюваного акта в
- * інших актах — там згадку лише за назвою не відкидаємо, інакше посилання мовчки зникло б.
+ * twins, prefer — закони з тією самою назвою (resolveMention). Наслідки змін шукають в інших актах згадки змінюваного закону (prefer): згадку лише
+ * за назвою не відкидаємо, інакше посилання мовчки зникло б, а позначаємо twin — і «зазначений Закон», і скорочення після неї.
  * @returns {Array<{m, r}>}
  */
-export function resolveAll(mentions, index, dicts, { twins = false } = {}) {
+export function resolveAll(mentions, index, dicts, { twins = false, prefer = null } = {}) {
   const rows = [];
   const lastByKind = {};
   const byMention = new Map();
@@ -280,21 +285,45 @@ export function resolveAll(mentions, index, dicts, { twins = false } = {}) {
     else if (m.aliasOf) {
       const t = byMention.get(m.aliasOf);
       r = t?.state === 'found'
-        ? { state: 'found', doc: t.doc, via: 'alias', issues: [] }
+        ? { state: 'found', doc: t.doc, via: 'alias', issues: [], ...(t.twin && { twin: true }) }
         : { state: 'not_found', reason: `не вдалося визначити акт, скорочено названий «${m.aliasName}»${t?.reason ? ` (${t.reason})` : ''}`, issues: [] };
     } else if (m.anaphor) {
       const prev = lastByKind[m.kind];
       r = prev?.state === 'found'
-        ? { state: 'found', doc: prev.doc, via: 'context', issues: [] }
+        ? { state: 'found', doc: prev.doc, via: 'context', issues: [], ...(prev.twin && { twin: true }) }
         : { state: 'not_found', reason: `не вдалося визначити, на який акт вказує «зазначений»${prev?.reason ? ` (${prev.reason})` : ''}`, issues: [] };
     } else {
-      r = resolveMention(m, index, dicts, { twins });
+      r = resolveMention(m, index, dicts, { twins, prefer });
     }
     // «Зазначений Закон» — останній названий, навіть якщо котрий він, не видно: елемента іншого закону не перевіряємо.
     if ((r.state === 'found' || (twins && r.state === 'ambiguous')) && !m.anaphor && !m.aliasOf) lastByKind[m.kind] = r;
     byMention.set(m, r);
     rows.push({ m, r });
   }
+  return rows;
+}
+
+// Без лапок перед «Про»: у лапках — назва іншого закону про зміни, а не самого проєкту. Закон (чи його стаття) — одразу після «до»: далі може
+// бути вже преамбула («Відповідно до статті 2 Закону …»), бо рядки зшито, або закон, названий не як змінюваний («у зв’язку з прийняттям …»).
+const OWN_TITLE = /(?<!\p{L}|[«„“"]\s?)(?:Про\s+внесення\s+змін[иу]?|ПРО\s+ВНЕСЕННЯ\s+ЗМІН[ИУ]?)\s+(?:до|ДО)\s+$/u;
+
+/**
+ * Назва самого проєкту — «Про внесення змін до Закону України «…»» — року «Відомостей» не має, а законів із такою назвою кілька (#229). Закон той
+ * самий, що далі в тексті, якщо перша згадка його назви після неї має рік, дату чи номер і всі такі згадки — про один закон. Інакше —
+ * «законів із такою назвою два», як і було.
+ */
+function resolveOwnTitle(rows, text) {
+  const bare = (m) => !m.date && !m.num && !m.gazette;
+  const plain = (row, title) => row.m.kind === 'law' && !row.m.aliasOf && !row.m.anaphor && row.m.title && titleKey(row.m.title) === titleKey(title);
+  rows.forEach((row, k) => {
+    const { m, r } = row;
+    if (r.state !== 'ambiguous' || !m.title || !plain(row, m.title) || !bare(m) || !OWN_TITLE.test(text.slice(Math.max(0, m.start - 60), m.start))) return;
+    const same = rows.slice(k + 1).filter((x) => plain(x, m.title));
+    if (!same.length || bare(same[0].m)) return;
+    const known = same.filter((x) => !bare(x.m));
+    const [{ r: first }] = known;
+    if (known.every((x) => x.r.state === 'found' && x.r.doc.nreg === first.doc?.nreg)) row.r = { state: 'found', doc: first.doc, via: 'title', issues: [] };
+  });
   return rows;
 }
 
@@ -323,14 +352,32 @@ function lostSupNote(doc, ref, { title, digits = [], error }) {
 const LAW_KINDS = ['law', 'code', 'constitution'];
 const DIVISIONS = { book: 'книги', section: 'розділи', subsection: 'підрозділи', chapter: 'глави', paragraph: 'параграфи' };
 
+/** «Глави II» → «глави 2»: locate знаходить за таким номером і «Главу 2», і «Главу II», а римського номера глави в посиланні не читає. */
+const chapterNum = (ref) => ref.replace(/(?<=(?<!\p{L})глав\p{L}* )[IVXL]+(?!\p{L})/u, (n) => containerValue(n) ?? n);
+
+/**
+ * Акта з такою датою й номером немає, а за датою знайдено інший: чого в ньому немає, може бути в потрібному → {unclear, error} або null.
+ * Реквізити — там, де введено скорочення «(далі – Порядок)» чи названо «зазначену постанову» (як у resolveAll).
+ */
+function otherAct({ m, r }, rows) {
+  const k = rows.findIndex((x) => x.m === m);
+  const named = m.aliasOf ? rows.find((x) => x.m === m.aliasOf)
+    : m.anaphor ? rows.slice(0, k).findLast((x) => x.m.kind === m.kind && x.r.state === 'found' && !x.m.aliasOf && !x.m.anaphor) : rows[k];
+  if (named?.r.via !== 'date' || !named.m.num || r.doc.organs.some((o) => sameNum(o.num, named.m.num))) return null;
+  return { unclear: 'можливо, це інший акт', error: `Названого в тексті акта (${reqLabel(named.m.date, named.m.num)}) у базі не знайдено, а за датою знайдено № ${(r.doc.organs.find((o) => o.date === named.m.date) || r.doc.organs[0])?.num} — у ньому такого елемента немає, але, можливо, це інший акт. Звірте номер і дату акта.` };
+}
+
 /**
  * Елемента немає, але з тексту не видно, що саме чи в якому акті шукати, тож «немає» було б неправдою → {unclear: коротко, error}, інакше null:
  * - «частиною другою Закону …» — не названо статті (у законі зі статтями частини й пункти — у них);
  * - «пункт 3 розділу II Закону», а в розділі II закону, скорочено названого «Закон», самі статті (або розділів у ньому немає зовсім), і в тексті
  *   вище названо й інші закони: можливо, мова про інший. Є такі самі елементи з іншими номерами — помилка в номері, тобто «немає».
+ * - «пункт 7 Порядку …, затвердженого постановою від … № 2299», а за датою знайдено лише постанову № 21: можливо, це інший акт.
  */
 function unclearRef(doc, row, ref, loc, rows) {
   const { m, r } = row;
+  const other = otherAct(row, rows);
+  if (other) return other;
   if (!LAW_KINDS.includes(m.kind)) return null;
   const { ok, steps } = parseReference(ref);
   if (!ok || steps.some((s) => ['article', 'attachment', 'body', 'note'].includes(s.type))) return null;
@@ -386,7 +433,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   const started = now();
   // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
   const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true, unsure: true });
-  const rows = resolveAll(found.mentions, index, dicts, { twins: true });
+  const rows = resolveOwnTitle(resolveAll(found.mentions, index, dicts, { twins: true }), found.text);
 
   // Цитати норм: до якої згадки належить кожна (етап 0.2д). Без згадки чи з невизначеним актом — «не перевірено».
   const rowOf = new Map(rows.map((row) => [row.m, row]));
@@ -468,8 +515,15 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
             continue;
           }
-          row.elements = row.m.elements.map((ref) => {
+          row.elements = row.m.elements.map((written) => {
+            const ref = chapterNum(written);
             const loc = locate(doc, ref, { title });
+            // «14.1.167. виключено;» — рядок лишився, а підпункту немає; немає і його «абзацу першого».
+            const stub = loc.found && (loc.node.type === 'subpara' ? loc.node.parent : loc.node);
+            if (stub && stub.dotted && isDottedStub(stub)) {
+              const other = otherAct(row, rows);
+              return { ref, found: false, error: `${nodePath(stub).split(' → ').pop()} виключено — у тексті акта на його місці «${stub.own[0].text.trim()}»`, ...(other && { unverifiable: true, ...other }) };
+            }
             // countNote (count) — в елементі є виключені абзаци чи рядки пунктів, тож лічба непевна: «є» — із застереженням, а «немає» не доведено.
             // inDoc — документ, вибраний серед кількох затверджених: людина бачить, у якому з них знайдено елемент.
             // fusedSup — «статті 312» знайдено за злитим записом бази («Стаття 312.» — це 31²): Word і PDF теж зливають цифри, тож «є», але сказано, яка це стаття.
@@ -485,6 +539,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             const unclear = !loc.found && !loc.unverifiable && !loc.ambiguous ? unclearRef(doc, row, ref, loc, rows) : null;
             if (unclear) return { ref, found: false, unverifiable: true, ...unclear };
+            const unread = loc.found ? null : dottedUnread(doc, ref, { title });
+            if (unread) return { ref, found: false, error: unread, unverifiable: true };
             return loc.found
               ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, ...(loc.cutTail && { cutTail: loc.cutTail.text }), suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }
               : { ref, found: false, error: loc.countNote || loc.error, unverifiable: !!(loc.unverifiable || loc.ambiguous), ...(loc.noArticles && { noArticles: loc.noArticles }) };

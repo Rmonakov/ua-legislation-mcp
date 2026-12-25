@@ -32,6 +32,8 @@ export function clean(value) {
   return s;
 }
 
+const flag = (value) => ['on', '1', 'true'].includes(clean(value).toLowerCase());
+
 function num(value, fallback) {
   const s = clean(value);
   if (s === '') return fallback;
@@ -89,6 +91,10 @@ export function loadConfig(env = process.env) {
     guidesDir: clean(env.RADA_GUIDES_DIR) ? path.resolve(clean(env.RADA_GUIDES_DIR)) : '',
     // Файл відгуків людей (інструмент send_feedback); порожньо — відгуки вимкнено, інструмента немає.
     feedbackFile: clean(env.RADA_FEEDBACK_FILE) ? path.resolve(clean(env.RADA_FEEDBACK_FILE)) : '',
+    // HTTP-режим: журнал звернень — ще й у файлі поруч із кешем (UsageLog у usage-report.js); типово вимкнено.
+    accessLogSave: flag(env.RADA_ACCESS_LOG_SAVE),
+    // HTTP-режим: проба порталу раз на годину, якщо за цю годину не було справжнього запиту (PortalProbe у rada-client.js); типово вимкнено.
+    portalProbe: flag(env.RADA_PORTAL_PROBE),
     timeoutMs: Math.max(10, num(env.RADA_TIMEOUT_SECONDS, 120)) * 1000,
     // check_references: скільки секунд один виклик може чекати на нові запити до порталу (решта — у наступному виклику).
     checkBudgetMs: Math.max(10, Math.min(num(env.RADA_CHECK_BUDGET_SECONDS, 40), 600)) * 1000,

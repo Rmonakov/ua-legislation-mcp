@@ -12,7 +12,7 @@ import { startHttp as startHttpServer } from './http-server.js';
 import { addKey } from '../src/keys.js';
 import { COMMENT_MAX, feedbackRecord, readFeedback, sanitizeComment, writeFeedback } from '../src/feedback.js';
 import { statsOf } from '../src/usage-stats.js';
-import { buildReport, parseAccessLog } from '../src/usage-report.js';
+import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, parseLostAt, usageText } from '../src/usage-report.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
 let fake;
@@ -346,6 +346,175 @@ test('HTTP: відгук не вдалося записати — зрозумі
     await client.close();
     await waitFor(() => r.out.stderr.includes('feedback not written'));
     assert.match(r.out.stderr, /feedback not written/, 'подробиці — у журналі сервера');
+  } finally {
+    r.child.kill();
+  }
+});
+
+// ─── Журнал у файлі й зведення для інструмента (задача 218) ────────────────
+
+const T0 = Date.parse('2026-12-20T12:00:00Z');
+const DAY = 86_400_000;
+const linesOf = (file) => fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+
+test('журнал у файлі: записи, старші за 35 днів, видаляються — при запуску і далі щодня', () => {
+  const file = path.join(newDir(), USAGE_LOG_FILE);
+  const rec = (daysAgo, tool) => `${JSON.stringify({ time: new Date(T0 - daysAgo * DAY).toISOString(), key: 'k1', method: 'tools/call', tool, ms: 1, status: 200, result: 'ok' })}\n`;
+  // Останній рядок обірвано (процес зупинили посеред запису): наступний запис не має з ним злипнутися.
+  fs.writeFileSync(file, `${rec(36, 'old')}${rec(34.5, 'mid')}${rec(1, 'fresh')}{"time":"2026-12`);
+  let now = T0;
+  const log = new UsageLog(file, { now: () => now });
+  log.add({ time: new Date(now).toISOString(), key: 'k1', method: 'tools/call', tool: 'new', ms: 1, status: 200, result: 'ok' });
+  assert.deepEqual(linesOf(file).map((l) => l.tool), ['mid', 'fresh', 'new']);
+  now += 1.1 * DAY;
+  log.tick();
+  assert.deepEqual(linesOf(file).map((l) => l.tool), ['fresh', 'new'], 'і без перезапуску');
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [USAGE_LOG_FILE], 'тимчасових файлів не лишилося');
+  assert.deepEqual(log.read().entries.map((e) => e.tool), ['fresh', 'new']);
+  // Назва методу — з запиту клієнта: довгий текст під її виглядом у файл цілком не потрапляє.
+  log.add({ time: new Date(now).toISOString(), key: 'k1', method: 'а'.repeat(5000), result: 'error' });
+  assert.equal(linesOf(file).at(-1).method.length, 64);
+});
+
+test('журнал у файлі: відмови в доступі зводяться в один запис на хвилину — чужі запити не роздувають файл', () => {
+  const file = path.join(newDir(), USAGE_LOG_FILE);
+  let now = T0;
+  const log = new UsageLog(file, { now: () => now });
+  const denied = () => log.add({ time: new Date(now).toISOString(), key: null, status: 404, result: 'denied' });
+  for (let i = 0; i < 500; i++) denied();
+  now += 61_000;
+  log.tick();
+  denied();
+  const entries = log.read().entries;
+  assert.equal(entries.length, 2);
+  assert.match(buildReport({ entries: [...entries, ...parseAccessLog(JSON.stringify({ time: new Date(T0).toISOString(), key: 'k1', method: 'tools/call', tool: 'x', result: 'ok' }))], now: new Date(now) }), /Відмов у доступі: 501\./);
+});
+
+test('журнал у файлі: помилка запису — одне повідомлення в журнал сервера, без винятку; у зведенні сказано, що воно неповне', () => {
+  const file = path.join(newDir(), USAGE_LOG_FILE);
+  fs.mkdirSync(file); // на місці файлу — тека: запис неможливий
+  const said = [];
+  const log = new UsageLog(file, { log: (m) => said.push(m) });
+  const entry = { time: new Date().toISOString(), key: 'k1', method: 'tools/call', tool: 'x', ms: 1, status: 200, result: 'ok' };
+  for (let i = 0; i < 3; i++) log.add(entry);
+  assert.equal(said.length, 1, said.join('\n'));
+  assert.match(said[0], /журнал звернень не записано/i);
+  const t = usageText({ log, saved: true, probe: false, feedbackFile: '', days: 7, tools: [] });
+  assert.match(t, /Журнал звернень прочитати не вдалося/);
+  assert.match(t, /Портал Ради: про збої нічого не відомо — журнал прочитати не вдалося/);
+  assert.match(t, /Частину записів зберегти не вдалося \(востаннє — /);
+  assert.ok(!t.includes(path.dirname(file)), 'шляху на сервері у відповіді немає');
+  fs.rmdirSync(file);
+  log.add(entry);
+  assert.equal(log.read().entries.length, 1, 'запис відновився сам');
+  // Перезапуск сервера застереження не стирає.
+  const after = usageText({ log: new UsageLog(file), saved: true, probe: false, feedbackFile: '', days: 7, tools: ['x'] });
+  assert.match(after, /Частину записів зберегти не вдалося \(востаннє — .+\), тож зведення неповне/);
+  assert.equal(fs.readFileSync(file, 'utf8').split('"lost"').length, 2, 'одна позначка');
+  const raw = fs.readFileSync(file, 'utf8');
+  assert.match(buildReport({ entries: parseAccessLog(raw), lostAt: parseLostAt(raw) }), /тож зведення неповне/, 'і в команді report');
+});
+
+test('зведення для інструмента: без підписів, коментарів, назв помічників і чужих слів замість назв', () => {
+  const dir = newDir();
+  const file = path.join(dir, USAGE_LOG_FILE);
+  const feedbackFile = path.join(dir, 'fb.jsonl');
+  const now = new Date(T0);
+  const at = new Date(T0 - 3_600_000).toISOString();
+  const call = (key, tool) => ({ time: at, key, method: 'tools/call', tool, ms: 10, status: 200, result: 'ok' });
+  const recs = [
+    { time: at, key: 'k1', method: 'initialize', result: 'ok', client: 'помічник Петренка' },
+    call('k1', 'get_act_text'), call('Петренко', 'get_act_text'), call('Іваненко', 'get_act_text'), call('secret', 'get_act_text'), call('k1', 'текст_запиту'),
+  ];
+  fs.writeFileSync(file, recs.map((r) => `${JSON.stringify(r)}\n`).join(''));
+  fs.writeFileSync(feedbackFile, `${JSON.stringify({ time: at, key: 'k1', scenario: 'Петренко', useful: 'Петренко', fixes: ['Петренко', 'format'], comment: 'Петренко' })}\n`);
+  const t = usageText({ log: new UsageLog(file, { now: () => T0 }), saved: true, probe: true, feedbackFile, days: 7, tools: ['get_act_text'], now });
+  assert.doesNotMatch(t, /Петренк|Іваненк|текст_запиту|Помічники|Коментар/);
+  assert.match(t, /Ключів з роботою: 4\./, 'приховані номери не зливаються в один');
+  assert.match(t, /^ {2}інший ключ 1: 1; /m);
+  assert.match(t, /^ {2}secret: 1; /m);
+  assert.match(t, /^ {2}невідомий інструмент: 1; /m);
+  assert.match(t, /Відгуки: 1 \(/);
+  // Команда report на самому сервері показує те саме, що й раніше.
+  const cli = buildReport({ entries: parseAccessLog(fs.readFileSync(file, 'utf8')), feedback: readFeedback(feedbackFile), now });
+  assert.match(cli, /Помічники \(підключень\): помічник Петренка — 1/);
+  assert.doesNotMatch(cli, /не відповідав|не перевірялося/, 'проб у журналі немає — рядків про збої теж');
+});
+
+test('зведення для інструмента: журнал не зберігається — так і сказано, а не «звернень немає»', () => {
+  const none = usageText({ log: null, saved: false, probe: false, feedbackFile: '', days: 7, tools: [] });
+  assert.match(none, /Журнал звернень на цьому сервері не зберігається/);
+  assert.match(none, /RADA_ACCESS_LOG_SAVE=on/);
+  assert.doesNotMatch(none, /Звернень до інструментів за цей період немає/);
+  assert.match(none, /Портал Ради: чи він відповідав, цей сервер не записує, тож про збої нічого не відомо/);
+  assert.doesNotMatch(none, /не перевірялося|із запитів людей/, 'портал могли питати — просто цього не записано');
+  // Журнал почали вести три дні тому — попередні дні не видаються за дні без роботи.
+  const file = path.join(newDir(), USAGE_LOG_FILE);
+  fs.writeFileSync(file, `${JSON.stringify({ time: new Date(T0 - 3 * DAY).toISOString(), key: 'k1', method: 'tools/call', tool: 'x', ms: 1, result: 'ok' })}\n`);
+  const log = new UsageLog(file, { now: () => T0 });
+  const part = (days) => usageText({ log, saved: true, probe: false, feedbackFile: '', days, tools: ['x'], now: new Date(T0) });
+  assert.match(part(7), /Перше записане звернення — 17\.12\.2026 о 14:00\. Чи були звернення раніше, з журналу не видно\./);
+  assert.doesNotMatch(part(2), /Перше записане/);
+  // Збереження ввімкнули годину тому, питають за добу: решта доби не видається за тиху.
+  fs.writeFileSync(file, `${JSON.stringify({ time: new Date(T0 - 3_600_000).toISOString(), key: 'k1', method: 'tools/call', tool: 'x', ms: 1, result: 'ok' })}\n`);
+  assert.match(part(1), /Перше записане звернення — 20\.12\.2026 о 13:00/);
+  // Самі відмови в доступі, без звернень, теж видно; дати — за київським часом.
+  fs.writeFileSync(file, `${JSON.stringify({ time: '2026-12-20T22:30:00.000Z', key: null, status: 404, result: 'denied', count: 7 })}\n`);
+  const night = usageText({ log, saved: true, probe: false, feedbackFile: '', days: 1, tools: [], now: new Date('2026-12-20T23:00:00Z') });
+  assert.match(night, /^Зведення роботи сервера за 20\.12\.2026 – 21\.12\.2026 /);
+  assert.match(night, /Звернень до інструментів за цей період немає\. Відмов у доступі: 7\./);
+});
+
+test('HTTP: журнал зберігається у файл поруч із кешем і переживає перезапуск; stdout — без змін; без налаштування файлу немає', async () => {
+  const cache = newDir();
+  const keys = path.join(newDir(), 'keys.json');
+  const a = addKey(keys, 'Підпис Працівника');
+  const file = path.join(cache, USAGE_LOG_FILE);
+  const session = async (extra) => {
+    const r = await startHttpServer({ env: env(cache, { RADA_KEYS_FILE: keys, ...extra }) });
+    try {
+      const c = new Client({ name: 't', version: '1.0.0' });
+      await c.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
+      const res = await c.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } });
+      assert.ok(!res.isError);
+      await c.close();
+      await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"'));
+      return r.out;
+    } finally {
+      r.child.kill();
+    }
+  };
+  await session({});
+  assert.equal(fs.existsSync(file), false, 'типово файлу немає');
+  const first = await session({ RADA_ACCESS_LOG_SAVE: 'on' });
+  const human = () => linesOf(file).filter((l) => 'result' in l);
+  assert.deepEqual(human(), first.stdout.trim().split('\n').map((l) => JSON.parse(l)), 'у файлі ті самі рядки, що в stdout');
+  const n = human().length;
+  // Журнал у stdout вимкнено — файл пишеться й далі.
+  const second = await session({ RADA_ACCESS_LOG_SAVE: 'on', RADA_ACCESS_LOG: 'off' }).catch((e) => e);
+  assert.ok(second);
+  assert.ok(human().length > n, 'після перезапуску — дописано');
+  const raw = fs.readFileSync(file, 'utf8');
+  for (const s of [a.key, 'Підпис', '1315', '/mcp', '127.0.0.1']) assert.ok(!raw.includes(s), `у файлі є «${s}»`);
+  // Файл читає і команда report.
+  const rep = await runCli(['report', '--days', '1', file]);
+  assert.equal(rep.code, 0, rep.stderr);
+  assert.match(rep.stdout, /Ключів з роботою: 1\. Звернень до інструментів: 2 /);
+});
+
+test('HTTP: файл журналу недоступний — людина отримує відповідь, stdout пишеться, причина — в журналі сервера', async () => {
+  const cache = newDir();
+  fs.mkdirSync(path.join(cache, USAGE_LOG_FILE));
+  const keys = path.join(newDir(), 'keys.json');
+  const a = addKey(keys, 'A');
+  const r = await startHttpServer({ env: env(cache, { RADA_KEYS_FILE: keys, RADA_ACCESS_LOG_SAVE: 'on' }) });
+  try {
+    const c = new Client({ name: 't', version: '1.0.0' });
+    await c.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
+    assert.ok(!(await c.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } })).isError);
+    await c.close();
+    assert.ok(await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"')));
+    assert.match(r.out.stderr, /журнал звернень не записано/i);
   } finally {
     r.child.kill();
   }
