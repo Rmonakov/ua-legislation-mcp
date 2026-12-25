@@ -377,6 +377,10 @@ test('опис акта з елементом («внесеними до ста�
       assert.ok(x.status === 'unrecognized' || /підпункт 1/u.test(x.path), `${about}${comma}\n${show([x])}`);
     }
   }
+  // Опису немає: «Внести до Порядку …, до пункту 2 такі зміни:» — місце зміни, а не весь Порядок.
+  const [to] = run(ORDER, `1. Внести до ${OF_DOC}, до пункту 2 такі зміни:`, '1) слово «реєстр» замінити словом «перелік».');
+  assert.equal(to.status, 'ok', show([to]));
+  assert.match(to.path, /пункт 2$/u);
   const [part] = run(ORDER, `1. Внести до ${OF_DOC}, в частині, що стосується ведення реєстру, такі зміни:`, '1) пункт 3 виключити.');
   assert.equal(part.status, 'ok', show([part]));
 });
