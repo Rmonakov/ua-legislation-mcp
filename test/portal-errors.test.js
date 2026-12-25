@@ -741,6 +741,22 @@ test('без проби: між запитами людей — «не пере�
   assert.doesNotMatch(t, /з 22:00 до/);
 });
 
+test('часті запити людей: однакові відповіді журнал не роздувають, а межа збою лишається точною', async () => {
+  const w = probed();
+  const lines = () => fs.readFileSync(path.join(w.dir, USAGE_LOG_FILE), 'utf8').trim().split('\n').length;
+  const person = (hm, code) => {
+    fake.state.fail = code ? { [CARD]: [code] } : {};
+    return w.at(kyiv(hm), () => w.client.getCard('1315-18', { fresh: true, mayRetry: () => false }).catch(() => {}));
+  };
+  for (let m = 10; m < 19; m++) await person(`02:${m}`);
+  assert.equal(lines(), 1, 'дев’ять однакових відповідей за 10 хв — один рядок');
+  await person('02:19', 504);
+  assert.equal(lines(), 3, 'перед зміною стану дописано й останню відповідь');
+  await person('02:25', 504);
+  await person('02:26');
+  assert.match(w.report(kyiv('02:30')), /з 02:19 до 02:26 \(код 504\)\. Збій почався між 02:18 і 02:19, закінчився між 02:25 і 02:26/);
+});
+
 test('тексти не віддає, а картки віддає — так і сказано; короткі збої — одним рядком', async () => {
   const w = probed();
   await probes(w, { '01:20': 200 });
@@ -759,9 +775,32 @@ test('тексти не віддає, а картки віддає — так і
   // Одна помилка, за хвилину — вже відповідає.
   const s = probed();
   await probes(s, { '01:20': 200, '02:21': 500 });
-  fake.state.fail = {};
-  await s.at(kyiv('02:22'), () => s.client.getCard('1315-18'));
-  assert.match(s.report(kyiv('02:30')), /Коротких збоїв, до 5 хвилин: 1 \(код 500 — 1\)/);
+  const person = (hm, code) => {
+    fake.state.fail = code ? { [CARD]: [code] } : {};
+    return s.at(kyiv(hm), () => s.client.getCard('1315-18', { fresh: true, mayRetry: () => false }).catch(() => {}));
+  };
+  await person('02:22');
+  const wide = s.report(kyiv('02:23'));
+  assert.doesNotMatch(wide, /Коротких/, 'помилку бачили хвилину, але збій міг тривати годину');
+  assert.match(wide, /з 02:21 до 02:22 \(код 500\)\. Збій почався між 01:20 і 02:21/);
+  await person('02:24', 503);
+  await person('02:25');
+  assert.match(s.report(kyiv('02:30')), /Коротких збоїв, до 5 хвилин: 1 \(код 503 — 1\)/);
+});
+
+test('відмовляє і картка, і текст: збій один, відмова на текст замість проби його не розриває', async () => {
+  const w = probed();
+  // Картка акта вже в кеші, тож портал питають лише про текст.
+  await w.at(kyiv('01:00'), () => w.client.getCard('1315-18'));
+  await probes(w, { '02:01': 504 });
+  fake.state.fail = { [TEXT]: [504] };
+  await w.at(kyiv('02:55'), () => w.client.getText('1315-18', null, { mayRetry: () => false }).catch(() => {}));
+  assert.match(w.report(kyiv('03:50')), /портал не відповідає з 02:01 і досі/);
+  assert.doesNotMatch(w.report(kyiv('03:50')), /текстів/);
+  await probes(w, { '03:56': 504, '04:57': 200 });
+  const t = w.report(kyiv('05:00'));
+  assert.match(t, /портал не відповідав з 02:01 до 04:57 \(код 504\)\. Збій почався між 01:00 і 02:01, закінчився між 03:56 і 04:57/);
+  assert.doesNotMatch(t, /текст/);
 });
 
 test('HTTP: проба — лише з RADA_PORTAL_PROBE; рядків у stdout і лічильників людей вона не додає', async () => {

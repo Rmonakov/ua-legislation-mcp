@@ -374,7 +374,7 @@ test('позначка ключа для зведення: ставиться й
   const acc = createAccess({ keysFile: file, secret: 'shared-s3cr3t' });
   assert.equal(acc.mayReport('k1'), false, 'новий ключ — без позначки');
   const before = readKeysFile(file).keys[1];
-  assert.deepEqual(setKeyReport(file, 'k1', true), { id: 'k1', label: 'A', report: true });
+  assert.deepEqual(setKeyReport(file, 'k1', true), { id: 'k1', label: 'A', report: true, disabled: false });
   assert.equal(acc.mayReport('k1'), true, 'без перезапуску');
   assert.equal(acc.mayReport('k2'), false);
   for (const other of ['secret', null, undefined, '', 'k9']) assert.equal(acc.mayReport(other), false, String(other));
@@ -416,6 +416,8 @@ test('CLI keys report: увімкнути, вимкнути, побачити в
   const off = await runCli(['keys', 'report', 'k1', 'off'], e);
   assert.match(off.stdout, /Ключ k1 \(«Адміністратор»\) більше не бачить зведення/);
   assert.equal((await runCli(['keys', 'list'], e)).stdout, plain);
+  disableKey(file, 'k2');
+  assert.match((await runCli(['keys', 'report', 'k2', 'on'], e)).stdout, /Ключ k2 .+ вимкнено: .+ зведення він не побачить/);
   for (const bad of [['k1'], ['k1', 'так'], ['k9', 'on'], []]) assert.equal((await runCli(['keys', 'report', ...bad], e)).code, 1, bad.join(' '));
 });
 

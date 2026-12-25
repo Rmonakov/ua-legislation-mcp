@@ -39,11 +39,8 @@ export const parseAccessLog = (text) => parseLines(text, 'result');
 /** Рядки того самого файлу про портал: { t, portal: 'card' | 'text', ok, code } (див. UsageLog.note). У stdout їх немає. */
 export const parsePortalLog = (text) => parseLines(text, 'portal').filter((e) => e.portal in VERBS && typeof e.ok === 'boolean');
 
-const pad = (n) => String(n).padStart(2, '0');
-const fmtDate = (t) => {
-  const d = new Date(t);
-  return `${pad(d.getUTCDate())}.${pad(d.getUTCMonth() + 1)}.${d.getUTCFullYear()}`;
-};
+// Дати — за київським часом, як і збої порталу.
+const fmtDate = (t) => dayOf(t);
 const fmtDay = (t) => fmtDate(t).slice(0, 5);
 const pct = (a, b) => (b ? `${Math.round((a / b) * 100)}%` : '—');
 const secs = (ms) => (ms < 10_000 ? `${(ms / 1000).toFixed(1).replace('.', ',')} с` : `${Math.round(ms / 1000)} с`);
@@ -189,9 +186,8 @@ const VERBS = {
 };
 
 const hm = (t) => momentOf(t).slice(-5);
-const dm = (t) => dayOf(t).slice(0, 5);
 /** «02:16», а якщо день інший, ніж base, — «02:16 25.12». */
-const when = (t, base) => (dm(t) === dm(base) ? hm(t) : `${hm(t)} ${dm(t)}`);
+const when = (t, base) => (fmtDay(t) === fmtDay(base) ? hm(t) : `${hm(t)} ${fmtDay(t)}`);
 
 function codesOf(codes) {
   const http = codes.filter((c) => /^\d{3}$/.test(String(c))).sort();
@@ -207,14 +203,18 @@ function codesOf(codes) {
 /**
  * Проміжки, коли портал не віддавав карток (або текстів). Межі — лише те, що справді бачили: first і last — перша й остання невдала
  * відповідь, before — остання вдала перед збоєм, end — перша вдала після. Мовчання, довше за GAP_MS, збій обриває: чи тривав він далі, невідомо
- * (next — що було, коли перевірили знову).
+ * (next — що було, коли перевірили знову). Мовчанням не є відмова на запит іншого виду: портал питали, і він не відповідав (seen).
  */
 function outagesOf(list, kind) {
   const out = [];
   let cur = null;
   let prev = null;
   for (const o of list) {
-    if (cur && o.t - cur.last > GAP_MS) {
+    if (o.portal !== kind) {
+      if (cur && !o.ok && o.t - cur.seen <= GAP_MS) cur.seen = o.t;
+      continue;
+    }
+    if (cur && o.t - cur.seen > GAP_MS) {
       cur.next = o;
       cur = null;
     }
@@ -222,8 +222,9 @@ function outagesOf(list, kind) {
       if (cur) cur.end = o.t;
       cur = null;
     } else {
-      if (!cur) out.push((cur = { kind, first: o.t, last: o.t, before: prev, end: null, next: null, codes: [] }));
+      if (!cur) out.push((cur = { kind, first: o.t, before: prev, end: null, next: null, codes: [] }));
       cur.last = o.t;
+      cur.seen = o.t;
       if (!cur.codes.includes(o.code)) cur.codes.push(o.code);
     }
     prev = o;
@@ -238,9 +239,9 @@ function outageLine(o, now) {
   const started = o.before?.ok
     ? `Збій почався ${between(o.before.t, o.first)}`
     : `Коли почався збій, невідомо: ${o.before ? `з ${at(o.before.t)} ` : 'до того '}не перевірялося`;
-  const line = (what, rest) => `  • ${dm(o.first)}: ${what} (${codesOf(o.codes)}). ${started}${rest}.`;
+  const line = (what, rest) => `  • ${fmtDay(o.first)}: ${what} (${codesOf(o.codes)}). ${started}${rest}.`;
   if (o.end) return line(`${v.was} з ${at(o.first)} до ${at(o.end)}`, `, закінчився ${between(o.last, o.end)}`);
-  if (!o.next && now - o.last <= GAP_MS) return line(`${v.is} з ${at(o.first)} і досі`, `; остання перевірка — ${at(o.last)}`);
+  if (!o.next && now - o.seen <= GAP_MS) return line(`${v.is} з ${at(o.first)} і досі`, `; остання перевірка — ${at(o.last)}`);
   return line(
     at(o.first) === at(o.last) ? `${v.once} о ${at(o.first)}` : `${v.was} з ${at(o.first)} щонайменше до ${at(o.last)}`,
     o.next
@@ -264,14 +265,15 @@ function uncheckedOf(list, from, to) {
 function outageSection(list, from, to) {
   const seen = list.filter((o) => o.t >= from && o.t <= to);
   if (!seen.length) {
-    return ['Портал Ради: не перевірялося — за цей період сервер не питав у порталу ні карток, ні текстів актів. Чи працював портал, невідомо.'];
+    return ['Портал Ради: не перевірялося — за цей період у журналі немає жодної відповіді порталу на запит картки чи тексту акта. Чи працював портал, невідомо.'];
   }
   const known = list.filter((o) => o.t <= to);
-  const cards = outagesOf(known.filter((o) => o.portal === 'card'), 'card');
+  const cards = outagesOf(known, 'card');
   // Тексти, яких портал не віддав, поки не віддавав і карток, — той самий збій.
-  const texts = outagesOf(known.filter((o) => o.portal === 'text'), 'text').filter((x) => !cards.some((c) => x.first >= c.first && x.last <= (c.end ?? c.last)));
+  const texts = outagesOf(known, 'text').filter((x) => !cards.some((c) => x.first >= c.first && x.last <= (c.end ?? c.seen)));
   const all = [...cards, ...texts].filter((o) => (o.end ?? o.last) >= from).sort((x, y) => x.first - y.first);
-  const isShort = (o) => o.end !== null && o.end - o.first < SHORT_MS;
+  // Короткий — лише коли це справді видно: між двома вдалими відповідями минуло менше за 5 хвилин.
+  const isShort = (o) => o.end !== null && o.before?.ok && o.end - o.before.t < SHORT_MS;
   const long = all.filter((o) => !isShort(o));
   const short = all.filter(isShort);
   const out = ['Портал Ради (час київський):'];
@@ -280,7 +282,7 @@ function outageSection(list, from, to) {
   out.push(...long.slice(-OUTAGES_MAX).map((o) => outageLine(o, to)));
   if (short.length) out.push(`  Коротких збоїв, до 5 хвилин: ${short.length} (${tally(short.map((o) => codesOf(o.codes))).map(([c, n]) => `${c} — ${n}`).join('; ')}).`);
   const gaps = uncheckedOf(known, from, to);
-  const span = ([a, b]) => `з ${when(a, b)} до ${hm(b)} ${dm(b)}`;
+  const span = ([a, b]) => `з ${when(a, b)} до ${hm(b)} ${fmtDay(b)}`;
   const hours = (ms) => Math.round(ms / 3_600_000);
   if (gaps.length > GAPS_MAX) {
     const longest = gaps.reduce((x, y) => (y[1] - y[0] > x[1] - x[0] ? y : x));
@@ -324,14 +326,14 @@ function usageSection(entries, from, to) {
   const calls = inRange.filter((e) => e.method === 'tools/call' && e.tool);
   const out = [];
 
+  // У файлі відмови за хвилину зведено в один запис із count.
+  const denied = sum(inRange.filter((e) => e.result === 'denied'), (e) => (Number.isInteger(e.count) && e.count > 0 ? e.count : 1));
   if (!calls.length) {
-    out.push('Звернень до інструментів за цей період немає.');
+    out.push(`Звернень до інструментів за цей період немає.${denied ? ` Відмов у доступі: ${denied}.` : ''}`);
   } else {
     const keys = tally(calls.map((c) => c.key ?? '—'));
     const errors = calls.filter((c) => c.result === 'error' || c.result === 'exception').length;
     const aborted = calls.filter((c) => c.result === 'aborted').length;
-    // У файлі відмови за хвилину зведено в один запис із count.
-    const denied = sum(inRange.filter((e) => e.result === 'denied'), (e) => (Number.isInteger(e.count) && e.count > 0 ? e.count : 1));
     out.push(`Ключів з роботою: ${keys.length}. Звернень до інструментів: ${calls.length} (помилок ${errors}, обривів ${aborted}). Відмов у доступі: ${denied}.`);
     const clients = tally(inRange.filter((e) => e.method === 'initialize' && e.client).map((e) => e.client));
     if (clients.length) out.push(`Помічники (підключень): ${clients.map(([k, n]) => `${k} — ${n}`).join('; ')}`);
@@ -443,18 +445,22 @@ function toolFeedback(file, from, to) {
 export function usageText({ log, saved, probe, feedbackFile, days, tools, now = new Date() }) {
   const to = now.getTime();
   const from = to - days * DAY_MS;
-  const { entries, portal, unread } = log ? log.read() : { entries: [], portal: [], unread: false };
-  const out = [headLine(from, to, days), '', ...outageSection(portal, from, to)];
-  if (!probe) out.push('  Щогодинну пробу порталу вимкнено (вмикає адміністратор: RADA_PORTAL_PROBE=on), тож його стан відомий лише із запитів людей.');
+  const { entries, portal, lostAt, unread } = log ? log.read() : { entries: [], portal: [], lostAt: 0, unread: false };
+  const out = [headLine(from, to, days), ''];
+  if (!log) out.push('Портал Ради: чи він відповідав, цей сервер не записує, тож про збої нічого не відомо.');
+  else if (unread) out.push('Портал Ради: про збої нічого не відомо — журнал прочитати не вдалося.');
+  else out.push(...outageSection(portal, from, to));
+  if (!log) out.push('  Записувати й перевіряти щогодини вмикає адміністратор: RADA_PORTAL_PROBE=on.');
+  else if (!probe) out.push('  Щогодинну пробу порталу вимкнено (вмикає адміністратор: RADA_PORTAL_PROBE=on), тож його стан відомий лише із запитів людей.');
   out.push('');
   if (unread) out.push('Журнал звернень прочитати не вдалося — причина в журналі сервера.');
   else if (!saved) out.push('Журнал звернень на цьому сервері не зберігається, тож хто й як ним користувався, невідомо. Вмикає адміністратор: RADA_ACCESS_LOG_SAVE=on.');
   else {
     if (!entries.length) out.push('Журнал порожній: жодного звернення ще не записано.', '');
-    else if (entries[0].t - from > DAY_MS) out.push(`Найдавніший запис у журналі — ${dayOf(entries[0].t)}: за попередні дні даних може не бути.`, '');
+    else if (entries[0].t > from) out.push(`Перше записане звернення — ${momentOf(entries[0].t)}. Чи були звернення раніше, з журналу не видно.`, '');
     out.push(...usageSection(safeEntries(entries, tools), from, to));
   }
-  if (log?.lostAt >= from) out.push('', `Частину записів зберегти не вдалося (востаннє — ${momentOf(log.lostAt)}), тож зведення неповне. Причина — у журналі сервера.`);
+  if (lostAt >= from) out.push('', `Частину записів зберегти не вдалося (востаннє — ${momentOf(lostAt)}), тож зведення неповне. Причина — у журналі сервера.`);
   return joinLines([...out, ...toolFeedback(feedbackFile, from, to)]);
 }
 
@@ -468,14 +474,15 @@ const SAME_STATE_MS = 10 * 60_000;
 
 /**
  * Журнал поруч із кешем: переживає перестворення контейнера, старше за 35 днів видаляється. Жоден метод не кидає винятку: журнал не має
- * ламати відповіді людині. Про помилку запису — один рядок у журнал сервера (log), доки запис не відновиться; lostAt — коли востаннє.
+ * ламати відповіді людині. Про помилку запису — один рядок у журнал сервера (log), доки запис не відновиться; тоді у файл дописується
+ * позначка { time, lost: true } — коли востаннє запис загубився, щоб зведення і після перезапуску не видавало себе за повне.
  */
 export class UsageLog {
   constructor(file, { log = () => {}, now = () => Date.now() } = {}) {
     this.file = file;
     this.log = log;
     this.now = now;
-    this.lostAt = 0;
+    this._lostAt = 0;
     this._failing = false;
     this._denied = null;
     this._portal = {};
@@ -485,6 +492,8 @@ export class UsageLog {
 
   /** Рядок журналу звернень. Відмови в доступі зводяться в один запис на хвилину: інакше файл міг би роздути будь-хто без ключа. */
   add(line) {
+    // Назву методу надсилає клієнт: у файл, що живе 35 днів, довгий чужий текст під її виглядом не потрапляє.
+    if (typeof line.method === 'string' && line.method.length > 64) line = { ...line, method: line.method.slice(0, 64) };
     if (line.result !== 'denied') this._write(line);
     else if (this._denied) this._denied.count = (this._denied.count || 1) + 1;
     else this._denied = { ...line };
@@ -521,15 +530,15 @@ export class UsageLog {
     }
   }
 
-  /** { entries, portal, unread } — unread: файл є, але не читається. */
+  /** { entries, portal, lostAt, unread } — lostAt: коли востаннє запис загубився (0 — ні разу); unread: файл є, але не читається. */
   read() {
     this.flush();
     try {
       const raw = this._raw();
-      return { entries: parseAccessLog(raw), portal: parsePortalLog(raw), unread: false };
+      return { entries: parseAccessLog(raw), portal: parsePortalLog(raw), lostAt: Math.max(this._lostAt, parseLines(raw, 'lost').at(-1)?.t ?? 0), unread: false };
     } catch (err) {
       this._fail(err);
-      return { entries: [], portal: [], unread: true };
+      return { entries: [], portal: [], lostAt: this._lostAt, unread: true };
     }
   }
 
@@ -548,11 +557,14 @@ export class UsageLog {
   }
 
   _write(line) {
+    const append = (x) => fs.appendFileSync(this.file, `${JSON.stringify(x)}\n`, { encoding: 'utf8', mode: 0o640 });
     try {
-      fs.appendFileSync(this.file, `${JSON.stringify(line)}\n`, { encoding: 'utf8', mode: 0o640 });
+      append(line);
+      if (this._lostAt) append({ time: new Date(this._lostAt).toISOString(), lost: true });
+      this._lostAt = 0;
       this._failing = false;
     } catch (err) {
-      this.lostAt = this.now();
+      this._lostAt = this.now();
       this._fail(err);
     }
   }
@@ -585,7 +597,11 @@ export class UsageLog {
       fs.renameSync(tmp, this.file);
     } catch (err) {
       this._fail(err);
-      fs.rmSync(tmp, { force: true });
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        /* тимчасовий файл лишиться до наступного прибирання */
+      }
     }
   }
 }

@@ -127,7 +127,7 @@ export function listKeys(file) {
   return readKeysFile(file).keys.map((k) => ({ id: k.id, label: k.label || '', created: k.created || '', disabled: k.disabled === true, limit: k.daily_limit || 0, ...(k.report === true && { report: true }) }));
 }
 
-/** Дозволяє (on) чи забороняє ключу зведення роботи сервера (usage_report). Повертає { id, label, report }. */
+/** Дозволяє (on) чи забороняє ключу зведення роботи сервера (usage_report). Повертає { id, label, report, disabled }. */
 export function setKeyReport(file, id, on) {
   const data = readKeysFile(file);
   const k = data.keys.find((x) => x.id === id);
@@ -135,7 +135,7 @@ export function setKeyReport(file, id, on) {
   if (on) k.report = true;
   else delete k.report;
   writeKeysFile(file, data);
-  return { id: k.id, label: k.label || '', report: Boolean(on) };
+  return { id: k.id, label: k.label || '', report: Boolean(on), disabled: k.disabled === true };
 }
 
 /** Задає ключу добову квоту (0 — типова квота сервера). Повертає { id, label, limit }. */

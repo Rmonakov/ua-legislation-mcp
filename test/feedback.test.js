@@ -371,6 +371,9 @@ test('журнал у файлі: записи, старші за 35 днів, �
   assert.deepEqual(linesOf(file).map((l) => l.tool), ['fresh', 'new'], 'і без перезапуску');
   assert.deepEqual(fs.readdirSync(path.dirname(file)), [USAGE_LOG_FILE], 'тимчасових файлів не лишилося');
   assert.deepEqual(log.read().entries.map((e) => e.tool), ['fresh', 'new']);
+  // Назва методу — з запиту клієнта: довгий текст під її виглядом у файл цілком не потрапляє.
+  log.add({ time: new Date(now).toISOString(), key: 'k1', method: 'а'.repeat(5000), result: 'error' });
+  assert.equal(linesOf(file).at(-1).method.length, 64);
 });
 
 test('журнал у файлі: відмови в доступі зводяться в один запис на хвилину — чужі запити не роздувають файл', () => {
@@ -397,11 +400,17 @@ test('журнал у файлі: помилка запису — одне по�
   assert.equal(said.length, 1, said.join('\n'));
   assert.match(said[0], /журнал звернень не записано/i);
   const t = usageText({ log, saved: true, probe: false, feedbackFile: '', days: 7, tools: [] });
-  assert.match(t, /не вдалося/);
+  assert.match(t, /Журнал звернень прочитати не вдалося/);
+  assert.match(t, /Портал Ради: про збої нічого не відомо — журнал прочитати не вдалося/);
+  assert.match(t, /Частину записів зберегти не вдалося \(востаннє — /);
   assert.ok(!t.includes(path.dirname(file)), 'шляху на сервері у відповіді немає');
   fs.rmdirSync(file);
   log.add(entry);
   assert.equal(log.read().entries.length, 1, 'запис відновився сам');
+  // Перезапуск сервера застереження не стирає.
+  const after = usageText({ log: new UsageLog(file), saved: true, probe: false, feedbackFile: '', days: 7, tools: ['x'] });
+  assert.match(after, /Частину записів зберегти не вдалося \(востаннє — .+\), тож зведення неповне/);
+  assert.equal(fs.readFileSync(file, 'utf8').split('"lost"').length, 2, 'одна позначка');
 });
 
 test('зведення для інструмента: без підписів, коментарів, назв помічників і чужих слів замість назв', () => {
@@ -435,14 +444,23 @@ test('зведення для інструмента: журнал не збер
   assert.match(none, /Журнал звернень на цьому сервері не зберігається/);
   assert.match(none, /RADA_ACCESS_LOG_SAVE=on/);
   assert.doesNotMatch(none, /Звернень до інструментів за цей період немає/);
-  assert.match(none, /Портал Ради: не перевірялося/);
+  assert.match(none, /Портал Ради: чи він відповідав, цей сервер не записує, тож про збої нічого не відомо/);
+  assert.doesNotMatch(none, /не перевірялося|із запитів людей/, 'портал могли питати — просто цього не записано');
   // Журнал почали вести три дні тому — попередні дні не видаються за дні без роботи.
   const file = path.join(newDir(), USAGE_LOG_FILE);
   fs.writeFileSync(file, `${JSON.stringify({ time: new Date(T0 - 3 * DAY).toISOString(), key: 'k1', method: 'tools/call', tool: 'x', ms: 1, result: 'ok' })}\n`);
   const log = new UsageLog(file, { now: () => T0 });
   const part = (days) => usageText({ log, saved: true, probe: false, feedbackFile: '', days, tools: ['x'], now: new Date(T0) });
-  assert.match(part(7), /Найдавніший запис у журналі — 17\.12\.2026/);
-  assert.doesNotMatch(part(2), /Найдавніший запис/);
+  assert.match(part(7), /Перше записане звернення — 17\.12\.2026 о 14:00\. Чи були звернення раніше, з журналу не видно\./);
+  assert.doesNotMatch(part(2), /Перше записане/);
+  // Збереження ввімкнули годину тому, питають за добу: решта доби не видається за тиху.
+  fs.writeFileSync(file, `${JSON.stringify({ time: new Date(T0 - 3_600_000).toISOString(), key: 'k1', method: 'tools/call', tool: 'x', ms: 1, result: 'ok' })}\n`);
+  assert.match(part(1), /Перше записане звернення — 20\.12\.2026 о 13:00/);
+  // Самі відмови в доступі, без звернень, теж видно; дати — за київським часом.
+  fs.writeFileSync(file, `${JSON.stringify({ time: '2026-12-20T22:30:00.000Z', key: null, status: 404, result: 'denied', count: 7 })}\n`);
+  const night = usageText({ log, saved: true, probe: false, feedbackFile: '', days: 1, tools: [], now: new Date('2026-12-20T23:00:00Z') });
+  assert.match(night, /^Зведення роботи сервера за 20\.12\.2026 – 21\.12\.2026 /);
+  assert.match(night, /Звернень до інструментів за цей період немає\. Відмов у доступі: 7\./);
 });
 
 test('HTTP: журнал зберігається у файл поруч із кешем і переживає перезапуск; stdout — без змін; без налаштування файлу немає', async () => {
