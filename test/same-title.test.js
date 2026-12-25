@@ -310,7 +310,8 @@ test('порівняльна таблиця: у заголовку рік або
 test('порівняльна таблиця: рік, дата чи номер окремим рядком під назвою — «акт не визначено» і що зробити, а не «лише назва»', async () => {
   const old = `1. У Законі України «${WATCH}» (${YEAR(1991)}):\n1) у статті 1 слово «вигаданим» замінити словом «дієвим».`;
   for (const [text, title, lines] of [
-    [TEXT_2023, SERVICE, [`(${YEAR(2001)})`, 'від 7 червня 2001 р. № 9401-III', 'від 07.06.2001 № 9401-III', '(від 7 червня 2001 р. № 9401-III)', '7 червня 2001 р. № 9401-III', '№ 9401-III']],
+    [TEXT_2023, SERVICE, [`(${YEAR(2001)})`, 'від 7 червня 2001 р. № 9401-III', 'від 07.06.2001 № 9401-III', '(від 7 червня 2001 р. № 9401-III)', '7 червня 2001 р. № 9401-III', '№ 9401-III',
+      'N 9401-III', 'від 7.6.2001 № 9401-III', YEAR(2001)]],
     [old, WATCH, ['від 14 жовтня 2014 р. № 9416-VII', '№ 9416-VII']], // за назвою знайдено чинний, а проєкт змінює старий
   ]) {
     for (const line of lines) {
@@ -320,9 +321,16 @@ test('порівняльна таблиця: рік, дата чи номер о
       assert.doesNotMatch(out, /лише назва/u, line);
     }
   }
-  // Норма, що починається з «від», — не реквізити закону: заголовок справді лише з назвою.
-  const { view, out } = await changes(TEXT_2023, `Закон України «${SERVICE}»\nВід 5 до 10 звітів рада подає щороку.\n${ROWS}`);
-  assert.equal(view.table.blocks[0]?.nreg, '9402-20', out);
+  // Дату чи номер розірвано на два рядки (PDF).
+  for (const heading of [`Закон України «${SERVICE}» від 7 червня\n2001 р. № 9401-III`, `Закон України «${SERVICE}» №\n9401-III`, `Закон України «${SERVICE}» від\n7 червня 2001 р. № 9401-III`]) {
+    const { view, out } = await changes(TEXT_2023, `${heading}\n${ROWS}`);
+    assert.deepEqual(view.table.blocks, [], `${heading}\n${out}`);
+  }
+  // Норма, що починається з «від», числа чи слова «Відомості», — не реквізити закону: заголовок справді лише з назвою.
+  for (const norm of ['Від 5 до 10 звітів рада подає щороку.', 'Від 5 до 1000 звітів рада подає щороку.', 'Відомості про службу є відкритими.']) {
+    const { view, out } = await changes(TEXT_2023, `Закон України «${SERVICE}»\n${norm}\n${ROWS}`);
+    assert.equal(view.table.blocks[0]?.nreg, '9402-20', `${norm}\n${out}`);
+  }
 });
 
 test('перевірка проєкту: зміни до закону, названого лише за назвою, — «перевірити самостійно», назву не повторено', async () => {
@@ -443,6 +451,33 @@ test('той самий проєкт крізь усі інструменти: �
       assert.deepEqual([b.amend, b.refs, b.effects, b.table], [[[null, 'unrecognized']], [], [], []], bare);
       for (const out of [...b.outs, b.project]) { assert.match(out, two, bare); assert.doesNotMatch(out, /НЕМАЄ|немає такого елемента|посилань не знайдено/u, bare); }
     }
+  }
+});
+
+test('назва самого проєкту «Про внесення змін до Закону …» — той закон, рік якого вказано в змінах; не видно — «законів два»', async () => {
+  const two = /законів із такою назвою два/u;
+  const project = (title, ...body) => ['ЗАКОН УКРАЇНИ', title, 'Верховна Рада України постановляє:', ...body, 'ІІ. Цей Закон набирає чинності з дня, наступного за днем його опублікування.'].join('\n');
+  const change = (source, words) => `І. У Законі України «${SERVICE}»${source && ` (${source})`}:\n1. ${words}`;
+  const [NEW, OLD] = [YEAR(2023), YEAR(2001, '33, ст. 175')];
+  for (const title of [`Про внесення змін до Закону України «${SERVICE}»`, `Про внесення зміни до статті 40 Закону України\n«${SERVICE}» щодо вигаданого звіту`]) {
+    const text = project(title, change(NEW, REPORT_40));
+    const { view, el, acts, out } = await check(text);
+    assert.deepEqual([view.unresolved, acts], [[], ['9402-20', '9402-20']], out);
+    if (/статті 40/.test(title)) assert.deepEqual(el[0], ['9402-20', el[0][1], 'є'], out);
+    assert.doesNotMatch(projectText(projectView(await checkProject({ text, ...deps() }))), two);
+  }
+  const title = `Про внесення змін до Закону України «${SERVICE}»`;
+  assert.deepEqual((await check(project(title, change(OLD, RECORD_2)))).acts, ['9401-14', '9401-14']);
+  for (const [text, lines] of [
+    [project(title, change(NEW, REPORT_40), change(OLD, RECORD_2)), [2]], // змінює обидва
+    [project(title, change('', REPORT_40), `2. Визнати таким, що втратив чинність, Закон України «${SERVICE}» (${OLD}).`), [2, 4]], // рік — не того, що змінюють
+    [project(title, change('', REPORT_40)), [2, 4]],
+    [`Закон України «${SERVICE}» застосовують щороку.\n${change(NEW, REPORT_40)}`, [1]], // не назва проєкту
+    [`Комітет розглянув проєкт «Про внесення змін до Закону України «${SERVICE}»».\n${change(NEW, REPORT_40)}`, [1]], // назва іншого проєкту
+  ]) {
+    const { view, out } = await check(text);
+    assert.deepEqual(view.unresolved.map((u) => u.line), lines, out);
+    for (const u of view.unresolved) assert.match(u.reason, two);
   }
 });
 

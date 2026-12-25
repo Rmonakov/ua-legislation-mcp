@@ -303,6 +303,29 @@ export function resolveAll(mentions, index, dicts, { twins = false, prefer = nul
   return rows;
 }
 
+// Без лапок перед «Про»: у лапках — назва іншого закону про зміни, а не самого проєкту.
+const OWN_TITLE = /(?<!\p{L}|[«„“"]\s?)(?:Про\s+внесення\s+змін[иу]?|ПРО\s+ВНЕСЕННЯ\s+ЗМІН[ИУ]?)\s+(?:до|ДО)\s[^.;:]{0,300}$/u;
+
+/**
+ * Назва самого проєкту — «Про внесення змін до Закону України «…»» — року «Відомостей» не має, а законів із такою назвою кілька (#229). Закон той
+ * самий, що далі в тексті, якщо перша згадка його назви після неї має рік, дату чи номер і всі такі згадки — про один закон. Інакше —
+ * «законів із такою назвою два», як і було.
+ */
+function resolveOwnTitle(rows, text) {
+  const bare = (m) => !m.date && !m.num && !m.gazette;
+  const plain = (row, title) => row.m.kind === 'law' && !row.m.aliasOf && !row.m.anaphor && row.m.title && titleKey(row.m.title) === titleKey(title);
+  rows.forEach((row, k) => {
+    const { m, r } = row;
+    if (r.state !== 'ambiguous' || !m.title || !plain(row, m.title) || !bare(m) || !OWN_TITLE.test(text.slice(Math.max(0, m.start - 400), m.start))) return;
+    const same = rows.slice(k + 1).filter((x) => plain(x, m.title));
+    if (!same.length || bare(same[0].m)) return;
+    const known = same.filter((x) => !bare(x.m));
+    const [{ r: first }] = known;
+    if (known.every((x) => x.r.state === 'found' && x.r.doc.nreg === first.doc?.nreg)) row.r = { state: 'found', doc: first.doc, via: 'title', issues: [] };
+  });
+  return rows;
+}
+
 const titleNote = (written, official) => {
   if (!written) return null;
   return titleKey(written) === titleKey(official) ? { same: true } : { same: false, official };
@@ -391,7 +414,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   const started = now();
   // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
   const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true, unsure: true });
-  const rows = resolveAll(found.mentions, index, dicts, { twins: true });
+  const rows = resolveOwnTitle(resolveAll(found.mentions, index, dicts, { twins: true }), found.text);
 
   // Цитати норм: до якої згадки належить кожна (етап 0.2д). Без згадки чи з невизначеним актом — «не перевірено».
   const rowOf = new Map(rows.map((row) => [row.m, row]));

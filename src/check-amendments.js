@@ -18,8 +18,10 @@ const SHOW_TEXT = 700;
 const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, a.minjust?.num, a.codeCandidates, a.gazette]);
 /** Закони з тією самою назвою, що в тексті (#229): котрий із них, не видно. */
 const sameTitle = (act, docs) => act.kind === 'law' && docs.length > 1 && docs.every((d) => titleKey(d.title) === titleKey(act.title));
-/** Перший абзац під назвою закону в таблиці — її «(Відомості …)», дата чи номер: «від 2 травня 2023 р. № 5-IX», «№ 5-IX». */
-const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:(?:від\s+)?\d{1,2}(?:\.\d{2}\.|\s+\p{L}+\s+)\d{4}(?!\d)|№\s*\d)/iu;
+// Заголовок таблиці, у якому «(Відомості …)», дату чи номер закону розірвано на два рядки, і перший абзац під назвою — самі вони: «(Відомості …)»,
+// «від 2 травня 2023 р. № 5-IX», «№ 5-IX».
+const TORN_REQUISITES = /\(\s*(?:Відомост|ВВР)|[»”"]\s*(?:від(?!\p{L})|№|N(?!\p{L}))/iu;
+const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Відомост\p{L}+\s+Верховної\s+Ради|ВВР(?!\p{L})|(?:від\s+)?\d{1,2}(?:\.\d{1,2}\.|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4}(?!\d)|(?:№|N)\s*\d)/iu;
 
 /**
  * @param {object} p
@@ -83,7 +85,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
     const own = [...acts.values()].filter((a) => a.list.length && same(a.doc.title) && a.doc.types.some((t) => KIND_TYPES.law.includes(t)));
     if (r.state === 'found' && own.every((a) => a.doc === r.doc)) return r;
     // «(Відомості …)» розірвано чи стоїть окремим рядком, як і «від … № …», — parseTable читає їх як абзац: у таблиці вони є, тож не вгадуємо.
-    if (/\(\s*(?:Відомост|ВВР)/u.test(b.heading) || OWN_LINE_REQUISITES.test(b.paras[0]?.text || '')) {
+    if (TORN_REQUISITES.test(b.heading) || OWN_LINE_REQUISITES.test(b.paras[0]?.text || '')) {
       return { state: 'ambiguous', reason: 'законів із такою назвою кілька, а дату, номер чи рік «Відомостей» сервер читає лише в одному рядку з назвою закону. Перенесіть їх у цей рядок' };
     }
     if (own.length === 1 && ![...unresolvedActs.values()].some((u) => same(u.act.title))) {
