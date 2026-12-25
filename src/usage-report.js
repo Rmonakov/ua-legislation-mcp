@@ -183,8 +183,8 @@ const GAP_MS = 90 * 60_000;
 const SHORT_MS = 5 * 60_000;
 const OUTAGES_MAX = 20;
 const GAPS_MAX = 5;
-/** Що питали в порталу: «на запит …», «на запити …». */
-const KINDS = { card: ['картки акта', 'карток актів'], text: ['тексту акта', 'текстів актів'] };
+/** Що питали в порталу: «на запит …», «на запити …», «про …». */
+const KINDS = { card: ['картки акта', 'карток актів', 'картки актів'], text: ['тексту акта', 'текстів актів', 'тексти актів'] };
 
 const hm = (t) => momentOf(t).slice(-5);
 /** «02:16», а якщо день інший, ніж base, — «02:16 25.12». */
@@ -205,7 +205,7 @@ function codesOf(codes) {
  * Проміжки, коли портал не відповідав. Картки й тексти рахуємо окремо: портал може віддавати одне й не віддавати іншого, а з відповіді на
  * картку про тексти нічого не видно. Межі — лише те, що справді бачили на запити цього виду: before — остання відповідь до збою, first і
  * last — перша й остання невдала, end — перша вдала після збою; next — наступна відповідь після мовчання, довшого за GAP_MS (чи тривав збій
- * весь цей час, невідомо, тож це вже інший запис).
+ * весь цей час, невідомо, тож це вже інший запис). Мовчання — не завжди «не питали»: відповіді 429 і 404 у журнал порталу не йдуть.
  */
 function outagesOf(list) {
   const out = [];
@@ -233,17 +233,21 @@ function outagesOf(list) {
 
 function outageLine(o, now) {
   const at = (t) => when(t, o.first);
-  const [one, many] = KINDS[o.kind];
+  const between = (a, b) => (at(a) === at(b) ? `о ${at(b)}` : `між ${at(a)} і ${at(b)}`);
+  const [one, many, about] = KINDS[o.kind];
   const started = o.before?.ok
-    ? `Збій почався між ${at(o.before.t)} і ${at(o.first)}`
+    ? `Збій почався ${between(o.before.t, o.first)}`
     : `Коли почався збій, невідомо${o.before ? `: попередній такий запит, о ${at(o.before.t)}, теж не вдався` : ''}`;
   const line = (what, rest) => `  • ${fmtDay(o.first)}: портал ${what} (${codesOf(o.codes)}). ${started}${rest}.`;
-  if (o.end) return line(`не відповідав на запити ${many} з ${at(o.first)} до ${at(o.end)}`, `, закінчився між ${at(o.last)} і ${at(o.end)}`);
+  const single = `не відповів на запит ${one} о ${at(o.first)}`;
+  if (o.end) return line(at(o.first) === at(o.end) ? single : `не відповідав на запити ${many} з ${at(o.first)} до ${at(o.end)}`, `, закінчився ${between(o.last, o.end)}`);
   if (!o.next && now - o.last <= GAP_MS) return line(`не відповідає на запити ${many} з ${at(o.first)} і досі`, `; остання перевірка — ${at(o.last)}`);
   const next = o.next && at(o.next.t);
   return line(
-    at(o.first) === at(o.last) ? `не відповів на запит ${one} о ${at(o.first)}` : `не відповідав на запити ${many} з ${at(o.first)} щонайменше до ${at(o.last)}`,
-    next ? `; потім ${many} не питали до ${next}, а о ${next} портал ${o.next.ok ? 'уже відповів' : 'знову не відповів'}` : `; після ${at(o.last)} ${many} не питали`,
+    at(o.first) === at(o.last) ? single : `не відповідав на запити ${many} з ${at(o.first)} щонайменше до ${at(o.last)}`,
+    next
+      ? `; потім до ${next} про ${about} нічого не відомо, а о ${next} портал ${o.next.ok ? 'уже відповів' : 'знову не відповів'}`
+      : `; після ${at(o.last)} про ${about} нічого не відомо`,
   );
 }
 
@@ -275,6 +279,9 @@ function outageSection(list, from, to) {
   if (long.length > OUTAGES_MAX) out.push(`  Збоїв — ${long.length}; останні ${OUTAGES_MAX}:`);
   out.push(...long.slice(-OUTAGES_MAX).map((o) => outageLine(o, to)));
   if (short.length) out.push(`  Коротких збоїв, до 5 хвилин: ${short.length} (${tally(short.map((o) => codesOf(o.codes))).map(([c, n]) => `${c} — ${n}`).join('; ')}).`);
+  for (const [kind, [, , about]] of Object.entries(KINDS)) {
+    if (!seen.some((o) => o.portal === kind)) out.push(`  Про ${about} нічого не відомо: за цей період у журналі немає жодної відповіді порталу на такий запит.`);
+  }
   const gaps = uncheckedOf(known, from, to);
   const span = ([a, b]) => `з ${when(a, b)} до ${hm(b)} ${fmtDay(b)}`;
   const hours = (ms) => Math.round(ms / 3_600_000);

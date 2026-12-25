@@ -495,7 +495,7 @@ test('HTTP: журнал зберігається у файл поруч із к
   assert.ok(second);
   assert.ok(human().length > n, 'після перезапуску — дописано');
   const raw = fs.readFileSync(file, 'utf8');
-  for (const s of [a.key, 'Підпис', '1315', '/mcp']) assert.ok(!raw.includes(s), `у файлі є «${s}»`);
+  for (const s of [a.key, 'Підпис', '1315', '/mcp', '127.0.0.1']) assert.ok(!raw.includes(s), `у файлі є «${s}»`);
   // Файл читає і команда report.
   const rep = await runCli(['report', '--days', '1', file]);
   assert.equal(rep.code, 0, rep.stderr);

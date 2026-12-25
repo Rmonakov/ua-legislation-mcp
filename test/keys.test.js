@@ -458,7 +458,7 @@ test('зведення бачить лише ключ із позначкою: �
     assert.match(t, /Відгуки: 1 \(допомогло: так — 1\)/);
     // Лише числа, назви інструментів і номери ключів.
     for (const secret of ['Прізвище', 'прізвище', 'таємний', '1315', 'коментар', 'usage-test', 'shared-s3cr3t', '127.0.0.1', dir, admin.key, user.key, sha256Hex(admin.key), sha256Hex(user.key)]) {
-      assert.ok(!JSON.stringify(res).includes(secret), `у зведенні є «${secret}»`);
+      assert.ok(!t.includes(secret) && !JSON.stringify(res).includes(secret), `у зведенні є «${secret}»`);
     }
     for (const days of [0, 32, 1.5]) assert.equal((await a.callTool({ name: 'usage_report', arguments: { days } }).catch(() => ({ isError: true }))).isError, true, `днів ${days}`);
     assert.match((await a.callTool({ name: 'usage_report', arguments: { days: 31 } })).content[0].text, /\(днів: 31\)/);
