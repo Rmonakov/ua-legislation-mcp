@@ -13,7 +13,7 @@ import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { RadaError } from './rada-client.js';
 import { Copies, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage } from './saved-copy.js';
-import { childrenNamed, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
+import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
 const SHOW_HITS = 3;
@@ -251,9 +251,20 @@ const elementSteps = (ref) => {
 const refWords = (ref, c = 'nom') => describe(elementSteps(ref), c) || String(ref ?? '');
 
 const typeKey = (t) => (t === 'item' ? 'subpoint' : t);
-const sameStep = (a, b) => typeKey(a.type) === typeKey(b.type) && normalizeNum(a.num) === normalizeNum(b.num);
+const stepNum = (s) => String((s.type === 'chapter' && containerValue(s.num)) || normalizeNum(s.num)); // «глава II» і «глава 2» — та сама
+const sameStep = (a, b) => typeKey(a.type) === typeKey(b.type) && stepNum(a) === stepNum(b);
 const startsWithSteps = (steps, head) => head.length > 0 && head.length <= steps.length && head.every((s, k) => sameStep(s, steps[k]));
 const sameSteps = (a, b) => a.length === b.length && startsWithSteps(a, b);
+/**
+ * «Підпункт 14.1.6 пункту 14.1 статті 14» і «підпункт 14.1.6 статті 14» — той самий елемент: номер із крапкою повний, а вищі кроки пишуть не завжди.
+ * Названі кроки мають не суперечити йому: «підпункт 14.1.6 пункту 14.2» — інший.
+ */
+const inDotted = (steps, head) => {
+  const own = normalizeNum(head[head.length - 1]?.num ?? '');
+  const along = (n) => n === own || own.startsWith(`${n}.`) || n.startsWith(`${own}.`);
+  return /\d\.\d/.test(own) && steps.some((s) => normalizeNum(s.num) === own)
+    && steps.every((s) => (/\d\.\d/.test(s.num) ? along(normalizeNum(s.num)) : head.every((h) => typeKey(s.type) !== typeKey(h.type) || normalizeNum(s.num) === normalizeNum(h.num))));
+};
 
 // Документ: називний, родовий, місцевий, орудний, рід (p — множина).
 const DOC = [
@@ -1092,7 +1103,7 @@ export function projectView(res) {
   };
   // Нові елементи, які додає сам проєкт: посилання на них — не помилка, хоч у чинній редакції їх немає.
   const added = changes.filter((c) => c.ins.op === 'insert_element' && c.nreg).flatMap((c) => c.ins.insert.nums.map((num) => ({ c, steps: [...(c.ins.target || []), { type: c.ins.insert.type, num }] })));
-  const newElement = (nreg, steps) => added.find((x) => x.c.nreg === nreg && startsWithSteps(steps, x.steps)) || null;
+  const newElement = (nreg, steps) => added.find((x) => x.c.nreg === nreg && (startsWithSteps(steps, x.steps) || inDotted(steps, x.steps))) || null;
   // Ціль зміни, яку вже перевірено як зміну: той самий акт, рядок (або заголовок блоку цих змін) і елемент.
   const asChange = (nreg, line, steps) => {
     const same = changes.find((c) => c.nreg === nreg && c.line === line && sameSteps(c.steps, steps));

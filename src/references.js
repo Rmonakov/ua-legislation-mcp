@@ -270,7 +270,7 @@ function within(dotted, num) {
 function numToken(tok, dotted = false) {
   const t = stripEdge(tok);
   if (dotted && /[\d¹²³⁴⁵⁶⁷⁸⁹⁰] *\.\d/u.test(t)) return dottedToken(t);
-  if (PLAIN_NUM.test(t)) return { num: t };
+  if (PLAIN_NUM.test(t) && (dotted || !/\d⁻/u.test(t))) return { num: t }; // «5⁻¹» — теж лише для check_references
   if (/^\d+[–—]\d+$/.test(t)) {
     const [a, b] = t.split(/[–—]/).map(Number);
     return { range: [a, b] };
@@ -305,6 +305,15 @@ const IN_NAME = /^(?:передбачен|визначен|встановлен|
 const LIST_WORD = new Set(['і', 'та', 'й', 'або', 'чи', 'також']);
 const LIST_PREP = /^(?:до|з|із|зі|у|в|на|за)$/iu;
 const CHANGES_WORD = /^Змін(?:и|ам|ами|ах)?$/u;
+
+/** Чи tokens[k] — номер елемента. Номер із крапкою — лише після назви елемента («пунктів 3.1 і 3.2»): «смугою 3.5 ГГц», «КВЕД 84.11» — ні. */
+function isElemNum(tokens, k) {
+  if (!tokens[k]?.num || numToken(tokens[k].t)) return Boolean(tokens[k]?.num);
+  let j = k - 1;
+  while (j >= 0 && (tokens[j].num || CONNECT.has(tokens[j].t.toLowerCase()) || RANGE_DASH.test(tokens[j].t))) j--;
+  const w = stripEdge(tokens[j]?.t || '');
+  return ELEM_RE.test(w) || Boolean(ELEM_ABBR[w.toLowerCase()] || ELEM_ABBR[tokens[j]?.t.toLowerCase()]);
+}
 
 /** Чи стоїть символ at рядка в лапках (назва закону з вкладеними лапками розпадається на слова). */
 function inQuotes(s, at) {
@@ -525,7 +534,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
         }
         named.push(k);
       }
-      if (k > 0 && /^\p{Lu}/u.test(tokens[k].t) && (tokens[k - 1].num || /^§\d/u.test(tokens[k - 1].t)) && !ELEM_RE.test(stripEdge(tokens[k].t))) {
+      if (k > 0 && /^\p{Lu}/u.test(tokens[k].t) && (isElemNum(tokens, k - 1) || /^§\d/u.test(tokens[k - 1].t)) && !ELEM_RE.test(stripEdge(tokens[k].t))) {
         // «(…, ст. 2204), Порядку …», «Закону … (стаття 8), Порядку …» — номер не цього документа: його згадано цілком.
         if (closesOtherAct(tokens, k - 1, pre, endsAct)) break;
         // «Пункту 3 Порядку реалізації статті 5-1 Закону України «…», затвердженого …»: закон — усередині назви Порядку, шукаємо далі.
@@ -819,7 +828,7 @@ function numsAbove(g, path) {
   const container = CONTAINER_ELEM.test(g.elem);
   const d = path.findLast((x) => isDotted(x.num))?.num;
   // «Підпунктом 81 та пунктом 42.2 статті 42»: у такій статті пункти — «42.1», «42.2», тож «81» — не її підпункт.
-  if (!d) return g.inherited && g.style === 'own' && !container && /^(?:під)?пункт/iu.test(path[0]?.elem) ? [] : g.nums;
+  if (!d) return g.inherited && g.style === 'own' && !container && path.some((x) => /^(?:під)?пункт/iu.test(x.elem)) ? [] : g.nums;
   const mine = g.nums.filter((n) => within(d, n));
   if (mine.length) return mine;
   if (g.inherited) return g.style === 'free' || (container && !g.style) ? g.nums : [];
@@ -846,8 +855,8 @@ function expandChain(ch) {
 /** Чому номер елемента не можна прочитати однозначно (мовчазне «є» чи «немає» було б неправдою), або null. */
 function doubtOf(g) {
   if (g.span) return `проміжок «${g.span}» сервер не розгорнув`;
-  // «Підпунктів 14.1.2-5»: 14.1.2⁵ чи від 14.1.2 до 14.1.5; «підпунктів 14.1.1-1, 14.1.1-2» — лише маленькі цифри.
-  const tails = g.plural || /^(?:під)?(?:пункт|розділ)и$/iu.test(g.elem) ? g.nums.filter(isDotted).map((n) => n.match(/^(.*\.)(\d+)[-‐](\d+)$/u)).filter(Boolean) : [];
+  // «Підпунктів 14.1.2-5», «пп. 14.1.2-5»: 14.1.2⁵ чи від 14.1.2 до 14.1.5; «підпунктів 14.1.1-1, 14.1.1-2» — лише маленькі цифри.
+  const tails = g.plural || g.abbr || /^(?:під)?(?:пункт|розділ)и$/iu.test(g.elem) ? g.nums.filter(isDotted).map((n) => n.match(/^(.*\.)(\d+)[-‐](\d+)$/u)).filter(Boolean) : [];
   if (tails.length && tails.every(([, , a, b]) => Number(b) > Number(a))) {
     const [num, head, a, b] = tails[0];
     return `у номері «${num}» дефіс — можливо, це ${head}${a}${supDigits(b)} (надрядковий номер) або від ${head}${a} до ${head}${b} (${head}${a}–${head}${b})`;

@@ -1758,7 +1758,7 @@ function readNumber(words, k, type) {
   const quoted = w0.match(/^[«"„“']([^»"”“']+)[»"”“']?[,.;:]?$/);
   if (quoted) return { num: normalizeNum(quoted[1]), used: 1 };
   const w = stripPunct(w0);
-  if (/^[ivxlcdm]+$/i.test(w) && ['section', 'book', 'subsection', 'chapter'].includes(type)) return { num: w.toUpperCase(), used: 1 };
+  if (/^[ivxlcdm]+$/i.test(w) && (type === 'section' || type === 'book' || type === 'subsection')) return { num: w.toUpperCase(), used: 1 };
   // «23», «23-1», «23¹», «172-1-1», «172¹⁻¹», «13-А»; крапкові «73.3.1», «19¹.1».
   if (/^\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*(?:\.\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*(?:-[а-яґєіїa-z])?$/i.test(w)) return { num: normalizeNum(w), used: 1 };
   if (/^[а-щьюяєіїґ]$/i.test(w)) return { num: w.toLowerCase(), used: 1 };
@@ -2795,9 +2795,8 @@ export function dottedUnread(doc, ref, { title = null } = {}) {
   const want = normalizeNum(r.want.num);
   // Портал пише маленьку цифру й злито: «141.2)» — це 14¹.2. Навпаки («14.1.1-1.» для «14.1.11») — інший номер.
   const isIt = (head) => head === want || (!/-/.test(head) && head === want.replace(/-/g, ''));
-  const whole = ['body', 'attachment'].includes(r.at.type);
-  const from = whole ? (r.at.lines?.[0]?.n ?? 1) : r.at.lineStart;
-  const line = (r.at.lines || doc.lines).find((l) => l.n >= from && (whole || l.n <= r.at.lineEnd) && isIt(normalizeNum(l.text.match(DOTTED_HEAD)?.[1] || '')));
+  const whole = r.at.type === 'body'; // документа не названо — дивимося весь текст, як і locate
+  const line = doc.lines.find((l) => (whole || (l.n >= r.at.lineStart && l.n <= r.at.lineEnd)) && isIt(normalizeNum(l.text.match(DOTTED_HEAD)?.[1] || '')));
   return line ? `${whole ? 'У тексті' : `У «${nodePath(r.at)}»`} є рядок «${snippetOf(line.text)}», але окремим елементом сервер його не виділив — ${stepLabel(r.want)} не перевірено. Звірте з офіційним текстом.` : null;
 }
 
