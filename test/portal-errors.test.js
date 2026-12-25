@@ -961,6 +961,8 @@ test('HTTP: проба — лише з RADA_PORTAL_PROBE; рядків у stdout
     const r = await startHttp({ env: { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: cache, RADA_ACCESS_LOG: 'on', ...extra } });
     try {
       await waitFor(() => fake.requests.length > 0, 1500);
+      // Рядок пишеться після відповіді порталу: на завантаженому комп'ютері це довше за сталу паузу.
+      if (fake.requests.length) await waitFor(() => fs.existsSync(path.join(cache, USAGE_LOG_FILE)));
       await new Promise((res) => setTimeout(res, 200));
       return { asked: paths(), stdout: r.out.stdout };
     } finally {
