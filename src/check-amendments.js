@@ -20,7 +20,7 @@ const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, 
 const sameTitle = (act, docs) => act.kind === 'law' && docs.length > 1 && docs.every((d) => titleKey(d.title) === titleKey(act.title));
 // Заголовок таблиці, у якому «(Відомості …)», дату чи номер закону розірвано на два рядки, і перший абзац під назвою — самі вони: «(Відомості …)»,
 // «від 2 травня 2023 р. № 5-IX», «№ 5-IX».
-const TORN_REQUISITES = /\(\s*(?:Відомост|ВВР)|[»”"]\s*(?:від(?!\p{L})|№|N(?!\p{L}))/iu;
+const TORN_REQUISITES = /\(\s*(?:Відомост|ВВР)|[»”"][\s,]*(?:від(?!\p{L})|№|N(?!\p{L}))/iu;
 const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Відомост\p{L}+\s+Верховної\s+Ради|ВВР(?!\p{L})|(?:від\s+)?\d{1,2}(?:\.\d{1,2}\.|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4}(?!\d)|(?:№|N)\s*\d)/iu;
 
 /**

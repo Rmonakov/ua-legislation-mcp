@@ -303,8 +303,9 @@ export function resolveAll(mentions, index, dicts, { twins = false, prefer = nul
   return rows;
 }
 
-// Без лапок перед «Про»: у лапках — назва іншого закону про зміни, а не самого проєкту.
-const OWN_TITLE = /(?<!\p{L}|[«„“"]\s?)(?:Про\s+внесення\s+змін[иу]?|ПРО\s+ВНЕСЕННЯ\s+ЗМІН[ИУ]?)\s+(?:до|ДО)\s[^.;:]{0,300}$/u;
+// Без лапок перед «Про»: у лапках — назва іншого закону про зміни, а не самого проєкту. Закон (чи його стаття) — одразу після «до»: далі може
+// бути вже преамбула («Відповідно до статті 2 Закону …»), бо рядки зшито, або закон, названий не як змінюваний («у зв’язку з прийняттям …»).
+const OWN_TITLE = /(?<!\p{L}|[«„“"]\s?)(?:Про\s+внесення\s+змін[иу]?|ПРО\s+ВНЕСЕННЯ\s+ЗМІН[ИУ]?)\s+(?:до|ДО)\s+$/u;
 
 /**
  * Назва самого проєкту — «Про внесення змін до Закону України «…»» — року «Відомостей» не має, а законів із такою назвою кілька (#229). Закон той
@@ -316,7 +317,7 @@ function resolveOwnTitle(rows, text) {
   const plain = (row, title) => row.m.kind === 'law' && !row.m.aliasOf && !row.m.anaphor && row.m.title && titleKey(row.m.title) === titleKey(title);
   rows.forEach((row, k) => {
     const { m, r } = row;
-    if (r.state !== 'ambiguous' || !m.title || !plain(row, m.title) || !bare(m) || !OWN_TITLE.test(text.slice(Math.max(0, m.start - 400), m.start))) return;
+    if (r.state !== 'ambiguous' || !m.title || !plain(row, m.title) || !bare(m) || !OWN_TITLE.test(text.slice(Math.max(0, m.start - 60), m.start))) return;
     const same = rows.slice(k + 1).filter((x) => plain(x, m.title));
     if (!same.length || bare(same[0].m)) return;
     const known = same.filter((x) => !bare(x.m));
