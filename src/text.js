@@ -1,6 +1,15 @@
 // Робота з чистим текстом акта: зміст, окрема стаття, пошук у тексті, посторінковий вивід.
 // Тексти порталу: один логічний абзац на рядок; історія змін — у фігурних дужках {…}.
 
+// Знаки, які для людини — той самий знак: портал, Word і асистенти пишуть їх по-різному («обов'язковий» / «обов’язковий»). Правило
+// спільне для пошуку в тексті (findInText), пошуку за назвою (index-store.js) і звірки цитат (quotes.js). Розбір посилань, структури й
+// змін має власні заміни (normalizeForMatch у amendments.js тощо): зміна тут на них не впливає.
+const SAME_SIGN = new Map(Object.entries({ "'": '’ʼ`´‘', '"': '«»„“”‟', '-': '‐‑‒–—―−⁻' }).flatMap(([to, from]) => [...from].map((c) => [c, to])));
+const SIGN_RE = new RegExp(`[${[...SAME_SIGN.keys()].join('')}]`, 'gu');
+
+/** Той самий рядок з прямим апострофом, прямими лапками й дефісом замість їхніх видів. Довжина та сама; лише для порівняння. */
+export const foldSigns = (s) => String(s ?? '').replace(SIGN_RE, (c) => SAME_SIGN.get(c));
+
 const SUP = { '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4', '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9' };
 
 /** «23¹» → «23-1», «23 – 1» → «23-1», «23.» → «23». */
@@ -28,6 +37,24 @@ export function cyrillicLook(s) {
 
 /** Усі схожі латинські літери — українськими: лише для номерів («a)» → «а)»), не для тексту. */
 export const cyrillicNum = (s) => String(s ?? '').replace(/./gu, (c) => LOOKALIKE.get(c) ?? c);
+
+// «Yказ» з латинською «Y»: лише для пошуку — розпізнавання заголовків і номерів (LOOKALIKE) цієї літери не чіпає.
+const FIND_LOOKALIKE = new Map([...LOOKALIKE, ['Y', 'У']]);
+/**
+ * Слово, де є українські літери, а всі латинські схожі на них («Cтаття», «TОВ», «ХХI», «B'їзд»), — українськими. Слово з іншою
+ * латинською літерою («Cyprіnus», «ІV») і суто латинське не змінюються. На відміну від cyrillicLook, суто української літери не вимагає:
+ * тут це лише порівняння слів, а не розпізнавання заголовка чи римського номера. Апостроф — уже прямий (foldSigns).
+ */
+const foldMixedWords = (s) => s.replace(/\p{L}+(?:'\p{L}+)*/gu, (w) => (/\p{Script=Cyrillic}/u.test(w) && [...w].every((c) => c === "'" || FIND_LOOKALIKE.has(c) || /\p{Script=Cyrillic}/u.test(c)) ? w.replace(/./gu, (c) => FIND_LOOKALIKE.get(c) ?? c) : w));
+
+/**
+ * Рядок для пошуку в тексті — у двох видах: [0] — не важать регістр і вид апострофа, лапок, тире й пробілів; [1] — ще й латинська літера в
+ * українському слові. Збіг — за будь-яким: так усе, що збігається й без заміни літер («T» у «TОВ»), знаходиться й далі.
+ */
+const foldForFind = (s) => {
+  const signs = foldSigns(s).replace(/\s+/gu, ' ').trim();
+  return [signs, /[A-Za-zÏï]/.test(signs) ? foldMixedWords(signs) : signs].map((x) => x.toLowerCase());
+};
 
 /** Літери підпунктів у порядку абетки. */
 export const LIST_LETTERS = 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя';
@@ -258,29 +285,75 @@ export function romanValue(s) {
 /**
  * Позначає рядки «І. Назва», «ІІ. Назва» як розділи, лише коли вони йдуть послідовністю, що починається з І, ІІ (далі
  * можливі пропуски до двох номерів — виключені розділи): поодинокий «І. Петренко» (ініціал у підписі) розділом не стає.
+ * «I. Внести зміни до таких законодавчих актів України:» / «II. Прикінцеві положення» — розділи закону про зміни.
+ * Інший рядок «І. …:» (unsure) — радше рядок переліку («І. Для фізичних осіб:»). Розділ він (#228), лише коли продовжує без пропуску розділи
+ * без двокрапки («I. Міністерства», «II. Інші органи», «III. Органи, діяльність яких координують:») або коли двокрапкою закінчуються всі, а під
+ * кожним пункти від «1.» і перелік не відкрито рядком із двокрапкою. Так само назва понад 300 знаків — лише між сусідніми розділами.
  */
 function markBareSections(out) {
   const cand = [];
   for (const [i, l] of out.entries()) {
     if (l.kind !== 'text') continue;
+    if (/^(?:затверджен(?:о|е|і|ий|а)|Додаток(?:\s*(?:№\s*)?\d+(?:-\d+)?)?)$/iu.test(l.text.trim())) cand.push({ list: false }); // новий документ — новий перелік
     const m = l.text.trim().match(BARE_SECTION_RE);
-    if (!m || /[;,]$/.test(m[2]) || m[2].length > 300) continue;
-    // «I. Внести зміни до таких законодавчих актів України:» / «II. Прикінцеві положення» — розділи закону про зміни.
-    // Інший рядок «І. …:» — радше рядок переліку («І. Для фізичних осіб:»).
-    if (/:$/.test(m[2]) && !AMEND_SECTION_RE.test(m[2])) continue;
+    if (!m) continue;
+    // «I. Для дітей - 1 відсоток;» — рядок переліку: і «III. Для інших осіб:» після нього (до певного заголовка) — той самий перелік.
+    if (/[;,]$/.test(m[2])) {
+      if (!l.quoted && romanValue(m[1])) cand.push({ list: true });
+      continue;
+    }
+    const long = m[2].length > 300;
+    if (long && (m[2].length > 600 || /[.:]$/.test(m[2]))) continue;
     const v = romanValue(m[1]);
-    if (v) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X') });
+    const unsure = long || (/:$/.test(m[2]) && !AMEND_SECTION_RE.test(m[2]));
+    if (v && !(unsure && l.quoted)) cand.push({ i, v, num: m[1].replace(/І/g, 'I').replace(/Х/g, 'X'), unsure, long });
   }
+  const near = (i, step) => {
+    for (let j = i + step; j >= 0 && j < out.length; j += step) if (out[j].kind !== 'meta' && out[j].text.trim()) return out[j].text.trim();
+    return '';
+  };
+  // «III. …: / {Пункт 1 розділу III виключено …} / 2. …» — примітка сама називає цей розділ.
+  const firstGone = (c) => {
+    const note = out.slice(c.i + 1).find((l) => l.text.trim());
+    const m = note?.kind === 'meta' && note.text.trim().match(/^\{\s*Пункт 1 розділу ([IVXLІХ]+)\s[^}]*виключ/iu);
+    return Boolean(m) && romanValue(m[1]) === c.v && /^2[.)]\s/.test(near(c.i, 1));
+  };
   let run = [];
+  let inList = false; // «I. Для фізичних осіб:» усередині розділу: «II. …:», «III. …:» після нього — той самий перелік
   const flush = () => {
-    if (run.length >= 2) for (const c of run) Object.assign(out[c.i], { kind: 'section', bareSection: c.num });
+    // Починається з «I. …:» — розділи, лише коли під кожним таким рядком пункти від «1.», а сам перелік не відкрито рядком із двокрапкою.
+    const sure = run[0] && (!run[0].unsure || (!/:$/.test(near(run[0].i, -1)) && run.every((c) => !c.unsure || /^1\.\s/.test(near(c.i, 1)))));
+    if (run.length >= 2 && sure) for (const c of run) Object.assign(out[c.i], { kind: 'section', bareSection: c.num });
     run = [];
   };
-  for (const c of cand) {
+  // Певний заголовок з номером v далі в цій самій послідовності (до нового «I. …»).
+  const laterSure = (k, v) => {
+    for (const x of cand.slice(k + 1)) {
+      if (x.unsure || !x.v) continue;
+      if (x.v === v || x.v === 1) return x.v === v;
+    }
+    return false;
+  };
+  for (const [k, c] of cand.entries()) {
+    if (!c.v) {
+      inList = c.list;
+      continue;
+    }
+    const last = run[run.length - 1];
+    // «I. …; / II. …:» переліку в розділі I, а далі справжній «II. Ставки»; довга назва — лише коли є й наступний розділ.
+    if (c.unsure && c.v > 1 && (laterSure(k, c.v) || (c.long && !laterSure(k, c.v + 1)))) continue;
+    // «I. …; / II. …; / III. Для інших осіб: / ставка …» — рядок переліку: під розділом із двокрапкою одразу «1.» чи «1)».
+    if (c.unsure && !c.long && c.v > 1 && !/^1[.)]\s/.test(near(c.i, 1)) && !firstGone(c)) continue;
+    if (!c.unsure) inList = false;
+    else if (inList) continue;
     if (c.v === 1) {
+      if (c.unsure && last && !last.unsure) {
+        inList = true;
+        continue;
+      }
       flush();
       run = [c];
-    } else if (run.length && c.v > run[run.length - 1].v && c.v - run[run.length - 1].v <= (run.length === 1 ? 1 : 3)) run.push(c);
+    } else if (last && c.v > last.v && c.v - last.v <= (run.length === 1 || c.unsure ? 1 : 3)) run.push(c);
   }
   flush();
 }
@@ -342,10 +415,13 @@ export function extractArticle(text, articleId) {
   return { found: true, want, startLine: lines[idx].n, endLine: lines[end - 1]?.n ?? lines[idx].n, section, text: body };
 }
 
-/** Пошук фрагмента в тексті з контекстом і назвою статті, де він трапився. */
+/**
+ * Пошук фрагмента в тексті з контекстом і назвою статті, де він трапився. Порівнюємо за foldForFind, а уривок і назву показуємо
+ * так, як їх подає портал.
+ */
 export function findInText(text, query, { context = 1, maxMatches = 40, scopes = [] } = {}) {
-  const q = String(query ?? '').trim().toLowerCase();
-  if (!q) return { total: 0, matches: [] };
+  const q = foldForFind(query);
+  if (!q[0]) return { total: 0, matches: [] };
   const lines = classifyLines(text);
   const matches = [];
   let total = 0;
@@ -369,7 +445,7 @@ export function findInText(text, query, { context = 1, maxMatches = 40, scopes =
       heading = null;
     }
     if (l.kind === 'article') heading = l.text.trim();
-    if (!l.text.toLowerCase().includes(q)) continue;
+    if (!foldForFind(l.text).some((x, k) => x.includes(q[k]))) continue;
     total += 1;
     if (matches.length >= maxMatches) continue;
     const from = Math.max(0, i - context);

@@ -236,9 +236,9 @@ function unverifiedChanges(res) {
       if (r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
       if (r.status === 'ok') return unsearched.has(ins.n);
       // Вставка посередині з документа «перевірте, чи це той документ» (#168, #172): номери наступних зсуваються, а посилань на них не шукали.
-      // Так само — коли непевна лише лічба абзаців (#197) чи частин (#208).
-      if (r.status === 'check_element' && (ins.docUnsure || r.docUnsure || r.wholeCount || r.partsCount) && ins.op === 'insert_element') {
-        return Boolean(r.info?.mid || r.wholeCount || (r.info?.type === 'subpara' && r.info.pos < r.info.total)) && !res.rep.results.some((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === ins.n);
+      // Так само — коли непевна лише лічба абзаців (#197) чи частин (#208) або місце нового абзацу після пункту (placeDoubt, #233).
+      if (r.status === 'check_element' && (ins.docUnsure || r.docUnsure || r.wholeCount || r.partsCount || r.placeDoubt) && ins.op === 'insert_element') {
+        return Boolean(r.info?.mid || r.wholeCount || r.placeDoubt || (r.info?.type === 'subpara' && r.info.pos < r.info.total)) && !res.rep.results.some((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === ins.n);
       }
       if (NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return false;
       return ins.op ? ELEMENT_OPS.has(ins.op) : mayTouchElement(ins.raw);
@@ -538,7 +538,7 @@ function nodePathOf(node) {
   return parts.length ? parts.map(labelOf).join(' → ') : '';
 }
 
-const LABEL = { section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт', subpara: 'абзац' };
+const LABEL = { book: 'книга', section: 'розділ', subsection: 'підрозділ', chapter: 'глава', article: 'стаття', para: 'частина', point: 'пункт', subpoint: 'підпункт', item: 'підпункт', subpara: 'абзац' };
 function labelOf(x) {
   if (x.type === 'attachment') return x.heading || 'додаток';
   const word = LABEL[x.type] || x.type;

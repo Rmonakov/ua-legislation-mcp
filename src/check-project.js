@@ -33,13 +33,13 @@ export const REPORT_FIELDS = {
   // check_references: згаданий елемент
   element: {
     ref: 'місце', found: '«статті й пункти є» / «немає»', path: '—', eId: '—', text: 'приклад до лічби абзаців', error: '«Виправити» або «сервер не перевірив»',
-    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців» чи «Лічба частин»', count: '«Лічба абзаців» чи «Лічба частин» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', cutTail: '«Цитати, які сервер не звірив» (лише коли цитата — з рядка після пункту)', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
+    suspended: '«Дію норми зупинено»', countNote: '«Лічба абзаців» чи «Лічба частин»', count: '«Лічба абзаців» чи «Лічба частин» (коротко, чим непевна)', unverifiable: '«Посилання, які сервер не перевірив»', inDoc: '—', cutTail: '«Цитати, які сервер не звірив» (лише коли цитата — з рядка після пункту)', fusedSup: '«Номер без маленької цифри»', bareArticle: '—', noArticles: '«Посилання, які сервер не перевірив»', unclear: '«Посилання, які сервер не перевірив» (докладно — в error)', lostSup: '«Посилання, які сервер не перевірив» (можливий номер)', lostSupBoth: '— (те саме, що lostSup; різне лише речення в довідці)',
   },
   // check_references: згадка акта
   mention: {
     kind: '—', start: '—', end: '—', line: 'місце', raw: 'місце', issuer: '—', date: '—', num: '—', title: 'зауваження до назви', minjust: 'зауваження до реєстрації',
-    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»', elementsDigits: '—',
-    elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—',
+    elements: 'елементи', elementsRaw: '«перелік довгий»', elementsUncertain: '«сервер не перевірив»', elementsMore: '«перелік довгий»', elementsAnnex: '«додатків … не шукає»', elementsDigits: '—', elementsStray: '—', elementsStrayNote: '«число … не перевірено»', unsure: '«не розпізнав» (причина — в reason)',
+    elementsDoc: '—', elementsDocUnsure: '—', elementsDocFull: '—', approvedDocs: '—', approvedFull: '—', anaphor: '«Скорочені назви актів»', aliasOf: '«Скорочені назви актів»', aliasName: '«Скорочені назви актів»', codeCandidates: '—', titleFromCode: '—', gazette: '—',
   },
   // check_references: який це акт
   resolved: { state: '«не розпізнав»', doc: '—', via: '«Скорочені назви актів»', candidates: '«можливо: …»', reason: '«не розпізнав»', issues: '«Виправити» або «Реєстрація в Мін’юсті»' },
@@ -55,7 +55,7 @@ export const REPORT_FIELDS = {
   // check_amendments: результат зміни
   change: {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
-    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', remap: '—',
+    edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', placeDoubt: 'текст пункту (problems)', remap: '—',
     docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
     shadowApplied: '«їх уже змінює попередня зміна»',
   },
@@ -76,7 +76,7 @@ export const REPORT_FIELDS = {
   },
   amendments: { date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
   amendmentsView: {
-    date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
+    date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', placeWarnings: '«не певен, що це те місце» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
     unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', copies: 'перший рядок і позначки «за збереженою копією»',
   },
   table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', pdfLike: '«скопійована з PDF»' },
@@ -296,6 +296,8 @@ const noDot = (s) => flat(s).replace(/[.;,\s]+$/u, '');
 const inner = (s) => flat(s).replace(/[«"](?=[\p{L}\d„(])/gu, '„').replace(/[»"”]/gu, '“');
 const inQuotes = (s, n = 120) => `«${inner(short(s, n))}»`;
 const uniq = (xs) => [...new Set(xs)];
+/** Можливі акти для згадки. Назву, яка вже є в самій згадці, не повторюємо: дати й номери — у причині. */
+const maybeTitles = (m, docs = []) => (m.title && docs.length > 1 && docs.every((d) => titleKey(d.title) === titleKey(m.title)) ? [] : uniq(docs.map((d) => inQuotes(d.title, 70))));
 const plural = (n, one, few, many) => {
   const d = n % 10;
   const h = n % 100;
@@ -843,7 +845,7 @@ export function projectView(res) {
     addSelf({
       kind: 'check_element', changes: [c.n], lines: [c.line], acts: [c.nreg], title: cap(c.where),
       text: [
-        `зміну можна внести, але сервер не певен, що це той елемент: ${(c.r.problems || []).map((p) => human(p, c)).join('; ')}`,
+        `зміну можна внести, але сервер не певен, що це ${c.r.placeDoubt ? 'те місце' : 'той елемент'}: ${(c.r.problems || []).map((p) => human(p, c)).join('; ')}`,
         c.it.currentText ? `. Чинний текст: ${inQuotes(c.it.currentText, 350)}` : '', c.it.newText ? `. Після зміни: ${inQuotes(c.it.newText, 350)}` : '', unseenTail([c]),
       ].join(''),
     });
@@ -1112,12 +1114,13 @@ export function projectView(res) {
     const a = refs.acts.get(nreg);
     const say = (element, why) => doubtful.push({ line: m.line, nreg, element, why });
     if (m.elements.length) openElements.add(nreg);
-    elementsAll += m.elements.length + (m.elementsMore || 0) + (m.elementsAnnex ? 1 : 0);
+    elementsAll += m.elements.length + (m.elementsMore || 0) + (m.elementsAnnex ? 1 : 0) + (m.elementsStrayNote ? 1 : 0);
     const odd = [unknownNote('mention', m), unknownNote('resolved', r)].filter(Boolean).join('; ');
     if (odd) say(m.elementsRaw || m.raw, odd);
     if (m.elementsUncertain) say(m.elements.map((x) => refWords(x)).join('; '), human(m.elementsUncertain));
     if (m.elementsMore) say(m.elementsRaw || m.raw, `перелік довгий: перевірено перші ${m.elements.length}, ще ${m.elementsMore} — ні`);
     if (m.elementsAnnex) say(m.elementsAnnex, 'додатків у посиланнях сервер не шукає');
+    if (m.elementsStrayNote) say(m.elementsStrayNote, 'з тексту не видно, чи це окремий номер, чи зайва цифра');
     for (const e of row.elements || []) {
       const steps = elementSteps(e.ref) || [];
       const twin = asChange(nreg, m.line, steps);
@@ -1147,7 +1150,7 @@ export function projectView(res) {
       }
       if (twin && e.unverifiable) continue; // елемент знайдено, коли перевіряли саму зміну
       // «Пункт 21», який додає сам проєкт, — не загублена цифра номера 2¹.
-      if (e.unverifiable && !(e.lostSup && newElement(nreg, steps))) {
+      if (e.unverifiable && !((e.lostSup || e.unclear) && newElement(nreg, steps))) {
         say(refWords(e.ref), human(low(e.error)));
         continue;
       }
@@ -1396,7 +1399,7 @@ export function projectView(res) {
     const base = references.indexDate ? `. Перелік документів бази — станом на ${fmtDate(references.indexDate.replace(/-/g, ''))}: новіших актів у ньому ще немає` : '';
     addSelf({
       kind: 'unresolved', lines: uniq(unknown.map(({ m }) => m.line)), title: 'Акти, які сервер не розпізнав',
-      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${r.candidates?.length ? ` (можливо: ${firstOf(r.candidates.map((d) => inQuotes(d.title, 70)), 2)})` : ''}`, (x) => x.m.line) + base,
+      text: listed(unknown, ({ m, r }) => `рядок ${m.line} — ${inQuotes(m.raw, 110)}: ${human(r.reason)}${maybeTitles(m, r.candidates).length ? ` (можливо: ${firstOf(maybeTitles(m, r.candidates), 2)})` : ''}`, (x) => x.m.line) + base,
       all: unknown.map(({ m, r }) => ({ line: m.line, mention: m.raw, reason: r.reason })),
     });
   }

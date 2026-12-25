@@ -138,6 +138,18 @@ test('check_amendments: у звіті «Перевірте, чи це той е�
   assert.doesNotMatch(t, /майже не схожа на чинну/);
 });
 
+test('check_amendments: «перевірте місце» — окремо від «чи це той елемент»', async () => {
+  const v = reportView(await checkAmendments({ text: PROJECT, client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  const [first] = v.items;
+  Object.assign(first, { status: 'check_element', label: 'перевірте місце', placeDoubt: true, problems: ['після пункту 2 стоїть «3) …»: сервер ставить новий абзац перед цим рядком; перевірте, чи там його місце'], currentText: 'чинний текст', newText: 'нова редакція' });
+  v.warnings = 1;
+  v.placeWarnings = 1;
+  const t = reportText(v);
+  assert.match(t, /перевірте, чи це той елемент: 0; перевірте місце: 1;/);
+  assert.match(t, /Перевірте місце \(зміну можна внести, але куди саме, з тексту змін не видно\):\n• № 1 \(рядок \d+\) — .*\n {2}Чому: після пункту 2 стоїть.*\n {2}Чинний текст: чинний текст\n {2}Нова редакція: нова редакція/);
+  assert.doesNotMatch(t, /Перевірте, чи це той елемент \(/);
+});
+
 // #168: постанова називає справжній Порядок № 376 з імітації порталу, а заголовок документа змін — вигадану схожу назву.
 const SIMILAR_HEAD = [
   'Кабінет Міністрів України постановляє:',
