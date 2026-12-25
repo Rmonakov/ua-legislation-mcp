@@ -5,8 +5,9 @@
 
 import { OP_LABEL, STATUS_LABEL, applyAll, findAttachment, headLines, nodeLines, parseInstructions, toRef } from './amendments.js';
 import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-table.js';
-import { editionAt, resolveMention } from './check-references.js';
-import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, summarizeCard } from './format.js';
+import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
+import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
+import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
@@ -14,7 +15,11 @@ import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedH
 const FUTURE_MAX = 3;
 const SHOW_TEXT = 700;
 
-const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, a.minjust?.num, a.codeCandidates]);
+const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, a.minjust?.num, a.codeCandidates, a.gazette]);
+/** Закони з тією самою назвою, що в тексті (#229): котрий із них, не видно. */
+const sameTitle = (act, docs) => act.kind === 'law' && docs.length > 1 && docs.every((d) => titleKey(d.title) === titleKey(act.title));
+/** Перший абзац під назвою закону в таблиці — її «(Відомості …)», дата чи номер: «від 2 травня 2023 р. № 5-IX», «№ 5-IX». */
+const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:(?:від\s+)?\d{1,2}(?:\.\d{2}\.|\s+\p{L}+\s+)\d{4}(?!\d)|№\s*\d)/iu;
 
 /**
  * @param {object} p
@@ -35,16 +40,21 @@ export async function checkAmendments({ text, table = null, date = null, client,
   const unresolvedActs = new Map(); // ключ акта → {act, reason, candidates, list}
   const results = new Map(); // n → {ins, r, nreg?}
   const resolved = new Map();
+  const resolve = (act) => {
+    const key = actKey(act);
+    // twins — два закони з тією самою назвою: за роком «Відомостей», а без нього — не визначено (не старий і не «немає»).
+    if (!resolved.has(key)) resolved.set(key, resolveMention({ ...act, elements: [] }, index, dicts, { twins: true }));
+    return resolved.get(key);
+  };
   for (const ins of instructions) {
     // Нова редакція чи зміни окремим документом (annexed): не перевіряються — і текст акта для них не завантажуємо.
     if (!ins.act || ins.annexed) {
       results.set(ins.n, { ins, r: { n: ins.n, status: ins.status === 'unsupported' ? 'unsupported' : 'unrecognized', problems: [ins.reason] } });
       continue;
     }
-    const key = actKey(ins.act);
-    if (!resolved.has(key)) resolved.set(key, resolveMention({ ...ins.act, elements: [] }, index, dicts));
-    const r = resolved.get(key);
+    const r = resolve(ins.act);
     if (r.state !== 'found') {
+      const key = actKey(ins.act);
       if (!unresolvedActs.has(key)) unresolvedActs.set(key, { act: ins.act, reason: r.reason, candidates: r.candidates || [], list: [] });
       unresolvedActs.get(key).list.push(ins);
       results.set(ins.n, { ins, r: { n: ins.n, status: 'unrecognized', problems: [`акт не визначено: ${r.reason}`] } });
@@ -62,10 +72,29 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // Порівняльна таблиця: блоки за назвами актів; акт визначається так само, як для інструкцій.
   const tbl = table ? parseTable(table, { codes: index.codes() }) : null;
   const tableUnresolved = [];
+  // У заголовку таблиці закон часто названо без «Відомостей». Законів із такою назвою кілька, а проєкт змінює рівно один із них — таблиця про нього
+  // (навіть якщо за самою назвою знайдено інший, чинний).
+  const resolveHeading = (b) => {
+    const { act } = b;
+    const r = resolve(act);
+    const same = (title) => titleKey(title) === titleKey(act.title);
+    if (act.kind !== 'law' || act.gazette || act.date || act.num || !act.title || r.state === 'not_found') return r;
+    if (!(r.state === 'found' ? [r.doc] : r.candidates).every((d) => same(d.title))) return r;
+    const own = [...acts.values()].filter((a) => a.list.length && same(a.doc.title) && a.doc.types.some((t) => KIND_TYPES.law.includes(t)));
+    if (r.state === 'found' && own.every((a) => a.doc === r.doc)) return r;
+    // «(Відомості …)» розірвано чи стоїть окремим рядком, як і «від … № …», — parseTable читає їх як абзац: у таблиці вони є, тож не вгадуємо.
+    if (/\(\s*(?:Відомост|ВВР)/u.test(b.heading) || OWN_LINE_REQUISITES.test(b.paras[0]?.text || '')) {
+      return { state: 'ambiguous', reason: 'законів із такою назвою кілька, а дату, номер чи рік «Відомостей» сервер читає лише в одному рядку з назвою закону. Перенесіть їх у цей рядок' };
+    }
+    if (own.length === 1 && ![...unresolvedActs.values()].some((u) => same(u.act.title))) {
+      const org = own[0].doc.organs[0];
+      b.twin = `у заголовку таблиці — лише назва, а законів із такою назвою кілька: таблицю звірено з тим, який змінює проєкт (від ${fmtDate(String(org?.date))} № ${org?.num})`;
+      return { state: 'found', doc: own[0].doc, issues: [] };
+    }
+    return r.state === 'found' ? { state: 'ambiguous', reason: 'законів із такою назвою кілька, і не видно, котрого стосується таблиця. Допишіть у її заголовок дату й номер закону' } : r;
+  };
   for (const b of tbl?.blocks || []) {
-    const key = actKey(b.act);
-    if (!resolved.has(key)) resolved.set(key, resolveMention({ ...b.act, elements: [] }, index, dicts));
-    const r = resolved.get(key);
+    const r = resolveHeading(b);
     if (r.state !== 'found') {
       tableUnresolved.push({ heading: b.heading, line: b.line, reason: r.reason });
       continue;
@@ -292,7 +321,11 @@ export function reportView(rep) {
     acts,
     items,
     unrecognized,
-    unresolvedActs: [...rep.unresolvedActs.values()].map((u) => ({ act: u.act.raw, reason: u.reason, candidates: u.candidates.map((d) => `${d.nreg} — ${d.title}`), instructions: u.list.map((i) => i.n) })),
+    unresolvedActs: [...rep.unresolvedActs.values()].map((u) => {
+      // Закони з тією самою назвою: дати й номери — у причині, назва — у тексті; людині потрібні посилання на кожен.
+      const laws = sameTitle(u.act, u.candidates) ? u.candidates.map((d) => ({ nreg: d.nreg, title: d.title, status: statusLabel(d.status), link: siteLink(d.nreg) })) : null;
+      return { act: u.act.raw, reason: u.reason, candidates: laws ? [] : u.candidates.map((d) => `${d.nreg} — ${d.title}`), ...(laws && { laws }), instructions: u.list.map((i) => i.n) };
+    }),
     table: tableView(rep),
     indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
   };
@@ -317,6 +350,7 @@ function tableView(rep) {
         noColumns: Boolean(b.result?.noColumns),
         implicit: Boolean(b.implicit),
         implicitUnsure: Boolean(b.unsure),
+        ...(b.twin && { twin: b.twin }),
         ...(a?.summary?.copy && { copy: copyView(a.summary.copy) }),
         error: b.error || (a?.skipped ? 'не перевірено в цьому виклику — повторіть виклик' : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
       };
@@ -346,6 +380,7 @@ function tableText(tv) {
       out.push(`  ${b.error}`);
       continue;
     }
+    if (b.twin) out.push(`  ${b.twin.charAt(0).toUpperCase()}${b.twin.slice(1)}.`);
     // Абзаци без табуляції, яким немає подібних ніде (підписи, назви додатків), — лише підраховуємо.
     const loose = b.items.filter((x) => x.side === 'unknown' && x.status === 'not_found');
     const shown = b.items.filter((x) => !loose.includes(x));
@@ -454,7 +489,7 @@ export function reportText(v) {
     for (const x of v.unrecognized) out.push(`• рядок ${x.line} — ${short(x.instruction, 160)}: ${x.problems.join('; ') || x.label}`);
   }
   for (const u of v.unresolvedActs) {
-    out.push('', `Акт не визначено — «${short(u.act, 160)}»: ${u.reason}.${u.candidates.length ? ` Можливо: ${u.candidates.join('; ')}.` : ''} Інструкції № ${u.instructions.join(', ')} не перевірено.`);
+    out.push('', `Акт не визначено — «${short(u.act, 160)}»: ${u.reason}.${u.candidates.length ? ` Можливо: ${u.candidates.join('; ')}.` : ''} Інструкції № ${u.instructions.join(', ')} не перевірено.${u.laws ? ` Закони з такою назвою:${u.laws.map((d) => `\n  – ${d.nreg} — ${short(d.title, 90)} (${d.status}) ${d.link}`).join('')}` : ''}`);
   }
   if (v.table) out.push(...tableText(v.table));
   if (v.effects) {

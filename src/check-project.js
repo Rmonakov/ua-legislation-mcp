@@ -4,7 +4,7 @@
 // Правило 8: те, що прочитають у «Без зауважень», удруге не перевіряють, тож кожен сумнів — у «Перевірити самостійно».
 
 import { findWords } from './amendments.js';
-import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, relativeHits } from './amendment-effects.js';
+import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, relativeHits, twinNote } from './amendment-effects.js';
 import { checkAmendments, reportView as amendmentsView } from './check-amendments.js';
 import { checkReferences, coverageOf, resolveMention, reportView as referencesView } from './check-references.js';
 import { fmtDate, siteLink } from './format.js';
@@ -697,7 +697,7 @@ export function projectView(res) {
   };
   const hitText = (nreg, t, h) => {
     const raw = rawTargets.get(`${nreg}|${t.eId}`)?.hits[t.hits.indexOf(h)];
-    return `${hitPlace(nreg, t, h)}${date && !h.self ? ' (поточна редакція)' : ''}: «${inner(excerpt(h, raw?.ref))}»${h.self ? '' : copyMark(copyOf(h.nreg))}`;
+    return `${hitPlace(nreg, t, h)}${date && !h.self ? ' (поточна редакція)' : ''}: «${inner(excerpt(h, raw?.ref))}»${twinNote(h)}${h.self ? '' : copyMark(copyOf(h.nreg))}`;
   };
   // Положення з посиланням проєкт теж змінює — можливо, посилання вже враховано.
   const alsoChanged = (nreg, h) => changes.find((c) => {
@@ -713,7 +713,7 @@ export function projectView(res) {
     const act = effActs.find((e) => e.nreg === c.nreg);
     const own = (act?.targets || []).filter((t) => t.instruction === c.n && t.hits.length);
     if (!own.length) continue;
-    const hits = bySelfFirst(own.flatMap((t) => t.hits.map((h) => ({ t, h }))));
+    const hits = bySelfFirst(own.flatMap((t) => t.hits.map((h) => ({ t, h })))).sort((x, y) => Number(Boolean(x.h.twin)) - Number(Boolean(y.h.twin)));
     const handled = new Map(hits.map(({ h }) => [h, alsoChanged(c.nreg, h)?.line]).filter(([, line]) => line && line !== c.line));
     const kind = own[0].kind;
     const last = c.ins.target?.at(-1);
@@ -721,12 +721,16 @@ export function projectView(res) {
     const source = { changes: [c.n], lines: [c.line], acts: [c.nreg, ...hits.filter((x) => !x.h.self).map((x) => x.h.nreg)], hits: hits.map((x) => x.h) };
     const shown = hits.slice(0, SHOW_HITS).map(({ t, h }) => (kind === 'renumber' ? `на ${describe(pathSteps(t.element).steps, 'acc') || t.element} (стане ${refWords(t.newLabel)}) — ` : '') + hitText(c.nreg, t, h) + (handled.has(h) ? ` (це положення проєкт теж змінює — рядок ${handled.get(h)})` : ''));
     const allHandled = hits.every((x) => handled.has(x.h));
-    const more = hits.length > SHOW_HITS ? `; ще ${hits.length - SHOW_HITS}` : '';
+    const hiddenTwins = hits.slice(SHOW_HITS).filter((x) => x.h.twin).length;
+    const more = hits.length > SHOW_HITS ? `; ще ${hits.length - SHOW_HITS}${hiddenTwins ? ` (з них ${hiddenTwins} — перевірте, чи про цей закон мова)` : ''}` : '';
     const also = c.r.problems?.length ? `. Крім того, ${c.r.problems.map((p) => human(p, c)).join('; ')}` : '';
     if (kind === 'restate') {
       addSelf({ kind: 'effects', ...source, title: cap(c.where), text: `на ${noun[5] === 'f' ? 'цю' : 'цей'} ${noun[2]} ${oneOrMore(hits.length)} ${shown.join('; ')}${more}. Після нової редакції посилання лишаться — перевірте, чи вони досі слушні${also}` });
     } else if (allHandled) {
       addSelf({ kind: 'effects', ...source, title: cap(c.where), text: `на ${kind === 'delete' ? `${noun[5] === 'f' ? 'цю' : 'цей'} ${noun[2]}` : 'старі номери'} ${oneOrMore(hits.length)} ${shown.join('; ')}${more}. Перевірте, чи ця зміна прибирає посилання${also}` });
+    } else if (hits.every((x) => handled.has(x.h) || x.h.twin)) {
+      // Чи це посилання саме на змінюваний закон, не видно (#229): не «виправити», а «перевірити».
+      addSelf({ kind: 'effects', ...source, title: cap(c.where), text: `на ${kind === 'delete' ? `${noun[5] === 'f' ? 'цю' : 'цей'} ${noun[2]}` : 'старі номери'}, можливо, ${oneOrMore(hits.length)} ${shown.join('; ')}${more}. Якщо мова про цей закон, ${kind === 'delete' ? 'після виключення посилання вестиме в нікуди' : 'після перенумерації посилання вкаже не на той елемент'}${also}` });
     } else if (kind === 'delete') {
       addFix({
         group: GROUP.effects, ...source, where: c.where,
@@ -1221,7 +1225,7 @@ export function projectView(res) {
   // Не вдалося — як і раніше, зауваження перевірки змін (за першим заголовком) стосується всіх рядків.
   for (const [nreg, only] of tableOnly) {
     const each = uniq(only.heads.map((h) => h.heading)).length > 1 && res.index && only.heads.every((h) => h.act)
-      ? only.heads.map((h) => ({ ...h, r: resolveMention({ ...h.act, elements: [] }, res.index, res.dicts) }))
+      ? only.heads.map((h) => ({ ...h, r: resolveMention({ ...h.act, elements: [] }, res.index, res.dicts, { twins: true }) }))
       : null;
     only.heads = each?.every((h) => h.r.state === 'found' && h.r.doc.nreg === nreg) ? each.map(({ heading, line, r }) => ({ heading, line, issues: r.issues || [] })) : null;
   }
@@ -1531,9 +1535,14 @@ export function projectView(res) {
           say.push(...uniq(unknown).slice(0, SHOW_EXAMPLES));
           lines.push(b.line, ...b.result.items.filter((x) => unknownNote('tableItem', x)).map((x) => x.line));
         }
+        // Заголовок — лише назва, а законів із нею кілька (#229): з яким звірено, каже звіт, а «без зауважень» — ні.
+        if (v.twin) {
+          say.push(v.twin);
+          lines.push(b.line);
+        }
         checked += v.checked;
         matched += v.matched;
-        if (!unknown.length) sureMatch += v.matched;
+        if (!unknown.length && !v.twin) sureMatch += v.matched;
         if (!v.checked) {
           empty = true;
           lines.push(b.line);

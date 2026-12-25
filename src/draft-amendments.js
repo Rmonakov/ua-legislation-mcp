@@ -7,6 +7,7 @@ import { applyAll, findAttachment, findWords, normalizeForMatch, parseInstructio
 import { futureCheck } from './check-amendments.js';
 import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, siteLink, summarizeCard } from './format.js';
+import { titleKey } from './index-store.js';
 import { buildRows } from './make-table.js';
 import { retryInBudget } from './rada-client.js';
 import { Copies, copyHead, copyMark, copyView } from './saved-copy.js';
@@ -649,8 +650,13 @@ function verify(rep, doc, ready, index, dicts) {
   // Чи впізнає розбір у першому рядку саме цей акт (за переліком документів бази).
   rep.actRecognized = null;
   if (index?.byNreg && instructions[0]?.act) {
-    const r = resolveMention({ ...instructions[0].act, elements: [] }, index, dicts);
+    const r = resolveMention({ ...instructions[0].act, elements: [] }, index, dicts, { twins: true }); // як check_amendments
     rep.actRecognized = r.state === 'found' && r.doc.nreg === rep.nreg;
+    // Закон названо лише за назвою, а законів із нею кілька (#229): людині — дата й номер, які треба дописати.
+    const own = index.byNreg(rep.nreg);
+    const twin = !rep.actRecognized && instructions[0].act.kind === 'law' && own && (r.doc || r.candidates?.[0]);
+    const org = twin && titleKey(twin.title) === titleKey(own.title) ? own.organs[0] : null;
+    if (org) rep.requisites = `від ${fmtDate(String(org.date))} № ${org.num}`;
   }
   return { list: instructions, results };
 }
@@ -668,6 +674,7 @@ export function draftView(rep) {
     text: rep.text,
     nameChecked: rep.groups.every((g) => g.name.sure),
     actRecognized: rep.actRecognized ?? null,
+    ...(rep.requisites && { requisites: rep.requisites }),
     items: rep.items.map((it) => ({
       element: it.element,
       path: it.path || null,
@@ -712,6 +719,7 @@ export function draftText(v) {
   }
   if (v.text && ok.length) {
     if (!v.nameChecked) out.push('', 'Назву акта в першому рядку сервер не зміг поставити в родовий відмінок — перевірте її.');
+    else if (v.requisites) out.push('', `Законів із такою назвою кілька: допишіть у перший рядок дату й номер цього — ${v.requisites}. Без них check_amendments не визначить закону або візьме інший, із тією самою назвою.`);
     else if (v.actRecognized === false) out.push('', 'Перевірте реквізити акта в першому рядку: за ними розбір сервера не визначив цей акт однозначно.');
   }
   if (v.rows.length) {
