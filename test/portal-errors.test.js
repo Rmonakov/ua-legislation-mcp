@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { loadConfig } from '../src/config.js';
-import { RadaClient, RadaError } from '../src/rada-client.js';
+import { PortalProbe, RadaClient, RadaError } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore, parseLinks } from '../src/links.js';
 import { createMcpServer } from '../src/server.js';
@@ -20,7 +20,7 @@ import { checkProject, projectText, projectView } from '../src/check-project.js'
 import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
 import { draftAmendments } from '../src/draft-amendments.js';
 import { runInBackground, runWithKey } from '../src/request-context.js';
-import { buildReport, parseAccessLog } from '../src/usage-report.js';
+import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, usageText } from '../src/usage-report.js';
 import { addKey } from '../src/keys.js';
 import { LINKS_CSV, startFakeRada } from './fake-rada.js';
 import { startHttp } from './http-server.js';
@@ -598,4 +598,189 @@ test('report: відмов не було — рядка немає; зіпсов
   assert.doesNotMatch(report(line(undefined)), /Портал Ради/);
   assert.doesNotMatch(report(line('500'), line({ 'x\nКлючів': 5, 500: 'багато', 502: -1 }), line(null)), /Портал Ради/);
   assert.match(report(line({ 500: 1 }), line({ 500: 2, 504: 1 })), /Портал Ради відповідав помилкою: 4 \(код 500 — 3, код 504 — 1\); звернень людей, під час яких це сталося, — 2, з них закінчилися помилкою чи обривом — 0 \(/);
+});
+
+// ─── Проба порталу й проміжки збоїв (задача 218) ───────────────────────────
+
+const PROBE_CARD = '/laws/card/254к/96-вр.json';
+const realNow = Date.now;
+/** Київський час 25.12.2026 (UTC+2) або, з day, іншого дня грудня. */
+const kyiv = (hm, day = 25) => Date.parse(`2026-12-${day}T${hm}:00+02:00`);
+
+/** Проба з журналом поруч із кешем; at(час, дія) виконує дію так, ніби зараз цей час. */
+function probed(extra = {}, dir = newDir()) {
+  const client = mk({ RADA_CACHE_DIR: dir, ...extra });
+  const log = new UsageLog(path.join(dir, USAGE_LOG_FILE));
+  client.onPortal = (o) => log.note(o);
+  const probe = new PortalProbe(client);
+  const at = async (t, fn = () => probe.tick()) => {
+    Date.now = () => t;
+    try {
+      return await fn();
+    } finally {
+      Date.now = realNow;
+    }
+  };
+  const report = (t, days = 1) => usageText({ log, saved: false, probe: true, feedbackFile: '', days, tools: [], now: new Date(t) });
+  return { client, log, probe, at, report, dir };
+}
+/** Проби щогодини: { '01:20': 200, '02:16': 504 … }; 200 — портал відповідає. */
+async function probes(w, plan, day = 25) {
+  for (const [hm, code] of Object.entries(plan)) {
+    fake.state.fail = code === 200 ? {} : { [PROBE_CARD]: [code] };
+    assert.equal(await w.at(kyiv(hm, day)), true, `проба о ${hm}`);
+  }
+}
+
+test('збій почався й закінчився: проміжок і межі — з точністю проби', async () => {
+  const w = probed();
+  await probes(w, { '00:16': 200, '01:16': 200, '02:16': 504, '03:17': 504, '04:18': 504, '05:19': 504, '06:20': 200, '07:21': 200 });
+  const t = w.report(kyiv('08:00'));
+  assert.match(t, /25\.12: портал не відповідав з 02:16 до 06:20 \(код 504\)/);
+  assert.match(t, /почався між 01:16 і 02:16, закінчився між 05:19 і 06:20/);
+  assert.doesNotMatch(t, /і досі|Збоїв не помічено/);
+  // Перезапуск сервера: те саме — з файлу.
+  const again = usageText({ log: new UsageLog(path.join(w.dir, USAGE_LOG_FILE)), saved: false, probe: true, feedbackFile: '', days: 1, tools: [], now: new Date(kyiv('08:00')) });
+  assert.equal(again, t);
+});
+
+test('збій триває: «і досі» — лише доки є свіжа перевірка', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200, '02:20': 504, '03:21': 500, '04:22': 504 });
+  const t = w.report(kyiv('04:40'));
+  assert.match(t, /25\.12: портал не відповідає з 02:20 і досі \(коди 500, 504\)/);
+  assert.match(t, /почався між 01:20 і 02:20/);
+  assert.match(t, /остання перевірка — 04:22/);
+  const later = w.report(kyiv('09:00'));
+  assert.doesNotMatch(later, /і досі/);
+  assert.match(later, /востаннє перевірено о 04:22, далі не перевірялося/);
+});
+
+test('збоїв не було; проб не було — «не перевірялося», а не «збоїв не було»', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200, '02:20': 200, '03:20': 200 });
+  assert.match(w.report(kyiv('03:30')), /Збоїв не помічено/);
+  assert.match(w.report(kyiv('03:30')), /Не перевірялося: з 03:30 24\.12 до 01:20 25\.12/, 'час до першої проби не видається за спокійний');
+  const none = probed().report(kyiv('03:30'));
+  assert.match(none, /Портал Ради: не перевірялося/);
+  assert.doesNotMatch(none, /[Зз]боїв не/);
+});
+
+test('обрив і тайм-аут — теж збій, без коду', async () => {
+  const w = probed();
+  w.client.cfg.timeoutMs = 150;
+  await probes(w, { '01:20': 200, '02:20': 'cut', '03:21': 'hang', '04:22': 200 });
+  assert.match(w.report(kyiv('05:00')), /портал не відповідав з 02:20 до 04:22 \(портал не відповів, без коду\)/);
+});
+
+test('власний добовий ліміт і пауза після 429 — «не перевірялося», а не збій', async () => {
+  const limited = probed({ RADA_DAILY_LIMIT: '1' });
+  await probes(limited, { '01:20': 200, '02:21': 200, '03:22': 200 });
+  assert.equal(count(PROBE_CARD), 1, 'понад ліміт запитів немає');
+  const t = limited.report(kyiv('04:00'));
+  assert.match(t, /Збоїв не помічено/);
+  assert.match(t, /з 01:20 до 04:00 25\.12/);
+  const paused = probed();
+  await probes(paused, { '01:20': 200, '02:21': 429 });
+  // Пауза після 429: запиту людини сервер не надсилає, і це теж не збій.
+  await paused.at(kyiv('02:21') + 5000, () => assert.rejects(paused.client.getCard('1315-18'), (e) => e.kind === 'rate_limited'));
+  await probes(paused, { '03:22': 200 });
+  const p = paused.report(kyiv('03:30'));
+  assert.match(p, /Збоїв не помічено/);
+  assert.match(p, /з 01:20 до 03:22 25\.12/);
+});
+
+test('проба: одна на годину, повз кеш, без повтору, через ту саму чергу й добовий ліміт, без квоти людини', async () => {
+  const w = probed({ RADA_PACE_SECONDS: '0.2' });
+  const starts = recordStarts(w.client);
+  await w.client.getCard('254к/96-вр'); // свіжа картка вже в кеші
+  assert.equal(await w.probe.tick(), false, 'справжній запит щойно був');
+  assert.equal(count(PROBE_CARD), 1);
+  Date.now = () => realNow() + 61 * 60_000;
+  try {
+    fake.state.fail = { [PROBE_CARD]: [504, 504] };
+    const [a, b] = await Promise.all([runWithKey('k1', () => w.probe.tick()), w.probe.tick(), w.client.getCard('1315-18')]);
+    assert.deepEqual([a, b], [true, false], 'дві проби водночас не йдуть');
+    assert.equal(count(PROBE_CARD), 2, 'кеш не заступив проби, повтору немає');
+    assert.ok(starts.at(-1) - starts.at(-2) >= 200, 'пауза — та сама');
+    assert.equal(await w.probe.tick(), false, 'після збою — теж через годину');
+  } finally {
+    Date.now = realNow;
+  }
+  assert.ok(fake.requests.every((r) => r.ua === 'OpenData'));
+  assert.deepEqual(w.client.keyUsage.keys, {}, 'квоти людини проба не витрачає');
+});
+
+test('за останню годину був справжній запит — проби немає, його результат є у зведенні; перезапуск проби не додає', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200 });
+  fake.state.fail = { [CARD]: [503] };
+  await w.at(kyiv('02:00'), () => assert.rejects(w.client.getCard('1315-18', { fresh: true, mayRetry: () => false })));
+  fake.requests.length = 0;
+  assert.equal(await w.at(kyiv('02:30')), false);
+  const restarted = probed({}, w.dir);
+  assert.equal(await restarted.at(kyiv('02:40')), false, 'час останнього запиту — на диску');
+  assert.equal(fake.requests.length, 0);
+  fake.state.fail = {};
+  assert.equal(await restarted.at(kyiv('03:01')), true);
+  assert.match(restarted.report(kyiv('03:10')), /портал не відповідав з 02:00 до 03:01 \(код 503\).+почався між 01:20 і 02:00/);
+});
+
+test('без проби: між запитами людей — «не перевірялося», тривалість збою не вигадана', async () => {
+  const w = probed();
+  const person = (hm, day, code) => {
+    fake.state.fail = code === 200 ? {} : { [CARD]: [code] };
+    return w.at(kyiv(hm, day), () => w.client.getCard('1315-18', { fresh: true, mayRetry: () => false }).catch(() => {}));
+  };
+  await person('18:00', 24, 200);
+  await person('22:00', 24, 504);
+  await person('08:00', 25, 200);
+  const t = w.report(kyiv('08:10'));
+  assert.match(t, /24\.12: портал не відповів о 22:00 \(код 504\)/);
+  assert.match(t, /почався між 18:00 і 22:00; далі до 08:00 25\.12 не перевірялося, о 08:00 25\.12 портал уже відповідав/);
+  assert.doesNotMatch(t, /з 22:00 до/);
+});
+
+test('тексти не віддає, а картки віддає — так і сказано; короткі збої — одним рядком', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200 });
+  await w.at(kyiv('01:30'), () => w.client.getCard('1315-18'));
+  const text = (hm, code) => {
+    fake.state.fail = code ? { [TEXT]: [code] } : {};
+    return w.at(kyiv(hm), () => w.client.getText('1315-18', null, { mayRetry: () => false }).catch(() => {}));
+  };
+  await text('01:40', 504);
+  await probes(w, { '02:41': 200 });
+  await text('02:50', 504);
+  await text('03:00');
+  const t = w.report(kyiv('03:05'));
+  assert.match(t, /25\.12: портал не віддавав текстів актів з 01:40 до 03:00 \(код 504\)/);
+  assert.doesNotMatch(t, /портал не відповідав/, 'картки портал віддавав');
+  // Одна помилка, за хвилину — вже відповідає.
+  const s = probed();
+  await probes(s, { '01:20': 200, '02:21': 500 });
+  fake.state.fail = {};
+  await s.at(kyiv('02:22'), () => s.client.getCard('1315-18'));
+  assert.match(s.report(kyiv('02:30')), /Коротких збоїв, до 5 хвилин: 1 \(код 500 — 1\)/);
+});
+
+test('HTTP: проба — лише з RADA_PORTAL_PROBE; рядків у stdout і лічильників людей вона не додає', async () => {
+  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_ACCESS_LOG: _l, RADA_FEEDBACK_FILE: _f, RADA_ACCESS_LOG_SAVE: _a, RADA_PORTAL_PROBE: _p, ...rest } = process.env;
+  const cache = newDir();
+  const run = async (extra) => {
+    fake.requests.length = 0;
+    const r = await startHttp({ env: { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: cache, RADA_ACCESS_LOG: 'on', ...extra } });
+    try {
+      await waitFor(() => fake.requests.length > 0, 1500);
+      await new Promise((res) => setTimeout(res, 200));
+      return { asked: paths(), stdout: r.out.stdout };
+    } finally {
+      r.child.kill();
+    }
+  };
+  assert.deepEqual(await run({}), { asked: [], stdout: '' }, 'типово — жодного запиту');
+  assert.equal(fs.existsSync(path.join(cache, USAGE_LOG_FILE)), false);
+  assert.deepEqual(await run({ RADA_PORTAL_PROBE: 'on' }), { asked: [PROBE_CARD], stdout: '' });
+  assert.match(fs.readFileSync(path.join(cache, USAGE_LOG_FILE), 'utf8'), /^\{"time":"[^"]+","portal":"card","ok":true\}\n$/);
+  assert.deepEqual((await run({ RADA_PORTAL_PROBE: 'on' })).asked, [], 'перезапуск за годину — без нової проби');
 });

@@ -9,6 +9,7 @@ import path from 'node:path';
  *   { "version": 1, "keys": [ { "id": "k1", "label": "…", "sha256": "<64 hex>",
  *                               "created": "2026-12-07T10:00:00.000Z", "disabled": false, "daily_limit": 300 } ] }
  * daily_limit — необов'язкова добова квота запитів до порталу для цього ключа (0 або немає — типова, RADA_KEY_DAILY_LIMIT).
+ * report: true — ключ бачить зведення роботи сервера (інструмент usage_report); будь-яке інше значення права не дає.
  * Інші поля запису зберігаються як є.
  */
 
@@ -123,7 +124,18 @@ export function addKey(file, label, { now = new Date(), limit = 0 } = {}) {
 
 /** Перелік без ключів і хешів. */
 export function listKeys(file) {
-  return readKeysFile(file).keys.map((k) => ({ id: k.id, label: k.label || '', created: k.created || '', disabled: k.disabled === true, limit: k.daily_limit || 0 }));
+  return readKeysFile(file).keys.map((k) => ({ id: k.id, label: k.label || '', created: k.created || '', disabled: k.disabled === true, limit: k.daily_limit || 0, ...(k.report === true && { report: true }) }));
+}
+
+/** Дозволяє (on) чи забороняє ключу зведення роботи сервера (usage_report). Повертає { id, label, report }. */
+export function setKeyReport(file, id, on) {
+  const data = readKeysFile(file);
+  const k = data.keys.find((x) => x.id === id);
+  if (!k) throw new Error(`ключа з номером «${id}» немає (перелік: keys list)`);
+  if (on) k.report = true;
+  else delete k.report;
+  writeKeysFile(file, data);
+  return { id: k.id, label: k.label || '', report: Boolean(on) };
 }
 
 /** Задає ключу добову квоту (0 — типова квота сервера). Повертає { id, label, limit }. */
@@ -184,7 +196,7 @@ export class KeyStore {
     this._sig = sig;
     try {
       const data = parseKeysJson(fs.readFileSync(this.file, 'utf8'));
-      this._active = data.keys.filter((k) => k.disabled !== true).map((k) => ({ id: k.id, hash: Buffer.from(k.sha256, 'hex'), limit: k.daily_limit || 0 }));
+      this._active = data.keys.filter((k) => k.disabled !== true).map((k) => ({ id: k.id, hash: Buffer.from(k.sha256, 'hex'), limit: k.daily_limit || 0, report: k.report === true }));
       this.error = null;
       this.log(`Файл ключів прочитано: активних ключів — ${this._active.length}.`);
     } catch (err) {
@@ -202,6 +214,12 @@ export class KeyStore {
   limitOf(id) {
     this.refresh();
     return this._active.find((k) => k.id === id)?.limit || 0;
+  }
+
+  /** Чи є в активного ключа позначка «бачить зведення». */
+  canReport(id) {
+    this.refresh();
+    return this._active.find((k) => k.id === id)?.report === true;
   }
 
   /** id ключа або null. Порівнюються хеші (timingSafeEqual), перебираються всі записи. */

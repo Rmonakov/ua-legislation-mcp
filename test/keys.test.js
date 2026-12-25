@@ -7,9 +7,11 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startFakeRada } from './fake-rada.js';
 import { startHttp as startHttpServer } from './http-server.js';
-import { addKey, listKeys, disableKey, readKeysFile, sha256Hex, KeyStore } from '../src/keys.js';
+import { addKey, listKeys, disableKey, readKeysFile, setKeyReport, sha256Hex, KeyStore } from '../src/keys.js';
+import { USAGE_LOG_FILE } from '../src/usage-report.js';
 import { createAccess } from '../src/access.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
@@ -340,6 +342,148 @@ test('HTTP з RADA_REQUIRE_SECRET=1: достатньо файлу з актив
   const r = await startHttp({ RADA_REQUIRE_SECRET: '1', RADA_KEYS_FILE: file });
   try {
     assert.equal((await fetch(`${r.base}/health`)).status, 200);
+  } finally {
+    r.child.kill();
+  }
+});
+
+// ─── Зведення роботи сервера: лише для ключа з позначкою (задача 218) ──────
+
+const connectTo = async (url) => {
+  const c = new Client({ name: 'usage-test', version: '1.0.0' });
+  await c.connect(new StreamableHTTPClientTransport(new URL(url)));
+  return c;
+};
+
+/** Інструмента немає: у переліку його не видно, а виклик за назвою — слово в слово те саме, що й для вигаданої назви. */
+async function assertNoUsageTool(c, who) {
+  const { tools } = await c.listTools();
+  assert.ok(tools.length >= 8, who);
+  assert.equal(tools.some((t) => t.name === 'usage_report'), false, `${who}: у переліку немає`);
+  assert.doesNotMatch(JSON.stringify(tools) + (c.getInstructions() || ''), /usage_report/, `${who}: ніде не згадано`);
+  const call = (name) => c.callTool({ name, arguments: { days: 7 } }).then((r) => JSON.stringify(r), (e) => `${e.code} ${e.message}`);
+  const real = await call('usage_report');
+  assert.equal(real, (await call('usage_reporx')).replaceAll('usage_reporx', 'usage_report'), `${who}: як на невідомий інструмент`);
+  assert.doesNotMatch(real, /Зведення/, who);
+}
+
+test('позначка ключа для зведення: ставиться й знімається, діє без перезапуску, решту записів не чіпає', () => {
+  const file = path.join(newDir(), 'keys.json');
+  addKey(file, 'A');
+  addKey(file, 'B');
+  const acc = createAccess({ keysFile: file, secret: 'shared-s3cr3t' });
+  assert.equal(acc.mayReport('k1'), false, 'новий ключ — без позначки');
+  const before = readKeysFile(file).keys[1];
+  assert.deepEqual(setKeyReport(file, 'k1', true), { id: 'k1', label: 'A', report: true });
+  assert.equal(acc.mayReport('k1'), true, 'без перезапуску');
+  assert.equal(acc.mayReport('k2'), false);
+  for (const other of ['secret', null, undefined, '', 'k9']) assert.equal(acc.mayReport(other), false, String(other));
+  assert.deepEqual(readKeysFile(file).keys[1], before);
+  assert.equal(listKeys(file)[0].report, true);
+  assert.equal('report' in listKeys(file)[1], false);
+  setKeyReport(file, 'k1', false);
+  assert.equal(acc.mayReport('k1'), false);
+  assert.equal('report' in readKeysFile(file).keys[0], false, 'знята позначка сліду у файлі не лишає');
+  assert.throws(() => setKeyReport(file, 'k9', true), /ключа з номером «k9» немає/);
+  // Вимкнений ключ із позначкою зведення не бачить; без файлу ключів — ніхто.
+  setKeyReport(file, 'k2', true);
+  disableKey(file, 'k2');
+  assert.equal(acc.mayReport('k2'), false);
+  assert.equal(createAccess({}).mayReport(null), false);
+  assert.equal(createAccess({ secret: 's' }).mayReport('secret'), false);
+  // Позначка — лише true: чуже поле з такою назвою права не дає; ключ, названий «secret», не відкриває зведення спільному секрету.
+  const d = readKeysFile(file);
+  d.keys[0].report = 'так';
+  d.keys.push({ ...d.keys[0], id: 'secret', report: true });
+  fs.writeFileSync(file, JSON.stringify(d));
+  assert.equal(acc.mayReport('k1'), false);
+  assert.equal(acc.mayReport('secret'), false);
+});
+
+test('CLI keys report: увімкнути, вимкнути, побачити в переліку', async () => {
+  const file = path.join(newDir(), 'keys.json');
+  const e = { RADA_KEYS_FILE: file };
+  addKey(file, 'Адміністратор');
+  addKey(file, 'Працівник 2');
+  const plain = (await runCli(['keys', 'list'], e)).stdout;
+  assert.doesNotMatch(plain, /зведення/, 'без позначок перелік — як був');
+  const on = await runCli(['keys', 'report', 'k1', 'on'], e);
+  assert.equal(on.code, 0, on.stderr);
+  assert.match(on.stdout, /Ключ k1 \(«Адміністратор»\) бачить зведення роботи сервера/);
+  const list = (await runCli(['keys', 'list'], e)).stdout.split('\n');
+  assert.match(list.find((l) => l.startsWith('k1')), /Адміністратор \[бачить зведення\]$/);
+  assert.equal(list.find((l) => l.startsWith('k2')), plain.split('\n').find((l) => l.startsWith('k2')));
+  const off = await runCli(['keys', 'report', 'k1', 'off'], e);
+  assert.match(off.stdout, /Ключ k1 \(«Адміністратор»\) більше не бачить зведення/);
+  assert.equal((await runCli(['keys', 'list'], e)).stdout, plain);
+  for (const bad of [['k1'], ['k1', 'так'], ['k9', 'on'], []]) assert.equal((await runCli(['keys', 'report', ...bad], e)).code, 1, bad.join(' '));
+});
+
+test('зведення бачить лише ключ із позначкою: ключ без позначки і спільний секрет — як невідомий інструмент', async () => {
+  const dir = newDir();
+  const file = path.join(dir, 'keys.json');
+  const admin = addKey(file, 'Прізвище Адміністратора');
+  const user = addKey(file, 'Прізвище Працівника');
+  setKeyReport(file, 'k1', true);
+  const feedbackFile = path.join(dir, 'feedback.jsonl');
+  fs.writeFileSync(feedbackFile, `${JSON.stringify({ time: new Date().toISOString(), key: 'k2', scenario: 'draft', useful: 'yes', fixes: ['none'], comment: 'коментар відгуку' })}\n`);
+  const r = await startHttp({ RADA_KEYS_FILE: file, RADA_MCP_SECRET: 'shared-s3cr3t', RADA_ACCESS_LOG_SAVE: 'on', RADA_FEEDBACK_FILE: feedbackFile });
+  try {
+    const u = await connectTo(`${r.base}/mcp/${user.key}`);
+    await assertNoUsageTool(u, 'ключ без позначки');
+    await u.callTool({ name: 'search_acts', arguments: { query: 'таємний запит' } });
+    await u.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } });
+    await u.callTool({ name: 'прізвище_замість_інструмента', arguments: {} }).catch(() => {});
+    await u.close();
+    const s = await connectTo(`${r.base}/mcp/shared-s3cr3t`);
+    await assertNoUsageTool(s, 'спільний секрет');
+    await s.close();
+    await post(`${r.base}/mcp/${'f'.repeat(64)}`);
+    await waitFor(() => r.out.stdout.includes('"denied"'));
+
+    const a = await connectTo(`${r.base}/mcp/${admin.key}`);
+    const tool = (await a.listTools()).tools.find((t) => t.name === 'usage_report');
+    assert.ok(tool, 'ключ із позначкою інструмент бачить');
+    assert.equal(tool.annotations?.readOnlyHint, true);
+    const res = await a.callTool({ name: 'usage_report', arguments: {} });
+    const t = res.content.map((c) => c.text).join('\n');
+    assert.ok(!res.isError, t);
+    assert.match(t, /^Зведення роботи сервера за .+ \(днів: 7\)/, 'типово — тиждень');
+    assert.match(t, /Відмов у доступі: 1\./);
+    assert.match(t, /^ {2}k2: \d+; 1; /m);
+    assert.match(t, /^ {2}get_act_card: 1; 0; /m);
+    assert.match(t, /невідомий інструмент/);
+    assert.match(t, /Відгуки: 1 \(допомогло: так — 1\)/);
+    // Лише числа, назви інструментів і номери ключів.
+    for (const secret of ['Прізвище', 'прізвище', 'таємний', '1315', 'коментар', 'usage-test', 'shared-s3cr3t', '127.0.0.1', dir, admin.key, user.key, sha256Hex(admin.key), sha256Hex(user.key)]) {
+      assert.ok(!JSON.stringify(res).includes(secret), `у зведенні є «${secret}»`);
+    }
+    for (const days of [0, 32, 1.5]) assert.equal((await a.callTool({ name: 'usage_report', arguments: { days } }).catch(() => ({ isError: true }))).isError, true, `днів ${days}`);
+    assert.match((await a.callTool({ name: 'usage_report', arguments: { days: 31 } })).content[0].text, /\(днів: 31\)/);
+    // Позначку знято — інструмента вже немає, без перезапуску.
+    setKeyReport(file, 'k1', false);
+    await assertNoUsageTool(a, 'позначку знято');
+    await a.close();
+  } finally {
+    r.child.kill();
+  }
+});
+
+test('режим stdio і відкрита адреса зведення не мають, хоч би що ввімкнено', async () => {
+  const file = path.join(newDir(), 'keys.json');
+  addKey(file, 'A');
+  setKeyReport(file, 'k1', true);
+  const cache = newDir();
+  const c = new Client({ name: 'usage-stdio', version: '1.0.0' });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [CLI], env: env(cache, { RADA_KEYS_FILE: file, RADA_ACCESS_LOG_SAVE: 'on', RADA_PORTAL_PROBE: 'on' }) }));
+  await assertNoUsageTool(c, 'stdio');
+  await c.close();
+  assert.equal(fs.existsSync(path.join(cache, USAGE_LOG_FILE)), false, 'журналу в режимі stdio немає');
+  const r = await startHttp({ RADA_ACCESS_LOG_SAVE: 'on' });
+  try {
+    const o = await connectTo(`${r.base}/mcp`);
+    await assertNoUsageTool(o, 'відкрита адреса');
+    await o.close();
   } finally {
     r.child.kill();
   }
