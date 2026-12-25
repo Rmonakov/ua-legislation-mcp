@@ -11,7 +11,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { loadConfig } from '../src/config.js';
-import { RadaClient, RadaError } from '../src/rada-client.js';
+import { PortalProbe, RadaClient, RadaError } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore, parseLinks } from '../src/links.js';
 import { createMcpServer } from '../src/server.js';
@@ -20,7 +20,7 @@ import { checkProject, projectText, projectView } from '../src/check-project.js'
 import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
 import { draftAmendments } from '../src/draft-amendments.js';
 import { runInBackground, runWithKey } from '../src/request-context.js';
-import { buildReport, parseAccessLog } from '../src/usage-report.js';
+import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, usageText } from '../src/usage-report.js';
 import { addKey } from '../src/keys.js';
 import { LINKS_CSV, startFakeRada } from './fake-rada.js';
 import { startHttp } from './http-server.js';
@@ -598,4 +598,378 @@ test('report: відмов не було — рядка немає; зіпсов
   assert.doesNotMatch(report(line(undefined)), /Портал Ради/);
   assert.doesNotMatch(report(line('500'), line({ 'x\nКлючів': 5, 500: 'багато', 502: -1 }), line(null)), /Портал Ради/);
   assert.match(report(line({ 500: 1 }), line({ 500: 2, 504: 1 })), /Портал Ради відповідав помилкою: 4 \(код 500 — 3, код 504 — 1\); звернень людей, під час яких це сталося, — 2, з них закінчилися помилкою чи обривом — 0 \(/);
+});
+
+// ─── Проба порталу й проміжки збоїв (задача 218) ───────────────────────────
+
+const PROBE_CARD = '/laws/card/254к/96-вр.json';
+const realNow = Date.now;
+/** Київський час 25.12.2026 (UTC+2) або, з day, іншого дня грудня: «09:01» чи «09:01:16». */
+const kyiv = (hm, day = 25) => Date.parse(`2026-12-${day}T${hm.padEnd(8, ':00')}+02:00`);
+
+/** Проба з журналом поруч із кешем; at(час, дія) виконує дію так, ніби зараз цей час. */
+function probed(extra = {}, dir = newDir()) {
+  const client = mk({ RADA_CACHE_DIR: dir, ...extra });
+  const log = new UsageLog(path.join(dir, USAGE_LOG_FILE));
+  client.onPortal = (o) => log.note(o);
+  const probe = new PortalProbe(client);
+  const at = async (t, fn = () => probe.tick()) => {
+    Date.now = () => t;
+    try {
+      return await fn();
+    } finally {
+      Date.now = realNow;
+    }
+  };
+  const report = (t, days = 1) => usageText({ log, saved: false, probe: true, feedbackFile: '', days, tools: [], now: new Date(t) });
+  return { client, log, probe, at, report, dir };
+}
+/** Проби щогодини: { '01:20': 200, '02:16': 504 … }; 200 — портал відповідає. */
+async function probes(w, plan, day = 25) {
+  for (const [hm, code] of Object.entries(plan)) {
+    fake.state.fail = code === 200 ? {} : { [PROBE_CARD]: [code] };
+    assert.equal(await w.at(kyiv(hm, day)), true, `проба о ${hm}`);
+  }
+}
+
+test('збій почався й закінчився: проміжок і межі — з точністю проби', async () => {
+  const w = probed();
+  await probes(w, { '00:16': 200, '01:16': 200, '02:16': 504, '03:17': 504, '04:18': 504, '05:19': 504, '06:20': 200, '07:21': 200 });
+  const t = w.report(kyiv('08:00'));
+  assert.match(t, /25\.12: портал не відповідав на запити карток актів з 02:16 до 06:20 \(код 504\)/);
+  assert.match(t, /почався між 01:16 і 02:16, закінчився між 05:19 і 06:20/);
+  assert.doesNotMatch(t, /і досі|Збоїв не помічено/);
+  // Перезапуск сервера: те саме — з файлу.
+  const again = usageText({ log: new UsageLog(path.join(w.dir, USAGE_LOG_FILE)), saved: false, probe: true, feedbackFile: '', days: 1, tools: [], now: new Date(kyiv('08:00')) });
+  assert.equal(again, t);
+});
+
+test('збій триває: «і досі» — лише доки є свіжа перевірка', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200, '02:20': 504, '03:21': 500, '04:22': 504 });
+  const t = w.report(kyiv('04:40'));
+  assert.match(t, /25\.12: портал не відповідає на запити карток актів з 02:20 і досі \(коди 500, 504\)/);
+  assert.match(t, /почався між 01:20 і 02:20/);
+  assert.match(t, /остання перевірка — 04:22/);
+  const later = w.report(kyiv('09:00'));
+  assert.doesNotMatch(later, /і досі/);
+  assert.match(later, /не відповідав на запити карток актів з 02:20 щонайменше до 04:22 .+; після 04:22 про картки актів нічого не відомо\./);
+  assert.match(later, /Не перевірялося: .*з 04:22 до 09:00 25\.12/);
+});
+
+test('збоїв не було; проб не було — «не перевірялося», а не «збоїв не було»', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200, '02:20': 200, '03:20': 200 });
+  assert.match(w.report(kyiv('03:30')), /Збоїв не помічено/);
+  assert.match(w.report(kyiv('03:30')), /Не перевірялося: з 03:30 24\.12 до 01:20 25\.12/, 'час до першої проби не видається за спокійний');
+  const none = probed().report(kyiv('03:30'));
+  assert.match(none, /Портал Ради: не перевірялося/);
+  assert.doesNotMatch(none, /[Зз]боїв не/);
+});
+
+test('обрив і тайм-аут — теж збій, без коду', async () => {
+  const w = probed();
+  w.client.cfg.timeoutMs = 150;
+  await probes(w, { '01:20': 200, '02:20': 'cut', '03:21': 'hang', '04:22': 200 });
+  assert.match(w.report(kyiv('05:00')), /портал не відповідав на запити карток актів з 02:20 до 04:22 \(портал не відповів, без коду\)/);
+});
+
+test('власний добовий ліміт і пауза після 429 — «не перевірялося», а не збій', async () => {
+  const limited = probed({ RADA_DAILY_LIMIT: '1' });
+  await probes(limited, { '01:20': 200, '02:21': 200, '03:22': 200 });
+  assert.equal(count(PROBE_CARD), 1, 'понад ліміт запитів немає');
+  const t = limited.report(kyiv('04:00'));
+  assert.match(t, /Збоїв не помічено/);
+  assert.match(t, /з 01:20 до 04:00 25\.12/);
+  const paused = probed();
+  await probes(paused, { '01:20': 200, '02:21': 429 });
+  // Пауза після 429: запиту людини сервер не надсилає, і це теж не збій.
+  await paused.at(kyiv('02:21') + 5000, () => assert.rejects(paused.client.getCard('1315-18'), (e) => e.kind === 'rate_limited'));
+  await probes(paused, { '03:22': 200 });
+  const p = paused.report(kyiv('03:30'));
+  assert.match(p, /Збоїв не помічено/);
+  assert.match(p, /з 01:20 до 03:22 25\.12/);
+  // 429 посеред збою: портал питали, але чи працював він, з цього не видно — «не питали» було б неправдою.
+  const during = probed();
+  await probes(during, { '01:20': 200, '02:21': 504, '03:22': 429, '04:23': 200 });
+  const d = during.report(kyiv('04:30'));
+  assert.match(d, /не відповів на запит картки акта о 02:21 \(код 504\)\. .+; потім до 04:23 про картки актів нічого не відомо, а о 04:23 портал уже відповів\./);
+  assert.doesNotMatch(d, /не питали/);
+});
+
+test('проба: одна на годину, повз кеш, без повтору, через ту саму чергу й добовий ліміт, без квоти людини', async () => {
+  const w = probed({ RADA_PACE_SECONDS: '0.2' });
+  const starts = recordStarts(w.client);
+  await w.client.getCard('254к/96-вр'); // свіжа картка вже в кеші
+  assert.equal(await w.probe.tick(), false, 'справжній запит щойно був');
+  assert.equal(count(PROBE_CARD), 1);
+  Date.now = () => realNow() + 61 * 60_000;
+  try {
+    fake.state.fail = { [PROBE_CARD]: [504, 504] };
+    const [a, b] = await Promise.all([runWithKey('k1', () => w.probe.tick()), w.probe.tick(), w.client.getCard('1315-18')]);
+    assert.deepEqual([a, b], [true, false], 'дві проби водночас не йдуть');
+    assert.equal(count(PROBE_CARD), 2, 'кеш не заступив проби, повтору немає');
+    assert.ok(starts.at(-1) - starts.at(-2) >= 200, 'пауза — та сама');
+    assert.equal(await w.probe.tick(), false, 'після збою — теж через годину');
+  } finally {
+    Date.now = realNow;
+  }
+  assert.ok(fake.requests.every((r) => r.ua === 'OpenData'));
+  assert.deepEqual(w.client.keyUsage.keys, {}, 'квоти людини проба не витрачає');
+});
+
+test('за останню годину був справжній запит — проби немає, його результат є у зведенні; перезапуск проби не додає', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200 });
+  fake.state.fail = { [CARD]: [503] };
+  await w.at(kyiv('02:00'), () => assert.rejects(w.client.getCard('1315-18', { fresh: true, mayRetry: () => false })));
+  fake.requests.length = 0;
+  assert.equal(await w.at(kyiv('02:30')), false);
+  const restarted = probed({}, w.dir);
+  assert.equal(await restarted.at(kyiv('02:40')), false, 'час останнього запиту — на диску');
+  assert.equal(fake.requests.length, 0);
+  fake.state.fail = {};
+  assert.equal(await restarted.at(kyiv('03:01')), true);
+  assert.match(restarted.report(kyiv('03:10')), /портал не відповідав на запити карток актів з 02:00 до 03:01 \(код 503\).+почався між 01:20 і 02:00/);
+});
+
+test('без проби: між запитами людей — «не перевірялося», тривалість збою не вигадана', async () => {
+  const w = probed();
+  const person = (hm, day, code) => {
+    fake.state.fail = code === 200 ? {} : { [CARD]: [code] };
+    return w.at(kyiv(hm, day), () => w.client.getCard('1315-18', { fresh: true, mayRetry: () => false }).catch(() => {}));
+  };
+  await person('18:00', 24, 200);
+  await person('22:00', 24, 504);
+  await person('08:00', 25, 200);
+  const t = w.report(kyiv('08:10'));
+  assert.match(t, /24\.12: портал не відповів на запит картки акта о 22:00 \(код 504\)/);
+  assert.match(t, /почався між 18:00 і 22:00; потім до 08:00 25\.12 про картки актів нічого не відомо, а о 08:00 25\.12 портал уже відповів/);
+  assert.doesNotMatch(t, /з 22:00 до/);
+});
+
+test('часті запити людей: однакові відповіді журнал не роздувають, а межа збою лишається точною', async () => {
+  const w = probed();
+  const lines = () => fs.readFileSync(path.join(w.dir, USAGE_LOG_FILE), 'utf8').trim().split('\n').length;
+  const person = (hm, code) => {
+    fake.state.fail = code ? { [CARD]: [code] } : {};
+    return w.at(kyiv(hm), () => w.client.getCard('1315-18', { fresh: true, mayRetry: () => false }).catch(() => {}));
+  };
+  for (let m = 10; m < 19; m++) await person(`02:${m}`);
+  assert.equal(lines(), 1, 'дев’ять однакових відповідей за 10 хв — один рядок');
+  await person('02:19', 504);
+  assert.equal(lines(), 3, 'перед зміною стану дописано й останню відповідь');
+  await person('02:25', 504);
+  await person('02:26');
+  assert.match(w.report(kyiv('02:30')), /з 02:19 до 02:26 \(код 504\)\. Збій почався між 02:18 і 02:19, закінчився між 02:25 і 02:26/);
+});
+
+test('тексти не віддає, а картки віддає — так і сказано; короткі збої — одним рядком', async () => {
+  const w = probed();
+  await probes(w, { '01:20': 200 });
+  await w.at(kyiv('01:30'), () => w.client.getCard('1315-18'));
+  const text = (hm, code) => {
+    fake.state.fail = code ? { [TEXT]: [code] } : {};
+    return w.at(kyiv(hm), () => w.client.getText('1315-18', null, { mayRetry: () => false }).catch(() => {}));
+  };
+  await text('01:40', 504);
+  await probes(w, { '02:41': 200 });
+  await text('02:50', 504);
+  await text('03:00');
+  const t = w.report(kyiv('03:05'));
+  assert.match(t, /25\.12: портал не відповідав на запити текстів актів з 01:40 до 03:00 \(код 504\)/);
+  assert.doesNotMatch(t, /карт/, 'картки портал віддавав');
+  // Одна помилка, за хвилину — вже відповідає.
+  const s = probed();
+  await probes(s, { '01:20': 200, '02:21': 500 });
+  const person = (hm, code) => {
+    fake.state.fail = code ? { [CARD]: [code] } : {};
+    return s.at(kyiv(hm), () => s.client.getCard('1315-18', { fresh: true, mayRetry: () => false }).catch(() => {}));
+  };
+  await person('02:22');
+  const wide = s.report(kyiv('02:23'));
+  assert.doesNotMatch(wide, /Коротких/, 'помилку бачили хвилину, але збій міг тривати годину');
+  assert.match(wide, /з 02:21 до 02:22 \(код 500\)\. Збій почався між 01:20 і 02:21/);
+  await person('02:24', 503);
+  await person('02:25');
+  assert.match(s.report(kyiv('02:30')), /Коротких збоїв, до 5 хвилин: 1 \(код 503 — 1\)/);
+});
+
+test('відмовляє і картка, і текст: про кожне — свій рядок', async () => {
+  const w = probed();
+  // Картка акта вже в кеші, тож портал питають лише про текст.
+  await w.at(kyiv('01:00'), () => w.client.getCard('1315-18'));
+  await probes(w, { '02:01': 504 });
+  fake.state.fail = { [TEXT]: [504] };
+  await w.at(kyiv('02:20'), () => w.client.getText('1315-18', null, { mayRetry: () => false }).catch(() => {}));
+  const t = w.report(kyiv('03:10'));
+  assert.equal(outages(t).length, 2, t);
+  assert.match(t, /портал не відповідає на запити карток актів з 02:01 і досі .+ остання перевірка — 02:01\./);
+  assert.match(t, /портал не відповідає на запити текстів актів з 02:20 і досі \(код 504\)\. Коли почався збій, невідомо; остання перевірка — 02:20\./);
+  await probes(w, { '03:21': 504, '04:22': 200 });
+  assert.match(w.report(kyiv('05:00')), /на запити карток актів з 02:01 до 04:22 \(код 504\)\. Збій почався між 01:00 і 02:01, закінчився між 03:21 і 04:22\./);
+});
+
+const outages = (t) => t.split('\n').filter((l) => l.startsWith('  • ') && l.includes('портал '));
+/** Зведення з готових записів: ['01:20', 'card', 200], ['22:00', 'text', 504, 24] … */
+const reportOf = (now, ...obs) => {
+  const file = path.join(newDir(), USAGE_LOG_FILE);
+  const log = new UsageLog(file, { now: () => kyiv(now) });
+  for (const [hm, portal, code, day = 25] of obs) {
+    fs.appendFileSync(file, `${JSON.stringify({ time: new Date(kyiv(hm, day)).toISOString(), portal, ok: code === 200, ...(code !== 200 && { code }) })}\n`);
+  }
+  const t = usageText({ log, saved: false, probe: true, feedbackFile: '', days: 1, tools: [], now: new Date(kyiv(now)) });
+  return { t, lines: outages(t) };
+};
+
+test('збій через північ, мовчання всередині збою', () => {
+  const a = reportOf('02:00', ['22:50', 'card', 200, 24], ['23:55', 'card', 504, 24], ['00:56', 'card', 504], ['01:50', 'card', 200]);
+  assert.match(a.t, /24\.12: портал не відповідав на запити карток актів з 23:55 до 01:50 25\.12 .+почався між 22:50 і 23:55, закінчився між 00:56 25\.12 і 01:50 25\.12\./);
+  // Чи тривав збій увесь цей час, невідомо — два записи, а не один вигаданий проміжок.
+  const b = reportOf('06:00', ['01:00', 'card', 504], ['05:00', 'card', 504], ['05:30', 'card', 200]);
+  assert.equal(b.lines.length, 2, b.t);
+  assert.match(b.lines[0], /не відповів на запит картки акта о 01:00 .+; потім до 05:00 про картки актів нічого не відомо, а о 05:00 портал знову не відповів\./);
+  assert.match(b.lines[1], /з 05:00 до 05:30 .+Коли почався збій, невідомо: попередня записана відповідь, о 01:00, — теж помилка, закінчився між 05:00 і 05:30\./);
+});
+
+test('картки й тексти — окремо: одне не закінчує, не подовжує й не скорочує збою іншого', () => {
+  const a = reportOf('03:20', ['01:30', 'text', 200], ['02:00', 'text', 504], ['02:20', 'card', 200], ['02:30', 'text', 504], ['02:40', 'card', 504], ['03:00', 'text', 200], ['03:10', 'card', 200]);
+  assert.equal(a.lines.length, 2, a.t);
+  assert.match(a.lines[0], /текстів актів з 02:00 до 03:00 .+закінчився між 02:30 і 03:00\./);
+  assert.match(a.lines[1], /карток актів з 02:40 до 03:10 .+почався між 02:20 і 02:40, закінчився між 02:40 і 03:10\./);
+  const b = reportOf('09:40', ['08:00', 'card', 200], ['09:00', 'card', 504], ['09:10', 'text', 504], ['09:20', 'text', 200], ['09:30', 'card', 200]);
+  assert.match(b.lines[0], /карток актів з 09:00 до 09:30 .+закінчився між 09:00 і 09:30\./);
+  assert.match(b.lines[1], /текстів актів з 09:10 до 09:20 /);
+  // Вдалий текст за хвилину до збою карток не робить його коротким: картки могли не працювати від 08:05.
+  const c = reportOf('09:30', ['08:05', 'card', 200], ['09:00', 'text', 200], ['09:01', 'text', 504], ['09:02', 'card', 504], ['09:03', 'card', 200]);
+  assert.doesNotMatch(c.t, /Коротких/);
+  assert.match(c.t, /карток актів з 09:02 до 09:03 .+почався між 08:05 і 09:02/);
+  const d = reportOf('09:30', ['08:00', 'card', 200], ['09:00', 'card', 504], ['09:10', 'text', 200], ['09:20', 'text', 504]);
+  assert.match(d.lines[0], /карток актів з 09:00 і досі .+остання перевірка — 09:00\./);
+  assert.match(d.lines[1], /текстів актів з 09:20 і досі .+остання перевірка — 09:20\./);
+});
+
+test('помилка з вдалим повтором за секунди — «о 09:01», а не «з 09:01 до 09:01»; період починається всередині збою', () => {
+  const a = reportOf('09:30', ['08:00', 'card', 200], ['09:01:10', 'card', 504], ['09:01:16', 'card', 200]);
+  assert.match(a.t, /25\.12: портал не відповів на запит картки акта о 09:01 \(код 504\)\. Збій почався між 08:00 і 09:01, закінчився о 09:01\./);
+  const b = reportOf('08:30', ['05:00', 'card', 200, 24], ['06:00', 'card', 504, 24], ['07:01', 'card', 504, 24], ['08:02', 'card', 504, 24], ['09:03', 'card', 200, 24]);
+  assert.match(b.t, /24\.12: портал не відповідав на запити карток актів з 06:00 до 09:03 /, 'збій — від справжнього початку, а не від початку періоду');
+});
+
+test('питали лише картки — про тексти так і сказано: «нічого не відомо», а не лише «збоїв не помічено»', () => {
+  const cards = reportOf('03:00', ['01:00', 'card', 200], ['02:00', 'card', 200]);
+  assert.match(cards.t, /Збоїв не помічено\.\n {2}Про тексти актів нічого не відомо: за цей період у журналі немає жодної відповіді порталу на такий запит\./);
+  assert.doesNotMatch(reportOf('03:00', ['01:00', 'card', 200], ['02:00', 'text', 200]).t, /нічого не відомо/);
+});
+
+test('зведення не склалося — причина (у ній може бути шлях на сервері) людині не показується', async () => {
+  const s = await connect(mk(), { usageReport: () => { throw new Error("ENOENT: 'C:\\дані\\access-log.jsonl'"); } });
+  const r = await s.call('usage_report', {});
+  assert.equal(r.isError, true);
+  assert.equal(textOf(r), 'Зведення не складено: помилка на сервері. Причина — у журналі сервера.');
+  await s.close();
+});
+
+/** Усі послідовності з 1–3 відповідей з кожним поєднанням пауз 2, 60 і 100 хв; усі з 4 — з паузами, що чергуються (більше — задовго для набору тестів). */
+function* sequences() {
+  const STEPS = [2, 60, 100];
+  const pick = (base, len, n) => Array.from({ length: len }, (_, i) => Math.floor(n / base ** i) % base);
+  const obs = (kinds, steps) => {
+    let t = kyiv('00:10');
+    return kinds.map((k, i) => ({ t: (t += i ? steps[i - 1] * 60_000 : 0), portal: k < 2 ? 'card' : 'text', ok: k % 2 === 0, ...(k % 2 && { code: 504 }) }));
+  };
+  for (let len = 1; len <= 3; len++) {
+    for (let k = 0; k < 4 ** len; k++) for (let g = 0; g < 3 ** (len - 1); g++) yield obs(pick(4, len, k), pick(3, len - 1, g).map((i) => STEPS[i]));
+  }
+  for (let k = 0; k < 4 ** 4; k++) yield obs(pick(4, 4, k), [[2, 2, 2], [60, 60, 60], [60, 2, 100], [2, 100, 60], [2, 60, 2]][k % 5]);
+}
+
+/** Звіряє кожен рядок про збій із самими відповідями; повертає перше хибне твердження або ''. */
+function wrongClaim(obs, now, t) {
+  const HM = '(\\d\\d:\\d\\d)';
+  const LINE = new RegExp(
+    `^  • 25\\.12: портал (?:не відповідав на запити|не відповідає на запити|не відповів на запит) (карток актів|картки акта|текстів актів|тексту акта) (?:о ${HM}|з ${HM} (?:(і досі)|(до|щонайменше до) ${HM})) \\(код 504\\)\\. ` +
+      `(?:Збій почався між ${HM} і ${HM}|Коли почався збій, невідомо(?:: попередня записана відповідь, о ${HM}, — теж помилка)?)` +
+      `(?:, закінчився між ${HM} і ${HM}|; остання перевірка — ${HM}|; після ${HM} про (картки|тексти) актів нічого не відомо|; потім до ${HM} про (картки|тексти) актів нічого не відомо, а о ${HM} портал (уже відповів|знову не відповів))\\.$`,
+  );
+  const hm = (o) => new Date(o.t + 2 * 3_600_000).toISOString().slice(11, 16);
+  const covered = new Set();
+  for (const l of outages(t)) {
+    const m = l.match(LINE);
+    if (!m) return `незрозумілий рядок: ${l}`;
+    const [, what, single, from, still, upTo, to, before, first, badBefore, last, end, checked, quiet, quietKind, next, nextKind, next2, nextWas] = m;
+    const kind = what.startsWith('карт') ? 'card' : 'text';
+    const own = obs.filter((o) => o.portal === kind);
+    const i = own.findIndex((o) => hm(o) === (single ?? from));
+    if (i < 0 || own[i].ok) return `початок не відмова: ${l}`;
+    const prev = own[i - 1];
+    if (before ? !prev?.ok || hm(prev) !== before || first !== hm(own[i]) : badBefore ? !prev || prev.ok || hm(prev) !== badBefore : prev) return `хибне «почався»: ${l}`;
+    // Відмови збою: від першої до останньої, яку рядок називає.
+    const lastHm = single ?? last ?? checked ?? to;
+    const j = own.findIndex((o) => hm(o) === lastHm);
+    if (j < i || own.slice(i, j + 1).some((o) => o.ok)) return `усередині збою була вдала відповідь: ${l}`;
+    const after = own[j + 1];
+    const span = own.slice(i, upTo === 'до' ? j + 2 : j + 1);
+    if (span.some((o, n) => n && o.t - span[n - 1].t > 90 * 60_000)) return `усередині збою — мовчання понад 90 хв: ${l}`;
+    if (upTo === 'до' && (!after?.ok || hm(after) !== end || end !== to)) return `хибний кінець: ${l}`;
+    if (still && (after || now - own[j].t > 90 * 60_000)) return `хибне «і досі»: ${l}`;
+    if (quiet && (after || quiet !== lastHm || now - own[j].t <= 90 * 60_000)) return `хибне «після … нічого не відомо»: ${l}`;
+    if (next && (!after || hm(after) !== next || next2 !== next || after.ok !== (nextWas === 'уже відповів'))) return `хибне «потім»: ${l}`;
+    if ((quietKind ?? nextKind) && (quietKind ?? nextKind).startsWith('карт') !== (kind === 'card')) return `не той вид: ${l}`;
+    for (const o of own.slice(i, j + 1)) {
+      if (covered.has(o)) return `відмову названо двічі: ${l}`;
+      covered.add(o);
+    }
+  }
+  // Решта відмов — лише короткі збої: між двома вдалими відповідями того самого виду менше ніж 5 хвилин.
+  let short = 0;
+  for (const kind of ['card', 'text']) {
+    const own = obs.filter((o) => o.portal === kind);
+    own.forEach((o, i) => {
+      if (o.ok || own[i - 1]?.ok !== true) return;
+      const j = own.findIndex((x, n) => n > i && x.ok);
+      if (j < 0 || own[j].t - own[i - 1].t >= 5 * 60_000) return;
+      short++;
+      own.slice(i, j).forEach((x) => covered.add(x));
+    });
+  }
+  if (Number(t.match(/Коротких збоїв, до 5 хвилин: (\d+)/)?.[1] ?? 0) !== short) return `коротких має бути ${short}`;
+  for (const [kind, name] of [['card', 'картки'], ['text', 'тексти']]) {
+    if (t.includes(`Про ${name} актів нічого не відомо: `) === obs.some((o) => o.portal === kind)) return `хибне «про ${name} нічого не відомо» або про це не сказано`;
+  }
+  const lost = obs.find((o) => !o.ok && !covered.has(o));
+  return lost ? `відмови о ${hm(lost)} у зведенні немає` : '';
+}
+
+test('перебір послідовностей відповідей: кожне твердження про збій — правда, жодна відмова не зникла', () => {
+  let n = 0;
+  for (const obs of sequences()) {
+    const now = obs.at(-1).t + (n % 2 ? 10 : 100) * 60_000;
+    const t = buildReport({ entries: [], portal: obs, days: 1, now: new Date(now) });
+    const wrong = wrongClaim(obs, now, t);
+    if (wrong) assert.fail(`${wrong}\n${obs.map((o) => `${new Date(o.t + 7_200_000).toISOString().slice(11, 16)} ${o.portal} ${o.ok ? 200 : 504}`).join('; ')}\n${t}`);
+    n++;
+  }
+  assert.equal(n, 884);
+});
+
+test('HTTP: проба — лише з RADA_PORTAL_PROBE; рядків у stdout і лічильників людей вона не додає', async () => {
+  const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_ACCESS_LOG: _l, RADA_FEEDBACK_FILE: _f, RADA_ACCESS_LOG_SAVE: _a, RADA_PORTAL_PROBE: _p, ...rest } = process.env;
+  const cache = newDir();
+  const run = async (extra) => {
+    fake.requests.length = 0;
+    const r = await startHttp({ env: { ...rest, RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: cache, RADA_ACCESS_LOG: 'on', ...extra } });
+    try {
+      await waitFor(() => fake.requests.length > 0, 1500);
+      await new Promise((res) => setTimeout(res, 200));
+      return { asked: paths(), stdout: r.out.stdout };
+    } finally {
+      r.child.kill();
+    }
+  };
+  assert.deepEqual(await run({}), { asked: [], stdout: '' }, 'типово — жодного запиту');
+  assert.equal(fs.existsSync(path.join(cache, USAGE_LOG_FILE)), false);
+  assert.deepEqual(await run({ RADA_PORTAL_PROBE: 'on' }), { asked: [PROBE_CARD], stdout: '' });
+  assert.match(fs.readFileSync(path.join(cache, USAGE_LOG_FILE), 'utf8'), /^\{"time":"[^"]+","portal":"card","ok":true\}\n$/);
+  assert.deepEqual((await run({ RADA_PORTAL_PROBE: 'on' })).asked, [], 'перезапуск за годину — без нової проби');
 });

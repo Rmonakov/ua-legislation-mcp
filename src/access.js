@@ -15,6 +15,9 @@ import { KeyStore } from './keys.js';
  * quotaFor(key) — добова квота запитів до порталу для особистого ключа: власна з файлу ключів (daily_limit) або
  * типова (keyDailyLimit, змінна RADA_KEY_DAILY_LIMIT); 0 — без квоти. Спільний секрет і відкрита адреса квоти не мають
  * (там немає окремих людей), для них діє лише спільний добовий ліміт сервера.
+ *
+ * mayReport(key) — чи показувати зведення роботи сервера (usage_report): лише особистому ключу з позначкою у файлі ключів;
+ * спільному секрету й відкритій адресі — ніколи.
  */
 export function createAccess({ secret = '', keysFile = '', keyDailyLimit = 0, log = () => {} } = {}) {
   const secretHash = secret ? crypto.createHash('sha256').update(secret, 'utf8').digest() : null;
@@ -60,11 +63,16 @@ export function createAccess({ secret = '', keysFile = '', keyDailyLimit = 0, lo
     return keys.limitOf(key) || keyDailyLimit || 0;
   }
 
+  function mayReport(key) {
+    return Boolean(keys && key && key !== 'secret' && keys.canReport(key));
+  }
+
   return {
     open,
     hasSecret: !!secretHash,
     keys,
     check,
     quotaFor,
+    mayReport,
   };
 }

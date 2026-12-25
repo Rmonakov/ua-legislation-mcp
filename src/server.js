@@ -320,8 +320,10 @@ export function composeInstructions(extraGuides, { feedback = false } = {}) {
  * тож паузи й ліміти діють глобально.
  * onToolResult({ tool, result, stats }) — для журналу звернень HTTP-режиму: result 'ok' | 'error' | 'exception',
  * stats — лише лічильники (src/usage-stats.js), без аргументів і тексту відповіді.
+ * usageReport({ days, tools }) → текст зведення роботи сервера. bin/cli.js передає його лише для ключа з позначкою; без нього інструмента
+ * usage_report немає зовсім — ні в переліку, ні за назвою.
  */
-export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null }) {
+export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null, usageReport = null }) {
   const linkStore = links || linksFor(client);
   // Методики органу (RADA_GUIDES_DIR) читаються під час створення сервера: у HTTP-режимі — на кожне звернення,
   // тож новий чи змінений файл діє без перезапуску.
@@ -330,11 +332,13 @@ export function createMcpServer({ client, index, links = null, compat = false, o
   const feedbackFile = client.cfg?.feedbackFile || '';
   const { text: instructions, hasDescriptions } = composeInstructions(extraGuides, { feedback: Boolean(feedbackFile) });
   const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions });
+  const toolNames = [];
   // Невідомий параметр («date» замість «edition») SDK мовчки відкидає — і відповідь була б не про те, про що просили
   // (поточна редакція замість редакції на дату). Приймаємо зайві ключі в схему й відмовляємо з поясненням.
   {
     const register = server.registerTool.bind(server);
     server.registerTool = (name, config, handler) => {
+      toolNames.push(name);
       const shape = config.inputSchema;
       if (!shape || shape instanceof z.ZodType) return register(name, config, handler);
       const known = Object.keys(shape);
@@ -1256,6 +1260,30 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         if (rec.time_saved) lines.push(`Зекономлено: ${FEEDBACK_TIME[rec.time_saved]}.`);
         if (rec.comment) lines.push(`Коментар: ${rec.comment}`);
         return ok(lines.join('\n'));
+      },
+    );
+  }
+
+  if (usageReport) {
+    server.registerTool(
+      'usage_report',
+      {
+        title: 'Зведення роботи сервера',
+        description:
+          'Зведення для того, хто веде цей сервер: коли портал Ради не відповідав (час київський) і як сервером користувалися за останні дні — ' +
+          'скільки ключів працювало, які інструменти, помилки, обриви, відмови порталу. Лише числа, назви інструментів і номери ключів. ' +
+          'Подай без змін; «не перевірялося» і «нічого не відомо» не означають, що збоїв не було. До порталу не звертається.',
+        inputSchema: { days: z.number().int().min(1).max(31).default(7).describe('За скільки останніх днів, 1–31 (типово 7)') },
+        annotations: { title: 'Зведення роботи сервера', ...READ_ONLY, openWorldHint: false },
+      },
+      async ({ days }) => {
+        try {
+          return ok(usageReport({ days, tools: toolNames }));
+        } catch (err) {
+          // Причина (у ній може бути шлях на сервері) — лише в журналі сервера.
+          process.stderr.write(`[ua-legislation-mcp] usage report failed: ${err.message}\n`);
+          return { content: [{ type: 'text', text: 'Зведення не складено: помилка на сервері. Причина — у журналі сервера.' }], isError: true };
+        }
       },
     );
   }
