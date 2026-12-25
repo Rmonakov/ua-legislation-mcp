@@ -34,6 +34,7 @@ const PREFIX = {
 const TYPE_BY_PREFIX = Object.fromEntries(Object.entries(PREFIX).map(([t, p]) => [p, t]));
 const isContainer = (t) => t in CONTAINER_RANK;
 
+const DOTTED_HEAD = /^\s*(\d+(?:[-‐-―]\d+)*(?:\.\d+(?:[-‐-―]\d+)*)+)(?!\d)/; // номер із крапкою на початку рядка, хай що далі: «1.1)», «2.1-»
 const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
 // Крапкова нумерація (Податковий кодекс, накази): «73.1.», «73.3.1.», «14.1.286.1.» — номер сам каже, де елемент.
 // Маленьку цифру портал пише злито («421.2.») або через дефіс («42-1.2.», «14.1.1-1.») — чи це не проміжок «5.3-5.5.», вирішує supFits.
@@ -1757,7 +1758,7 @@ function readNumber(words, k, type) {
   const quoted = w0.match(/^[«"„“']([^»"”“']+)[»"”“']?[,.;:]?$/);
   if (quoted) return { num: normalizeNum(quoted[1]), used: 1 };
   const w = stripPunct(w0);
-  if (/^[ivxlcdm]+$/i.test(w) && (type === 'section' || type === 'book' || type === 'subsection')) return { num: w.toUpperCase(), used: 1 };
+  if (/^[ivxlcdm]+$/i.test(w) && ['section', 'book', 'subsection', 'chapter'].includes(type)) return { num: w.toUpperCase(), used: 1 };
   // «23», «23-1», «23¹», «172-1-1», «172¹⁻¹», «13-А»; крапкові «73.3.1», «19¹.1».
   if (/^\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*(?:\.\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*(?:-[а-яґєіїa-z])?$/i.test(w)) return { num: normalizeNum(w), used: 1 };
   if (/^[а-щьюяєіїґ]$/i.test(w)) return { num: w.toLowerCase(), used: 1 };
@@ -2784,6 +2785,23 @@ export function locate(doc, ref, { title = null } = {}) {
 }
 
 /**
+ * «Пункт 1.1 статті 43», а в статті — «1.1) …» чи «1.1- …»: рядок із цим номером є, але елементом розбір його не виділив (нумерація незвична).
+ * «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком. Елемент знайдено чи такого рядка немає — null. Для check_references.
+ */
+export function dottedUnread(doc, ref, { title = null } = {}) {
+  const parsed = parseReference(ref);
+  const r = parsed.ok && parsed.steps.some((x) => /\d\.\d/.test(x.num)) ? locateParsed(doc, parsed, title) : null;
+  if (!r || r.found || r.ambiguous || r.unverifiable || !r.at || !/\d\.\d/.test(r.want?.num || '')) return null;
+  const want = normalizeNum(r.want.num);
+  // Портал пише маленьку цифру й злито: «141.2)» — це 14¹.2. Навпаки («14.1.1-1.» для «14.1.11») — інший номер.
+  const isIt = (head) => head === want || (!/-/.test(head) && head === want.replace(/-/g, ''));
+  const whole = ['body', 'attachment'].includes(r.at.type);
+  const from = whole ? (r.at.lines?.[0]?.n ?? 1) : r.at.lineStart;
+  const line = (r.at.lines || doc.lines).find((l) => l.n >= from && (whole || l.n <= r.at.lineEnd) && isIt(normalizeNum(l.text.match(DOTTED_HEAD)?.[1] || '')));
+  return line ? `${whole ? 'У тексті' : `У «${nodePath(r.at)}»`} є рядок «${snippetOf(line.text)}», але окремим елементом сервер його не виділив — ${stepLabel(r.want)} не перевірено. Звірте з офіційним текстом.` : null;
+}
+
+/**
  * «Пункт 421.2 статті 421», а в тексті «Стаття 42-1.», «42-1.2.»: людина чи PDF злили маленьку цифру з номером статті — це пункт 42¹.2 (#227).
  * Лише коли статті 421 в акті немає й не було або названо саму статтю 42¹. Останню частину («14.1.11» — 14.1.1¹?) так не читаємо: звичайний
  * підпункт 14.1.11 могли виключити.
@@ -2809,7 +2827,7 @@ function fusedArticle(doc, parsed, title = null) {
 
 /**
  * locate для того, хто просить один елемент і читає відповідь (get_act_text): «421.2» — це 42¹.2, і відповідь каже, як прочитано номер (scopeNote).
- * Перевірка змін бере locate: там злитий номер — «перевірте номер» (lostSup), а не «є». check_references крапкових номерів не читає.
+ * Перевірка змін і check_references беруть locate: там злитий номер — «перевірте номер» (lostSup), а не «є».
  */
 export function locateFused(doc, ref) {
   const r = locate(doc, ref);
@@ -3013,7 +3031,7 @@ function locateAsWritten(doc, parsed, title) {
     if (!r.found) {
       const where = r.at.type === 'body' ? (doc.attachments.length ? 'В основному тексті' : 'У тексті') : `У «${nodePath(r.at)}»`;
       const what = r.reason === 'ambiguous' ? `${stepLabel(r.want)} — неоднозначно` : `немає: ${stepLabel(r.want)}`;
-      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, ambiguous: r.reason === 'ambiguous', ...(r.countNote && { countNote: r.countNote, unverifiable: true }), ...(r.partsDoubt && { partsDoubt: true }) };
+      return { found: false, error: `${where} ${what}. ${r.available}.`, at: r.at, want: r.want, ambiguous: r.reason === 'ambiguous', ...(r.countNote && { countNote: r.countNote, unverifiable: true }), ...(r.partsDoubt && { partsDoubt: true }) };
     }
     const { text, notes } = renderNode(r.node);
     const inDoc = chosen && doc.attachments.length >= 2 ? docName(r.node) : null;
