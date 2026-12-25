@@ -237,7 +237,7 @@ test('HTTP: без RADA_FEEDBACK_FILE інструмента відгуку не
     assert.doesNotMatch(client.getInstructions() || '', /send_feedback/);
     await client.close();
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -324,7 +324,7 @@ test('HTTP: відгук записується з номером ключа; ж
     assert.equal(noFb.code, 1);
     assert.match(noFb.stderr, /після --feedback потрібен шлях/);
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -347,7 +347,7 @@ test('HTTP: відгук не вдалося записати — зрозумі
     await waitFor(() => r.out.stderr.includes('feedback not written'));
     assert.match(r.out.stderr, /feedback not written/, 'подробиці — у журналі сервера');
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -481,7 +481,7 @@ test('HTTP: журнал зберігається у файл поруч із к
       await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"'));
       return r.out;
     } finally {
-      r.child.kill();
+      await r.stop();
     }
   };
   await session({});
@@ -516,6 +516,6 @@ test('HTTP: файл журналу недоступний — людина от
     assert.ok(await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"')));
     assert.match(r.out.stderr, /журнал звернень не записано/i);
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });

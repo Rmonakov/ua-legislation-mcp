@@ -588,7 +588,7 @@ test('HTTP: у журналі — код помилки порталу, без �
     });
     assert.match(report, /^Портал Ради відповідав помилкою: 3 \(код 500 — 2, код 503 — 1\); звернень людей, під час яких це сталося, — 2, з них закінчилися помилкою чи обривом — 1 \(перевірки, у звіті яких через це є «не вдалося перевірити», сюди не входять\)\.$/m);
   } finally {
-    r.child.kill();
+    await r.stop();
   }
 });
 
@@ -966,7 +966,7 @@ test('HTTP: проба — лише з RADA_PORTAL_PROBE; рядків у stdout
       await new Promise((res) => setTimeout(res, 200));
       return { asked: paths(), stdout: r.out.stdout };
     } finally {
-      r.child.kill();
+      await r.stop();
     }
   };
   assert.deepEqual(await run({}), { asked: [], stdout: '' }, 'типово — жодного запиту');
