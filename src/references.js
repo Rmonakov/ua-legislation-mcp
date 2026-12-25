@@ -185,11 +185,20 @@ const EU_SCAN = /(?<![\p{L}])(?:(?:Імплементаційн|Делегова
 
 const ELEM_RE = /^(підпункт|пункт|підрозділ|розділ|статт|стате|частин|абзац|глав|параграф|примітк|книг)\p{L}*$/iu;
 const ELEM_ABBR = { 'ст.': 'статті', 'ч.': 'частини', 'п.': 'пункту', 'пп.': 'підпункту', 'підп.': 'підпункту', 'абз.': 'абзацу', 'розд.': 'розділу', '§': 'параграфа' };
+// Ці — лише для check_references. «П.п.» — і «підпункт», і «пункти» (EITHER_ABBR).
+const MORE_ABBR = { 'гл.': 'глави', 'підрозд.': 'підрозділу', 'п.п.': 'підпункту', 'ст.ст.': 'статті', 'ч.ч.': 'частини', '§§': 'параграфа' };
+const PLURAL_ABBR = new Set(['ст.ст.', 'ч.ч.', '§§']);
+const EITHER_ABBR = 'п.п.';
+/** Назва елемента за скороченням («ст.», «(ст.») або undefined; more — і ті, що лише для check_references. */
+function abbrElem(tok, more) {
+  const w = stripEdge(tok).toLowerCase();
+  return ELEM_ABBR[w] || (more ? MORE_ABBR[w] : undefined);
+}
 const ATTACH_RE = /^(Порядк|Положенн|Правил|Інструкці|Перелік|Статут|Регламент|Методик|Вимог|Технічн)\p{L}*$/u;
 const APPROVED_RE = /^затверджен\p{L}*$/iu;
 const APPROVED_PART_RE = /^затверджен(?:ий|ого|ому|им|ім|а|ої|ій|у|ою|е|і|их|ими)$/iu;
 const APPROVED_ONE_RE = /^затверджен(?:ий|ого|ому|им|ім|а|ої|ій|у|ою|е)$/iu; // однина: затверджено лише один документ — останній у переліку
-const ABBR_ROMAN = /(?<![\p{L}\d])(?:ст|ч|п|пп|підп|абз|розд|гл)\.\s+[IVXLCІХ]+[,)]?(?=\s|$)/iu;
+const ABBR_ROMAN = /(?<![\p{L}\d])(?:ст|ч|п|пп|підп|абз|розд|підрозд|гл)\.\s+[IVXLCІХ]+[,)]?(?=\s|$)/iu;
 const CONNECT = new Set(['і', 'та', 'й', ',', 'або', 'чи']);
 const RANGE_DASH = /^[–—-]$/;
 
@@ -212,6 +221,35 @@ class Token {
 }
 
 const stripEdge = (t) => t.replace(/^[(\[]+/, '').replace(/[,;:)\]]+$/, '');
+
+// Записане без пробілів (#243): «п.42.2 ст.42», «пунктів 42.1,42.2», «пункту42.2», «п.42.2ст.42». Слово ділимо, лише коли воно цілком — назви
+// елементів і номери («ст.42.ua», «т.п.42» — ні), а перелік через кому — лише після назви елемента («смугою 3,5 ГГц» — ні).
+const GLUED_ELEM = '(?:(?:[Пп]ідрозд|[Рр]озд|[Пп]ідп|[Пп]п|[Пп]\\.п|[Аа]бз|[Сс]т\\.ст|[Сс]т|[Гг]л|[Чч]\\.ч|[Чч]|[Пп])\\.|§{1,2}|(?:(?:[Пп]ід)?(?:[Пп]ункт|[Рр]озділ)|[Сс]татт|[Сс]тате|[Чч]астин|[Аа]бзац|[Гг]лав|[Пп]араграф)\\p{L}{0,4})';
+const GLUED_NUM = `(?:\\d[.–—${NUM_CHARS}]*(?:[а-щьюяєіїґ](?![\\p{L}.]))?|[IVXLІХ]+|[«"„“]\\p{L}(?:-\\d+)?[»"”“])`;
+const GLUED_RUN = new RegExp(`^${GLUED_ELEM}?${GLUED_NUM}(?:,${GLUED_ELEM}?${GLUED_NUM}|${GLUED_ELEM}${GLUED_NUM})*(?:,?${GLUED_ELEM})?$`, 'u'); // без «і» у прапорцях: «статті» — не «статт І»
+const GLUED_PART = new RegExp(`${GLUED_ELEM}(?=$|${GLUED_NUM})|${GLUED_NUM}`, 'gu');
+const GLUED_LEAD = new RegExp(`^${GLUED_ELEM}(?=$|${GLUED_NUM})`, 'u');
+// «2023 р., № 41, ст.2204», «2004, N 40-41, 42, ст.492» — стаття видання, де акт опубліковано, а не акта. «Наказу … 2023 р. № 41, ст.42 Кодексу» — ні.
+const PUBLISHED_BEFORE = /(?:19|20)\d{2}(?:\s*(?:р\.|року))?\s*,\s*(?:№|N)\s*\d(?:[\s\d,№N–—-]|\([^()]*\))*,\s*$/u;
+
+/** Рядок перед назвою акта з пробілами там, де їх бракує, → {spaced, back}: back(i) — позиція i в рядку s, як його написано. */
+function spaceGlued(s) {
+  const gaps = [];
+  let list = false; // щойно були назва елемента й номери
+  for (const m of s.matchAll(/\S+/gu)) {
+    const core = stripEdge(m[0]);
+    const lead = GLUED_LEAD.test(core);
+    const run = GLUED_RUN.test(core);
+    if (lead && PUBLISHED_BEFORE.test(s.slice(0, m.index))) continue;
+    if (run && (lead || list)) {
+      const from = m.index + m[0].indexOf(core);
+      for (const x of core.matchAll(GLUED_PART)) if (x.index) gaps.push(from + x.index);
+    }
+    list = lead || (list && (run || CONNECT.has(m[0].toLowerCase()) || RANGE_DASH.test(m[0])));
+  }
+  if (!gaps.length) return { spaced: s, back: (i) => i };
+  return { spaced: gaps.reduceRight((t, at) => `${t.slice(0, at)} ${t.slice(at)}`, s), back: (i) => i - gaps.filter((at, n) => at + n < i).length };
+}
 
 const isRoman = (num) => /^[IVXL]+$/.test(num ?? '');
 
@@ -241,12 +279,16 @@ function isAbove(b, a) {
   return k >= 0 && x[k] > (y[k] ?? 0);
 }
 
+// «Підпункт 4.2-а» — мабуть, підпункт «а» пункту 4.2, а може, й номер із літерою: не перевіряємо, а просимо звірити (doubtOf).
+const LETTER_NUM = /^([1-9]\d{0,3}(?:\.[1-9]\d{0,3})+)-?([а-щьюяєіїґ])$/iu;
+
 /**
  * Номер із крапкою ({num}) або проміжок: «42.2–42.4», «42.2-42.4», «14¹.1-14¹.2», «14.1.2–5» → {list}; не вдалося розгорнути («2.1–3.4») → {span}.
  * «57.1-1.2» — номер із маленькою цифрою: проміжок лише за зростанням. «14 .1» — крапку відірвав PDF. Дати — ні те, ні те.
  */
 function dottedToken(t) {
   const s = t.replace(/ /g, '').replace(/\.$/u, '');
+  if (LETTER_NUM.test(s)) return { num: s };
   if (s.split(/[-‐–—]/u).some((x) => DATE_NUM.test(x))) return null;
   for (const m of s.matchAll(/[-‐–—]/gu)) {
     const [a, b] = [s.slice(0, m.index), s.slice(m.index + 1)];
@@ -311,8 +353,8 @@ function isElemNum(tokens, k) {
   if (!tokens[k]?.num || numToken(tokens[k].t)) return Boolean(tokens[k]?.num);
   let j = k - 1;
   while (j >= 0 && (tokens[j].num || CONNECT.has(tokens[j].t.toLowerCase()) || RANGE_DASH.test(tokens[j].t))) j--;
-  const w = stripEdge(tokens[j]?.t || '');
-  return ELEM_RE.test(w) || Boolean(ELEM_ABBR[w.toLowerCase()] || ELEM_ABBR[tokens[j]?.t.toLowerCase()]);
+  const t = tokens[j]?.t || '';
+  return ELEM_RE.test(stripEdge(t)) || Boolean(abbrElem(t, true));
 }
 
 /** Чи стоїть символ at рядка в лапках (назва закону з вкладеними лапками розпадається на слова). */
@@ -496,15 +538,19 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   let preStart = from;
   // Лише в межах речення: після останнього «;», переходу рядка чи крапки перед великою літерою.
   // «Пункт 3 розд. IV Порядку» — крапка скорочення, а не кінець речення.
-  const dot = [...pre.matchAll(/\.\s+(?=\p{Lu})/gu)].filter((m) => !unsure || !ABBR_ROMAN.test(pre.slice(Math.max(0, m.index - 5), m.index + 14))).pop();
+  const dot = [...pre.matchAll(/\.\s+(?=\p{Lu})/gu)].filter((m) => !unsure || !ABBR_ROMAN.test(pre.slice(Math.max(0, m.index - 8), m.index + 14))).pop();
   const cut = Math.max(pre.lastIndexOf('\n'), pre.lastIndexOf(';'), dot ? dot.index : -1);
   if (cut >= 0) {
     pre = pre.slice(cut + 1);
     preStart += cut + 1;
   }
+  // Далі pre — із пробілами; позиції в тексті — через posOf.
+  const glued = unsure ? spaceGlued(pre) : null;
+  if (glued) pre = glued.spaced;
+  const posOf = (at) => preStart + (glued ? glued.back(at) : at);
   const tokens = [...pre.matchAll(unsure ? TOKEN_DOTTED : /[«„“"][^«»„“”"\n]{1,200}[»“”"][,]?|\S+/g)].map((m) => new Token(m[0], m.index, unsure));
-  const startsAct = (token) => Boolean(acts?.startsAt(preStart + token.at));
-  const endsAct = (at) => Boolean(acts?.endsAt(preStart + at));
+  const startsAct = (token) => Boolean(acts?.startsAt(posOf(token.at)));
+  const endsAct = (at) => Boolean(acts?.endsAt(posOf(at)));
   let i = tokens.length - 1;
   // Анафора між елементом і видом акта («статті 23 зазначеного Закону»).
   if (i >= 0 && ANAPHOR_WORDS.has(tokens[i].t.toLowerCase())) i--;
@@ -528,8 +574,8 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       if (startsDoc(tokens, k, pre)) {
         if (hasPredicate(tokens, k, i)) {
           const word = stripEdge(tokens[k].t);
-          const own = tokens[k - 1]?.num && !closesOtherAct(tokens, k - 1, pre, endsAct) ? elementsBefore(text, preStart + tokens[k].at, { limit, annexes, acts, unsure }) : none;
-          if (own.refs.length) loose = { ...own, refs: own.refs.map((r) => `${r} ${word}`), word, end: preStart + tokens[k].at + tokens[k].t.indexOf(word) + word.length };
+          const own = tokens[k - 1]?.num && !closesOtherAct(tokens, k - 1, pre, endsAct) ? elementsBefore(text, posOf(tokens[k].at), { limit, annexes, acts, unsure }) : none;
+          if (own.refs.length) loose = { ...own, refs: own.refs.map((r) => `${r} ${word}`), word, end: posOf(tokens[k].at) + tokens[k].t.indexOf(word) + word.length };
           break;
         }
         named.push(k);
@@ -612,7 +658,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     const num = /^\d+(?:-\d+)?$/u.test(stripEdge(tokens[k].t)) ? stripEdge(tokens[k--].t) : null;
     if (k >= 0 && tokens[k].t === '№') k--;
     if (k >= 0 && /^додатк\p{L}*$/iu.test(stripEdge(tokens[k].t))) {
-      annex = { raw: `${stripEdge(tokens[k].t).toLowerCase()}${num ? ` ${num}` : ''}`, at: preStart + tokens[k].at };
+      annex = { raw: `${stripEdge(tokens[k].t).toLowerCase()}${num ? ` ${num}` : ''}`, at: posOf(tokens[k].at) };
       i = k - 1;
       if (i >= 0 && CONNECT.has(tokens[i].t.toLowerCase())) i--;
       else if (i >= 0 && !/,$/u.test(tokens[i].t)) inAnnex = true;
@@ -625,12 +671,12 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     const tok = tokens[i].t;
     const low = tok.toLowerCase();
     const bare = stripEdge(tok);
-    const abbr = ELEM_ABBR[low] || ELEM_ABBR[bare.toLowerCase()] || (unsure && bare.toLowerCase() === 'гл.' ? 'глави' : undefined);
+    const abbr = abbrElem(tok, unsure);
     const { num } = tokens[i];
     const glued = bare.match(/^§(\d.*)$/u); // «§33» (Регламент Кабінету Міністрів)
     const gluedNum = glued && numToken(glued[1], unsure);
     if (gluedNum) chain.unshift({ elem: ELEM_ABBR['§'], idx: i }, { ...gluedNum, idx: i });
-    else if (abbr || ELEM_RE.test(bare)) chain.unshift({ elem: abbr || bare.toLowerCase().replace(/^стате\p{L}*/u, 'статті'), plural: !abbr && PLURAL_ELEM.test(bare), abbr: Boolean(abbr), idx: i });
+    else if (abbr || ELEM_RE.test(bare)) chain.unshift({ elem: abbr || bare.toLowerCase().replace(/^стате\p{L}*/u, 'статті'), plural: abbr ? PLURAL_ABBR.has(bare.toLowerCase()) : PLURAL_ELEM.test(bare), abbr: Boolean(abbr), either: bare.toLowerCase() === EITHER_ABBR, idx: i });
     else if (num) {
       // «§ 33, § 37», «пунктів 2, 3»: кома при номері — роздільник переліку, як окреме «,».
       if (/[,;]$/u.test(tok)) chain.unshift({ conn: true, idx: i });
@@ -653,7 +699,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     const t = chain[k];
     if (t.elem) {
       if ((chain[k - 1]?.conn || chain[k - 1]?.stray) && groups[groups.length - 1]?.nums.length) seg++;
-      groups.push({ elem: t.elem, plural: t.plural, abbr: t.abbr, nums: [], idx: t.idx, seg });
+      groups.push({ elem: t.elem, plural: t.plural, abbr: t.abbr, either: t.either, nums: [], idx: t.idx, seg });
       continue;
     }
     const g = groups[groups.length - 1];
@@ -744,7 +790,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   const used = groups.slice(lastEmpty + 1);
   if (!used.length) return annexOnly;
   // «(абзац четвертий статті 1 Закону …)» — дужка не входить у згадку.
-  const start = preStart + tokens[used[0].idx].at + (tokens[used[0].idx].t.match(/^[(\[]+/)?.[0].length || 0);
+  const start = posOf(tokens[used[0].idx].at) + (tokens[used[0].idx].t.match(/^[(\[]+/)?.[0].length || 0);
   const raw = text.slice(start, pos).replace(/\s+/g, ' ').trim();
   if (inAnnex) {
     // «пункту 2 додатка 1 до постанови» — елемент додатка: як написано, без пошуку.
@@ -768,7 +814,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   if (unsure) {
     // «Ч. ІІ ст. 43» — частина 2; а «пункт ІІ», «стаття ІІ» — чи так названо в акті, чи це розділ, не видно.
     for (const g of used) if (/^частин/iu.test(g.elem)) g.nums = g.nums.map((n) => (isRoman(n) && romanValue(n) ? String(romanValue(n)) : n));
-    const why = used.map(doubtOf).find(Boolean);
+    const why = used.map(doubtOf).find(Boolean) || eitherDoubt(used) || commaDoubt(raw);
     if (why) {
       const ref = used.map((g) => `${g.elem} ${g.nums.join(', ')}`).join(' ');
       // Назва документа лишається: за нею «(далі – Порядок)» знає, про який із кількох порядків постанови йдеться.
@@ -854,9 +900,23 @@ function expandChain(ch) {
   return part.map((path) => path.map((x) => `${x.elem} ${x.num}`).join(' '));
 }
 
+/** «П.п. 2, 3 ст. 43» — підпункти чи пункти 2 і 3. «П.п. 2 п. 1», «п.п. 14.1.56» — зрозуміло: далі названо пункт або номер сам каже, де він. */
+function eitherDoubt(used) {
+  const k = used.findIndex((g, n) => g.either && !g.nums.every(isDotted) && !(used[n + 1]?.seg === g.seg && elemRank(used[n + 1].elem) === elemRank('пункт')));
+  return k >= 0 ? `«${EITHER_ABBR}» — це може бути і «підпункт», і «пункти»` : null;
+}
+
+/** «Пункту 1,2 статті 43» — однина, а після коми немає пробілу: пункти 1 і 2 чи пункт 1.2. */
+function commaDoubt(raw) {
+  const m = raw.match(/(?<!\p{L})(?:під)?(?:пункт|розділ)(?:у|і|ом)? ?((\d+),(\d+))(?![\d.,-])/iu);
+  return m ? `«${m[1]}» без пробілу після коми — це може бути ${m[2]} і ${m[3]} або ${m[2]}.${m[3]}` : null;
+}
+
 /** Чому номер елемента не можна прочитати однозначно (мовчазне «є» чи «немає» було б неправдою), або null. */
 function doubtOf(g) {
   if (g.span) return `проміжок «${g.span}» сервер не розгорнув`;
+  const lettered = g.nums.map((n) => n.match(LETTER_NUM)).find(Boolean);
+  if (lettered) return `у номері «${lettered[0]}» літера — можливо, це підпункт «${lettered[2].toLowerCase()}» пункту ${lettered[1]}`;
   // «Підпунктів 14.1.2-5», «пп. 14.1.2-5»: 14.1.2⁵ чи від 14.1.2 до 14.1.5; «підпунктів 14.1.1-1, 14.1.1-2» — лише маленькі цифри.
   const tails = g.plural || g.abbr || /^(?:під)?(?:пункт|розділ)и$/iu.test(g.elem) ? g.nums.filter(isDotted).map((n) => n.match(/^(.*\.)(\d+)[-‐](\d+)$/u)).filter(Boolean) : [];
   if (tails.length && tails.every(([, , a, b]) => Number(b) > Number(a))) {
@@ -1426,7 +1486,7 @@ const ALIAS_ABBR = /^(?=(?:[^\p{Lu}]*\p{Lu}){2})\p{Lu}\p{L}{1,6}$/u;
  * @param {string} input
  * @param {{codes?: Array<{nreg, title, status}>, annexes?: boolean, regulation?: boolean, unsure?: boolean}} opts — кодекси й Конституція з
  *   переліку документів (для назв у відмінках); annexes — «… і додатка до Закону» в ланцюжку елементів (elementsAnnex), regulation —
- *   Регламент КМУ за назвою, unsure — і згадки, акт яких визначити не можна (mention.unsure — чому), номери з крапкою («42.2») і «розд. IV»; усі три — для check_references.
+ *   Регламент КМУ за назвою, unsure — і згадки, акт яких визначити не можна (mention.unsure — чому), номери з крапкою («42.2»), «розд. IV» і записане без пробілів («п.42.2 ст.42»); усі три — для check_references.
  * @returns {{mentions: Array, selfRefs: Array, drafts: Array, euActs: Array, text: string, lineAt: (pos:number)=>number}}
  *   text — текст після prepareText (у його координатах start/end згадок), lineAt — номер рядка вихідного тексту за позицією в text
  *   mention: {kind, start, end, line, raw, issuer, date, num, title, minjust, elements, elementsRaw, anaphor, aliasOf?, codeCandidates?, gazette? — рік «Відомостей»}
