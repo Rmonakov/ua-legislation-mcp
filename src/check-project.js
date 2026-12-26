@@ -79,7 +79,7 @@ export const REPORT_FIELDS = {
     date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', placeWarnings: '«не певен, що це те місце» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
     unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', copies: 'перший рядок і позначки «за збереженою копією»',
   },
-  table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', pdfLike: '«скопійована з PDF»' },
+  table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', orphanMarks: '— («Виключити», «Рядок відсутній»: звіряти нічого)', pdfLike: '«скопійована з PDF»' },
   tableView: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»' },
   effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', stopKind: '«ліміт порталу»', limits: '—' },
   effectsView: {
