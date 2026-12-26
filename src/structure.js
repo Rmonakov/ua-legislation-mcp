@@ -147,15 +147,18 @@ function renumberSiblings(nodes, { tail = false } = {}) {
   }
 }
 
-/** Ідентифікатори eId після остаточної нумерації. */
-function assignEids(node, scopeEId) {
+/** Ідентифікатори eId після остаточної нумерації. Глава з номером, який є і в іншому розділі, — з усіма вищими елементами (path): «sec_II__chp_2». */
+function assignEids(node, scopeEId, chapters = descendantsOfType(node, 'chapter').map((c) => chapterKey(c.num)), path = scopeEId) {
   for (const c of node.children) {
-    const p = PREFIX[c.type];
-    if (isContainer(c.type) || c.type === 'article') c.eId = scopeEId ? `${scopeEId}__${p}_${c.num}` : `${p}_${c.num}`;
-    else c.eId = node.eId ? `${node.eId}__${p}_${c.num}` : `${p}_${c.num}`;
-    assignEids(c, scopeEId);
+    const own = `${PREFIX[c.type]}_${c.num}`;
+    const under = (base) => (base ? `${base}__${own}` : own);
+    const twin = c.type === 'chapter' && chapters.filter((k) => k === chapterKey(c.num)).length > 1;
+    if (twin) c.eId = under(path);
+    else c.eId = under(isContainer(c.type) || c.type === 'article' ? scopeEId : node.eId);
+    assignEids(c, scopeEId, chapters, under(path));
   }
 }
+const chapterKey = (num) => containerValue(num) ?? num;
 
 /**
  * Крапкові номери після відновлення надрядкових: останню частину («14.1.711» після «14.1.71» = 14.1.71¹) відновлюємо серед
@@ -684,9 +687,12 @@ function untitledArticles(lines) {
   return new Map(cand.filter((c) => whole || c.text.length >= 100).map((c) => [c.n, c]));
 }
 
+/** Римський номер, набраний українськими «І», «Х» («ІІ», «ІХ»), — латинськими. */
+const latinRoman = (num) => num.replace(/І/gu, 'I').replace(/Х/gu, 'X');
+
 /** Слово й номер заголовка: «Розділ II. Назва», «КНИГА ТРЕТЯ» → [рядок, слово, номер, назва] або null. */
 function containerParts(line) {
-  const t = line.replace(/^\p{L}+/u, cyrillicLook);
+  const t = line.replace(/^\p{L}+/u, cyrillicLook).replace(/^(\p{L}+\s+)([IVXLCDMІХ]+)(?=[.\s]|$)/u, (_, word, num) => word + latinRoman(num));
   const m = t.match(CONTAINER_RE);
   if (m) return m;
   const [, word, tens, unit, title] = t.match(ORD_CONTAINER_RE) || [];
@@ -1758,7 +1764,7 @@ function readNumber(words, k, type) {
   const quoted = w0.match(/^[«"„“']([^»"”“']+)[»"”“']?[,.;:]?$/);
   if (quoted) return { num: normalizeNum(quoted[1]), used: 1 };
   const w = stripPunct(w0);
-  if (/^[ivxlcdm]+$/i.test(w) && (type === 'section' || type === 'book' || type === 'subsection')) return { num: w.toUpperCase(), used: 1 };
+  if (/^[ivxlcdm]+$/i.test(latinRoman(w)) && ['book', 'section', 'subsection', 'chapter'].includes(type)) return { num: latinRoman(w).toUpperCase(), used: 1 };
   // «23», «23-1», «23¹», «172-1-1», «172¹⁻¹», «13-А»; крапкові «73.3.1», «19¹.1».
   if (/^\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*(?:\.\d+(?:[-‐-―]\d+|⁻?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)*)*(?:-[а-яґєіїa-z])?$/i.test(w)) return { num: normalizeNum(w), used: 1 };
   if (/^[а-щьюяєіїґ]$/i.test(w)) return { num: w.toLowerCase(), used: 1 };
@@ -2151,7 +2157,11 @@ function findChild(node, step) {
   // «32¹» = «32-1», а портал пише «321»; якщо номер не вдалося відновити (останній у переліку) — шукаємо злитий.
   if (!found.length && /^\d+(-\d+)+$/.test(want)) found = all.filter((c) => normalizeNum(c.num) === want.replace(/-/g, ''));
   // «Розділ перший книги третьої», «розділ 1» — це «Розділ I»; «книга III» — «КНИГА ТРЕТЯ».
-  if (!found.length && isContainer(step.type)) found = all.filter((c) => containerValue(c.num) != null && containerValue(c.num) === containerValue(want));
+  // Глави нумерують у кожному розділі заново: «Глава II» в одному й «Глава 2» в іншому — обидві, котру названо, вирішить решта посилання.
+  if ((!found.length && isContainer(step.type)) || step.type === 'chapter') {
+    const same = all.filter((c) => containerValue(c.num) != null && containerValue(c.num) === containerValue(want));
+    if (same.length) found = same;
+  }
   // Портал іноді лишає і виключену статтю, і нову з тим самим номером: «Стаття 163. {Статтю 163 виключено…}».
   if (found.length > 1) {
     const live = found.filter((c) => !isDeletedStub(c));

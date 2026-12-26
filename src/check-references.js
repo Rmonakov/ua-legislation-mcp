@@ -8,7 +8,7 @@ import { RadaError, retryInBudget } from './rada-client.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { containerValue, descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -352,9 +352,6 @@ function lostSupNote(doc, ref, { title, digits = [], error }) {
 const LAW_KINDS = ['law', 'code', 'constitution'];
 const DIVISIONS = { book: 'книги', section: 'розділи', subsection: 'підрозділи', chapter: 'глави', paragraph: 'параграфи' };
 
-/** «Глави II» → «глави 2»: locate знаходить за таким номером і «Главу 2», і «Главу II», а римського номера глави в посиланні не читає. */
-const chapterNum = (ref) => ref.replace(/(?<=(?<!\p{L})глав\p{L}* )[IVXL]+(?!\p{L})/u, (n) => containerValue(n) ?? n);
-
 /**
  * Акта з такою датою й номером немає, а за датою знайдено інший: чого в ньому немає, може бути в потрібному → {unclear, error} або null.
  * Реквізити — там, де введено скорочення «(далі – Порядок)» чи названо «зазначену постанову» (як у resolveAll).
@@ -515,8 +512,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
             continue;
           }
-          row.elements = row.m.elements.map((written) => {
-            const ref = chapterNum(written);
+          row.elements = row.m.elements.map((ref) => {
             const loc = locate(doc, ref, { title });
             // «14.1.167. виключено;» — рядок лишився, а підпункту немає; немає і його «абзацу першого».
             const stub = loc.found && (loc.node.type === 'subpara' ? loc.node.parent : loc.node);
