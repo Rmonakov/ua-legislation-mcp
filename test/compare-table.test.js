@@ -8,6 +8,7 @@ import path from 'node:path';
 import { applyAll, parseInstructions } from '../src/amendments.js';
 import { compareBlock, parseTable } from '../src/compare-table.js';
 import { checkAmendments, reportText, reportView } from '../src/check-amendments.js';
+import { checkProject, projectText, projectView } from '../src/check-project.js';
 import { IndexStore } from '../src/index-store.js';
 import { locate, parseStructure } from '../src/structure.js';
 import { DOC_TXT, EXTRA_ACTS, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
@@ -449,4 +450,223 @@ test('check_amendments: таблиця без назви акта не звір�
   assert.ok(v.unresolvedActs.length >= 1, 'другий акт не визначено');
   assert.equal(v.table.blocks.length, 0);
   assert.doesNotMatch(reportText(v), /таблицю звірено з актом, який змінює проєкт/);
+});
+
+// ─── Написи навпроти виключеного й нового положення (#242) ─────────────────
+// Вигаданий порядок; проєкт виключає пункт 3 і абзац другий пункту 4 та додає пункт 6.
+const KMU_21 = 'постановою Кабінету Міністрів України від 1 лютого 2020 р. № 21';
+const P = {
+  1: '1. Облік мостів веде вигадана громада.',
+  2: '2. Комісія може виключити заявника з реєстру.',
+  3: '3. Мости фарбують двічі на вигаданий рік.',
+  4: '4. Вигадану стежку прибирають щотижня:',
+  '4a': 'узимку її посипають вигаданим піском.',
+  5: '5. Якщо відомості про міст відсутні, облік не ведуть.',
+  6: '6. Громада звітує про стан вигаданих мостів щороку.',
+};
+const ORDER_21 = ['КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'від 1 лютого 2020 р. № 21', 'Київ', 'Деякі питання вигаданого обліку мостів', 'Кабінет Міністрів України постановляє:',
+  '1. Затвердити Порядок, що додається.', "Прем'єр-міністр України", 'І. ПЕТРЕНКО', 'ЗАТВЕРДЖЕНО', 'постановою Кабінету Міністрів України', 'від 1 лютого 2020 р. № 21', 'ПОРЯДОК', 'вигаданого обліку мостів',
+  P[1], P[2], P[3], P[4], P['4a'], P[5]].join('\r\n');
+const HEAD_21 = `Порядок вигаданого обліку мостів, затверджений ${KMU_21}`;
+const CHANGES_21 = [`1. У Порядку вигаданого обліку мостів, затвердженому ${KMU_21}:`, '1) пункт 3 виключити;', '2) абзац другий пункту 4 виключити;', '3) доповнити пунктом 6 такого змісту:', `«${P[6]}».`].join('\n');
+const [GONE, NEW] = ['Положення виключено', 'Положення відсутнє']; // написи, які сервер знав і раніше
+
+const wordTable = ({ gone = GONE, none = NEW, rows = {} } = {}) => [HEAD_21, ...[
+  `${P[1]}\t${P[1]}`, `${P[2]}\t${P[2]}`, `${P[3]}\t${gone}`, `${P[4]}\t${P[4]}`, `${P['4a']}\t${gone}`, `${P[5]}\t${P[5]}`, `${none}\t${P[6]}`,
+].map((r, k) => rows[k + 1] ?? r)].join('\n');
+/** Та сама таблиця з PDF: клітинки одна за одною, абзаци розірвано на рядки по чотири слова. */
+const pdfTable = ({ gone = GONE, none = NEW, p2 = P[2], glued = '', p6 = P[6] } = {}) => {
+  const wrap = (t) => t.match(/\S+(?:\s+\S+){0,3}/g);
+  return [HEAD_21, ...[P[1], P[1], p2, p2, P[3]].flatMap(wrap), gone, ...[P[4], P[4], P['4a']].flatMap(wrap), gone, ...[P[5], P[5]].flatMap(wrap), ...(glued ? `${glued} ${wrap(p6).join('\n')}` : [none, ...wrap(p6)].join('\n')).split('\n')].join('\n');
+};
+/** Обидва інструменти на тій самій таблиці: повні відповіді та блок таблиці. */
+async function checkTable(table, text = CHANGES_21, act = ORDER_21) {
+  const index = new IndexStore(null, { cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-tbl-')), indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251([DOC_TXT, '9000021\t21-2020-п\tДеякі питання вигаданого обліку мостів\t5\t2\t2:20200201:21\t\t1\t20200201'].join('\r\n')));
+  const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+  const card = { nreg: '21-2020-п', nazva: 'Деякі питання вигаданого обліку мостів', status: 5, orgdat: 20200201, orgnum: '21', poddat: 20200201, types: '2', org: 2, eds: [{ datred: 20200201 }] };
+  const client = { peekCard: () => null, hasText: () => true, getCard: async () => card, getText: async (n, ed) => ({ text: act, edition: String(ed), card }) };
+  const args = { text, table, client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } };
+  const v = reportView(await checkAmendments(args));
+  const p = projectView(await checkProject({ ...args, links: null }));
+  return { amendments: reportText(v), project: projectText(p), block: v.table.blocks[0], fix: p.fix };
+}
+const answers = ({ amendments, project }) => ({ amendments, project });
+
+const GONE_MARKS = ['Виключити', 'Виключити.', 'виключити;', 'ВИКЛЮЧИТИ', 'Виключається', 'Норму виключено', 'Норма виключається', 'Норму виключити', 'Пункт 3 виключається', 'Пункт 3 виключити', 'Абзац другий виключити',
+  'Абзац другий пункту 4 виключити', 'Пункти 3, 5 і 7–9 виключено', 'Підпункт «а» пункту 3 виключено', 'Частину першу статті 5¹ виключити', 'Позицію виключено', 'Рядок 4 виключити', 'Додаток 2 виключено', 'Розділ II виключити',
+  'Виключити пункт 3', 'Абзац пропонується виключити', 'Вилучити', 'Підпункт вилучено', '(виключено)', '- (виключено)', '3. Виключити', '3) виключити;', '3⁻¹. Виключити'];
+const NEW_MARKS = ['Пункт 6 відсутній', 'Пункт 6 відсутній.', 'Рядок відсутній', 'Абзац другий відсутній', 'Частина відсутня', 'Частина друга статті 5 відсутня', 'Позиція відсутня', 'Розділ відсутній', 'Глава відсутня', 'Додаток відсутній',
+  'Примітка відсутня', 'Відсутній абзац', 'Відсутня норма', 'Відсутні абзаци', 'Відсутній пункт 6', '6. Відсутній', '- відсутній'];
+
+test('написи про виключене й нове положення в таблиці з Word: відповідь та сама, що з «Положення виключено» і «Положення відсутнє»', async () => {
+  const known = await checkTable(wordTable());
+  assert.deepEqual([known.block.checked, known.block.matched, known.block.items.length], [11, 11, 0]);
+  assert.match(known.amendments, /розбіжностей: 0/u);
+  for (const gone of GONE_MARKS) assert.deepEqual(answers(await checkTable(wordTable({ gone }))), answers(known), gone);
+  for (const none of NEW_MARKS) assert.deepEqual(answers(await checkTable(wordTable({ none }))), answers(known), none);
+  // Напис — один з абзаців клітинки (Word дає його окремим рядком без табуляції).
+  assert.deepEqual((await checkTable(wordTable({ rows: { 5: `${P['4a']}\t${P[4]}\nАбзац другий виключити` } }))).block.items, []);
+});
+
+test('ті самі написи в таблиці з PDF', async () => {
+  const known = await checkTable(pdfTable());
+  assert.deepEqual([known.block.noColumns, known.block.checked, known.block.matched], [true, 11, 11]);
+  for (const gone of GONE_MARKS) assert.deepEqual(answers(await checkTable(pdfTable({ gone }))), answers(known), gone);
+  for (const none of NEW_MARKS) assert.deepEqual(answers(await checkTable(pdfTable({ none }))), answers(known), none);
+});
+
+test('таблиця з PDF: напис, злитий з початком сусідньої клітинки, — не розбіжність, коли решта дослівно є в тексті', async () => {
+  const known = await checkTable(pdfTable());
+  for (const mark of ['Пункт 6 відсутній', 'Відсутній', 'Відсутня норма', 'Рядок відсутній']) {
+    const r = await checkTable(pdfTable({ glued: mark }));
+    assert.deepEqual([r.block.checked, r.block.items], [known.block.checked, []], mark);
+    // Решта інша, ніж у проєкті, — розбіжність лишається.
+    const wrong = await checkTable(pdfTable({ glued: mark, p6: P[6].replace('щороку', 'щомісяця') }));
+    assert.equal(wrong.block.items.length, 1, mark);
+    assert.match(wrong.block.items[0].text, /щомісяця/u, mark);
+  }
+  // Надрядковий номер, розірваний у PDF: «6 1 . …» — це пункт 6-1.
+  const [b] = parseTable(`${HEAD_21}\nВідсутній 6 1 . Громада лічить вигадані мости.`).blocks;
+  assert.deepEqual(compareBlock(b, P[1], `${P[1]}\n6-1. Громада лічить вигадані мости.`).items, []);
+  // Решта речення трапляється лише посередині абзацу акта — це не початок клітинки.
+  const [mid] = parseTable(`${HEAD_21}\nВиключити заявника з вигаданого реєстру мостів.`).blocks;
+  const act = 'Комісія може виключити заявника з вигаданого реєстру мостів.';
+  assert.equal(compareBlock(mid, act, act).items.length, 1);
+});
+
+test('«Виключити» там, де проєкт нічого не виключає, — та сама відповідь, що з «Положення виключено»', async () => {
+  for (const make of [(gone) => wordTable({ rows: { 1: `${P[1]}\t${gone}` } }), (gone) => pdfTable({ gone }).replace(P[1].match(/\S+(?:\s+\S+){0,3}/g).join('\n'), gone)]) {
+    assert.deepEqual(answers(await checkTable(make('Виключити'))), answers(await checkTable(make(GONE))));
+  }
+  // Проєкт замінює пункт 3, а не виключає: таблиця з «Виключити» не стає правильною мовчки інакше, ніж із «Положення виключено».
+  const text = CHANGES_21.replace('пункт 3 виключити', 'у пункті 3 слово «двічі» замінити словом «тричі»');
+  assert.deepEqual(answers(await checkTable(wordTable({ gone: 'Виключити' }), text)), answers(await checkTable(wordTable(), text)));
+});
+
+test('речення норми зі словами «виключити», «виключається», «відсутні» звіряється як звичайний текст', async () => {
+  const wrong = await checkTable(wordTable({ gone: 'Виключити', rows: { 2: `${P[2]}\tКомісія може виключити заявника.`, 6: `${P[5]}\t5. Якщо відомості відсутні, облік не ведуть.` } }));
+  assert.deepEqual(wrong.block.items.map((x) => [x.line, x.side, x.status]), [[3, 'right', 'differs'], [7, 'right', 'differs']]);
+  for (const text of ['Комісія виключається', 'Заявника виключити', 'Виключити заявника', 'Виключити заявника з реєстру.', 'Пункт 3 виключити з переліку', 'Відсутній заявник', 'Відсутність норми', 'Норма права відсутня', 'Рядок відсутній у формі', 'Не виключити', 'Виключно', 'Пункт 3 не виключається', 'Другий відсутній', 'Пункт 3 виключити пункт 4']) {
+    const { blocks: [b] } = parseTable(`${HEAD_21}\n${P[3]}\t${text}`);
+    assert.deepEqual(b.paras.map((p) => p.text), [P[3], text], text);
+    assert.ok(!b.marks?.length, text);
+  }
+});
+
+test('таблиця з PDF: рядок «виключити» посеред речення — частина речення, а не напис', async () => {
+  const lines = (...rows) => parseTable([HEAD_21, ...rows].join('\n')).blocks[0];
+  for (const [rows, want] of [
+    [['2. Комісія може заявника з реєстру', 'виключити', 'за рішенням громади.'], ['2. Комісія може заявника з реєстру виключити за рішенням громади.']],
+    [['2. Комісія може заявника з реєстру', 'виключити.', '3. Мости фарбують.'], ['2. Комісія може заявника з реєстру виключити.', '3. Мости фарбують.']],
+    [['Виключити', 'заявника з реєстру може лише Комісія.'], ['Виключити заявника з реєстру може лише Комісія.']],
+  ]) {
+    const b = lines(...rows);
+    assert.deepEqual([b.paras.map((p) => p.text), b.marks], [want, []], rows.join(' / '));
+  }
+  // Після незакінченої клітинки напис — з великої літери; далі — нова клітинка.
+  const b = lines('Вигаданий перелік мостів без крапки', 'Виключити', 'Інший абзац про стежки.');
+  assert.deepEqual([b.paras.map((p) => p.text), b.marks.map((p) => p.text)], [['Вигаданий перелік мостів без крапки', 'Інший абзац про стежки.'], ['Виключити']]);
+  const p2 = '2. Комісія не може виключити заявника з реєстру.';
+  assert.ok((await checkTable(pdfTable({ gone: 'Виключити', p2 }))).block.items.length >= 1);
+});
+
+test('в акті, який сам вносить зміни, абзац «пункт 7 виключити;» — текст, а не напис', async () => {
+  const act = ORDER_21.replace(P[4], '4. У вигаданих правилах:').replace(P['4a'], 'пункт 7 виключити;\r\nабзац третій пункту 8 виключити.');
+  const text = [`1. У Порядку вигаданого обліку мостів, затвердженому ${KMU_21}:`, '1) пункт 3 виключити.'].join('\n');
+  const table = (left, right) => [HEAD_21, `${P[3]}\tВиключити`, `4. У вигаданих правилах:\t4. У вигаданих правилах:`, `${left}\t${right}`].join('\n');
+  const same = await checkTable(table('пункт 7 виключити;', 'пункт 7 виключити;'), text, act);
+  assert.deepEqual([same.block.checked, same.block.matched], [5, 5]);
+  const wrong = await checkTable(table('пункт 9 виключити;', 'пункт 7 виключити;'), text, act);
+  assert.deepEqual(wrong.block.items.map((x) => [x.line, x.side, x.status]), [[4, 'left', 'differs']]);
+  assert.match(wrong.block.items[0].official, /пункт 7 виключити/u);
+});
+
+test('таблиця без назви акта: напис до першого абзацу не змінює відповіді', async () => {
+  const bare = (o) => wordTable(o).split('\n').slice(1).join('\n');
+  const known = await checkTable(bare());
+  assert.equal(known.block.implicit, true);
+  assert.deepEqual(answers(await checkTable(bare({ gone: 'Виключити', none: 'Пункт 6 відсутній' }))), answers(known));
+  const several = (gone) => `${gone}\n${P[1]}\t${P[1]}\n${HEAD_21}\n${P[3]}\t${gone}`;
+  assert.deepEqual(answers(await checkTable(several('Виключити'))), answers(await checkTable(several(GONE))));
+});
+
+/** Рядки таблиці під назвою вигаданого порядку проти тексту до й після змін: [рядок, колонка, стан]. */
+const rowsAgainst = (rows, before, after = before) => {
+  const r = compareBlock(parseTable([HEAD_21, ...rows].join('\n')).blocks[0], before, after);
+  return { ...r, found: r.items.map((x) => [x.line, x.side, x.status]) };
+};
+
+test('акт, який сам вносить зміни: помилкова команда в таблиці — розбіжність, а не напис', () => {
+  for (const [act, row, status] of [
+    ['виключити пункт 7;', 'виключити пункт 9;', 'differs'],
+    ['у пункті 7 абзац другий виключити;', 'пункт 7 абзац третій виключити;', 'differs'],
+    ['абзац четвертий пункту 6 виключити;', 'абзац другий пункту 4 виключити;', 'not_found'],
+    ['пункт 7 виключити;', 'підпункт 5 пункту 12 виключити;', 'not_found'],
+    ['розділ II виключити;', 'розділ III виключити;', 'differs'],
+    ['підпункт «б» виключити;', 'підпункт «в» виключити;', 'differs'],
+    ['підпункт б виключити;', 'підпункт в виключити;', 'differs'],
+    ['виключити з пункту 7 абзац другий;', 'виключити з пункту 7 абзац третій;', 'differs'],
+    ['1) норму виключити;', 'абзац другий пункту 4 виключити;', 'not_found'],
+    ['пункти 3, 5 і 7 виключити;', 'пункти 3, 5 і 8 виключити;', 'differs'],
+    ['пункт 7 виключається;', 'підпункт 5 пункту 12 виключається;', 'not_found'],
+    ['у пункті 7 слова «вигадані мости» виключити;', 'абзац другий пункту 4 виключити;', 'not_found'],
+  ]) {
+    assert.deepEqual(rowsAgainst([`${row}\t…`], `${P[1]}\n${act}`).found, [[2, 'left', status]], `ліва: ${row}`);
+    assert.deepEqual(rowsAgainst([`…\t${row}`], `${P[1]}\n${act}`).found, [[2, 'right', status]], `права: ${row}`);
+  }
+  // Права колонка: проєкт сам змінює команду, а в таблиці — інший номер.
+  assert.deepEqual(rowsAgainst(['виключити пункт 7;\tвиключити пункт 9;'], 'виключити пункт 7;', 'виключити пункт 8;').found, [[2, 'right', 'differs']]);
+  assert.deepEqual(rowsAgainst(['пункт 7 викласти в такій редакції:\tпідпункт 5 пункту 12 виключити;'], 'пункт 7 викласти в такій редакції:', 'пункт 8 виключити;').found, [[2, 'right', 'not_found']]);
+  // Навпроти звичайного абзацу і в такому акті — напис; голе «Виключити» — теж, хай і без лівої клітинки в рядку.
+  for (const mark of ['Виключити', '3) виключити;', 'Пункт 3 виключити', 'Норма виключається']) assert.deepEqual(rowsAgainst([`${P[1]}\t${mark}`], `${P[1]}\nпункт 7 виключити;`, 'пункт 7 виключити;').found, [], mark);
+  for (const mark of ['Виключити', '3) виключити;']) assert.deepEqual(rowsAgainst([`…\t${mark}`], 'пункт 7 виключити;').found, [], mark);
+});
+
+test('звичайний акт, де є слово «виключити» поруч із номером, — не акт про зміни: написи лишаються написами', () => {
+  for (const line of ['2) виключити заявника з реєстру;', 'Заявник, який порушив вимоги пункту 5, виключається з реєстру.', 'Комісія може виключити частину майна з переліку.', 'Комісія може виключити частину з переліку.', P[2]]) {
+    for (const mark of ['Пункт 3 виключити', 'Пункт 3 виключається', 'Норма виключається', 'Абзац другий виключити']) {
+      assert.deepEqual(rowsAgainst([`${P[3]}\t${mark}`], `${line}\n${P[3]}`, line).found, [], `${line} / ${mark}`);
+      assert.deepEqual(rowsAgainst([P[3], mark], `${line}\n${P[3]}`, line).found, [], `PDF: ${line} / ${mark}`);
+    }
+  }
+  // PDF: «3. Виключити» — початок речення, розірваного перед словом з великої літери.
+  const act = '3. Виключити Міністерство вигаданих справ з переліку.';
+  assert.deepEqual(rowsAgainst(['3. Виключити', 'Міністерство вигаданих справ', 'з переліку.'], act).items, []);
+});
+
+test('у колонці чинного тексту «виключити» — не напис: там буває лише «відсутній»', () => {
+  for (const text of ['Виключити', 'Пункт 3 виключити', 'Норма виключається', 'Норму виключити']) assert.deepEqual(rowsAgainst([`${text}\t${P[1]}`], P[1]).found, [[2, 'left', 'not_found']], text);
+  for (const text of ['Пункт 6 відсутній', 'Відсутня норма']) assert.deepEqual(rowsAgainst([`${text}\t${P[1]}`], P[1]).found, [], text);
+});
+
+test('слово в лапках і пункт переліку з іншим номером — текст, а не напис', () => {
+  assert.deepEqual(rowsAgainst(['«Виключено»;\t…'], 'позначка:\n«Вилучено»;').items.length, 1);
+  assert.deepEqual(rowsAgainst(['3) відсутні;\t…'], 'відомості:\n2) відсутні;').found, [[2, 'left', 'not_found']]);
+  assert.deepEqual(rowsAgainst(['3) відсутні.\t…'], 'відомості:\n2) відсутні;').found, [[2, 'left', 'not_found']]);
+  assert.deepEqual(rowsAgainst(['3) відсутні;\t…'], P[1]).found, []);
+  // В акті вже є примітка «Пункт 2 виключено.», а проєкт виключає ще один пункт: у таблиці — напис.
+  assert.deepEqual(rowsAgainst([`${P[1]}\tПункт 1 виключено.`], `${P[1]}\nПункт 2 виключено.`, 'Пункт 2 виключено.').found, []);
+  // PDF: останній рядок речення — слово в лапках.
+  const act = '5. У вигаданому реєстрі громада ставить позначку «Вилучено».';
+  const pdf = (word) => rowsAgainst(['5. У вигаданому реєстрі громада', 'ставить позначку', `«${word}».`], act);
+  assert.deepEqual([pdf('Вилучено').matched, pdf('Вилучено').items], [1, []]);
+  assert.deepEqual(pdf('Виключено').found, [[2, 'unknown', 'differs']]);
+  assert.deepEqual(rowsAgainst(['Ставлять позначку', '«Відсутній».'], 'Ставлять позначку «Відсутній».').items, []);
+});
+
+test('таблиця з PDF: після напису без крапки сусідня клітинка починається з малої літери', () => {
+  const rows = (last) => ['Виключити', 'узимку її посипають', last];
+  assert.deepEqual(rowsAgainst(rows('вигаданим піском.'), P['4a']).items, []);
+  assert.equal(rowsAgainst(rows('вигаданою сіллю.'), P['4a']).items.length, 1);
+  // Обрізаний абзац, коротший за 20 символів, — не доказ, що решта збігається.
+  assert.equal(rowsAgainst(['Відсутній узимку її.'], 'узимку її. Далі вигаданий текст.').items.length, 1);
+});
+
+test('таблиця без назви акта, де всі рядки — команди акта про зміни, звіряється', async () => {
+  const act = ORDER_21.replace(P[4], '4. У вигаданих правилах:').replace(P['4a'], 'пункт 7 виключити;');
+  const text = [`1. У Порядку вигаданого обліку мостів, затвердженому ${KMU_21}:`, '1) у пункті 4 слова «пункт 7» замінити словами «пункт 8».'].join('\n');
+  const { block } = await checkTable('пункт 7 виключити;\tпункт 9 виключити;', text, act);
+  assert.equal(block.implicit, true);
+  assert.deepEqual(block.items.map((x) => x.side), ['right']);
 });

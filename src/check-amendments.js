@@ -113,7 +113,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   if (tbl && !tbl.blocks.length && tbl.orphanParas.length && changed.length === 1 && !unresolvedActs.size) {
     const a = changed[0];
     const atts = [...new Set(a.list.map((ins) => JSON.stringify(ins.attachment ?? null)))];
-    const b = { heading: a.doc.title, line: tbl.orphanParas[0].line, implicit: true, pdf: tbl.pdfLike, attachment: atts.length === 1 ? JSON.parse(atts[0]) : null, wholeAct: atts.length !== 1, paras: tbl.orphanParas, nreg: a.nreg, unsure: unbound.length > 0 };
+    const b = { heading: a.doc.title, line: tbl.orphanParas[0].line, implicit: true, pdf: tbl.pdfLike, attachment: atts.length === 1 ? JSON.parse(atts[0]) : null, wholeAct: atts.length !== 1, paras: tbl.orphanParas, marks: tbl.orphanMarks, nreg: a.nreg, unsure: unbound.length > 0 };
     tbl.blocks.push(b);
     tbl.orphans = 0;
     (a.blocks ||= []).push(b);
