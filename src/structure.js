@@ -147,14 +147,15 @@ function renumberSiblings(nodes, { tail = false } = {}) {
   }
 }
 
-/** Ідентифікатори eId після остаточної нумерації. Глава з номером, який є і в іншому розділі, — з ідентифікатором свого розділу: «sec_II__chp_2». */
-function assignEids(node, scopeEId, chapters = descendantsOfType(node, 'chapter').map((c) => chapterKey(c.num))) {
+/** Ідентифікатори eId після остаточної нумерації. Глава з номером, який є і в іншому розділі, — з усіма вищими елементами (path): «sec_II__chp_2». */
+function assignEids(node, scopeEId, chapters = descendantsOfType(node, 'chapter').map((c) => chapterKey(c.num)), path = scopeEId) {
   for (const c of node.children) {
-    const p = PREFIX[c.type];
+    const own = `${PREFIX[c.type]}_${c.num}`;
+    const under = (base) => (base ? `${base}__${own}` : own);
     const twin = c.type === 'chapter' && chapters.filter((k) => k === chapterKey(c.num)).length > 1;
-    const base = (isContainer(c.type) || c.type === 'article') && !twin ? scopeEId : node.eId;
-    c.eId = base ? `${base}__${p}_${c.num}` : `${p}_${c.num}`;
-    assignEids(c, scopeEId, chapters);
+    if (twin) c.eId = under(path);
+    else c.eId = under(isContainer(c.type) || c.type === 'article' ? scopeEId : node.eId);
+    assignEids(c, scopeEId, chapters, under(path));
   }
 }
 const chapterKey = (num) => containerValue(num) ?? num;

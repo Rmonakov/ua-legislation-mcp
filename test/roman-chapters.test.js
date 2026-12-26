@@ -110,6 +110,9 @@ test('однойменні глави різних розділів мають �
       assert.equal(locate(d, r.eId).path, r.path);
     }
   }
+  // Підрозділи теж нумеровано заново.
+  const deep = parseStructure([...HEAD, 'Розділ I', 'ЗАГАЛЬНІ ПОЛОЖЕННЯ', 'Підрозділ 1', 'ОСНОВИ', ...chapter('1', 'Мости', 1), 'Розділ II', 'ОБЛІК', 'Підрозділ 1', 'ЖУРНАЛИ', ...chapter('1', 'Книги', 2)].join('\n'));
+  assert.deepEqual(['I', 'II'].map((s) => at(`глава 1 підрозділу 1 розділу ${s}`, deep)), ['sec_I__subsec_1__chp_1', 'sec_II__subsec_1__chp_1']);
   // Глава з таким номером одна — ідентифікатор, як був.
   assert.equal(at('глава III'), 'chp_III');
   const sup = parseStructure([...HEAD, 'Розділ I', 'ЗАГАЛЬНІ ПОЛОЖЕННЯ', ...chapter('1', 'Мости', 1), ...chapter('1-1', 'Стежки', 2), ...chapter('2', 'Книги', 3), ...chapter('2-1', 'Звіти', 4)].join('\n'));

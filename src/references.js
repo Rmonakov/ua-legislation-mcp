@@ -224,11 +224,13 @@ const stripEdge = (t) => t.replace(/^[(\[]+/, '').replace(/[,;:)\]]+$/, '');
 
 // Записане без пробілів (#243): «п.42.2 ст.42», «пунктів 42.1,42.2», «пункту42.2», «п.42.2ст.42». Слово ділимо, лише коли воно цілком — назви
 // елементів і номери («ст.42.ua», «т.п.42» — ні), а перелік через кому — лише після назви елемента («смугою 3,5 ГГц» — ні).
-const GLUED_ELEM = '(?:(?:[Пп]ідрозд|[Рр]озд|[Пп]ідп|[Пп]п|[Пп]\\.п|[Аа]бз|[Сс]т\\.ст|[Сс]т|[Гг]л|[Чч]\\.ч|[Чч]|[Пп])\\.|§{1,2}|(?:(?:[Пп]ід)?(?:[Пп]ункт|[Рр]озділ)|[Сс]татт|[Сс]тате|[Чч]астин|[Аа]бзац|[Гг]лав|[Пп]араграф)\\p{L}{0,4})';
+const GLUED_ABBR = '(?:[Пп]ідрозд|[Рр]озд|[Пп]ідп|[Пп]п|[Пп]\\.п|[Аа]бз|[Сс]т\\.ст|[Сс]т|[Гг]л|[Чч]\\.ч|[Чч]|[Пп])\\.';
+const GLUED_ELEM = `(?:${GLUED_ABBR}|§{1,2}|(?:(?:[Пп]ід)?(?:[Пп]ункт|[Рр]озділ)|[Сс]татт|[Сс]тате|[Чч]астин|[Аа]бзац|[Гг]лав|[Пп]араграф)\\p{Ll}{0,4})`;
 const GLUED_NUM = `(?:\\d[.–—${NUM_CHARS}]*(?:[а-щьюяєіїґ](?![\\p{L}.]))?|[IVXLІХ]+|[«"„“]\\p{L}(?:-\\d+)?[»"”“])`;
 const GLUED_RUN = new RegExp(`^${GLUED_ELEM}?${GLUED_NUM}(?:,${GLUED_ELEM}?${GLUED_NUM}|${GLUED_ELEM}${GLUED_NUM})*(?:,?${GLUED_ELEM})?$`, 'u'); // без «і» у прапорцях: «статті» — не «статт І»
 const GLUED_PART = new RegExp(`${GLUED_ELEM}(?=$|${GLUED_NUM})|${GLUED_NUM}`, 'gu');
 const GLUED_LEAD = new RegExp(`^${GLUED_ELEM}(?=$|${GLUED_NUM})`, 'u');
+const GLUED_LETTER = new RegExp(`^[(\\[]*${GLUED_ABBR}(?=[а-щьюяєіїґ]\\)[,;]?$)`, 'u'); // «пп.а)»; «пунктами)» — не «пунктам и)»
 // «2023 р., № 41, ст.2204», «2004, N 40-41, 42, ст.492» — стаття видання, де акт опубліковано, а не акта. «Наказу … 2023 р. № 41, ст.42 Кодексу» — ні.
 const PUBLISHED_BEFORE = /(?:19|20)\d{2}(?:\s*(?:р\.|року))?\s*,\s*(?:№|N)\s*\d(?:[\s\d,№N–—-]|\([^()]*\))*,\s*$/u;
 
@@ -240,7 +242,8 @@ function spaceGlued(s) {
     const core = stripEdge(m[0]);
     const lead = GLUED_LEAD.test(core);
     const run = GLUED_RUN.test(core);
-    if (lead && PUBLISHED_BEFORE.test(s.slice(0, m.index))) continue;
+    const letter = m[0].match(GLUED_LETTER);
+    if (letter) gaps.push(m.index + letter[0].length);
     if (run && (lead || list)) {
       const from = m.index + m[0].indexOf(core);
       for (const x of core.matchAll(GLUED_PART)) if (x.index) gaps.push(from + x.index);
@@ -280,7 +283,7 @@ function isAbove(b, a) {
 }
 
 // «Підпункт 4.2-а» — мабуть, підпункт «а» пункту 4.2, а може, й номер із літерою: не перевіряємо, а просимо звірити (doubtOf).
-const LETTER_NUM = /^([1-9]\d{0,3}(?:\.[1-9]\d{0,3})+)-?([а-щьюяєіїґ])$/iu;
+const LETTER_NUM = /^([1-9]\d{0,3}(?:\.[1-9]\d{0,3})+)[-.]?([а-щьюяєіїґ])$/iu;
 
 /**
  * Номер із крапкою ({num}) або проміжок: «42.2–42.4», «42.2-42.4», «14¹.1-14¹.2», «14.1.2–5» → {list}; не вдалося розгорнути («2.1–3.4») → {span}.
@@ -664,6 +667,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       else if (i >= 0 && !/,$/u.test(tokens[i].t)) inAnnex = true;
     }
   }
+  const last = i;
   // Ланцюжок справа наліво: номери, сполучники, назви елементів; назви розділів у лапках пропускаємо.
   const chain = [];
   for (; i >= 0; i--) {
@@ -814,7 +818,8 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   if (unsure) {
     // «Ч. ІІ ст. 43» — частина 2; а «пункт ІІ», «стаття ІІ» — чи так названо в акті, чи це розділ, не видно.
     for (const g of used) if (/^частин/iu.test(g.elem)) g.nums = g.nums.map((n) => (isRoman(n) && romanValue(n) ? String(romanValue(n)) : n));
-    const why = used.map(doubtOf).find(Boolean) || eitherDoubt(used) || commaDoubt(raw);
+    const lead = pre.slice(0, tokens[used[0].idx].at);
+    const why = used.map(doubtOf).find(Boolean) || eitherDoubt(used) || commaDoubt(raw) || (/,$/u.test(tokens[last].t) && whoseDoubt(lead, endsAct));
     if (why) {
       const ref = used.map((g) => `${g.elem} ${g.nums.join(', ')}`).join(' ');
       // Назва документа лишається: за нею «(далі – Порядок)» знає, про який із кількох порядків постанови йдеться.
@@ -910,6 +915,16 @@ function eitherDoubt(used) {
 function commaDoubt(raw) {
   const m = raw.match(/(?<!\p{L})(?:під)?(?:пункт|розділ)(?:у|і|ом)? ?((\d+),(\d+))(?![\d.,-])/iu);
   return m ? `«${m[1]}» без пробілу після коми — це може бути ${m[2]} і ${m[3]} або ${m[2]}.${m[3]}` : null;
+}
+
+/**
+ * «Конституції України, ст. 92, Закону …», «… 2020 р., № 41, ст. 42, Кодексу …»: елемент у комах між двома актами — частіше попереднього акта чи
+ * видання, де його опубліковано, а не наступного. lead — усе перед елементом.
+ */
+function whoseDoubt(lead, endsAct) {
+  const before = lead.replace(/[\s,]+$/u, '');
+  if (!PUBLISHED_BEFORE.test(lead) && !ACT_END.test(before) && !ALIAS_ABBR.test(before.match(/\S*$/u)[0]) && !endsAct(before.length)) return null;
+  return 'чия це стаття чи пункт, не видно: елемент стоїть у комах між двома актами — може стосуватися попереднього акта чи видання, де його опубліковано';
 }
 
 /** Чому номер елемента не можна прочитати однозначно (мовчазне «є» чи «немає» було б неправдою), або null. */
