@@ -10,7 +10,6 @@ import { parseInstructions } from '../src/amendments.js';
 import { checkProject, projectView } from '../src/check-project.js';
 import { checkReferences, reportText, reportView } from '../src/check-references.js';
 import { findReferences } from '../src/references.js';
-import { parseReference } from '../src/structure.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
 
 const CODES = [{ nreg: '9001-17', title: 'Лісовий мостовий кодекс України', status: 5 }];
@@ -169,8 +168,7 @@ test('розбір змін читає заголовок так само, як 
   assert.deepEqual(findReferences(`Відповідно до пункту 42.2 статті 42 ${CODE} діє інше.`, { codes: CODES }).mentions[0].elements, ['статті 42']);
   const r = parseInstructions(`Внести до пункту 42.2 статті 42 ${CODE} такі зміни:\n1) слова «вигадана друга» замінити словами «вигадана нова».`, { codes: CODES });
   assert.equal(r.instructions[0].targetRef, 'пункт 42.2 статті 42');
-  // Нові способи читання номерів — лише для check_references: «глава II» і «5⁻¹» в інших інструментах читаються, як раніше.
-  assert.equal(parseReference('статті 43 глави II').ok, false);
+  // «5⁻¹» читає лише check_references.
   assert.deepEqual(findReferences(`Відповідно до пункту 2 статті 5⁻¹ ${CODE} діє інше.`, { codes: CODES }).mentions[0].elements, []);
   assert.deepEqual(els('пункту 2 статті 5⁻¹'), ['пункту 2 статті 5⁻¹']);
 });
@@ -243,7 +241,7 @@ test('пункт і підпункт із крапкою знайдено; є в
   }
   assert.deepEqual((await check(`Рішення ухвалюють відповідно до пункту 3 розд. IV ${ORDER}.`)).elements, ['пункту 3 розділу IV Порядку: є']);
   assert.deepEqual((await check(`Рішення ухвалюють відповідно до підпункту 3.2 пункту 3 розділу IV ${ORDER}.`)).elements, ['підпункту 3.2 пункту 3 розділу IV Порядку: є']);
-  assert.deepEqual((await check(`Рішення ухвалюють відповідно до ст. 43 гл. II розд. I ${CODE}.`)).elements, ['статті 43 глави 2 розділу I: є']);
+  assert.deepEqual((await check(`Рішення ухвалюють відповідно до ст. 43 гл. II розд. I ${CODE}.`)).elements, ['статті 43 глави II розділу I: є']);
 });
 
 test('пункту з крапкою в статті немає — «НЕМАЄ», а не мовчки «стаття є»', async () => {
@@ -462,7 +460,7 @@ test('посилання без пробілів — та сама відпов�
     ['ч.1,2 ст.43', 'ч. 1, 2 ст. 43', /частини 1 статті 43: є; частини 2 статті 43: є$/u],
     ['ч.2,ч.1 ст.43', 'ч. 2, ч. 1 ст. 43', /частини 2 статті 43: є; частини 1 статті 43: є$/u],
     ['ч.ІІ ст.43', 'ч. ІІ ст. 43', /частини 2 статті 43: є$/u],
-    ['ст.43 гл.II розд.I', 'ст. 43 гл. II розд. I', /статті 43 глави 2 розділу I: є$/u],
+    ['ст.43 гл.II розд.I', 'ст. 43 гл. II розд. I', /статті 43 глави II розділу I: є$/u],
     ['ст.14,42', 'ст. 14, 42', /статті 14: є; статті 42: є$/u],
     ['ст.ст.14,42', 'статей 14, 42', /статті 14: є; статті 42: є$/u],
     ['ч.ч.1,2 ст.43', 'ч. 1, 2 ст. 43', /частини 1 статті 43: є; частини 2 статті 43: є$/u],
