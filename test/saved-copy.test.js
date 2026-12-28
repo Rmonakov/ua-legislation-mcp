@@ -625,6 +625,43 @@ test('make_comparison_table і draft_amendments на копії: рядок пр
   await s.close();
 });
 
+test('make_comparison_table: текст зі збереженої копії — під «Складено…» з позначкою; акт, від якого є лише картка, — окремо', async () => {
+  const s = await worked([['get_act_text', { nreg: REG }], ['get_act_card', { nreg: LAW }]]);
+  fake.state.down = 500;
+  const t = await s.text('make_comparison_table', { text: `1. ${PROJECT.split('\n').slice(0, 2).join('\n').replace(/;$/, '.')}\n2. ${LAW_PROJECT}` });
+  const list = (head) => t.slice(t.indexOf(head)).split('\n\n')[0].split('\n').slice(1);
+  const made = list('\nСкладено з офіційного тексту'.trim());
+  assert.equal(made.length, 1, t);
+  assert.ok(made[0].startsWith(`• ${REG} — `) && made[0].includes(`(Чинний — ${MARK}); редакція від 11.10.2025: `), t);
+  const missing = list('Тексту не отримано — змін до цих актів у таблиці немає:');
+  assert.ok(missing[0].startsWith(`• ${LAW} — Про стандартизацію (Чинний — ${MARK}); Портал повернув помилку HTTP 500`) && missing[0].endsWith(`; редакція від 28.08.2025: ${LINK}`), t);
+  assert.match(missing[1], /^Докладніше \(1315-18\): .* Збереженого тексту цієї редакції на сервері немає\.$/);
+  await s.close();
+});
+
+test('make_comparison_table і check_amendments: копія застаріла або звірити її нема з чим — біля акта й кожної зміни причина коротка, повне пояснення з посиланням — один раз', async () => {
+  const cases = [
+    [{ docTxt: DOC_TXT.replace('1315-VII\t\t0\t20250828', '1315-VII\t\t0\t20261220') }, 'Портал Ради не відповідає, а збережена копія застаріла', `за переліком документів від ${TODAY} є новіша редакція — від 20.12.2026`],
+    [{ docTxt: DOC_TXT.replace('Про стандартизацію\t5\t', 'Про стандартизацію\t1\t') }, 'Портал Ради не відповідає, а статус акта розходиться', `за переліком документів від ${TODAY} — «Втратив чинність»`],
+  ];
+  for (const [state, brief, details] of cases) {
+    Object.assign(fake.state, { down: 0, docTxt: DOC_TXT, rTsv: R_TSV }, state);
+    const s = await worked([['get_act_card', { nreg: LAW }], ELEMENT]);
+    fake.state.down = 500;
+    const t = await s.text('make_comparison_table', { text: LAW_PROJECT });
+    const times = (part) => t.split(part).length - 1;
+    assert.ok(t.includes(`\nТаблицю не складено: сервер не отримав тексту акта ${LAW}: ${brief}.\n`), t);
+    assert.match(t, new RegExp(`^• ${LAW} — .*; ${brief}$`, 'm'));
+    assert.equal(times(`: не вдалося перевірити: ${brief}\n`), 2, t);
+    assert.equal(times(details), 1, t);
+    assert.ok(t.includes(`\nДокладніше (${LAW}): ${brief}: ${details}`), t);
+    const checked = await s.text('check_amendments', { text: LAW_PROJECT });
+    assert.match(checked, new RegExp(`^• ${LAW} — .*; не вдалося перевірити: ${brief}$`, 'm'));
+    assert.ok(checked.includes(details), checked);
+    await s.close();
+  }
+});
+
 test('портал поспіль не віддав двох карток — решту беремо з копій без запитів; тайм-аут — після першого; наступний виклик питає знову', async () => {
   const more = ['254к/96-вр', '2939-17'];
   fake.state.docTxt = DOC_TXT.replace('2939-VI\t\t0\t20240601', '2939-VI\t\t0\t20250808');

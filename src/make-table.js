@@ -4,11 +4,10 @@
 // і позначкою «Не складено автоматично». Колонки — як в офіційній формі (COLUMN_OLD / COLUMN_NEW з compare-table.js).
 
 import { findAttachment, nodeLines, toRef } from './amendments.js';
-import { checkAmendments } from './check-amendments.js';
+import { checkAmendments, noTextReason, unreadTail } from './check-amendments.js';
 import { COLUMN_NEW, COLUMN_OLD } from './compare-table.js';
 import { fmtDate, siteLink } from './format.js';
 import { KIND_LABEL } from './references.js';
-import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
 import { copiedAct, copiesLine, copyCount, copyMark, copyView, fullCopies } from './saved-copy.js';
 import { comparableText, displayNum, locate, nodePath } from './structure.js';
 
@@ -561,7 +560,9 @@ export function tableReportView(rep) {
     if (a?.table && r.status !== 'ok' && ins.op !== 'renumber' && !a.table.unplaced.includes(ins.n)) {
       notMade.push({ n: ins.n, line: ins.line, element: r.ref || r.path || (ins.target ? toRef(ins.target) : ''), label: r.label || r.status, problems: r.problems || [], ...copy });
     } else if (r.status !== 'ok') {
-      unplaced.push({ n: ins.n, line: ins.line, instruction: short(ins.raw, 200).replace(/[\s.;:,]+$/u, ''), label: r.label || r.status, problems: r.problems || [], notChecked: r.status === 'not_checked' });
+      // Тексту акта немає — зміну не перевірено, а не «не розпізнано». Акт, на який не вистачило часу, буде в наступному виклику.
+      const noText = a && !a.results && a.skipped !== 'time' && (a.error ? `не вдалося перевірити: ${noTextReason(a)}` : (r.problems || []).join('; '));
+      unplaced.push({ n: ins.n, line: ins.line, instruction: short(ins.raw, 200).replace(/[\s.;:,]+$/u, ''), label: r.label || r.status, problems: r.problems || [], notChecked: r.status === 'not_checked', ...(noText && { noText }) });
     }
   }
   for (const a of rep.acts.values()) {
@@ -574,8 +575,10 @@ export function tableReportView(rep) {
       edition: a.edition || null,
       link: a.edition ? siteLink(a.nreg, a.edition) : null,
       skipped: Boolean(a.skipped),
+      ...(a.skipped === 'time' && { late: true }),
       error: a.error || null,
       noEdition: Boolean(a.noEdition),
+      ...(!a.results && { noText: noTextReason(a) }),
       future: (a.future || []).filter((f) => !f.more).map((f) => ({
         edition: f.label,
         changed: f.changed.filter((e) => ids.has(e) || touched.has(e)).length,
@@ -615,7 +618,15 @@ export function tableReportText(v) {
   const out = v.copies ? [v.copies.line, ''] : [];
   out.push('ПОРІВНЯЛЬНА ТАБЛИЦЯ', `до проєкту ${v.title ? v.title.replace(/^проєкту\s+/iu, '') : 'акта'}`, '');
   const rows = v.blocks.reduce((s, b) => s + b.rows.length, 0);
-  if (!rows) {
+  const made = v.acts.filter((a) => !a.noText);
+  const missing = v.acts.filter((a) => a.noText);
+  const unread = v.unplaced.filter((x) => x.noText);
+  const other = v.unplaced.filter((x) => !x.notChecked && !x.noText);
+  if (!rows && missing.length) {
+    // Акти, яких після відмови вже не питали, — з тієї самої причини, що й той, на якому портал відмовив.
+    const why = [...new Set(missing.filter((a) => !a.skipped || a.late).map((a) => a.noText))].join('; ');
+    out.push(`Таблицю не складено: сервер не отримав тексту ${missing.length > 1 ? 'актів' : 'акта'} ${missing.map((a) => a.nreg).join(', ')}: ${why}.${other.length ? ' Решту змін сервер застосувати не зміг — причини нижче.' : ''}`);
+  } else if (!rows) {
     out.push('Таблицю не складено: у тексті немає змін, які сервер зміг застосувати до офіційного тексту.');
   } else {
     out.push(`| ${COLUMN_OLD} | ${COLUMN_NEW} |`, '|---|---|');
@@ -624,11 +635,15 @@ export function tableReportText(v) {
       for (const r of b.rows) out.push(`| ${cellOf(r.left)} | ${cellOf(r.right)} |`);
     }
   }
-  // Актів не визначено — переліку джерел немає (інакше під заголовком порожньо).
-  if (v.acts.length) out.push('', `Складено з офіційного тексту (портал відкритих даних ВРУ, data.rada.gov.ua)${v.date ? `, редакції, чинні на ${fmtDate(v.date)}` : ''}:`);
-  for (const a of v.acts) {
-    const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося отримати текст: ${a.error}` : 'редакції на дату немає';
-    out.push(`• ${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}; ${ed}`);
+  const actLine = (a, ...rest) => `• ${[`${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}`, ...rest, ...(a.edition ? [`редакція від ${fmtDate(a.edition)}: ${a.link}`] : [])].join('; ')}`;
+  // Жодного тексту не отримано (чи актів не визначено) — переліку джерел немає.
+  if (made.length) out.push('', `Складено з офіційного тексту (портал відкритих даних ВРУ, data.rada.gov.ua)${v.date ? `, редакції, чинні на ${fmtDate(v.date)}` : ''}:`, ...made.map((a) => actLine(a)));
+  if (missing.length) {
+    out.push('', 'Тексту не отримано — змін до цих актів у таблиці немає:', ...missing.map((a) => actLine(a, a.noText)));
+    // Повне пояснення (скільки чекати, що робити) — один раз, а не біля кожного акта й кожної зміни.
+    const full = new Map();
+    for (const a of missing) if (a.error && a.error.replace(/\.$/, '') !== a.noText) full.set(a.error, [...(full.get(a.error) || []), a.nreg]);
+    for (const [message, nregs] of full) out.push(`Докладніше (${nregs.join(', ')}): ${message}`);
   }
   out.push('', `Змін у тексті: ${v.total}; застосовано й показано в таблиці: ${v.applied}${copyCount(v.copies?.applied)}.`);
   if (v.notMade.length) {
@@ -646,12 +661,12 @@ export function tableReportText(v) {
     out.push('', 'Застосовано, але перевірте (зауваження сервера до цих змін):');
     for (const x of v.remarks) out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${short(x.problems.join('; '), 240)}${copyMark(x.copy)}`);
   }
-  const notChecked = v.unplaced.filter((x) => x.notChecked);
+  if (unread.length) out.push('', 'Не перевірено, бо немає тексту акта:', ...unread.map((x) => `• рядок ${x.line} — ${x.instruction}: ${x.noText}`));
   // Зміни до невизначеного акта — один раз, у рядку «Акт не визначено» нижче.
-  const other = v.unplaced.filter((x) => !x.notChecked && !/^акт не визначено:/u.test(x.problems[0] || ''));
-  if (other.length) {
+  const byHand = other.filter((x) => !/^акт не визначено:/u.test(x.problems[0] || ''));
+  if (byHand.length) {
     out.push('', 'До таблиці не увійшли (не розпізнано чи не перевіряється автоматично — допишіть вручну):');
-    for (const x of other) out.push(`• рядок ${x.line} — ${x.instruction}: ${short(x.problems.join('; ') || x.label, 240)}`);
+    for (const x of byHand) out.push(`• рядок ${x.line} — ${x.instruction}: ${short(x.problems.join('; ') || x.label, 240)}`);
   }
   for (const u of v.unresolvedActs) {
     out.push('', `Акт не визначено — «${short(u.act, 160)}»: ${u.reason}.${u.candidates.length ? ` Можливо: ${u.candidates.join('; ')}.` : ''} Зміни № ${u.instructions.join(', ')} до таблиці не увійшли.`);
@@ -665,11 +680,7 @@ export function tableReportText(v) {
   if (futErr.length || v.acts.some((a) => a.moreFuture)) {
     out.push('', `Майбутні редакції, які не перевірено: ${[...futErr, ...v.acts.filter((a) => a.moreFuture).map((a) => `${a.nreg}: є ще пізніші редакції — дивіться get_act_card`)].join('; ')}.`);
   }
-  if ((notChecked.length || v.acts.some((a) => a.skipped)) && saysRefused(out.join('\n'))) {
-    out.push('', `Частину актів не опрацьовано: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`);
-  } else if (notChecked.length || v.acts.some((a) => a.skipped)) {
-    out.push('', 'Частину актів не опрацьовано в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте make_comparison_table ще раз з тим самим текстом — уже отримане береться з кешу.');
-  }
+  if (v.acts.some((a) => a.skipped)) out.push(...unreadTail(v.acts, { done: 'опрацьовано', tool: 'make_comparison_table', said: out.join('\n') }));
   out.push(
     '',
     `Ліва колонка — офіційний текст зазначеної редакції; права — той самий текст після змін, які сервер застосував. Змінені слова виділено жирним, незмінені абзаци замінено «…»; «${NOT_PRESENT}» — нове положення, «${EXCLUDED}» — виключене. Зміст і формулювання змін сервер не оцінює.`,

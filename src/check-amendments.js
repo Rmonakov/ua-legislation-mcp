@@ -24,8 +24,37 @@ const sameTitle = (act, docs) => act.kind === 'law' && docs.length > 1 && docs.e
 const TORN_REQUISITES = /\(\s*(?:Відомост|ВВР)|[»”"][\s,]*(?:від(?!\p{L})|№|N(?!\p{L}))/iu;
 const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Відомост\p{L}+\s+Верховної\s+Ради|ВВР(?!\p{L})|(?:від\s+)?\d{1,2}(?:\.\d{1,2}\.|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4}(?!\d)|(?:№|N)\s*\d)/iu;
 
-/** Чому акт пропущено, словами: після відмови порталу (429) повторити виклик не радимо — коли він відповість, невідомо. */
-const skippedWhy = (skipped) => (saysRefused(String(skipped)) ? `не перевірено: ${REFUSED_SHORT}` : 'не перевірено в цьому виклику — повторіть виклик');
+/** Перше речення повідомлення про помилку — що сталося, з кодом HTTP; далі в ньому йдуть пояснення й поради. */
+const firstSentence = (message) => String(message).split(/\.\s+(?=\p{Lu})/u)[0].replace(/\.$/, '');
+
+/** Коротка причина біля акта: від «Портал Ради не відповідає, а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
+const briefReason = (message) => firstSentence(message).replace(/^(Портал Ради не відповідає, а [^:]+):.*$/su, '$1');
+
+/** Чому акт пропущено, словами. Повторити виклик радимо, лише коли не вистачило часу: після відмови порталу, ліміту чи квоти це нічого не дасть. */
+const skippedWhy = (skipped) =>
+  skipped === 'time' ? 'не перевірено в цьому виклику — повторіть виклик' : `не перевірено: ${saysRefused(String(skipped)) ? REFUSED_SHORT : firstSentence(skipped)}`;
+
+/**
+ * Чому тексту акта немає, коротко — для переліку актів; null — текст отримано. Ознака — застосовані зміни (a.results), а не a.edition чи a.error:
+ * дату редакції відомо ще до того, як портал віддасть або не віддасть текст (правило 8 CLAUDE.md).
+ */
+export function noTextReason(a) {
+  if (a.results) return null;
+  if (a.skipped) return a.skipped === 'time' ? 'не перевірено в цьому виклику' : `не перевірено: ${firstSentence(a.skipped)}`;
+  return a.error ? briefReason(a.error) : 'редакції на дату немає';
+}
+
+/**
+ * Кінець обох звітів, коли частини актів не взято. Викликати ще раз радимо лише про акти, на які не вистачило часу (late): після відмови, ліміту
+ * чи квоти повтор нічого не дасть, а причину вже названо біля акта. done — «перевірено» чи «опрацьовано»; said — звіт до цього місця.
+ */
+export function unreadTail(acts, { done, tool, said }) {
+  if (saysRefused(said)) return ['', `Частину актів не ${done}: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`];
+  const late = acts.filter((a) => a.late);
+  if (!late.length) return [];
+  const which = acts.some((a) => a.noText && !a.late) ? ` (${late.map((a) => a.nreg).join(', ')})` : ''; // є й такі, яким повтор не допоможе
+  return ['', `Частину актів${which} не ${done} в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте ${tool} ще раз з тим самим текстом — уже отримане береться з кешу.`];
+}
 
 /**
  * @param {object} p
@@ -277,7 +306,7 @@ export function reportView(rep) {
       // Стаття указу чи статуту, де в тексті «2. …»: людина має знайти її без слова «Стаття».
       written: bareWritten(r.path),
       status: r.status,
-      label: `${r.label || LABEL[r.status] || r.status}${copyMark(copy)}`,
+      label: `${r.label || (a?.skipped && a.skipped !== 'time' ? 'не перевірено' : LABEL[r.status]) || r.status}${copyMark(copy)}`,
       problems: r.problems || [],
       edition: r.edition || a?.edition || null,
       link: nreg && (r.edition || a?.edition) ? siteLink(nreg, r.edition || a.edition) : null,
@@ -303,7 +332,9 @@ export function reportView(rep) {
     link: a.edition ? siteLink(a.nreg, a.edition) : null,
     issues: a.issues || [],
     skipped: Boolean(a.skipped),
+    ...(a.skipped === 'time' && { late: true }),
     error: a.error || null,
+    ...(!a.results && { noText: noTextReason(a) }),
     future: (a.future || []).map((f) => (f.more ? { more: f.more } : { edition: f.label, changed: f.changed.length, missing: f.missing.length, error: f.error })),
     ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
   }));
@@ -423,11 +454,11 @@ export function reportText(v) {
   }
   const docWarnings = v.docWarnings || 0;
   const placeWarnings = v.placeWarnings || 0;
-  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено в цьому виклику: ${v.notChecked}` : ''}${copyCount(v.copies?.items)}.`);
+  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено${v.acts.some((a) => a.late) ? ' в цьому виклику' : ''}: ${v.notChecked}` : ''}${copyCount(v.copies?.items)}.`);
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {
-      const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}${a.copy && a.error ? `; тексту не перевірено: ${a.error}` : ''}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося перевірити: ${a.error}` : 'редакції на дату немає';
+      const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}${a.noText ? `; тексту не перевірено: ${a.noText}` : ''}` : a.error ? `не вдалося перевірити: ${a.noText}` : a.noText;
       out.push(`• ${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}; ${ed}${a.issues.length ? `; ${a.issues.join('; ')}` : ''}`);
     }
   }
@@ -502,11 +533,7 @@ export function reportText(v) {
   if (v.effects) {
     out.push('', `Проєкт виключає, перенумеровує чи викладає в новій редакції елементи (${v.effects}). Щоб побачити, які акти посилаються саме на них, виклич check_amendment_effects з тим самим текстом${v.date ? ' і датою' : ''}.`);
   }
-  if (v.notChecked && saysRefused(out.join('\n'))) {
-    out.push('', `Частину актів не перевірено: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`);
-  } else if (v.notChecked) {
-    out.push('', 'Частину актів не перевірено в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте check_amendments ще раз з тим самим текстом — уже отримане береться з кешу.');
-  }
+  if (v.notChecked) out.push(...unreadTail(v.acts, { done: 'перевірено', tool: 'check_amendments', said: out.join('\n') }));
   out.push('', 'Перевірено автоматично: чи є елемент у редакції, чи трапляються слова рівно один раз, нумерація нових і перенумерованих елементів, номер на початку нової редакції. Зміст змін і правильність формулювань сервер не оцінює.');
   return out.join('\n');
 }
