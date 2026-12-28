@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { checkProject, projectText, projectView } from '../src/check-project.js';
 import { checkReferences, reportText, reportView } from '../src/check-references.js';
 import { IndexStore } from '../src/index-store.js';
 import { findReferences } from '../src/references.js';
@@ -149,11 +150,14 @@ const NAMES = { '9501-20': 'Про вигадані мости', '9521-2020-п':
 const META = { '9501-20': { num: '9501-IX', type: '1', org: 1 }, '9521-2020-п': { num: '9521', type: '2', org: 2 } };
 const cardOf = (n) => ({ nreg: n, nazva: NAMES[n], status: 5, orgdat: 20200201, orgnum: META[n].num, poddat: 20200201, types: META[n].type, org: META[n].org, eds: [{ datred: 20200201 }] });
 const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
-async function check(text) {
+function setup() {
   const index = new IndexStore(null, { cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-unread-')), indexMaxAgeMs: 7 * 86400000 });
   index._load(encodeCp1251([DOC_TXT, ...Object.keys(NAMES).map((n, k) => `${9500001 + k}\t${n}\t${NAMES[n]}\t5\t${META[n].type}\t${META[n].org}:20200201:${META[n].num}\t\t1\t20200201`)].join('\r\n')));
   const client = { peekCard: () => null, hasText: () => true, getCard: async (n) => cardOf(n), getText: async (n, ed) => ({ text: TEXTS[n].join('\r\n'), edition: String(ed), card: cardOf(n) }) };
-  const view = reportView(await checkReferences({ text, client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } }));
+  return { client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } };
+}
+async function check(text) {
+  const view = reportView(await checkReferences({ text, ...setup() }));
   return { view, out: reportText(view), elements: view.items.map((x) => x.elements) };
 }
 
@@ -187,4 +191,14 @@ test('звіт: прочитати не вдалося нічого — акт �
     assert.match(out, /частину посилання не прочитано: «(?:п\. 2а|ст\. 5а)», перевірте самі/u);
     assert.match(out, /статей і пунктів у згадках: 1/u);
   }
+});
+
+test('перевірка проєкту: непрочитана частина — у «перевірити самостійно», а не серед «без зауважень»', async () => {
+  const run = async (what) => projectText(projectView(await checkProject({
+    text: `Кабінет Міністрів України постановляє:\n1. Установити, що рішення ухвалюють відповідно до ${what} ${LAW}.`, ...setup(), links: null, linksState: 'ready', budgetMs: 20000,
+  })));
+  assert.match(await run('п. 2 ст. 5'), /зауважень у сервера немає/u);
+  const out = await run('п. 2а ст. 5');
+  assert.match(out, /перевірити самостійно — 1/u);
+  assert.match(out, /Посилання, які сервер не перевірив\*\*: рядок 2 — ст\. 5 .*: п\. 2а\./u);
 });
