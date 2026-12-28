@@ -725,6 +725,11 @@ function rowView(row, acts) {
       issues.push(`${m.elementsStrayNote}: не перевірено — з тексту не видно, чи це окремий номер, чи зайва цифра; звірте вручну`);
     }
   } else if (row.documents) elements = `документ ${row.documents.map((x) => `«${short(x, 120)}»`).join(', ')}`;
+  // «П. 2а ст. 5»: статтю перевірено, а «п. 2а» сервер не прочитав — «є» для статті не означає, що є й пункт (#252).
+  if (m.elementsUnread) {
+    elements = `${elements === '—' ? '' : `${elements}; `}частину посилання не прочитано: «${m.elementsUnread}»`;
+    issues.push(`елемент «${[m.elementsUnread, m.elementsRaw].filter(Boolean).join(' ')}» — частину посилання не прочитано: «${m.elementsUnread}», перевірте самі`);
+  }
   // «… статті 3 і додатка до Закону»: чи є в акті додаток, сервер у посиланні не перевіряє — так і пишемо, а не мовчимо.
   if (m.elementsAnnex) elements = `${elements === '—' ? '' : `${elements}; `}${m.elementsAnnex}: не перевірено (додатки в посиланнях сервер не шукає)`;
   let edition = '—';
@@ -921,7 +926,8 @@ function summaryOf(rep, items, unresolved) {
   const paraphrase = [];
   for (const row of rep.rows) {
     if (row.r.state !== 'found') continue;
-    if (row.m.elementsAnnex) {
+    for (const part of [row.m.elementsAnnex, row.m.elementsUnread]) {
+      if (!part) continue;
       elTotal++;
       elUnchecked.push(row.m.line);
     }
