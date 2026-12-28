@@ -8,6 +8,7 @@ import { checkAmendments } from './check-amendments.js';
 import { COLUMN_NEW, COLUMN_OLD } from './compare-table.js';
 import { fmtDate, siteLink } from './format.js';
 import { KIND_LABEL } from './references.js';
+import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
 import { copiedAct, copiesLine, copyCount, copyMark, copyView, fullCopies } from './saved-copy.js';
 import { comparableText, displayNum, locate, nodePath } from './structure.js';
 
@@ -664,7 +665,9 @@ export function tableReportText(v) {
   if (futErr.length || v.acts.some((a) => a.moreFuture)) {
     out.push('', `Майбутні редакції, які не перевірено: ${[...futErr, ...v.acts.filter((a) => a.moreFuture).map((a) => `${a.nreg}: є ще пізніші редакції — дивіться get_act_card`)].join('; ')}.`);
   }
-  if (notChecked.length || v.acts.some((a) => a.skipped)) {
+  if ((notChecked.length || v.acts.some((a) => a.skipped)) && saysRefused(out.join('\n'))) {
+    out.push('', `Частину актів не опрацьовано: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`);
+  } else if (notChecked.length || v.acts.some((a) => a.skipped)) {
     out.push('', 'Частину актів не опрацьовано в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте make_comparison_table ще раз з тим самим текстом — уже отримане береться з кешу.');
   }
   out.push(

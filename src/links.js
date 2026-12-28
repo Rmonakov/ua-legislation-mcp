@@ -220,10 +220,15 @@ export class LinksStore {
     this.log(`links loaded: ${this.table.count} rows${this.table.skipped ? `, skipped ${this.table.skipped}` : ''}`);
   }
 
+  /** Коли після невдачі можна завантажувати знову; 0 — будь-коли. */
+  get retryAt() {
+    return this._failedAt ? this._failedAt + 30 * 60_000 : 0;
+  }
+
   _startBuild() {
     if (this._building) return this._building;
     // Після невдачі не завантажуємо ~25 МБ знову щонайменше 30 хвилин.
-    if (this._failedAt && Date.now() - this._failedAt < 30 * 60_000) return Promise.resolve();
+    if (Date.now() < this.retryAt) return Promise.resolve();
     // Службова робота сервера: не рахується до квоти того, чий запит її запустив.
     this._building = runInBackground(async () => {
       try {
@@ -238,7 +243,7 @@ export class LinksStore {
         this._failedAt = 0;
       } catch (err) {
         this.lastError = err;
-        this._failedAt = Date.now();
+        this._failedAt = err.held ? 0 : Date.now(); // запиту не було, лише пауза після 429: мине вона — просимо
         this.log(`links download failed: ${err.message}`);
       } finally {
         this._building = null;

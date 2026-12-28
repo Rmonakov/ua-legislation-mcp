@@ -9,6 +9,7 @@ import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget } from './rada-client.js';
+import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
@@ -22,6 +23,9 @@ const sameTitle = (act, docs) => act.kind === 'law' && docs.length > 1 && docs.e
 // «від 2 травня 2023 р. № 5-IX», «№ 5-IX».
 const TORN_REQUISITES = /\(\s*(?:Відомост|ВВР)|[»”"][\s,]*(?:від(?!\p{L})|№|N(?!\p{L}))/iu;
 const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Відомост\p{L}+\s+Верховної\s+Ради|ВВР(?!\p{L})|(?:від\s+)?\d{1,2}(?:\.\d{1,2}\.|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4}(?!\d)|(?:№|N)\s*\d)/iu;
+
+/** Чому акт пропущено, словами: після відмови порталу (429) повторити виклик не радимо — коли він відповість, невідомо. */
+const skippedWhy = (skipped) => (saysRefused(String(skipped)) ? `не перевірено: ${REFUSED_SHORT}` : 'не перевірено в цьому виклику — повторіть виклик');
 
 /**
  * @param {object} p
@@ -178,7 +182,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
       if (!r) {
         const why = a.skipped ? 'not_checked' : 'unrecognized';
         const problem = a.skipped
-          ? 'не перевірено в цьому виклику — повторіть виклик'
+          ? skippedWhy(a.skipped)
           : a.noEdition
             ? `на ${fmtDate(date)} акта ще не було`
             : `не вдалося перевірити: ${a.error}`;
@@ -208,8 +212,9 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
     const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], unparsed: [], error: null };
     out.push(f);
     if (!withEid.length) continue;
-    if (!a.summary.copy && !client.hasText(a.nreg, String(e.date)) && overBudget()) {
-      f.error = 'не перевірено в цьому виклику (час)';
+    const over = !a.summary.copy && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
+    if (over) {
+      f.error = saysRefused(String(over)) ? REFUSED_SHORT : 'не перевірено в цьому виклику (час)';
       continue;
     }
     try {
@@ -354,7 +359,7 @@ function tableView(rep) {
         implicitUnsure: Boolean(b.unsure),
         ...(b.twin && { twin: b.twin }),
         ...(a?.summary?.copy && { copy: copyView(a.summary.copy) }),
-        error: b.error || (a?.skipped ? 'не перевірено в цьому виклику — повторіть виклик' : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
+        error: b.error || (a?.skipped ? skippedWhy(a.skipped) : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
       };
     }),
     unresolved: t.unresolved,
@@ -497,7 +502,9 @@ export function reportText(v) {
   if (v.effects) {
     out.push('', `Проєкт виключає, перенумеровує чи викладає в новій редакції елементи (${v.effects}). Щоб побачити, які акти посилаються саме на них, виклич check_amendment_effects з тим самим текстом${v.date ? ' і датою' : ''}.`);
   }
-  if (v.notChecked) {
+  if (v.notChecked && saysRefused(out.join('\n'))) {
+    out.push('', `Частину актів не перевірено: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`);
+  } else if (v.notChecked) {
     out.push('', 'Частину актів не перевірено в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте check_amendments ще раз з тим самим текстом — уже отримане береться з кешу.');
   }
   out.push('', 'Перевірено автоматично: чи є елемент у редакції, чи трапляються слова рівно один раз, нумерація нових і перенумерованих елементів, номер на початку нової редакції. Зміст змін і правильність формулювань сервер не оцінює.');

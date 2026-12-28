@@ -11,7 +11,8 @@ import { fmtDate, siteLink } from './format.js';
 import { titleKey } from './index-store.js';
 import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
-import { RadaError } from './rada-client.js';
+import { stopsPortal } from './rada-client.js';
+import { refusalReason } from './portal-pause.js';
 import { Copies, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage } from './saved-copy.js';
 import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
@@ -106,14 +107,14 @@ const unknownNote = (kind, x) => {
 
 // ─── Запуск ────────────────────────────────────────────────────────────────
 
-const isLimit = (err) => err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403);
 
 /**
  * Клієнт порталу на один спільний виклик: рахує звернення до порталу і після відмови через ліміт більше його не смикає —
  * решта перевірок бере лише кеш.
  */
 function meter(client) {
-  const m = { fetched: 0, stop: null, errors: new Map() };
+  // stop — більше в порталу нічого не просимо; paused — портал не віддає лише текстів, а картки ще можна просити.
+  const m = { fetched: 0, stop: null, paused: null, errors: new Map() };
   const guard = async (cached, call) => {
     if (!cached) {
       if (m.stop) throw m.stop;
@@ -122,7 +123,8 @@ function meter(client) {
     try {
       return await call();
     } catch (err) {
-      if (isLimit(err)) m.stop = err;
+      if (stopsPortal(err)) m.stop = err;
+      else if (err?.kind === 'rate_limited') m.paused = err;
       m.errors.set(String(err?.message || err), err);
       throw err;
     }
@@ -158,7 +160,7 @@ export async function checkProject({
   const refs = await checkReferences({ ...common, text, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(1) });
   const eff = await checkAmendmentEffects({ ...common, text, rep, links, linksState, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(2) });
   onProgress(300, 300, 'Готово');
-  return { text, table, date, rep, refs, eff, stop: portal.stop, errors: portal.errors, index, dicts };
+  return { text, table, date, rep, refs, eff, stop: portal.stop ?? portal.paused, errors: portal.errors, index, dicts };
 }
 
 // ─── Слова: відмінки елементів і документів ────────────────────────────────
@@ -652,7 +654,7 @@ export function projectView(res) {
     if (isOutage(err) && err.noCopy === 'card') return 'портал Ради не відповідає, а збереженої копії на сервері немає; повторіть перевірку пізніше';
     if (err?.kind === 'daily_limit') return 'на сьогодні вичерпано ліміт запитів до порталу Ради; повторіть перевірку завтра';
     if (err?.kind === 'key_quota') return 'вичерпано вашу добову квоту звернень до порталу Ради; повторіть перевірку завтра або зверніться до адміністратора сервера';
-    if (err?.kind === 'rate_limited') return 'портал Ради попросив робити запити рідше; повторіть перевірку за кілька хвилин';
+    if (err?.kind === 'rate_limited') return refusalReason(err.pause ?? {});
     if (err?.status === 403) return 'портал Ради тимчасово не дає доступу; повторіть перевірку за кілька хвилин';
     if (err?.kind === 'not_found') return 'на порталі Ради немає картки або тексту цієї редакції';
     if (err?.kind === 'network') return 'портал Ради не відповів; повторіть перевірку пізніше';
@@ -1096,7 +1098,7 @@ export function projectView(res) {
       if (old) details.push(`за збереженими копіями — ${old}, їхніх новіших редакцій сервер не бачив`);
       if (l.notReviewedTime) details.push(`не встигли — ${l.notReviewedTime}, повторіть перевірку`);
       const limited = l.errors.filter((x) => x.message === res.stop?.message);
-      if (l.notReviewedStopped + limited.length) details.push(`не отримано через ліміт порталу — ${l.notReviewedStopped + limited.length}`);
+      if (l.notReviewedStopped + limited.length) details.push(`${res.stop?.kind === 'rate_limited' ? 'портал не віддав' : 'не отримано через ліміт порталу'} — ${l.notReviewedStopped + limited.length}`);
       if (l.overLimit.length) details.push(`понад межу перегляду — ${l.overLimit.length}, перевірте їх вручну: ${firstOf(l.overLimit.map((d) => actIn(d.nreg, 0, 60)), 3, ', ')}`);
       if (l.errors.length > limited.length) details.push(`не вдалося отримати: ${firstOf(l.errors.filter((x) => !limited.includes(x)).map((x) => actIn(x.nreg, 0, 60)), 3, ', ')}`);
       if (l.notInIndex) details.push(`нових актів, яких сервер ще не знає, — ${l.notInIndex}`);

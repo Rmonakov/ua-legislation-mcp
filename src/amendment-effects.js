@@ -11,6 +11,7 @@ import { resolveAll } from './check-references.js';
 import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
+import { saysRefused } from './portal-pause.js';
 import { elementsBefore, findReferences } from './references.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
@@ -49,7 +50,9 @@ export async function checkAmendmentEffects({
     const e = { nreg: a.nreg, title: a.summary?.title || a.doc.title, status: a.summary?.status?.label || null, edition: a.edition || null, a };
     acts.push(e);
     if (!a.structure) {
-      e.notChecked = a.skipped ? 'time' : a.error ? `error: ${a.error}` : 'no_edition';
+      // Через відмову порталу (429) радити «викличте ще раз» не можна, тож її називаємо причиною, а не часом виклику.
+      const why = a.error || (saysRefused(String(a.skipped)) ? a.skipped : null);
+      e.notChecked = why ? `error: ${why}` : a.skipped ? 'time' : 'no_edition';
       continue;
     }
     e.unsearched = new Map();
@@ -804,7 +807,7 @@ function completeness(a) {
 const STOP_ADVICE = {
   daily_limit: (n) => `після зупинки на добовому ліміті запитів до порталу: ${n} — повторіть виклик завтра, після скидання добового ліміту; уже переглянуте береться з кешу.`,
   key_quota: (n) => `після зупинки на добовій квоті вашого ключа: ${n} — повторіть виклик завтра; якщо квоти замало, зверніться до адміністратора сервера.`,
-  rate_limited: (n) => `після зупинки, бо портал попросив робити запити рідше: ${n} — повторіть виклик за хвилину-дві; уже переглянуте береться з кешу.`,
+  rate_limited: (n) => `після зупинки, бо портал тимчасово не віддає даних: ${n} — скільки чекати, сказано в рядку «Перегляд зупинено»; переглянуте збережено в кеші.`,
   forbidden: (n) => `після зупинки, бо портал відмовив у доступі (403): ${n} — повторіть виклик за кілька хвилин; що робити, якщо не минає, — у рядку «Перегляд зупинено».`,
 };
 const stopAdvice = (kind, n) => STOP_ADVICE[kind]?.(n) ?? `після зупинки запитів до порталу: ${n} — повторіть виклик пізніше (причина — у рядку «Перегляд зупинено»).`;
