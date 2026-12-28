@@ -408,7 +408,17 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
   };
   const ownText = (m) => markLines.has(noNumbers(m.text)) || (ownKinds.has(m.kind) && unnamed(m.text)) || (amends.some((verb) => isNamedCommand(m.text, verb)) && !besidePlain(m));
   const own = marks.filter(ownText);
-  const all = own.length ? [...block.paras, ...own].sort((x, y) => x.line - y.line) : block.paras;
+  // PDF: абзац перед написом обірвано, а в акті він триває — це кінець речення з великої літери («ставлять відмітку» / «Скасовано.»), а не напис.
+  const endings = new Map(); // абзац → напис, який його закінчує
+  for (const m of block.pdf ? marks : []) {
+    if (['gone', 'none'].includes(m.kind) || own.includes(m)) continue;
+    const prev = block.paras.filter((p) => p.line < m.line).at(-1);
+    if (!prev || PARA_END.test(prev.text) || marks.some((x) => x.line > prev.line && x.line < m.line)) continue;
+    const start = normalizeForMatch(prev.text).t.trim();
+    if (start.length >= 20 && ![B, A].some(({ set }) => set.has(start)) && [B, A].some(({ set }) => [...set].some((l) => l.startsWith(`${start} `)))) endings.set(prev, m);
+  }
+  const whole = endings.size ? block.paras.map((p) => (endings.has(p) ? { ...p, text: `${p.text} ${endings.get(p).text}` } : p)) : block.paras;
+  const all = own.length ? [...whole, ...own].sort((x, y) => x.line - y.line) : whole;
   /** PDF: напис злився з початком сусідньої клітинки, а решта абзацу — дослівно початок абзацу акта (до чи після змін). */
   const glued = (text) => afterMark(text).map((x) => normalizeForMatch(x).t.trim())
     .some((x) => [B, A].some(({ set }) => set.has(x) || (x.length >= 20 && [...set].some((l) => l.startsWith(x)))));
@@ -460,7 +470,8 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
   const matched = paras.length - items.length;
   // Майже всі абзаци без колонки (текст таблиці з PDF): звірка лише приблизна — людині варто знати чому.
   const noColumns = Boolean(block.pdf) || (all.length >= 10 && all.filter((p) => p.side === 'unknown').length > 0.8 * all.length);
-  const notes = sameNotes(block, marks.filter((m) => !own.includes(m)), B, A, unapplied);
+  const asText = new Set([...own, ...endings.values()]);
+  const notes = sameNotes(block, marks.filter((m) => !asText.has(m)), B, A, unapplied);
   return { checked: paras.length + signatures.length, matched, items: [...items, ...signatures], noColumns, ...(notes.length && { notes }) };
 }
 
@@ -478,6 +489,10 @@ function sameNotes(block, marks, B, A, unapplied) {
     if (!/…|\.\.\./.test(p.text) && inB(p)) return !inA(p);
     const near = closest(p.text, B.lines, block.pdf ? UNKNOWN_MIN : 0.5); // з помилкою чи пропуском «…»
     return Boolean(near) && !A.set.has(normalizeForMatch(near).t);
+  };
+  const quote = (p) => {
+    const t = (block.pdf && afterMark(p.text)[0]) || p.text; // без напису з сусідньої клітинки
+    return t.length > 120 ? `${t.slice(0, 119)}…` : t;
   };
   const { paras } = block;
   const rows = [...new Set([...paras, ...marks].filter((x) => x.side !== 'unknown').map((x) => x.line))].sort((x, y) => x - y);
@@ -500,7 +515,7 @@ function sameNotes(block, marks, B, A, unapplied) {
   for (const m of same) {
     const [p] = opposite(m);
     if (!p) plain.push(m.line);
-    else if (!notes.has(p)) notes.set(p, { line: m.line, note: `у рядку ${m.line} таблиці написано «Без змін», а проєкт це положення змінює чи виключає — перевірте: «${p.text.length > 120 ? `${p.text.slice(0, 119)}…` : p.text}»` });
+    else if (!notes.has(p)) notes.set(p, { line: m.line, note: `у рядку ${m.line} таблиці написано «Без змін», а після змін, які вніс сервер, це положення інше або його немає — перевірте: «${quote(p)}»` });
   }
   const out = [...notes.values()];
   if (unapplied && plain.length) {
