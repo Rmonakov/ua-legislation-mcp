@@ -13,6 +13,7 @@ import { IndexStore } from '../src/index-store.js';
 import { buildRows, makeComparisonTable, tableReportText, tableReportView } from '../src/make-table.js';
 import { RadaClient } from '../src/rada-client.js';
 import { prepareText } from '../src/references.js';
+import { runWithKey } from '../src/request-context.js';
 import { parseStructure } from '../src/structure.js';
 import { DOC_TXT as FAKE_DOC_TXT, encodeCp1251, startFakeRada } from './fake-rada.js';
 
@@ -468,7 +469,14 @@ const SECOND_LINK = 'редакція від 08.08.2025: https://zakon.rada.gov.
 const MADE = 'Складено з офіційного тексту (портал відкритих даних ВРУ, data.rada.gov.ua):';
 const MISSING = 'Тексту не отримано — змін до цих актів у таблиці немає:';
 const REFUSED = 'Портал Ради тимчасово не віддає текстів актів (HTTP 429)';
+const UNREAD = 'Не перевірено, бо немає тексту акта:';
+const BY_HAND = 'До таблиці не увійшли (не розпізнано чи не перевіряється автоматично — допишіть вручну):';
+const NOTHING_APPLIED = 'Таблицю не складено: у тексті немає змін, які сервер зміг застосувати до офіційного тексту.';
 const REFUSED_MORE = 'Портал не сказав, скільки чекати; це може тривати й понад пів години.';
+
+const TIME = 'в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте';
+const CACHED = 'ще раз з тим самим текстом — уже отримане береться з кешу.';
+const LATE_TABLE = `Частину актів не опрацьовано ${TIME} make_comparison_table ${CACHED}`;
 
 let fake;
 let tmp;
@@ -484,9 +492,9 @@ beforeEach(() => {
   fake.state.fail = {};
 });
 
-const onPortal = (text, extra = {}) => ({
+const onPortal = (text, { env = {}, ...extra } = {}) => ({
   text,
-  client: new RadaClient(loadConfig({ RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: fs.mkdtempSync(path.join(tmp, 'd-')) })),
+  client: new RadaClient(loadConfig({ RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: fs.mkdtempSync(path.join(tmp, 'd-')), ...env })),
   index: makeIndex(FAKE_DOC_TXT),
   dicts: DICTS,
   ...extra,
@@ -507,7 +515,9 @@ test('таблиця: портал відмовив у тексті одного
   assert.deepEqual(under(t, MADE), [FIRST_LINE]);
   assert.deepEqual(under(t, MISSING), [`${SECOND}${REFUSED}; ${SECOND_LINK}`, `Докладніше (2939-17): ${REFUSED}. ${REFUSED_MORE}`]);
   assert.equal(times(t, REFUSED_MORE), 1, t);
-  assert.match(t, /\n• рядок 5 — статтю 5 виключити: не вдалося перевірити: Портал Ради тимчасово не віддає текстів актів \(HTTP 429\)\n• рядок 6 — /);
+  // Зміни до такого акта — не «допишіть вручну»: їх не перевірено, бо немає тексту.
+  assert.deepEqual(under(t, UNREAD), [5, 6].map((n) => `• рядок ${n} — статтю ${n} виключити: не вдалося перевірити: ${REFUSED}`));
+  assert.doesNotMatch(t, /допишіть вручну/);
 });
 
 test('таблиця: 503 і обрив зв’язку на тексті одного з двох актів — те саме, з кодом чи «не відповів»', async () => {
@@ -532,7 +542,9 @@ test('таблиця: тексту єдиного акта не отримано
     fake.state.fail = fail;
     const t = await tableOf(ONE_LAW);
     assert.doesNotMatch(t, /Складено з офіційного тексту/, JSON.stringify(fail));
-    assert.match(t, /\nТаблицю не складено: /);
+    assert.match(t, /\nТаблицю не складено: сервер не отримав тексту акта 2939-17: Портал [^\n]+ (?:\(HTTP 429\)|HTTP 503, повторний запит теж не вдався)\.\n/);
+    assert.doesNotMatch(t, /у тексті немає змін|допишіть вручну/);
+    assert.equal(under(t, UNREAD).length, 2, t);
     assert.equal(under(t, MISSING).length, 2, t);
   }
 });
@@ -551,7 +563,8 @@ test('таблиця: акт, який сервер не встиг узяти, 
   const late = await tableOf(TWO_LAWS, { budgetMs: -1 }); // часу немає вже після першого акта
   assert.deepEqual(under(late, MADE), [FIRST_LINE]);
   assert.deepEqual(under(late, MISSING), ['• 2939-17 — Про доступ до публічної інформації; не перевірено в цьому виклику']);
-  assert.match(late, /Викличте make_comparison_table ще раз/);
+  assert.ok(late.includes(`\n${LATE_TABLE}\n`), late);
+  assert.equal(under(late, UNREAD), null, 'зміни до цього акта з’являться після повторного виклику');
   fake.state.fail = { [FIRST_TEXT]: [429] };
   const refused = await tableOf(TWO_LAWS);
   assert.equal(under(refused, MADE), null, refused);
@@ -574,6 +587,8 @@ test('таблиця: акт, редакції якого на дату ще н�
   const t = tableReportText(tableReportView(await makeComparisonTable({ text, client, index: makeIndex(), dicts: DICTS, date: '20200601' })));
   assert.deepEqual(under(t, MADE.replace(':', ', редакції, чинні на 01.06.2020:')), ['• 9001-20 — Про вигадані пасіки (Чинний); редакція від 15.01.2020: https://zakon.rada.gov.ua/laws/show/9001-20/ed20200115']);
   assert.deepEqual(under(t, MISSING), ['• 901-2021-п — Про затвердження Порядку обліку вигаданих кіз (Чинний); редакції на дату немає']);
+  assert.deepEqual(under(t, UNREAD), ['• рядок 4 — пункт 1 виключити: на 01.06.2020 акта ще не було']);
+  assert.doesNotMatch(t, /допишіть вручну/);
 });
 
 test('таблиця й check_amendments: усі тексти отримано — перелік актів і дані відповіді без змін', async () => {
@@ -599,4 +614,83 @@ test('check_amendments: біля кожного акта без тексту —
   assert.deepEqual(await acts({}, { budgetMs: -1 }), [FIRST_LINE, '• 2939-17 — Про доступ до публічної інформації; не перевірено в цьому виклику']);
   // Після відмови на першому акті другого портал уже не питали: причина — відмова, а не «цей виклик».
   assert.deepEqual(await acts({ [FIRST_TEXT]: [429] }), [`${FIRST_LINE}; тексту не перевірено: ${REFUSED}`, `• 2939-17 — Про доступ до публічної інформації; не перевірено: ${REFUSED}`]);
+});
+
+test('таблиці немає, бо не отримано текстів: перший рядок називає акти й причину, а не «у тексті немає змін»', async () => {
+  const first = (t) => t.split('\n')[3];
+  // Обидва акти без тексту: на першому портал відмовив, другого вже не питали.
+  fake.state.fail = { [FIRST_TEXT]: [429] };
+  const both = await tableOf(TWO_LAWS);
+  assert.equal(first(both), `Таблицю не складено: сервер не отримав тексту актів 1315-18, 2939-17: ${REFUSED}.`);
+  assert.deepEqual(under(both, UNREAD), [
+    `• рядок 3 — частину другу статті 23 виключити: не вдалося перевірити: ${REFUSED}`,
+    ...[5, 6].map((n) => `• рядок ${n} — статтю ${n} виключити: не перевірено: портал тимчасово не віддає даних (HTTP 429)`),
+  ]);
+  assert.doesNotMatch(both, /у тексті немає змін|допишіть вручну/);
+  // Різні причини — обидві.
+  fake.state.fail = { [FIRST_TEXT]: [404], [SECOND_TEXT]: [503, 503] };
+  assert.equal(
+    first(await tableOf(TWO_LAWS)),
+    'Таблицю не складено: сервер не отримав тексту актів 1315-18, 2939-17: Портал не віддав тексту редакції від 28.08.2025 (HTTP 404), хоча в картці «1315-18» ця редакція є; ' +
+      'Портал повернув помилку HTTP 503, повторний запит теж не вдався.',
+  );
+});
+
+test('таблиці немає: текст одного акта є, але змін не застосовано, другого — не отримано; названо обидві причини', async () => {
+  const text = TWO_LAWS.replace('частину другу статті 23 виключити', 'статтю 2 переставити');
+  fake.state.fail = { [SECOND_TEXT]: [429] };
+  const t = await tableOf(text);
+  assert.equal(t.split('\n')[3], `Таблицю не складено: сервер не отримав тексту акта 2939-17: ${REFUSED}. Решту змін сервер застосувати не зміг — причини нижче.`);
+  assert.deepEqual(under(t, MADE), [FIRST_LINE]);
+  assert.deepEqual(under(t, BY_HAND), ['• рядок 3 — статтю 2 переставити: вид зміни не розпізнано']);
+  assert.equal(under(t, UNREAD).length, 2, t);
+  // Усі тексти отримано, а змін застосувати не вдалося — речення, як було.
+  const read = await tableOf(text.split('\n').slice(0, 3).join('\n'));
+  assert.equal(read.split('\n')[3], NOTHING_APPLIED);
+  assert.deepEqual(under(read, BY_HAND), ['• рядок 3 — статтю 2 переставити: вид зміни не розпізнано']);
+});
+
+test('добовий ліміт, квота ключа, 403: причина є, а поради викликати ще раз немає — в обох інструментах', async () => {
+  const TABLE = 'Закон України «Про доступ до публічної інформації»\n1. Тестова норма статті 5.\tПоложення виключено';
+  for (const [name, reason, opts, prepare] of [
+    ['добовий ліміт', 'Досягнуто добового ліміту запитів (1)', { env: { RADA_DAILY_LIMIT: '1' } }],
+    ['квота ключа', 'Вичерпано вашу добову квоту звернень до порталу Ради (1)', {}, (o) => (o.client.quotaFor = () => 1)],
+    ['403', 'Портал повернув 403 (доступ заборонено)', {}, () => (fake.state.fail = { [FIRST_TEXT]: [403] })],
+  ]) {
+    const run = async (check) => {
+      const o = onPortal(TWO_LAWS, opts);
+      prepare?.(o);
+      return runWithKey('k1', () => check(o));
+    };
+    const table = await run(async (o) => tableReportText(tableReportView(await makeComparisonTable(o))));
+    const amendments = await run(async (o) => amendmentsText(reportView(await checkAmendments({ ...o, table: TABLE }))));
+    for (const t of [table, amendments]) {
+      assert.doesNotMatch(t, /ще раз з тим самим|[Вв]икличте|повторіть виклик|в цьому виклику|час відповіді/, `${name}\n${t}`);
+      assert.ok(t.includes(`• 2939-17 — Про доступ до публічної інформації; не перевірено: ${reason}\n`), `${name}\n${t}`);
+    }
+    assert.equal(table.split('\n')[3], `Таблицю не складено: сервер не отримав тексту актів 1315-18, 2939-17: ${reason}.`);
+    assert.match(amendments, /не розпізнано або не перевіряється автоматично: 1; не перевірено: 2\.\n/, name);
+    assert.match(amendments, /\| 2 \| 5 \| 2939-17 \|[^\n]*\| не перевірено \|\n/, name);
+    assert.ok(amendments.includes(`(2939-17)\n  не перевірено: ${reason}`), `${name}\n${amendments}`);
+  }
+});
+
+test('на один акт не вистачило часу, на іншому портал відмовив (403): порада викликати ще раз — лише про перший', async () => {
+  const REG = '376-2001-п';
+  const text = `${TWO_LAWS}\n3. У Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженому постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376:\n1) пункт 10 виключити.`;
+  // Перший акт беремо завжди; на картку й текст другого часу вже немає, а на один лише текст третього — ще є.
+  const run = async (check) => {
+    const o = onPortal(text, { budgetMs: 1500, now: () => 0 });
+    await o.client.getCard(REG);
+    o.client.estimateWaitMs = (n) => n * 1000;
+    fake.state.fail = { [`/laws/show/${REG}/ed20251011.txt`]: [403] };
+    return check(o);
+  };
+  const table = await run(async (o) => tableReportText(tableReportView(await makeComparisonTable(o))));
+  assert.ok(table.includes(`\nЧастину актів (2939-17) не опрацьовано ${TIME} make_comparison_table ${CACHED}\n`), table);
+  assert.deepEqual(under(table, MADE), [FIRST_LINE]);
+  assert.equal(under(table, UNREAD).length, 1, table);
+  const amendments = await run(async (o) => amendmentsText(reportView(await checkAmendments(o))));
+  assert.ok(amendments.includes(`\nЧастину актів (2939-17) не перевірено ${TIME} check_amendments ${CACHED}\n`), amendments);
+  assert.match(amendments, /; не перевірено в цьому виклику: 2\.\n/);
 });
