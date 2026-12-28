@@ -114,7 +114,7 @@ const HEADING_START = /^(?:Порядок|Положення(?=\s+про\s|\s*,|
 const REQUISITES_START = /^\(?\s*(?:Відомост|ВВР(?!\p{L})|від\s|\d{1,2}[.\s]|№|N\s?\d)/iu;
 const GAZETTE = '(?:Відомост\\p{L}+\\s+Верховної\\s+Ради(?:\\s+України)?|ВВР)(?:\\s*\\(ВВР\\))?\\s*,?\\s*\\d{4}(?!\\d)';
 const GAZETTE_LINE = new RegExp(`^(?:\\(\\s*${GAZETTE}[^()]*\\)|${GAZETTE}[^()]*№[^()]*ст\\s?\\.\\s*\\d+(?:-\\d+)?(?:\\s*,?\\s*(?:із?|зі?)\\s+(?:наступними\\s+)?змінами)?)\\s*[.,:;]?$`, 'iu');
-const NUMBER_LINE = /^(\()?\s*(?:(?:від\s+)?(\d{1,2}(?:\s*\.\s*\d{1,2}\s*\.\s*|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4})(?:\s*(?:р\s?\.|року))?\s*)?(?:№|N)\s*(\d[\p{L}\d]*(?:\s*[./–—-]\s*[\p{L}\d]+)*)(?:\s*[«“„"]([^«»“”„"]+)[»”"]|\s*,?\s*(зареєстрован\p{L}*\s+[ву]\s+Мін[^()]{0,120}№\s*\d+\/\d+))?\s*(\))?\s*[.,:;]?$/iu;
+const NUMBER_LINE = /^(\()?\s*(?:(?:від\s+)?(\d{1,2}(?:\s*\.\s*\d{1,2}\s*\.\s*|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4})(?:\s*(?:р\s?\.|року))?\s*)?(?:№|N)\s*(\d[\p{L}\d]*(?:\s*[./–—-]\s*[\p{L}\d]+)*)(?:\s*[«“„"]([^»”"ˮ]+)[»”"ˮ]|\s*,?\s*(зареєстрован\p{L}*\s+[ву]\s+Мін[^()]{0,120}№\s*\d+\/\d+))?\s*(\))?\s*[.,:;]?$/iu;
 // Склеювання рядків PDF: абзац закінчується крапкою, «;», «:», «!», «?» (і, можливо, лапками чи дужкою після них);
 // новий абзац починається номером елемента чи заголовком.
 const PARA_END = /[.;:!?]["»”’)]*$/u;
@@ -219,7 +219,7 @@ export function parseTable(text, { codes = [] } = {}) {
    */
   const requisitesBelow = (heading, h, k) => {
     let s = '';
-    for (let n = k + 1, taken = 0; n < lines.length && taken < 4; n++) {
+    for (let n = k + 1, taken = 0; n < lines.length && taken < 6; n++) {
       const cell = onlyCell(lines[n]);
       if (cell === null) return null;
       if (!cell || (pdfLike && (isJunk(cell) || PAGE_NUMBER.test(cell)))) continue;
@@ -231,7 +231,7 @@ export function parseTable(text, { codes = [] } = {}) {
       if (num ? h.act.num || (num[2] && h.act.date) : h.act.gazette) return null;
       // Без дужок і зайвих пробілів — так, як ці реквізити пишуть в одному рядку з назвою.
       const plain = num ? [num[2] && `від ${num[2]}${/\p{L}/u.test(num[2]) ? ' р.' : ''}`, `№ ${num[3].replace(/\s+/g, '')}`, num[4] && `«${num[4]}»`, num[5]].filter(Boolean).join(' ') : s.startsWith('(') ? s : `(${s})`;
-      const full = parseActHeading(`${heading.replace(/[\s,]+(?:від)?$/iu, '')} ${plain}`, { codes });
+      const full = parseActHeading(`${heading.replace(/[\s,]+(?:від)?$/iu, '').replace(/(\d{4}) р \.$/u, '$1 р.')} ${plain}`, { codes });
       // Розбір назви реквізитів не побачив — лишаємо рядок абзацом: про закони з однаковою назвою check_amendments спитає людину, а не вгадає.
       if (!full?.act || (num ? !full.act.num : full.act.kind === 'law' && !full.act.gazette)) return null;
       return { heading: `${heading} ${s}`, h: { ...full, attachment: full.attachment ?? h.attachment }, k: n };
