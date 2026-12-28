@@ -6,7 +6,7 @@
 // рядки склеюємо в абзаци (до крапки, «;», «:» чи початку нового елемента), колонку визначає звірка.
 
 import { normalizeForMatch, parseActHeading } from './amendments.js';
-import { stems, stripStamps } from './references.js';
+import { prepareText, stems, stripStamps } from './references.js';
 import { changedFragment, ordinalValue } from './structure.js';
 
 export const COLUMN_OLD = 'Зміст положення акта законодавства';
@@ -99,6 +99,10 @@ const pdfSpaces = (t) => t
   .replace(/([«“„(])\s+/gu, '$1')
   .replace(/\s+([»”)])/gu, '$1')
   .replace(/\s+([,;:])/gu, '$1');
+// Римський номер, розірваний пробілом («розділу І V»), — так, як його читають у тексті проєкту (prepareText). Лише де він схожий на розірваний:
+// в акті тисячі рядків. Правила — там само: «розділів І і V» та номер у лапках не зшиваються.
+const TORN_ROMAN = /(?:розділ|глав|книг|книзі|розд\.)\p{L}{0,3}\s+[IVXLІХ]{1,7}\s+[IVXLІХ]/iu;
+const joinRoman = (t) => (TORN_ROMAN.test(t) ? prepareText(t).text : t);
 // Позначки таблиці, яку склав сам сервер (make_comparison_table): це не текст положення.
 const SERVER_MARK = /^\[(?:Не складено автоматично|У чинній редакції не знайдено)[^\]]*\]$/u;
 const BR = /<br\s*\/?>/iu;
@@ -167,7 +171,7 @@ export function parseTable(text, { codes = [] } = {}) {
     tail.clear();
   };
   const add = (t, side, line) => {
-    const s = t.replace(/\s+/g, ' ').trim();
+    const s = joinRoman(t.replace(/\s+/g, ' ').trim());
     const skip = PLACEHOLDER.test(s) || SERVER_MARK.test(s);
     if (!skip && !/\p{L}.*\p{L}/u.test(s)) return;
     tail.clear(); // таблиця триває (і «…» — теж її рядок)
@@ -380,7 +384,7 @@ const UNKNOWN_MIN = 0.75;
  */
 export function compareBlock(block, before, after, { unapplied = false } = {}) {
   const prep = (t) => {
-    const lines = t.split('\n').map((x) => x.trim()).filter(Boolean);
+    const lines = t.split('\n').map((x) => joinRoman(x.trim())).filter(Boolean);
     return { lines, set: new Set(lines.map((x) => normalizeForMatch(x).t)), joined: normalizeForMatch(lines.join(' ')).t };
   };
   const B = prep(before);

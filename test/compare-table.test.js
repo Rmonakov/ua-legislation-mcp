@@ -900,3 +900,27 @@ test('check_amendments: дата й номер постанови під наз�
     assert.deepEqual([block.nreg, block.checked, block.items.length], ['21-2020-п', 2, items], amendments);
   }
 });
+
+// ─── Римський номер, розірваний пробілом (#253) ─────────────────────────────
+test('«розділу І V» у таблиці — розділ IV, як і в тексті проєкту; інший номер — розбіжність', () => {
+  const norm = (n) => `7. Звіт подають за формою з розділу ${n} цього Порядку.`;
+  for (const [official, torn, wrong] of [['IV', ['І V', 'I V', 'І  V'], ['V І', 'V', 'І І І']], ['XII', ['Х І І', 'X I I', 'ХІ І'], ['Х І', 'Х І V']], ['ІІІ', ['І І І', 'ІІ І'], ['І І', 'І V']]]) {
+    for (const n of torn) {
+      assert.deepEqual(rowsAgainst([`${norm(n)}\t${norm(n)}`], norm(official)).found, [], `Word: ${n}`);
+      assert.deepEqual(rowsAgainst([norm(n)], norm(official)).found, [], `PDF: ${n}`);
+      assert.deepEqual(rowsAgainst(norm(n).replace(/(\S+)( +\S+ цього)/u, '$1\n$2').split('\n'), norm(official)).found, [], `PDF, номер на двох рядках: ${n}`);
+      // Пробіл — у тексті самого проєкту (нова редакція в лапках), а таблиця правильна, і навпаки.
+      assert.deepEqual(rowsAgainst([`…\t${norm(official)}`, `…\t${norm(n)}`], P[1], norm(n)).found, [], `проєкт: ${n}`);
+    }
+    for (const n of wrong) {
+      assert.deepEqual(rowsAgainst([`${norm(n)}\t${norm(n)}`], norm(official)).found, [[2, 'left', 'differs'], [2, 'right', 'differs']], `Word: ${n}`);
+      assert.deepEqual(rowsAgainst([norm(n)], norm(official)).found, [[2, 'unknown', 'differs']], `PDF: ${n}`);
+    }
+  }
+  assert.deepEqual(rowsAgainst(['Розділ І V. Прикінцеві положення\t…', 'у главі І Х та книзі V І;\t…'], 'Розділ IV. Прикінцеві положення\nу главі IX та книзі VI;').found, []);
+  // Два розділи, а не один розірваний номер: сервер їх не зшиває, і різницю видно.
+  for (const two of ['розділами І та V', 'розділами І, V']) {
+    const line = (what) => `8. Звіт подають щороку за вигаданими ${what} цього Порядку.`;
+    assert.deepEqual(rowsAgainst([`${line(two)}\t…`], line('розділом IV')).found, [[2, 'left', 'differs']], two);
+  }
+});
