@@ -257,8 +257,8 @@ export function startFakeRada({ gzip = true } = {}) {
     rTsvCharset: 'utf-8', // 'utf-8' | 'widows-1251' (так пише портал) | null — без charset
     etag: true,
     lastModified: new Date('2026-07-27T07:57:35Z'),
-    // Збої порталу: шлях → що відповісти на наступні запити по черзі: код HTTP (500), 'hang' — не відповідати взагалі, 'cut' — обірвати
-    // зв'язок посеред відповіді; коли вичерпано — звичайна відповідь.
+    // Збої порталу: шлях → що відповісти на наступні запити по черзі: код HTTP (500), { status, headers } — код із заголовками (429 з
+    // Retry-After), 'hang' — не відповідати взагалі, 'cut' — обірвати зв'язок посеред відповіді; коли вичерпано — звичайна відповідь.
     fail: {},
     down: 0, // код HTTP на всі картки й тексти (портал не працює, а стрічка оновлень і переліки — так); 0 — портал працює
   };
@@ -313,7 +313,7 @@ export function startFakeRada({ gzip = true } = {}) {
       res.write(body.subarray(0, 2000), () => setTimeout(() => res.destroy(), 20));
       return;
     }
-    if (fail) return send(fail, '<html><body>Error</body></html>', 'text/html; charset=utf-8');
+    if (fail) return send(fail.status ?? fail, '<html><body>Error</body></html>', 'text/html; charset=utf-8', fail.headers);
 
     if (p === '/laws/card/1315-18.json') return send(200, JSON.stringify(CARD_1315), 'application/json');
     if (p === '/laws/card/254к/96-вр.json') return send(200, JSON.stringify(CARD_CONST), 'application/json');
@@ -346,6 +346,7 @@ export function startFakeRada({ gzip = true } = {}) {
         res.writeHead(302, { Location: '/laws/main/1315-18' });
         return res.end();
       }
+      if (/відсутн/i.test(text)) return send(200, '<html><body></body></html>', 'text/html; charset=utf-8');
       return send(
         200,
         '<html><body><a href="/laws/show/2939-17">Про доступ до <b>публічної</b> інформації</a>' +

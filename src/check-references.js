@@ -4,7 +4,8 @@
 
 import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
-import { RadaError, retryInBudget } from './rada-client.js';
+import { RadaError, retryInBudget, stopsPortal } from './rada-client.js';
+import { saysRefused } from './portal-pause.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
@@ -570,7 +571,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     } catch (err) {
       a.error = err instanceof RadaError ? err.message : String(err?.message || err);
       a.conflict = err?.conflict || null; // збережена копія застаріла: у звіті — новіша редакція чи статус, а не те, що знає перелік
-      if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
+      if (stopsPortal(err)) stopReason = a.error;
     }
     done++;
   }
@@ -585,7 +586,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       if (!oldTexts.has(key)) {
         const cached = a.summary.copy || client.hasText?.(a.nreg, e.date); // за копією запиту не буде: є текст у кеші або відмова
         if (!cached && (stopReason || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
-          q.result.oldSkipped = true;
+          if (stopReason && saysRefused(stopReason)) q.result.oldError = stopReason;
+          else q.result.oldSkipped = true;
           break;
         }
         if (!cached) fetched++;
@@ -593,11 +595,13 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date, { mayRetry: mayRetry(), copies })).text));
         } catch (err) {
           const msg = err instanceof RadaError ? err.message : String(err?.message || err);
-          // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе.
-          if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) {
-            stopReason = msg;
-            q.result.oldSkipped = true;
-          } else q.result.oldError = msg;
+          // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе. Після 429 текстів
+          // теж більше не просимо, але «викличте ще раз» не радимо: коли портал їх віддасть, невідомо.
+          const refused = err?.kind === 'rate_limited';
+          const stop = refused || stopsPortal(err);
+          if (stop) stopReason = msg;
+          if (stop && !refused) q.result.oldSkipped = true;
+          else q.result.oldError = msg;
           break;
         }
       }

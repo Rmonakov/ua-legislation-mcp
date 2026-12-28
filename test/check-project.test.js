@@ -387,6 +387,14 @@ test('ліміт порталу в одній перевірці: решта —
   assert.ok(!v.clean.changes.includes(7) && !v.clean.changes.includes(8));
 });
 
+test('відмова порталу 429 на пов’язаному акті: «портал не віддав», а не «ліміт порталу»', async () => {
+  const refused = () => Object.assign(new RadaError('rate_limited', 'Портал Ради тимчасово не віддає текстів актів (HTTP 429).', 429), { pause: { texts: true, named: false } });
+  const client = portal(SAMPLES, { fail: (key) => (/^текст 910[23]-/.test(key) ? refused() : null) });
+  const { t } = await check(SAMPLES, [ORDER_HEAD, '1) пункт 5 виключити;', '2) пункт 8 виключити.'].join('\n'), { client });
+  assert.match(t, /портал не віддав — \d/);
+  assert.doesNotMatch(t, /ліміт порталу/);
+});
+
 test('помилка одного акта: решту перевірено, а про цей акт сказано першим рядком', async () => {
   const client = portal(SAMPLES, { fail: (key) => (key.startsWith('текст 9106-2022-п') ? new RadaError('network', 'Не вдалося з’єднатися з порталом.') : null) });
   const { v, t } = await check(SAMPLES, MIXED, { client });

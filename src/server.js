@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
 import { RadaError, retryInBudget } from './rada-client.js';
+import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, refusalsLine, saysRefused } from './portal-pause.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
@@ -84,8 +85,20 @@ const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0]
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
+/** Чому переліку (doc.txt, links.csv) немає: помилка останнього завантаження; після 429 — без годин, що вже минули. */
+const loadError = (store) => (store.lastError?.pause ? earlierRefusal(store.lastError.pause, store.retryAt) : store.lastError?.message);
+
+/** Нагадування асистентові, коли у відповіді чогось бракує через відмову порталу (429), — окремим блоком: сам звіт людина отримує без нього. */
+const refusedNote = (text) => (saysRefused(text) ? [{ type: 'text', text: REFUSAL_ASSISTANT }] : []);
+
 function ok(text) {
-  return { content: [{ type: 'text', text }] };
+  return { content: [{ type: 'text', text }, ...refusedNote(text)] };
+}
+
+/** Звіт перевірки з даними. Нагадування — і в даних, на початку: деякі асистенти бачать лише їх і читають від початку. */
+function checked(report, data) {
+  const note = refusedNote(report);
+  return { content: [{ type: 'text', text: report }, ...note], structuredContent: { ...(note.length && { assistantNote: REFUSAL_ASSISTANT }), ...data } };
 }
 
 /**
@@ -100,7 +113,8 @@ const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && 
  */
 function portalErrorText(err) {
   const { nreg, edition, editionUnknown } = err.doc || {};
-  // Для 403 і 429 клієнт порталу вже назвав код, причину і скільки чекати.
+  // Для 403 і 429 клієнт порталу вже назвав код, причину і скільки чекати. На 429 повторити не радимо: коли портал відповість, невідомо.
+  const refused = err.kind === 'rate_limited';
   const what = err.kind === 'http'
     ? `Портал Ради відповів помилкою HTTP ${err.status}.${err.retried ? ' Сервер повторив запит один раз, але портал знову відповів помилкою.' : ''}`
     : err.message;
@@ -110,8 +124,8 @@ function portalErrorText(err) {
   return [
     `${what} Офіційних даних не отримано.`,
     `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`}, сервер перевірити не зміг.` : ''}`,
-    `Що робити: повторіть запит за кілька хвилин або ${self}`,
-    "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
+    `Що робити: ${refused ? '' : 'повторіть запит за кілька хвилин або '}${self}`,
+    refused ? REFUSAL_ASSISTANT_ACT : "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
   ].join('\n');
 }
 
@@ -458,6 +472,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const note = [why, ...abbreviationNote(r)].join('\n');
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
         if (r.found.candidates.length) return ok([note, 'Можливі збіги:', ...r.found.candidates.map((c) => `${c.nreg} — ${c.title}`)].join('\n'));
+        if (r.state === 'unavailable' && index.lastError?.pause) return ok(`${note}\nНічого не знайдено, але це не означає, що акта немає: повного пошуку зараз немає (${loadError(index)}).`);
         return ok(`${note}\nНічого не знайдено. Спробуйте ще раз за хвилину — тоді спрацює повний пошук.`);
       } catch (err) {
         return fail(err);
@@ -528,11 +543,11 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const [idxState, linkState] = await Promise.all([index.ensure(), linkStore.ensure()]);
         if (linkState !== 'ready') {
           if (linkState === 'building') return ok("Набір зв'язків links.csv ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.");
-          const why = linkStore.lastError ? ` (${linkStore.lastError.message})` : '';
-          return {
-            content: [{ type: 'text', text: `Не вдалося отримати офіційний набір зв'язків links.csv${why}. Зв'язків не показано — не робіть висновків про зміни акта без них; перевірте картку (get_act_card).` }],
-            isError: true,
-          };
+          const why = linkStore.lastError ? ` (${loadError(linkStore)})` : '';
+          return { ...ok(`Не вдалося отримати офіційний набір зв'язків links.csv${why}. Зв'язків не показано — не робіть висновків про зміни акта без них; перевірте картку (get_act_card).${linkStore.lastError?.pause ? ` Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}` : ''}`), isError: true };
+        }
+        if (idxState === 'unavailable' && index.lastError?.pause) {
+          return { ...ok(`Перелік документів бази недоступний (${loadError(index)}). Зв'язків не показано — не робіть висновків про зміни акта без них. Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}`), isError: true };
         }
         if (idxState !== 'ready') return ok('Локальний перелік документів ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.');
 
@@ -733,6 +748,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const copies = new Copies();
         const saved = [];
         let failed = 0;
+        let refusals = 0;
         const mayRetry = retryInBudget({ client, started: Date.now(), budgetMs: checkBudget(client) });
         for (const [k, a] of acts.entries()) {
           try {
@@ -769,14 +785,16 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             out.push(lines.join('\n'));
           } catch (err) {
             if (isOutage(err)) failed += 1;
+            const paused = err?.kind === 'rate_limited';
+            if (paused) refusals += 1;
             const refused = (portalRefused(err) || isOutage(err)) && !err.conflict && err.noCopy !== 'unchecked' // у цих двох посилання вже є в самій причині
-              ? `\n   Це не означає, що акта немає: повторіть перевірку за кілька хвилин або відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
+              ? `\n   Це не означає, що акта немає: ${paused ? '' : 'повторіть перевірку за кілька хвилин або '}відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
               : '';
             out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
-        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал не відповідає: ${failed}` : ''].filter(Boolean).map((x) => `; ${x}`).join('');
-        return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
+        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал не відповідає: ${failed}` : '', refusals ? `не вдалося перевірити, бо портал тимчасово не віддає даних: ${refusals}` : ''].filter(Boolean).map((x) => `; ${x}`).join('');
+        return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - refusals}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
       } catch (err) {
         return fail(err);
       }
@@ -825,7 +843,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього проєкт перевірити не можна.`,
+              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього проєкт перевірити не можна.`,
           );
         }
         const dicts = await client.getDicts();
@@ -839,7 +857,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const view = projectView(await checkProject({ text, table: table || null, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs, onProgress }));
         const report = projectText(view);
         // reportText першим: деякі асистенти бачать лише дані відповіді й читають їх від початку.
-        return { content: [{ type: 'text', text: report }], structuredContent: { reportText: report, ...view } };
+        return checked(report, { reportText: report, ...view });
       } catch (err) {
         return fail(err);
       }
@@ -858,7 +876,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         'в іншому місці акта, застаріла (так було до змін), немає; переказ без лапок не перевіряє. ' +
         'Готова «Довідка про перевірку» — на початку відповіді й у полі summaryText даних: подай її людині дослівно. ' +
         'Акти ЄС лише перелічуються. Портал віддає документ раз на кілька секунд, тому один виклик перевіряє стільки актів, скільки встигає (~40 с); ' +
-        'якщо щось не перевірено, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом (перевірене береться з кешу).',
+        'лише якщо відповідь про це просить, виклич інструмент ще раз з тим самим текстом (перевірене береться з кешу).',
       inputSchema: {
         text: z.string().min(1).describe('Текст проєкту акта або висновку (до 200 000 символів)'),
         date: z.string().optional().describe('Дата, на яку перевіряти (ДД.ММ.РРРР або РРРРММДД): редакції, чинні на цю дату. Без неї — поточні редакції'),
@@ -882,7 +900,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього посилання перевірити не можна.`,
+              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього посилання перевірити не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
@@ -893,7 +911,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         };
         const rep = await checkReferences({ text, date: ymd, client, index, dicts, budgetMs, onProgress });
         const view = reportView(rep);
-        return { content: [{ type: 'text', text: reportText(view) }], structuredContent: view };
+        return checked(reportText(view), view);
       } catch (err) {
         return fail(err);
       }
@@ -910,7 +928,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         'чи є елемент, чи трапляються слова рівно один раз, чи узгоджена нумерація. Для кожної інструкції — статус, eId елемента, дата редакції й посилання; ' +
         'попередження про майбутні редакції, що зачіпають елемент; нерозпізнане — окремим списком. ' +
         'З параметром table звіряє порівняльну таблицю: колонку «Зміст положення акта законодавства» — з офіційним текстом, колонку «Зміст відповідного положення проєкту акта» — з текстом після застосування змін. ' +
-        'Один виклик перевіряє стільки актів, скільки встигає (~40 с); якщо щось не перевірено, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом.',
+        'Один виклик перевіряє стільки актів, скільки встигає (~40 с); лише якщо відповідь про це просить, виклич інструмент ще раз з тим самим текстом.',
       inputSchema: {
         text: z.string().min(1).describe('Текст змін (наприклад «ЗМІНИ, що вносяться до …» або розділ проєкту закону з інструкціями змін), до 200 000 символів'),
         table: z
@@ -939,7 +957,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього зміни перевірити не можна.`,
+              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього зміни перевірити не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
@@ -950,7 +968,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         };
         const rep = await amend.checkAmendments({ text, table: table || null, date: ymd, client, index, dicts, budgetMs, onProgress });
         const view = amend.reportView(rep);
-        return { content: [{ type: 'text', text: amend.reportText(view) }], structuredContent: view };
+        return checked(amend.reportText(view), view);
       } catch (err) {
         return fail(err);
       }
@@ -992,7 +1010,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього наслідки змін перевірити не можна.`,
+              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього наслідки змін перевірити не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
@@ -1003,7 +1021,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         };
         const res = await checkAmendmentEffects({ text, date: ymd, client, index, links: linkStore, linksState, dicts, budgetMs, onProgress });
         const view = effectsView(res);
-        return { content: [{ type: 'text', text: effectsText(view, { stopKind: res.stopKind }) }], structuredContent: view };
+        return checked(effectsText(view, { stopKind: res.stopKind }), view);
       } catch (err) {
         return fail(err);
       }
@@ -1019,7 +1037,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         '(або редакції на date), колонка «Зміст відповідного положення проєкту акта» — той самий текст після застосування змін із проєкту; змінені слова виділено жирним, ' +
         'незмінені абзаци замінено «…», нове положення — «Положення відсутнє», виключене — «Положення виключено». Зміни, які сервер не зміг застосувати (немає елемента чи слів, ' +
         'не розпізнано), не вигадуються: рядок з офіційним текстом і позначкою «Не складено автоматично», нерозпізнане — переліком під таблицею. ' +
-        'Розбір і застосування змін — ті самі, що в check_amendments. Один виклик опрацьовує стільки актів, скільки встигає (~40 с); якщо щось не опрацьовано, відповідь про це скаже — тоді виклич інструмент ще раз з тим самим текстом. ' +
+        'Розбір і застосування змін — ті самі, що в check_amendments. Один виклик опрацьовує стільки актів, скільки встигає (~40 с); лише якщо відповідь про це просить, виклич інструмент ще раз з тим самим текстом. ' +
         'Таблицю подай людині без змін; рядки «Не складено автоматично» і зміни, що «до таблиці не увійшли», людина заповнює сама — не дописуй їх із пам\'яті чи з тексту змін.',
       inputSchema: {
         text: z.string().min(1).describe('Текст змін (наприклад «ЗМІНИ, що вносяться до …» або розділ проєкту з інструкціями змін), до 200 000 символів'),
@@ -1045,7 +1063,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${index.lastError.message})` : ''}. Без нього таблицю скласти не можна.`,
+              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього таблицю скласти не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
@@ -1056,7 +1074,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         };
         const rep = await makeComparisonTable({ text, title: title || null, date: ymd, client, index, dicts, budgetMs, onProgress });
         const view = tableReportView(rep);
-        return { content: [{ type: 'text', text: tableReportText(view) }], structuredContent: view };
+        return checked(tableReportText(view), view);
       } catch (err) {
         return fail(err);
       }
@@ -1107,7 +1125,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const { dicts, budgetMs } = await dictsInBudget(client);
         const rep = await draftAmendments({ nreg: ref.nreg, changes, date: ymd, client, index: idx, dicts, budgetMs });
         const view = draftView(rep);
-        return { content: [{ type: 'text', text: draftText(view) }], structuredContent: view };
+        return checked(draftText(view), view);
       } catch (err) {
         return fail(err);
       }
@@ -1168,6 +1186,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       const u = client.usageInfo();
       const q = client.keyUsageInfo(currentKey());
       const portal = client.portalState();
+      const refusals = refusalsLine(client.portalLog.today(), client.pause.read());
+      const lastError = ({ lastError: e }) => (e ? `; остання помилка: ${e.pause ? 'HTTP 429' : e.message}` : '');
       const docs = index.docs ? `${index.docs.length} документів (файл від ${index.loadedFrom?.toISOString().slice(0, 10)})` : index._building ? 'завантажується' : 'ще не завантажено';
       return ok(
         [
@@ -1175,11 +1195,12 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           `Портал: ${client.cfg.baseUrl}`,
           portalStateLine('картки актів', portal.card),
           portalStateLine('тексти актів', portal.text),
+          ...(refusals ? [refusals] : []),
           `Запитів сьогодні: ${u.requests} з ${u.requestLimit}; обсяг: ${u.megabytes} з ${u.megabyteLimit} МБ`,
           ...(q.limit ? [`Ваша квота на сьогодні: ${q.requests} з ${q.limit} запитів до порталу (те, що вже є в кеші, — без обмежень)`] : []),
           `Пауза між запитами: ${u.paceSeconds} с`,
-          `Локальний перелік документів: ${docs}${index.lastError ? `; остання помилка: ${index.lastError.message}` : ''}`,
-          `Набір зв'язків links.csv: ${linkStore.table ? `${linkStore.table.count} зв'язків${linkStore.dataDate() ? ` (оновлено ${linkStore.dataDate().toISOString().slice(0, 10)})` : ''}` : linkStore.building ? 'завантажується' : 'ще не завантажено'}${linkStore.lastError ? `; остання помилка: ${linkStore.lastError.message}` : ''}`,
+          `Локальний перелік документів: ${docs}${lastError(index)}`,
+          `Набір зв'язків links.csv: ${linkStore.table ? `${linkStore.table.count} зв'язків${linkStore.dataDate() ? ` (оновлено ${linkStore.dataDate().toISOString().slice(0, 10)})` : ''}` : linkStore.building ? 'завантажується' : 'ще не завантажено'}${lastError(linkStore)}`,
           ...(extraGuides.length ? [`Методики органу (get_guide): ${extraGuides.map((g) => g.topic).join(', ')}`] : []),
           `Кеш: ${client.cfg.cacheDir}${client.cacheWarning ? ` (${client.cacheWarning})` : ''}`,
         ].join('\n'),

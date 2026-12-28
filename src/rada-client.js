@@ -6,6 +6,7 @@ import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
+import { PORTAL_LOG_FILE, PORTAL_PAUSE_FILE, PortalLog, PortalPause, refusalMessage } from './portal-pause.js';
 import { currentKey, currentPortalErrors, runInBackground } from './request-context.js';
 import { NO_COPY, conflictMessage, copyConflict, isOutage, uncheckedMessage } from './saved-copy.js';
 
@@ -26,8 +27,19 @@ export class RadaError extends Error {
      * 'unchecked' — картка є, але звірити її нема з чим; null — копії не шукали.
      */
     this.noCopy = null;
+    /** Відмова 429: { texts, until, named, short, others, textsOnly } — що закрито й до якого часу (див. PortalPause.refusal у portal-pause.js). */
+    this.pause = null;
+    /** Запиту не надіслано: ще діє пауза після попередньої відмови 429. */
+    this.held = false;
   }
 }
+
+/**
+ * Після цієї помилки перевірка в тому самому виклику нічого більше в порталу не просить: ліміт, квота, 403, 429. Виняток — пауза лише на тексти:
+ * картки портал віддає, тож статус і дату редакції решти актів людина має побачити.
+ */
+export const stopsPortal = (err) =>
+  err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || (err.kind === 'rate_limited' && !err.pause?.textsOnly) || err.status === 403);
 
 /** Тимчасові збої порталу: після них сервер один раз повторює запит. Решту кодів (403, 404, 429 …) не повторює ніколи. */
 const RETRY_STATUS = new Set([500, 502, 503, 504]);
@@ -63,7 +75,7 @@ export function retryInBudget({ client, started, budgetMs, now = () => Date.now(
   return (more = 0) => () => now() - started + (client.estimateWaitMs?.(1 + more) ?? 0) <= budgetMs;
 }
 
-/** Що саме просили в порталу — для стану порталу в service_status: картку, текст чи інше (null). */
+/** Що саме просили в порталу — для стану порталу в service_status, паузи після 429 і журналу запитів: картку, текст чи інше (null). */
 const portalKind = (pathname) => (pathname.startsWith('/laws/card/') ? 'card' : pathname.startsWith('/laws/show/') ? 'text' : null);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -147,9 +159,11 @@ export class RadaClient {
     this._lanes = new Map();
     this._pumping = false;
     this._lastStart = 0;
-    this._cooldownUntil = 0;
     this._paceFile = path.join(this.dir, 'pace.json');
     this._paceLock = path.join(this.dir, 'pace.lock');
+    // Пауза після 429 — теж спільна, але в окремому файлі: pace.json кожен запит перезаписує цілком.
+    this.pause = new PortalPause(path.join(this.dir, PORTAL_PAUSE_FILE), { locked: (fn) => this._withPaceLock(fn), write: writeFileAtomic });
+    this.portalLog = new PortalLog(path.join(this.dir, PORTAL_LOG_FILE), { log });
     this._usageFile = path.join(this.dir, 'usage.json');
     this.usage = { day: todayYmd(), requests: 0, bytes: 0 };
     this._syncUsage();
@@ -431,13 +445,18 @@ export class RadaClient {
     }
   }
 
-  /** Перевіряє паузу після 429, добові ліміти (лічильник спільний для всіх процесів) і квоту ключа. */
-  _checkLimits(key = null) {
+  /** Помилка «429» про чинну паузу: для відповіді порталу і для запиту, якого сервер через паузу не надсилає. null — паузи немає. */
+  _refusal(kind) {
+    const pause = this.pause.refusal(kind);
+    return pause && Object.assign(new RadaError('rate_limited', refusalMessage(pause), 429), { pause });
+  }
+
+  /** Перевіряє паузу після 429 і добові ліміти (спільні для всіх процесів) та квоту ключа. kind — що просимо: пауза буває лише на тексти. */
+  async _checkLimits(key = null, kind = null) {
+    await this.pause.settle();
+    const refusal = this._refusal(kind);
+    if (refusal) throw Object.assign(refusal, { held: true });
     this._syncUsage();
-    if (Date.now() < this._cooldownUntil) {
-      const s = Math.ceil((this._cooldownUntil - Date.now()) / 1000);
-      throw new RadaError('rate_limited', `Портал попросив зменшити частоту запитів. Повторіть приблизно через ${s} с.`, 429);
-    }
     if (this.usage.requests >= this.cfg.dailyRequestLimit) {
       throw new RadaError('daily_limit', `Досягнуто добового ліміту запитів (${this.cfg.dailyRequestLimit}). Ліміт оновиться завтра; змінити його можна змінною RADA_DAILY_LIMIT.`);
     }
@@ -460,17 +479,17 @@ export class RadaClient {
 
   /**
    * Один запит до порталу. Додаткові заголовки (умовні If-None-Match / If-Modified-Since)
-   * дозволені, але User-Agent завжди рівно «OpenData».
+   * дозволені, але User-Agent завжди рівно «OpenData». kind — що просили спочатку (після перенаправлення адреса вже інша).
    */
-  async _fetch(pathname, { followRedirects = true, headers = {} } = {}) {
+  async _fetch(pathname, { followRedirects = true, headers = {}, kind = portalKind(pathname) } = {}) {
     // Ключ і лічильник відмов беремо тут, у контексті запиту: функцію з черги виконує той, хто саме обслуговує чергу.
     const key = currentKey();
     const portalErrors = currentPortalErrors();
     return this._enqueue(async () => {
-      this._checkLimits(key);
+      await this._checkLimits(key, kind);
       await this._waitTurn();
-      // Поки ми чекали, інші процеси могли вичерпати спільний добовий ліміт.
-      this._checkLimits(key);
+      // Поки ми чекали, інші процеси могли вичерпати спільний добовий ліміт або дістати від порталу 429.
+      await this._checkLimits(key, kind);
       if (key && (Number(this.quotaFor(key)) || 0) > 0) this._addKeyUsage(key);
 
       const url = this.cfg.baseUrl + pathname;
@@ -480,7 +499,8 @@ export class RadaClient {
         res = await httpGet(url, { headers: { ...headers, 'User-Agent': USER_AGENT }, timeoutMs: this.cfg.timeoutMs });
       } catch (err) {
         this._addUsage(1);
-        this._notePortal(portalKind(pathname), `немає відповіді: ${err.code || err.message}`, 'none');
+        this.portalLog.add({ kind });
+        this._notePortal(kind, `немає відповіді: ${err.code || err.message}`, 'none');
         throw new RadaError(
           'network',
           `Сервер ${new URL(this.cfg.baseUrl).host} не відповів (${err.code || err.message}). ` +
@@ -488,13 +508,14 @@ export class RadaClient {
         );
       }
       this._addUsage(1, res.wireBytes || res.body.length);
+      this.portalLog.add({ kind, code: res.status, bytes: res.wireBytes || res.body.length, headers: res.headers });
       // Для журналу звернень — лише код. 404 тут не рахуємо: здебільшого це «такого документа немає», а не відмова (виняток — textError).
       if (res.status >= 400 && res.status !== 404) countPortalError(portalErrors, res.status);
-      if (res.status >= 400 && res.status !== 404) this._notePortal(portalKind(pathname), `HTTP ${res.status}`, res.status >= 500 || res.status === 403 ? res.status : null);
+      if (res.status >= 400 && res.status !== 404) this._notePortal(kind, `HTTP ${res.status}`, res.status >= 500 || res.status === 403 ? res.status : null);
 
       if (res.status === 429) {
-        this._cooldownUntil = Date.now() + 60_000;
-        throw new RadaError('rate_limited', 'Портал повернув 429 (забагато запитів). Запити призупинено на 1 хвилину.', 429);
+        await this.pause.refuse(kind, res.headers['retry-after']);
+        throw this._refusal(kind);
       }
       if (res.status === 403) {
         throw new RadaError(
@@ -525,11 +546,12 @@ export class RadaClient {
    */
   async _get(pathname, { mayRetry = () => true, ...opts } = {}) {
     let p = pathname;
+    const kind = portalKind(pathname);
     let retried = false;
     for (let hops = 0; hops < 3; ) {
       let res;
       try {
-        res = await this._fetch(p, opts);
+        res = await this._fetch(p, { ...opts, kind });
       } catch (err) {
         if (!(err instanceof RadaError) || !RETRY_STATUS.has(err.status)) throw err;
         if (retried) {

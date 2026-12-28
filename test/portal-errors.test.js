@@ -119,7 +119,7 @@ test('403, 404, 429, інші 4xx, інші 5xx і відсутність зв�
   fake.requests.length = 0;
   fake.state.fail = { [TEXT]: [500, 429, 500] };
   await assert.rejects(client.getText('1315-18'), (e) => e.kind === 'rate_limited');
-  await assert.rejects(client.getText('1315-18'), (e) => e.kind === 'rate_limited' && /через/.test(e.message));
+  await assert.rejects(client.getText('1315-18'), (e) => e.kind === 'rate_limited' && /не сказав, скільки чекати/.test(e.message));
   assert.equal(count(TEXT), 2);
   // Немає зв'язку: порту ніхто не слухає.
   const gone = await startFakeRada();
@@ -224,9 +224,11 @@ test('інші коди 4xx — те саме пояснення без слів
     assert.ok(t.includes(String(code)), t);
     assert.doesNotMatch(t, /повторив|повторний/, `HTTP ${code}: повтору не було — і не кажемо про нього`);
     assert.match(t, /Це не означає, що акта чи редакції немає/);
-    assert.match(t, /повторіть запит за кілька хвилин/);
+    // Коли портал відповість після 429, невідомо, тож повторити «за кілька хвилин» не радимо.
+    if (code === 429) assert.doesNotMatch(t, /повторіть|хвилину/);
+    else assert.match(t, /повторіть запит за кілька хвилин/);
     assert.ok(t.includes(LINK), t);
-    assert.match(t, /не наводьте текст акта з пам'яті/);
+    assert.match(t, /не наводьте текст акта з пам'яті/i);
     await s.close();
   }
   const s = await connect(mk());

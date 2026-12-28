@@ -206,7 +206,7 @@ test('зрозумілі помилки: невідомий акт, невідо
   await assert.rejects(client.getCard('no-such'), (e) => e instanceof RadaError && e.kind === 'not_found' && /no-such/.test(e.message));
   await assert.rejects(client.getText('1315-18', '19990101'), (e) => e.kind === 'not_found' && /20250828/.test(e.message));
   await assert.rejects(client.getCard('rate-limit'), (e) => e.kind === 'rate_limited');
-  await assert.rejects(client.getCard('1315-18', { fresh: true }), (e) => e.kind === 'rate_limited' && /через/.test(e.message));
+  await assert.rejects(client.getCard('1315-18', { fresh: true }), (e) => e.kind === 'rate_limited' && /не сказав, скільки чекати/.test(e.message));
 
   const lim = mk({ RADA_DAILY_LIMIT: '1' });
   await lim.client.getCard('1315-18');
