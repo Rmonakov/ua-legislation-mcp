@@ -1,5 +1,5 @@
 // Порівняльна таблиця до проєкту акта (make_comparison_table): сервер складає її з тексту змін. Без мережі.
-// Усі акти, тексти й номери вигадані.
+// Тексти актів вигадані; назви й номери — вигадані або з відкритих даних порталу.
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

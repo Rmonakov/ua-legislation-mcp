@@ -27,6 +27,9 @@ const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Від�
 /** Перше речення повідомлення про помилку — що сталося, з кодом HTTP; далі в ньому йдуть пояснення й поради. */
 const firstSentence = (message) => String(message).split(/\.\s+(?=\p{Lu})/u)[0].replace(/\.$/, '');
 
+/** Коротка причина біля акта: від «Портал Ради не відповідає, а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
+const briefReason = (message) => firstSentence(message).replace(/^(Портал Ради не відповідає, а [^:]+):.*$/su, '$1');
+
 /** Чому акт пропущено, словами. Повторити виклик радимо, лише коли не вистачило часу: після відмови порталу, ліміту чи квоти це нічого не дасть. */
 const skippedWhy = (skipped) =>
   skipped === 'time' ? 'не перевірено в цьому виклику — повторіть виклик' : `не перевірено: ${saysRefused(String(skipped)) ? REFUSED_SHORT : firstSentence(skipped)}`;
@@ -38,7 +41,7 @@ const skippedWhy = (skipped) =>
 export function noTextReason(a) {
   if (a.results) return null;
   if (a.skipped) return a.skipped === 'time' ? 'не перевірено в цьому виклику' : `не перевірено: ${firstSentence(a.skipped)}`;
-  return a.error ? firstSentence(a.error) : 'редакції на дату немає';
+  return a.error ? briefReason(a.error) : 'редакції на дату немає';
 }
 
 /**
