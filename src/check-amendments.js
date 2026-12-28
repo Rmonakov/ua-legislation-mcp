@@ -27,6 +27,19 @@ const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Від�
 /** Чому акт пропущено, словами: після відмови порталу (429) повторити виклик не радимо — коли він відповість, невідомо. */
 const skippedWhy = (skipped) => (saysRefused(String(skipped)) ? `не перевірено: ${REFUSED_SHORT}` : 'не перевірено в цьому виклику — повторіть виклик');
 
+/** Перше речення повідомлення про помилку — що сталося, з кодом HTTP; далі в ньому йдуть пояснення й поради. */
+const firstSentence = (message) => String(message).split(/\.\s+(?=\p{Lu})/u)[0].replace(/\.$/, '');
+
+/**
+ * Чому тексту акта немає, коротко — для переліку актів; null — текст отримано. Ознака — застосовані зміни (a.results), а не a.edition чи a.error:
+ * дату редакції відомо ще до того, як портал віддасть або не віддасть текст (правило 8 CLAUDE.md).
+ */
+export function noTextReason(a) {
+  if (a.results) return null;
+  if (a.skipped) return a.skipped === 'time' ? 'не перевірено в цьому виклику' : `не перевірено: ${firstSentence(a.skipped)}`;
+  return a.error ? firstSentence(a.error) : 'редакції на дату немає';
+}
+
 /**
  * @param {object} p
  * @param {string} p.text — текст проєкту змін
@@ -304,6 +317,7 @@ export function reportView(rep) {
     issues: a.issues || [],
     skipped: Boolean(a.skipped),
     error: a.error || null,
+    ...(!a.results && { noText: noTextReason(a) }),
     future: (a.future || []).map((f) => (f.more ? { more: f.more } : { edition: f.label, changed: f.changed.length, missing: f.missing.length, error: f.error })),
     ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
   }));
@@ -427,7 +441,7 @@ export function reportText(v) {
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {
-      const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}${a.copy && a.error ? `; тексту не перевірено: ${a.error}` : ''}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося перевірити: ${a.error}` : 'редакції на дату немає';
+      const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}${a.noText ? `; тексту не перевірено: ${a.noText}` : ''}` : a.error ? `не вдалося перевірити: ${a.noText}` : a.noText;
       out.push(`• ${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}; ${ed}${a.issues.length ? `; ${a.issues.join('; ')}` : ''}`);
     }
   }

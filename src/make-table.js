@@ -4,7 +4,7 @@
 // і позначкою «Не складено автоматично». Колонки — як в офіційній формі (COLUMN_OLD / COLUMN_NEW з compare-table.js).
 
 import { findAttachment, nodeLines, toRef } from './amendments.js';
-import { checkAmendments } from './check-amendments.js';
+import { checkAmendments, noTextReason } from './check-amendments.js';
 import { COLUMN_NEW, COLUMN_OLD } from './compare-table.js';
 import { fmtDate, siteLink } from './format.js';
 import { KIND_LABEL } from './references.js';
@@ -561,7 +561,7 @@ export function tableReportView(rep) {
     if (a?.table && r.status !== 'ok' && ins.op !== 'renumber' && !a.table.unplaced.includes(ins.n)) {
       notMade.push({ n: ins.n, line: ins.line, element: r.ref || r.path || (ins.target ? toRef(ins.target) : ''), label: r.label || r.status, problems: r.problems || [], ...copy });
     } else if (r.status !== 'ok') {
-      unplaced.push({ n: ins.n, line: ins.line, instruction: short(ins.raw, 200).replace(/[\s.;:,]+$/u, ''), label: r.label || r.status, problems: r.problems || [], notChecked: r.status === 'not_checked' });
+      unplaced.push({ n: ins.n, line: ins.line, instruction: short(ins.raw, 200).replace(/[\s.;:,]+$/u, ''), label: r.label || r.status, problems: r.problems || [], notChecked: r.status === 'not_checked', ...(a?.error && !a.results && { noText: noTextReason(a) }) });
     }
   }
   for (const a of rep.acts.values()) {
@@ -576,6 +576,7 @@ export function tableReportView(rep) {
       skipped: Boolean(a.skipped),
       error: a.error || null,
       noEdition: Boolean(a.noEdition),
+      ...(!a.results && { noText: noTextReason(a) }),
       future: (a.future || []).filter((f) => !f.more).map((f) => ({
         edition: f.label,
         changed: f.changed.filter((e) => ids.has(e) || touched.has(e)).length,
@@ -624,11 +625,17 @@ export function tableReportText(v) {
       for (const r of b.rows) out.push(`| ${cellOf(r.left)} | ${cellOf(r.right)} |`);
     }
   }
-  // Актів не визначено — переліку джерел немає (інакше під заголовком порожньо).
-  if (v.acts.length) out.push('', `Складено з офіційного тексту (портал відкритих даних ВРУ, data.rada.gov.ua)${v.date ? `, редакції, чинні на ${fmtDate(v.date)}` : ''}:`);
-  for (const a of v.acts) {
-    const ed = a.edition ? `редакція від ${fmtDate(a.edition)}: ${a.link}` : a.skipped ? 'не перевірено в цьому виклику' : a.error ? `не вдалося отримати текст: ${a.error}` : 'редакції на дату немає';
-    out.push(`• ${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}; ${ed}`);
+  const actLine = (a, ...rest) => `• ${[`${a.nreg} — ${short(a.title, 120)}${a.status ? ` (${a.status})` : ''}`, ...rest, ...(a.edition ? [`редакція від ${fmtDate(a.edition)}: ${a.link}`] : [])].join('; ')}`;
+  // Жодного тексту не отримано (чи актів не визначено) — переліку джерел немає.
+  const made = v.acts.filter((a) => !a.noText);
+  if (made.length) out.push('', `Складено з офіційного тексту (портал відкритих даних ВРУ, data.rada.gov.ua)${v.date ? `, редакції, чинні на ${fmtDate(v.date)}` : ''}:`, ...made.map((a) => actLine(a)));
+  const missing = v.acts.filter((a) => a.noText);
+  if (missing.length) {
+    out.push('', 'Тексту не отримано — змін до цих актів у таблиці немає:', ...missing.map((a) => actLine(a, a.noText)));
+    // Повне пояснення (скільки чекати, що робити) — один раз, а не біля кожного акта й кожної зміни.
+    const full = new Map();
+    for (const a of missing) if (a.error && a.error.replace(/\.$/, '') !== a.noText) full.set(a.error, [...(full.get(a.error) || []), a.nreg]);
+    for (const [message, nregs] of full) out.push(`Докладніше (${nregs.join(', ')}): ${message}`);
   }
   out.push('', `Змін у тексті: ${v.total}; застосовано й показано в таблиці: ${v.applied}${copyCount(v.copies?.applied)}.`);
   if (v.notMade.length) {
@@ -651,7 +658,7 @@ export function tableReportText(v) {
   const other = v.unplaced.filter((x) => !x.notChecked && !/^акт не визначено:/u.test(x.problems[0] || ''));
   if (other.length) {
     out.push('', 'До таблиці не увійшли (не розпізнано чи не перевіряється автоматично — допишіть вручну):');
-    for (const x of other) out.push(`• рядок ${x.line} — ${x.instruction}: ${short(x.problems.join('; ') || x.label, 240)}`);
+    for (const x of other) out.push(`• рядок ${x.line} — ${x.instruction}: ${x.noText ? `не вдалося перевірити: ${x.noText}` : short(x.problems.join('; ') || x.label, 240)}`);
   }
   for (const u of v.unresolvedActs) {
     out.push('', `Акт не визначено — «${short(u.act, 160)}»: ${u.reason}.${u.candidates.length ? ` Можливо: ${u.candidates.join('; ')}.` : ''} Зміни № ${u.instructions.join(', ')} до таблиці не увійшли.`);
