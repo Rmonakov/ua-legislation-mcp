@@ -670,3 +670,157 @@ test('таблиця без назви акта, де всі рядки — ко
   assert.equal(block.implicit, true);
   assert.deepEqual(block.items.map((x) => x.side), ['right']);
 });
+
+// ─── Написи «Доповнено», «Скасовано», «Нова норма», «Без змін» (#253) ───────
+const REPEAL_MARKS = ['Скасовується', 'Скасовано', 'Скасовано.', 'скасувати;', 'СКАСОВАНО', 'Пункт 3 скасовано', 'Норму скасовано', 'Норма скасовується', 'Скасувати пункт 3', 'Абзац пропонується скасувати', '(скасовано)', '3. Скасувати'];
+const ADD_MARKS = ['Доповнено', 'Доповнити', 'Доповнено.', 'доповнюється', 'Доповнено новим абзацом', 'Доповнено новою нормою', 'Доповнити новим пунктом', 'Доповнити пунктом 6', 'Доповнено пунктами 6 і 7', 'Розділ II доповнити',
+  'Статтю 5 доповнено новою частиною третьою', 'Доповнити пункт 5 новим абзацом', 'Нова норма', 'Нова норма.', 'Новий пункт', 'Новий пункт 6', 'Новий абзац другий', 'Нове положення', 'Нова стаття 5¹', 'Нова редакція', '(нова норма)', '6. Нова норма'];
+const SAME_MARKS = ['Без змін', 'Без змін.', 'без змін;', 'БЕЗ ЗМІН', 'Залишається без змін', 'Залишити без змін', 'Залишено без змін', 'Абзац без змін', 'Абзаци без змін', 'Пункт 1 без змін', 'Пункт 1 залишається без змін', 'Пункти 1–3 залишаються без змін', 'Норма без змін', '(без змін)', '1. Без змін'];
+const wrap4 = (t) => t.match(/\S+(?:\s+\S+){0,3}/g).join('\n');
+/** Таблиця з PDF, де в правій клітинці пункту 1 — напис. */
+const pdfSame = (mark, o) => pdfTable(o).replace(`${wrap4(P[1])}\n${wrap4(P[1])}`, `${wrap4(P[1])}\n${mark}`);
+
+test('написи «Доповнено», «Нова норма», «Скасовано» в таблиці з Word — та сама відповідь, що з «Положення відсутнє» і «Положення виключено»', async () => {
+  const known = await checkTable(wordTable());
+  for (const gone of REPEAL_MARKS) assert.deepEqual(answers(await checkTable(wordTable({ gone }))), answers(known), gone);
+  for (const none of ADD_MARKS) assert.deepEqual(answers(await checkTable(wordTable({ none }))), answers(known), none);
+  // Напис — перший абзац правої клітинки, під ним — текст нової норми.
+  for (const mark of ['Доповнено', 'Доповнено новим пунктом', 'Нова норма', 'Новий пункт']) {
+    assert.deepEqual(rowsAgainst([`…\t${mark}`, P[6]], P[1], `${P[1]}\n${P[6]}`).found, [], mark);
+    assert.deepEqual(rowsAgainst([`…\t${mark}`, P[6].replace('щороку', 'щомісяця')], P[1], `${P[1]}\n${P[6]}`).found, [[3, 'unknown', 'differs']], mark);
+  }
+});
+
+test('напис «Без змін» — не текст акта: рядок такий самий, як із «…»', async () => {
+  const known = await checkTable(wordTable({ rows: { 1: `${P[1]}\t…` } }));
+  assert.deepEqual([known.block.checked, known.block.matched, known.block.items.length], [10, 10, 0]);
+  for (const mark of SAME_MARKS) assert.deepEqual(answers(await checkTable(wordTable({ rows: { 1: `${P[1]}\t${mark}` } }))), answers(known), mark);
+  for (const mark of ['Без змін', 'Пункт 1 без змін']) assert.deepEqual(answers(await checkTable(wordTable({ rows: { 1: `| ${P[1]} | ${mark} |` } }))), answers(known), `| ${mark} |`);
+});
+
+test('ті самі написи в таблиці з PDF і в таблиці з «|»', async () => {
+  const known = await checkTable(pdfTable());
+  for (const gone of REPEAL_MARKS) assert.deepEqual(answers(await checkTable(pdfTable({ gone }))), answers(known), gone);
+  for (const none of ADD_MARKS) assert.deepEqual(answers(await checkTable(pdfTable({ none }))), answers(known), none);
+  const same = await checkTable(pdfSame('Абзац відсутній'));
+  assert.deepEqual([same.block.checked, same.block.matched], [10, 10]);
+  for (const mark of SAME_MARKS) assert.deepEqual(answers(await checkTable(pdfSame(mark))), answers(same), mark);
+  // Напис злився з початком сусідньої клітинки: решта дослівно є в тексті — не розбіжність, інша — розбіжність.
+  for (const mark of ['Доповнено', 'Нова норма', 'Без змін']) {
+    assert.deepEqual((await checkTable(pdfTable({ glued: mark }))).block.items, [], mark);
+    assert.equal((await checkTable(pdfTable({ glued: mark, p6: P[6].replace('щороку', 'щомісяця') }))).block.items.length, 1, mark);
+  }
+  const pipes = (gone, none) => [HEAD_21, `| ${P[3]} | ${gone} |`, `| ${none} | ${P[6]} |`].join('\n');
+  const piped = await checkTable(pipes(GONE, NEW));
+  for (const [gone, none] of [['Скасовано', 'Нова норма'], ['Скасовується', 'Доповнено'], ['**Скасовано**', '**Новий пункт**']]) assert.deepEqual(answers(await checkTable(pipes(gone, none))), answers(piped), `${gone} / ${none}`);
+});
+
+test('поруч із кожним написом справжня розбіжність лишається', async () => {
+  const wrong = P[5].replace('облік не ведуть', 'облік ведуть');
+  const cases = [
+    ...REPEAL_MARKS.map((gone) => [gone, wordTable({ gone, rows: { 6: `${P[5]}\t${wrong}` } })]),
+    ...ADD_MARKS.map((none) => [none, wordTable({ none, rows: { 6: `${P[5]}\t${wrong}` } })]),
+    ...SAME_MARKS.map((mark) => [mark, wordTable({ rows: { 1: `${P[1]}\t${mark}`, 6: `${P[5]}\t${wrong}` } })]),
+  ];
+  for (const [mark, table] of cases) {
+    const { block } = await checkTable(table);
+    assert.deepEqual(block.items.map((x) => [x.line, x.side, x.status]), [[7, 'right', 'differs']], mark);
+  }
+  // І в самому рядку з написом: помилка в чинному тексті ліворуч, помилка в новій нормі праворуч.
+  const left = await checkTable(wordTable({ gone: 'Скасовано', none: 'Нова норма', rows: { 1: `${P[1].replace('громада', 'рада')}\tБез змін`, 7: `Доповнено\t${P[6].replace('щороку', 'щомісяця')}` } }));
+  assert.deepEqual(left.block.items.map((x) => [x.line, x.side, x.status]), [[2, 'left', 'differs'], [8, 'right', 'differs']]);
+});
+
+test('речення норми зі словами «доповнено», «без змін», «скасовується», «новий» звіряється як текст', async () => {
+  const texts = ['Перелік може бути доповнено за рішенням комісії', 'Договір діє без змін протягом року', 'Договір діє без змін.', 'Рішення залишається без змін', 'Залишити скаргу без змін', 'Без зміни цільового призначення', 'Без змін умов', 'Рішення скасовано', 'Дозвіл скасовується.',
+    'Скасувати дозвіл', 'Скасовано рішення комісії', 'Пункт 3 не скасовано', 'Перелік доповнено', 'Доповнено методиками обліку', 'Доповнено пунктом обліку', 'новий абзац', 'нова норма;', 'Доповнення', 'Нове будівництво', 'Новий проєкт', 'Новий порядок', 'Нова норма витрат', 'Нова редакція договору', 'Новий', '«Без змін»', '«Скасовано»;'];
+  for (const text of texts) {
+    const { blocks: [b] } = parseTable(`${HEAD_21}\n${P[3]}\t${text}`);
+    assert.deepEqual([b.paras.map((p) => p.text), b.marks], [[P[3], text], []], text);
+  }
+  // PDF: останнє слово перенесеного речення — частина речення.
+  for (const [rows, want] of [
+    [['Попереднє рішення комісії про облік', 'скасовується.', 'Інший абзац про стежки.'], ['Попереднє рішення комісії про облік скасовується.', 'Інший абзац про стежки.']],
+    [['Вигаданий договір діє', 'без змін.'], ['Вигаданий договір діє без змін.']],
+    [['Перелік мостів може бути', 'доповнено', 'за рішенням громади.'], ['Перелік мостів може бути доповнено за рішенням громади.']],
+    [['Без змін', 'залишаються умови договору.'], ['Без змін залишаються умови договору.']],
+    [['Доповнено', 'методиками вигаданого обліку.'], ['Доповнено методиками вигаданого обліку.']],
+  ]) {
+    const { blocks: [b] } = parseTable([HEAD_21, ...rows].join('\n'));
+    assert.deepEqual([b.paras.map((p) => p.text), b.marks], [want, []], rows.join(' / '));
+  }
+});
+
+test('абзац самого акта, схожий на напис («2) без змін;», «пункт 7 доповнити пунктом 5;»), звіряється', () => {
+  // Такий рядок є в акті — навіть з іншим номером чи в іншій формі: у таблиці це текст, і помилку в ньому видно.
+  assert.deepEqual(rowsAgainst(['3) без змін;\t…'], 'рішення залишають:\n2) без змін;').found, [[2, 'left', 'differs']]);
+  for (const [side, row] of [['left', '2) скасовується;\t…'], ['right', '…\t2) скасовується;']]) assert.deepEqual(rowsAgainst([row], 'рішення:\n2) скасовано;').found.map((x) => x.slice(0, 2)), [[2, side]]);
+  assert.deepEqual(rowsAgainst(['2) без змін;\t2) без змін;'], 'рішення залишають:\n2) без змін;').found, []);
+  // Акт сам доповнює чи скасовує норми інших актів.
+  for (const [act, row] of [
+    ['пункт 7 доповнити абзацом такого змісту:', 'пункт 9 доповнити абзацом;'],
+    ['доповнити пунктом 5 такого змісту:', 'доповнити пунктом 6;'],
+    ['доповнити новим пунктом такого змісту:', 'доповнити пунктом 12;'],
+    ['у пункті 7 після слова «міст» доповнити словом «вигаданий»;', 'статтю 12 доповнити пунктом 4;'],
+    ['пункт 7 скасувати;', 'пункт 9 скасувати;'],
+  ]) {
+    for (const [side, cells] of [['left', `${row}\t…`], ['right', `…\t${row}`]]) {
+      const { found } = rowsAgainst([cells], `${P[1]}\n${act}`);
+      assert.deepEqual(found.map((x) => x.slice(0, 2)), [[2, side]], `${side}: ${row}`);
+    }
+  }
+  // Навпроти звичайного абзацу й у такому акті — напис; звичайний акт зі словом «доповнити» — не акт про зміни.
+  assert.deepEqual(rowsAgainst([`${P[1]}\tПункт 1 доповнити новим абзацом`], `${P[1]}\nпункт 7 доповнити абзацом такого змісту:`).found, []);
+  for (const line of ['Заявник може доповнити заяву, зазначену в пункті 5, документами.', 'Комісія може доповнити частину переліку.', 'Рішення, прийняте за пунктом 5, скасовується.']) {
+    assert.deepEqual(rowsAgainst(['…\tПункт 3 доповнити новим абзацом', '…\tПункт 3 скасувати'], line).found, [], line);
+  }
+});
+
+test('у колонці чинного тексту «скасовано», «скасувати» — не напис', () => {
+  for (const text of ['Скасовано', 'Пункт 3 скасувати', 'Норма скасовується']) assert.deepEqual(rowsAgainst([`${text}\t${P[1]}`], P[1]).found, [[2, 'left', 'not_found']], text);
+});
+
+test('«Без змін» навпроти положення, яке проєкт змінює чи виключає, — окремий рядок «перевірте»', async () => {
+  const said = /У рядку (\d+) таблиці написано «Без змін», а проєкт це положення змінює чи виключає — перевірте: «([^»]*)»/gu;
+  const notes = ({ amendments }) => [...amendments.matchAll(said)].map((m) => [Number(m[1]), m[2]]);
+  // Проєкт виключає пункт 3 — і таблиця з Word, і з PDF; решта рядків — без зайвих застережень.
+  for (const table of [wordTable({ rows: { 3: `${P[3]}\tБез змін` } }), wordTable({ rows: { 3: `${P[3]}\tПункт 3 залишається без змін` } })]) {
+    const r = await checkTable(table);
+    assert.deepEqual(notes(r), [[4, P[3]]], r.amendments);
+    assert.deepEqual(r.block.items, []);
+    assert.match(r.project, /Порівняльна таблиця\*\*:[^\n]*у рядку 4 таблиці написано «Без змін», а проєкт це положення змінює чи виключає — перевірте: «3\. Мости/u);
+    assert.doesNotMatch(r.project, /Порівняльна таблиця: усі/u);
+  }
+  const pdf = await checkTable(pdfTable().replace(`${wrap4(P[3])}\n${GONE}`, `${wrap4(P[3])}\nБез змін`));
+  assert.equal(notes(pdf).length, 1, pdf.amendments);
+  assert.equal(notes(pdf)[0][1], P[3]);
+  // Змінено слова; у лівій клітинці — помилка чи «…», та видно, що це той самий пункт.
+  const text = CHANGES_21.replace('пункт 3 виключити', 'у пункті 3 слово «двічі» замінити словом «тричі»');
+  for (const left of [P[3], P[3].replace('вигаданий', 'вигадани'), '3. Мости фарбують двічі на … рік.']) {
+    const r = await checkTable(wordTable({ rows: { 3: `${left}\tБез змін` } }), text);
+    assert.deepEqual(notes(r).map(([line]) => line), [4], left);
+  }
+  // Положення проєкт не змінює — застереження немає.
+  for (const table of [wordTable({ rows: { 1: `${P[1]}\tБез змін`, 2: `${P[2]}\tБез змін` } }), pdfSame('Без змін')]) assert.deepEqual(notes(await checkTable(table)), []);
+});
+
+test('«Без змін» у клітинці з кількома абзацами: застереження — лише коли зміни в таблиці не показано', () => {
+  const after = [P[1].replace('громада', 'рада'), P[2]].join('\n');
+  const notes = (rows, b = `${P[1]}\n${P[2]}`, a = after) => (rowsAgainst(rows, b, a).notes || []).map((x) => x.line);
+  assert.deepEqual(notes([P[1], `${P[2]}\tБез змін`]), [3], 'змінено перший абзац, а праворуч — лише «Без змін»');
+  assert.deepEqual(notes([P[1], `${P[2]}\t${P[1].replace('громада', 'рада')}`, 'Абзац без змін']), [], 'зміну показано, другий абзац справді без змін');
+  assert.deepEqual(notes([P[1], `${P[2]}\tВиключити`, 'Абзац без змін'], undefined, P[2]), [], 'перший абзац виключено, і так і написано');
+  assert.deepEqual(notes([P[1], `${P[2]}\t${P[1].replace('громада', 'рада')}`, 'Абзац без змін'], undefined, P[1].replace('громада', 'рада')), [4], 'другий абзац виключено, а написано «Без змін»');
+  assert.deepEqual(notes([`${P[1]}\t${P[1].replace('громада', 'рада')}`, `${P[2]}\tБез змін`]), [], 'змінено інший рядок таблиці');
+  assert.deepEqual(notes([`Без змін\t${P[2]}`]), [], 'у лівій колонці — не твердження про проєкт');
+});
+
+test('«Без змін», коли частину змін до акта сервер не вніс, — сказано, що звірено не з усіма', async () => {
+  const text = `${CHANGES_21}\n4) у пункті 77 слово «міст» замінити словом «брід».`;
+  const r = await checkTable(wordTable({ rows: { 1: `${P[1]}\tБез змін`, 2: `${P[2]}\tБез змін` } }), text);
+  assert.match(r.amendments, /Написи «Без змін» \(рядки 2, 3 таблиці\) звірено лише з тими змінами, які сервер вніс/u);
+  assert.match(r.project, /написи «Без змін» \(рядки 2, 3 таблиці\) звірено лише з тими змінами, які сервер вніс/u);
+  const one = await checkTable(wordTable({ rows: { 1: `${P[1]}\tБез змін` } }), text);
+  assert.match(one.amendments, /Напис «Без змін» \(рядок 2 таблиці\) звірено лише з тими змінами, які сервер вніс/u);
+  assert.doesNotMatch((await checkTable(wordTable(), text)).amendments, /Без змін/u);
+});

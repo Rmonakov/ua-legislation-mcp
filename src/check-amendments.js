@@ -386,6 +386,7 @@ function tableView(rep) {
         items: (b.result?.items || []).filter((x) => x.status !== 'not_applied'),
         notApplied: (b.result?.items || []).filter((x) => x.status === 'not_applied').length,
         noColumns: Boolean(b.result?.noColumns),
+        ...(b.result?.notes && { notes: b.result.notes.map((x) => x.note) }),
         implicit: Boolean(b.implicit),
         implicitUnsure: Boolean(b.unsure),
         ...(b.twin && { twin: b.twin }),
@@ -433,6 +434,7 @@ function tableText(tv) {
         out.push(`  – рядок таблиці ${x.line} (${SIDE[x.side]}): подібного абзацу немає ні в офіційному тексті, ні в тексті після змін — «${short(x.text, 120)}»`);
       }
     }
+    for (const note of b.notes || []) out.push(`  – ${note.charAt(0).toUpperCase()}${note.slice(1)}.`);
     if (loose.length) {
       out.push(`  Не вдалося зіставити (колонку не визначено, подібних абзаців немає — це можуть бути підписи чи назви): ${loose.slice(0, 3).map((x) => `р. ${x.line} «${short(x.text, 60)}»`).join('; ')}${loose.length > 3 ? ` і ще ${loose.length - 3}` : ''}.`);
     }
