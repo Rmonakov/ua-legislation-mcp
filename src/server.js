@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
 import { RadaError, retryInBudget } from './rada-client.js';
-import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, refusalsLine, saysRefused } from './portal-pause.js';
+import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, nextTry, refusalsLine, saysRefused } from './portal-pause.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
@@ -85,8 +85,14 @@ const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0]
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
-/** Чому переліку (doc.txt, links.csv) немає: помилка останнього завантаження; після 429 — без годин, що вже минули. */
-const loadError = (store) => (store.lastError?.pause ? earlierRefusal(store.lastError.pause, store.retryAt) : store.lastError?.message);
+/**
+ * Чому переліку (doc.txt, links.csv) немає і коли сервер спробує знову: помилка останнього завантаження; після 429 — без годин, що вже минули.
+ * Добовий ліміт оновиться аж завтра — сказано в самій помилці, тож години не називаємо.
+ */
+function loadError({ lastError: err, retryAt }) {
+  if (err?.pause) return earlierRefusal(err.pause, retryAt);
+  return err && err.kind !== 'daily_limit' && retryAt > Date.now() ? `${err.message} ${nextTry(retryAt)}` : err?.message;
+}
 
 /** Нагадування асистентові, коли у відповіді чогось бракує через відмову порталу (429), — окремим блоком: сам звіт людина отримує без нього. */
 const refusedNote = (text) => (saysRefused(text) ? [{ type: 'text', text: REFUSAL_ASSISTANT }] : []);
@@ -474,7 +480,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const note = [why, ...abbreviationNote(r)].join('\n');
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
         if (r.found.candidates.length) return ok([note, 'Можливі збіги:', ...r.found.candidates.map((c) => `${c.nreg} — ${c.title}`)].join('\n'));
-        if (r.state === 'unavailable' && index.lastError?.pause) return ok(`${note}\nНічого не знайдено, але це не означає, що акта немає: повного пошуку зараз немає (${loadError(index)}).`);
+        // «За хвилину» — лише поки перелік справді завантажується: після невдачі сервер не проситиме його ще пів години.
+        if (r.state !== 'building') return ok(`${note}\nНічого не знайдено, але це не означає, що акта немає: повного пошуку зараз немає${index.lastError ? ` (${loadError(index)})` : ''}.`);
         return ok(`${note}\nНічого не знайдено. Спробуйте ще раз за хвилину — тоді спрацює повний пошук.`);
       } catch (err) {
         return fail(err);
@@ -548,8 +555,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           const why = linkStore.lastError ? ` (${loadError(linkStore)})` : '';
           return { ...ok(`Не вдалося отримати офіційний набір зв'язків links.csv${why}. Зв'язків не показано — не робіть висновків про зміни акта без них; перевірте картку (get_act_card).${linkStore.lastError?.pause ? ` Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}` : ''}`), isError: true };
         }
-        if (idxState === 'unavailable' && index.lastError?.pause) {
-          return { ...ok(`Перелік документів бази недоступний (${loadError(index)}). Зв'язків не показано — не робіть висновків про зміни акта без них. Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}`), isError: true };
+        if (idxState === 'unavailable') {
+          return { ...ok(`Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Зв'язків не показано — не робіть висновків про зміни акта без них. Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}`), isError: true };
         }
         if (idxState !== 'ready') return ok('Локальний перелік документів ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.');
 

@@ -11,9 +11,8 @@ import { resolveAll } from './check-references.js';
 import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
-import { saysRefused } from './portal-pause.js';
 import { elementsBefore, findReferences } from './references.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, fromCopy, fullCopies, takeText } from './saved-copy.js';
+import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, firstSentence, fromCopy, fullCopies, takeText } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -50,8 +49,8 @@ export async function checkAmendmentEffects({
     const e = { nreg: a.nreg, title: a.summary?.title || a.doc.title, status: a.summary?.status?.label || null, edition: a.edition || null, a };
     acts.push(e);
     if (!a.structure) {
-      // Через відмову порталу (429) радити «викличте ще раз» не можна, тож її називаємо причиною, а не часом виклику.
-      const why = a.error || (saysRefused(String(a.skipped)) ? a.skipped : null);
+      // «Викличте ще раз» — лише коли не вистачило часу; після відмови порталу, ліміту чи квоти повтор нічого не дасть, тож називаємо причину.
+      const why = a.error || (a.skipped && a.skipped !== 'time' ? firstSentence(a.skipped) : null);
       e.notChecked = why ? `error: ${why}` : a.skipped ? 'time' : 'no_edition';
       continue;
     }
@@ -762,7 +761,7 @@ export function effectsText(v, { stopKind = null } = {}) {
         out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, `Це не означає, що посилань немає: ${[a.byCopy && 'частину актів переглянуто за збереженими копіями, а їхніх новіших редакцій сервер не бачив', !a.seenAll && 'переглянуто не все (див. «Не переглянуто»)'].filter(Boolean).join('; ')}.`);
       }
     }
-    out.push(...notReviewed(a, v.limits, stopKind));
+    out.push(...notReviewed(a, v, stopKind));
   }
   if (v.acts.some((a) => a.notChecked) || v.notChecked) out.push(...notCheckedActs(v));
   if (v.stopReason) out.push('', `Перегляд зупинено: ${v.stopReason}`);
@@ -803,20 +802,20 @@ function completeness(a) {
   return `${parts.join('; ')}.${a.complete ? '' : ' Висновку «інших посилань немає» зробити не можна.'}`;
 }
 
-/** Порада після зупинки — за видом причини; про скидання добового ліміту — лише для добового ліміту. */
+/** Що сказати про решту актів після зупинки — за видом причини. Викликати ще раз не радимо: повтор зараз нічого не дасть. */
 const STOP_ADVICE = {
-  daily_limit: (n) => `після зупинки на добовому ліміті запитів до порталу: ${n} — повторіть виклик завтра, після скидання добового ліміту; уже переглянуте береться з кешу.`,
-  key_quota: (n) => `після зупинки на добовій квоті вашого ключа: ${n} — повторіть виклик завтра; якщо квоти замало, зверніться до адміністратора сервера.`,
+  daily_limit: (n) => `після зупинки на добовому ліміті запитів до порталу: ${n} — ліміт оновиться завтра; переглянуте збережено в кеші.`,
+  key_quota: (n) => `після зупинки на добовій квоті вашого ключа: ${n} — квота оновиться завтра; якщо її замало, зверніться до адміністратора сервера. Переглянуте збережено в кеші.`,
   rate_limited: (n) => `після зупинки, бо портал тимчасово не віддає даних: ${n} — скільки чекати, сказано в рядку «Перегляд зупинено»; переглянуте збережено в кеші.`,
-  forbidden: (n) => `після зупинки, бо портал відмовив у доступі (403): ${n} — повторіть виклик за кілька хвилин; що робити, якщо не минає, — у рядку «Перегляд зупинено».`,
+  forbidden: (n) => `після зупинки, бо портал відмовив у доступі (403): ${n} — що робити, сказано в рядку «Перегляд зупинено»; переглянуте збережено в кеші.`,
 };
-const stopAdvice = (kind, n) => STOP_ADVICE[kind]?.(n) ?? `після зупинки запитів до порталу: ${n} — повторіть виклик пізніше (причина — у рядку «Перегляд зупинено»).`;
+const stopAdvice = (kind, n) => STOP_ADVICE[kind]?.(n) ?? `після зупинки запитів до порталу: ${n} — чому, сказано в рядку «Перегляд зупинено»; переглянуте збережено в кеші.`;
 
-function notReviewed(a, limits, stopKind) {
+function notReviewed(a, { limits, stopReason }, stopKind) {
   const l = a.linked;
   if (!l || l.state !== 'ready') return [];
   const out = [];
-  if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}. Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.`);
+  if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}.${stopReason ? '' : ' Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.'}`);
   if (l.notReviewedStopped) out.push(`• ${stopAdvice(stopKind, l.notReviewedStopped)}`);
   if (l.overLimit.length) {
     const shown = l.overLimit.slice(0, 10).map((d) => `${d.nreg} (${d.status.toLowerCase()})`).join(', ');
@@ -835,6 +834,6 @@ function notCheckedActs(v) {
     const why = a.notChecked === 'time' ? 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом' : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
     out.push(`• Змінюваний акт ${a.nreg} — ${why}; його наслідки не перевірено.`);
   }
-  if (v.notChecked && !out.length) out.push(`• Інструкцій, не перевірених у цьому виклику: ${v.notChecked} — викличте ще раз з тим самим текстом.`);
+  if (v.notChecked && !out.length) out.push(`• Інструкцій, не перевірених у цьому виклику: ${v.notChecked}.`);
   return out.length ? ['', 'Не перевірено:', ...out] : [];
 }
