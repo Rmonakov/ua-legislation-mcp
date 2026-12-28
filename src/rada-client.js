@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +9,7 @@ import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, todayYmd } from 
 import { parseVidnosh } from './links.js';
 import { PORTAL_LOG_FILE, PORTAL_PAUSE_FILE, PortalLog, PortalPause, refusalMessage } from './portal-pause.js';
 import { currentKey, currentPortalErrors, runInBackground } from './request-context.js';
-import { NO_COPY, conflictMessage, copyConflict, isOutage, uncheckedMessage } from './saved-copy.js';
+import { NO_COPY, conflictMessage, copyConflict, firstSentence, isOutage, uncheckedMessage } from './saved-copy.js';
 
 export class RadaError extends Error {
   constructor(kind, message, status = 0) {
@@ -118,6 +119,23 @@ function isWritableDir(dir) {
   }
 }
 
+/** Майбутня редакція ще може змінитися: скільки її збережений текст віддаємо, не питаючи портал, і скільки не питаємо знову після невдачі. */
+const FUTURE_TEXT_MS = 7 * 86_400_000;
+const REFRESH_PAUSE_MS = 30 * 60_000;
+
+/**
+ * Що картка каже про редакцію: own — її підстава й обсяг тексту, before — попередні редакції (майбутні накопичують їхні зміни). Умови набрання
+ * чинності (comment) тут немає: текст від неї не залежить.
+ */
+function editionMark(card, edition) {
+  const eds = (Array.isArray(card?.eds) ? card.eds : []).map((e) => [String(e?.datred ?? ''), String(e?.pidstava ?? ''), Number(e?.size) || 0]);
+  const before = eds.filter(([d]) => d < edition).map(([d, basis]) => `${d}:${basis}`).sort();
+  return {
+    own: eds.filter(([d]) => d === edition).map(([, basis, size]) => `${basis}:${size}`).join('|'),
+    before: crypto.createHash('sha256').update(before.join('|')).digest('hex').slice(0, 16),
+  };
+}
+
 /** Код документа з посилання стрічки: …/go/<nreg>/edРРРРММДД або …/laws/show/<nreg>. */
 function nregFromLink(link) {
   const m = String(link).match(/\/(?:go|laws\/show|laws\/main)\/(.+?)(?:\/ed\d{8})?\/?(?:[?#].*)?$/);
@@ -176,6 +194,8 @@ export class RadaClient {
     // Перелік документів (IndexStore) — для звірки збереженої копії, коли портал не віддає карток; під'єднує сам IndexStore.
     this._catalog = null;
     this._savedFeedMemo = null;
+    // Свіжого тексту майбутньої редакції не отримано: файл тексту (404 тощо) або '' (портал не віддає текстів узагалі) → { at, reason }.
+    this._refreshFailed = new Map();
     this._stateFile = path.join(this.dir, 'portal-state.json');
     this._state = {};
     // Чи відповідав портал на запит картки або тексту: { kind, ok, code } — для зведення збоїв (UsageLog.note). Ставить bin/cli.js.
@@ -456,25 +476,32 @@ export class RadaClient {
     await this.pause.settle();
     const refusal = this._refusal(kind);
     if (refusal) throw Object.assign(refusal, { held: true });
+    const over = this._limitError(key);
+    if (over) throw over;
+  }
+
+  /** Помилка про вичерпаний добовий ліміт (спільний для процесів) чи квоту ключа; null — запит ще можна надіслати. */
+  _limitError(key) {
     this._syncUsage();
     if (this.usage.requests >= this.cfg.dailyRequestLimit) {
-      throw new RadaError('daily_limit', `Досягнуто добового ліміту запитів (${this.cfg.dailyRequestLimit}). Ліміт оновиться завтра; змінити його можна змінною RADA_DAILY_LIMIT.`);
+      return new RadaError('daily_limit', `Досягнуто добового ліміту запитів (${this.cfg.dailyRequestLimit}). Ліміт оновиться завтра; змінити його можна змінною RADA_DAILY_LIMIT.`);
     }
     if (this.usage.bytes >= this.cfg.dailyByteLimit) {
-      throw new RadaError('daily_limit', `Досягнуто добового ліміту обсягу (${Math.round(this.cfg.dailyByteLimit / 1048576)} МБ).`);
+      return new RadaError('daily_limit', `Досягнуто добового ліміту обсягу (${Math.round(this.cfg.dailyByteLimit / 1048576)} МБ).`);
     }
     if (key) {
       const limit = Number(this.quotaFor(key)) || 0;
       if (limit > 0) {
         this._syncKeyUsage();
         if ((this.keyUsage.keys[key] || 0) >= limit) {
-          throw new RadaError(
+          return new RadaError(
             'key_quota',
             `Вичерпано вашу добову квоту звернень до порталу Ради (${limit}). Акти, які вже є в кеші сервера, і далі доступні; нові — завтра. Якщо квоти замало, зверніться до адміністратора сервера.`,
           );
         }
       }
     }
+    return null;
   }
 
   /**
@@ -774,20 +801,64 @@ export class RadaClient {
     }
   }
 
-  /** Чи є в кеші текст цієї редакції (тоді getText не звертається до порталу). */
+  /** Чи віддасть getText цю редакцію без запиту до порталу: текст є в кеші, і його не треба оновити або зараз однаково не можна. */
   hasText(nreg, edition) {
     if (!edition) return false;
+    const file = this._textFile(nreg, edition);
     try {
-      return fs.statSync(this._cachePath('texts', `${safeName(nreg)}@${edition}.txt`)).isFile();
+      if (!fs.statSync(file).isFile()) return false;
     } catch {
       return false;
     }
+    const old = this._textAge(file, edition, () => this.peekCard(nreg));
+    return !old || Boolean(this._refreshHeld(file));
+  }
+
+  // ---------- збережений текст редакції, яка ще могла змінитися (задача 254) ----------
+
+  _textFile(nreg, edition) {
+    return this._cachePath('texts', `${safeName(nreg)}@${edition}.txt`);
+  }
+
+  /**
+   * Чи міг текст редакції змінитися відтоді, як його збережено: null — ні, інакше { savedAt, changed }. Доки редакція не набрала чинності, під тією
+   * самою датою може з'явитися інший текст. Дата збереження — лише із запису поруч (*.meta.json), а не з часу файлу: кеш переносять між
+   * комп'ютерами. Запису немає (кеш давнішої версії): чинну й минулу редакцію лишаємо як є — збережено її, найімовірніше, вже чинною, а перевірка
+   * всіх таких текстів — тисячі запитів; майбутню — вважаємо старою (savedAt: null).
+   * card() — картка для звірки або null.
+   */
+  _textAge(file, edition, card) {
+    const now = Date.now();
+    const meta = readJson(`${file}.meta.json`);
+    const at = Date.parse(meta?.savedAt);
+    const savedAt = at <= now ? at : null; // NaN чи дата «з майбутнього» — як без запису
+    if (savedAt !== null && todayYmd(new Date(savedAt)) >= edition) return null;
+    if (edition <= todayYmd(new Date(now))) return savedAt === null ? null : { savedAt, changed: false };
+    if (savedAt === null) return { savedAt, changed: false };
+    const known = card();
+    const mark = known && editionMark(known, edition);
+    const changed = Boolean(mark) && mark.own !== meta.own;
+    return changed || (mark && mark.before !== meta.before) || now - savedAt > FUTURE_TEXT_MS ? { savedAt, changed } : null;
+  }
+
+  /** Чому свіжого тексту замість збереженого зараз не просимо: пауза після 429, ліміт, квота або нещодавня невдача; null — можна просити. */
+  _refreshHeld(file) {
+    const failed = [file, ''].map((k) => this._refreshFailed.get(k)).find((f) => f && Math.abs(Date.now() - f.at) < REFRESH_PAUSE_MS);
+    return failed?.reason ?? firstSentence((this._refusal('text') || this._limitError(currentKey()))?.message ?? '');
+  }
+
+  /** Зберігає текст; для редакції, яка ще не набрала чинності, — з датою й тим, що про неї каже картка. */
+  _saveText(file, edition, text, card) {
+    const metaFile = `${file}.meta.json`;
+    if (!this._writeCached(file, text) || (edition <= todayYmd() && !fs.existsSync(metaFile))) return;
+    this._writeCached(metaFile, JSON.stringify({ savedAt: new Date().toISOString(), ...editionMark(card, edition) }));
   }
 
   /**
    * Текст документа. Без edition — поточна редакція (дата береться з картки),
-   * з edition — конкретна редакція. Редакції незмінні, тому кешуються назавжди. mayRetry — див. _get; copies — див. getCard: картка зі
-   * збереженої копії, тож і текст — лише з кешу; немає його — помилка, без запиту тексту.
+   * з edition — конкретна редакція. Чинні й минулі редакції незмінні, тому кешуються назавжди; решта — див. _textAge. mayRetry — див. _get;
+   * copies — див. getCard: картка зі збереженої копії, тож і текст — лише з кешу; немає його — помилка, без запиту тексту.
+   * stale у відповіді — текст старий, а свіжого не отримано: { savedAt, changed, reason }; показати це людині мусить той, хто викликає (takeText).
    */
   async getText(nreg, edition = null, { mayRetry, copies = null } = {}) {
     let card;
@@ -811,30 +882,55 @@ export class RadaClient {
         throw new RadaError('not_found', `У картці «${nreg}» немає редакції ${edition}. Відомі редакції (останні): ${list}.`, 404);
       }
     }
-    const file = ed ? this._cachePath('texts', `${safeName(nreg)}@${ed}.txt`) : null;
-    if (file) {
-      const cached = this._readCached(file, Infinity);
-      if (cached) return { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
+    const file = ed ? this._textFile(nreg, ed) : null;
+    const cached = file && this._readCached(file, Infinity);
+    if (cached) {
+      const saved = { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
+      // Збережена картка може бути давнішою за текст, тож із нею не звіряємо.
+      const old = this._textAge(file, ed, () => (card.savedCopy ? null : card));
+      if (!old) return saved;
+      const held = card.savedCopy ? 'Портал Ради зараз не відповідає' : this._refreshHeld(file);
+      if (held) return { ...saved, stale: { ...old, reason: held } };
+      try {
+        // Рівно один запит, без повтору: показати однаково є що.
+        const text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry: () => false });
+        this._saveText(file, ed, text, card);
+        return { text, edition: ed, card, fromCache: false };
+      } catch (err) {
+        if (!(err instanceof RadaError)) throw err;
+        const e = this._textError(err, nreg, ed, listed);
+        const reason = firstSentence(e.reason ?? e.message);
+        // Ліміт, квота й чинна пауза минають самі — їх щоразу видно й без запису.
+        if (!e.held && e.kind !== 'daily_limit' && e.kind !== 'key_quota') this._refreshFailed.set(['not_found', 'parse'].includes(e.kind) ? file : '', { at: Date.now(), reason });
+        return { ...saved, stale: { ...old, reason } };
+      }
     }
     // Редакції не просили — у поясненні посилання на поточну сторінку: дата з копії могла застаріти.
     if (card.savedCopy) throw this._outageError(copies.failure(nreg), nreg, edition, { noCopy: 'text' });
     // Текст завжди запитуємо за датою редакції, щоб дата в відповіді точно відповідала тексту.
     let usedEd = ed;
-    let res;
+    let text;
     try {
       if (!ed) throw new RadaError('not_found', 'no edition');
-      res = await this._get(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry });
+      text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry });
     } catch (err) {
       if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw this._textError(err, nreg, ed, listed);
       // Резерв: поточний текст без дати — тоді беремо свіжу картку, щоб правильно підписати редакцію (копія тут не годиться: без copies).
       card = await this.getCard(nreg, { fresh: true, mayRetry });
       usedEd = card.poddat ? String(card.poddat) : null;
       try {
-        res = await this._get(`/laws/show/${encodeNregPath(nreg)}.txt`, { mayRetry });
+        text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}.txt`, { mayRetry });
       } catch (e) {
         throw this._textError(e, nreg, usedEd, listed);
       }
     }
+    if (usedEd) this._saveText(this._textFile(nreg, usedEd), usedEd, text, card);
+    return { text, edition: usedEd, card, fromCache: false };
+  }
+
+  /** Текст із порталу; сторінка сайту замість тексту — помилка. */
+  async _loadText(pathname, opts) {
+    const res = await this._get(pathname, opts);
     const ct = String(res.headers['content-type'] || '');
     let text = stripBom(res.body.toString('utf8'));
     if (/windows-1251|cp1251/i.test(ct)) text = decodeCp1251(res.body);
@@ -843,8 +939,8 @@ export class RadaClient {
       throw new RadaError('parse', 'Портал повернув HTML-сторінку замість тексту документа.');
     }
     this._notePortal('text', '');
-    if (usedEd) this._writeCached(this._cachePath('texts', `${safeName(nreg)}@${usedEd}.txt`), text);
-    return { text, edition: usedEd, card, fromCache: false };
+    this._refreshFailed.delete('');
+    return text;
   }
 
   /** Помилка порталу на текст редакції: 404 на редакцію з картки — теж відмова (textError); збій — збереженого тексту немає (його вже шукали). */

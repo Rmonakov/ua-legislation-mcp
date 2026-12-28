@@ -1,0 +1,416 @@
+// Збережений текст редакції, яка ще могла змінитися (задача 254): майбутня, без визначеної дати або збережена до того, як набрала чинності.
+// Без мережі: імітація порталу (test/fake-rada.js). Час рухає clock(): зсуває Date, а не час файлів — той у справжньому кеші буває будь-яким.
+import { test, before, after, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { loadConfig } from '../src/config.js';
+import { safeName, todayYmd } from '../src/format.js';
+import { IndexStore } from '../src/index-store.js';
+import { LinksStore } from '../src/links.js';
+import { RadaClient } from '../src/rada-client.js';
+import { runWithKey } from '../src/request-context.js';
+import { dayOf } from '../src/saved-copy.js';
+import { createMcpServer } from '../src/server.js';
+import { DOC_TXT, LINKS_CSV, startFakeRada } from './fake-rada.js';
+
+const DAY = 864e5;
+const RealDate = Date;
+/** Годинник, що пішов уперед на days діб (і minutes хвилин); clock(0) — справжній. */
+function clock(days, minutes = 0) {
+  const shift = days * DAY + minutes * 60_000;
+  globalThis.Date = !shift ? RealDate : class extends RealDate {
+    constructor(...a) {
+      super(...(a.length ? a : [RealDate.now() + shift]));
+    }
+    static now() {
+      return RealDate.now() + shift;
+    }
+  };
+}
+
+const ymd = (days) => todayYmd(new RealDate(RealDate.now() + days * DAY));
+const NOW = ymd(-400); // чинна редакція
+const SOON = ymd(5); // набере чинності за 5 днів
+const FAR = ymd(200);
+const OPEN = '30000101'; // без визначеної дати
+const OPEN2 = '30000102';
+const LAW = '777-20';
+const TITLE = 'Про тестові майбутні зміни';
+const CARD = `/laws/card/${LAW}.json`;
+const TEXT = (ed) => `/laws/show/${LAW}/ed${ed}.txt`;
+const LINK = (ed) => `https://zakon.rada.gov.ua/laws/show/${LAW}/ed${ed}`;
+const SAVED = dayOf(RealDate.now());
+
+const body = (first, second) => ['ЗАКОН УКРАЇНИ', TITLE, 'Стаття 1. Перша стаття', `1. ${first}`, 'Стаття 2. Друга стаття', `1. ${second}`].join('\r\n');
+const act = () => ({
+  card: {
+    dokid: 77, nreg: LAW, nazva: TITLE, status: 5, orgdat: 20200101, orgnum: '777-IX', poddat: Number(NOW), pidstava: '4000-20', types: '1', org: 1,
+    eds: [
+      { datred: 20200101, pidstava: '', size: 900 },
+      { datred: Number(NOW), pidstava: '4000-20', size: 1000 },
+      { datred: Number(SOON), pidstava: '5000-20', size: 1010 },
+      { datred: Number(FAR), pidstava: '5001-20', size: 1020 },
+      { datred: Number(OPEN), pidstava: '5002-20', size: 1030, comment: 'з дня припинення чи скасування воєнного стану' },
+      { datred: Number(OPEN2), pidstava: '5003-20', size: 1040 },
+    ],
+  },
+  texts: {
+    20200101: body('Давня норма.', 'Давня друга норма.'),
+    [NOW]: body('Стала норма.', 'Чинна друга норма.'),
+    [SOON]: body('Стала норма.', 'Друга норма з найближчої редакції.'),
+    [FAR]: body('Стала норма.', 'Друга норма з далекої редакції.'),
+    [OPEN]: body('Стала норма.', 'Друга норма без дати.'),
+    [OPEN2]: body('Стала норма.', 'Друга норма без дати, наступна.'),
+  },
+});
+
+let fake;
+let tmp;
+before(async () => {
+  fake = await startFakeRada();
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-future-'));
+});
+after(async () => {
+  await fake.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+beforeEach(() => {
+  Object.assign(fake.state, {
+    fail: {}, down: 0, acts: { [LAW]: act() }, linksCsv: LINKS_CSV,
+    docTxt: `${DOC_TXT}\r\n77\t${LAW}\t${TITLE}\t5\t1\t1:20200101:777-IX\t\t0\t${NOW}`,
+  });
+  fake.requests.length = 0;
+});
+afterEach(() => clock(0));
+
+const cacheDir = () => fs.mkdtempSync(path.join(tmp, 'c-'));
+const mk = (dir = cacheDir(), env = {}) => new RadaClient(loadConfig({ RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir, ...env }));
+/** Картка не застаріває: годинник тесту зсуває Date, а не час її файлу, тож інакше вона щоразу здавалася б старою. */
+const CARD_KEPT = { RADA_CARD_TTL_MINUTES: '600000' };
+const count = (p) => fake.requests.filter((r) => r.path === p).length;
+const texts = () => fake.requests.filter((r) => r.path.startsWith('/laws/show/')).length;
+const textFile = (client, ed, nreg = LAW) => path.join(client.dir, 'texts', `${safeName(nreg)}@${ed}.txt`);
+const the = () => fake.state.acts[LAW];
+const edition = (ed) => the().card.eds.find((e) => String(e.datred) === ed);
+/** Редакція набрала чинності: картка називає її поточною. */
+const inForce = (ed) => Object.assign(the().card, { poddat: Number(ed), pidstava: edition(ed).pidstava });
+/** Кеш, перенесений зі старої версії: тексти без записаної дати збереження. */
+function forget(client) {
+  const dir = path.join(client.dir, 'texts');
+  for (const f of fs.readdirSync(dir)) if (!f.endsWith('.txt')) fs.unlinkSync(path.join(dir, f));
+}
+const touch = (client, ed, at) => fs.utimesSync(textFile(client, ed), at, at);
+
+// ─── Коли збережений текст віддаємо без запиту ─────────────────────────────
+
+test('чинна й минула редакції: збережений текст — без строку і без жодного нового запиту', async () => {
+  const client = mk();
+  for (const ed of [NOW, '20200101']) await client.getText(LAW, ed);
+  clock(500);
+  for (const ed of [NOW, '20200101', null]) {
+    const r = await client.getText(LAW, ed);
+    assert.equal(r.fromCache, true);
+    assert.equal(r.stale, undefined);
+  }
+  assert.equal(texts(), 2);
+});
+
+test('чинна й минула редакції зі старого кешу (дати збереження не записано): без строку і без запитів, хоч би який час файлу', async () => {
+  const client = mk();
+  for (const ed of [NOW, '20200101']) await client.getText(LAW, ed);
+  forget(client);
+  for (const at of [new Date('2019-01-01'), new Date()]) {
+    touch(client, NOW, at);
+    touch(client, '20200101', at);
+    for (const ed of [NOW, '20200101']) assert.equal((await client.getText(LAW, ed)).stale, undefined);
+  }
+  assert.equal(texts(), 2);
+});
+
+test('збережено до дати редакції, а дата настала: один запит, далі — без строку', async () => {
+  const client = mk();
+  await client.getText(LAW, SOON);
+  the().texts[SOON] = body('Стала норма.', 'Остаточна друга норма.');
+  inForce(SOON);
+  clock(6);
+  assert.equal(client.hasText(LAW, SOON), false);
+  const r = await client.getText(LAW);
+  assert.equal(r.edition, SOON);
+  assert.match(r.text, /Остаточна друга норма/);
+  assert.equal(r.stale, undefined);
+  assert.equal(count(TEXT(SOON)), 2);
+  clock(400);
+  assert.equal(client.hasText(LAW, SOON), true);
+  assert.match((await client.getText(LAW, SOON)).text, /Остаточна друга норма/);
+  assert.equal(count(TEXT(SOON)), 2);
+});
+
+for (const [name, ed] of [['майбутня', FAR], ['без визначеної дати', OPEN], ['без визначеної дати, друга', OPEN2]]) {
+  test(`${name}: до 7 днів — зі збереженого, далі — один запит`, async () => {
+    const client = mk();
+    await client.getText(LAW, ed);
+    clock(6.9);
+    assert.equal(client.hasText(LAW, ed), true);
+    assert.equal((await client.getText(LAW, ed)).stale, undefined);
+    assert.equal(count(TEXT(ed)), 1);
+    the().texts[ed] = body('Стала норма.', 'Свіжа друга норма.');
+    clock(7.1);
+    assert.equal(client.hasText(LAW, ed), false);
+    const r = await client.getText(LAW, ed);
+    assert.match(r.text, /Свіжа друга норма/);
+    assert.equal(r.stale, undefined);
+    clock(14);
+    assert.match((await client.getText(LAW, ed)).text, /Свіжа друга норма/);
+    assert.equal(count(TEXT(ed)), 2);
+  });
+}
+
+for (const [name, change] of [
+  ['інший обсяг тексту', () => (edition(OPEN).size = 2000)],
+  ['інша підстава', () => (edition(OPEN).pidstava = '5999-20')],
+  ['перед нею з’явилася ще одна редакція', () => the().card.eds.push({ datred: Number(ymd(100)), pidstava: '5500-20', size: 1015 })],
+]) {
+  test(`картка показує зміну майбутньої редакції (${name}): завантажити знову один раз, не чекаючи 7 днів`, async () => {
+    const client = mk();
+    await client.getText(LAW, OPEN);
+    change();
+    the().texts[OPEN] = body('Стала норма.', 'Оновлена друга норма.');
+    await client.getCard(LAW, { fresh: true });
+    assert.equal(client.hasText(LAW, OPEN), false);
+    for (let k = 0; k < 2; k++) assert.match((await client.getText(LAW, OPEN)).text, /Оновлена друга норма/);
+    assert.equal(count(TEXT(OPEN)), 2);
+  });
+}
+
+test('зміна іншої редакції — пізнішої чи лише умови набрання чинності — зайвого запиту не додає', async () => {
+  const client = mk();
+  await client.getText(LAW, OPEN);
+  edition(OPEN2).size = 5000;
+  edition(OPEN2).pidstava = '6000-20';
+  edition(NOW).size = 1;
+  edition(OPEN).comment = 'через шість місяців після припинення воєнного стану';
+  await client.getCard(LAW, { fresh: true });
+  await client.getText(LAW, OPEN);
+  assert.equal(count(TEXT(OPEN)), 1);
+});
+
+// ─── Дата збереження — не за часом файлу ───────────────────────────────────
+
+test('час файлу не важить: давній текст зі свіжим часом файлу завантажується знову, свіжий зі старим часом — ні', async () => {
+  const client = mk();
+  await client.getText(LAW, OPEN);
+  touch(client, OPEN, new Date('2020-01-01'));
+  await client.getText(LAW, OPEN);
+  assert.equal(count(TEXT(OPEN)), 1);
+  clock(8);
+  touch(client, OPEN, new Date());
+  await client.getText(LAW, OPEN);
+  assert.equal(count(TEXT(OPEN)), 2);
+});
+
+test('майбутня редакція зі старого кешу (дати збереження не записано): один запит; не вдалося — збережений текст цілий і з позначкою', async () => {
+  const client = mk();
+  await client.getText(LAW, OPEN);
+  forget(client);
+  touch(client, OPEN, new Date());
+  fake.state.fail[TEXT(OPEN)] = [500];
+  const old = await client.getText(LAW, OPEN);
+  assert.match(old.text, /Друга норма без дати/);
+  assert.equal(old.stale.savedAt, null);
+  assert.equal(count(TEXT(OPEN)), 2);
+  clock(0, 31);
+  const r = await client.getText(LAW, OPEN);
+  assert.equal(r.stale, undefined);
+  await client.getText(LAW, OPEN);
+  assert.equal(count(TEXT(OPEN)), 3);
+});
+
+test('зіпсований запис дати або дата «з майбутнього»: як без запису', async () => {
+  for (const raw of ['{', '{"savedAt":"коли?"}', JSON.stringify({ savedAt: new Date(Date.now() + 90 * DAY).toISOString() })]) {
+    const client = mk();
+    await client.getText(LAW, OPEN);
+    await client.getText(LAW, NOW);
+    const n = texts();
+    for (const ed of [OPEN, NOW]) fs.writeFileSync(`${textFile(client, ed)}.meta.json`, raw);
+    await client.getText(LAW, NOW);
+    assert.equal(texts(), n, raw);
+    await client.getText(LAW, OPEN);
+    assert.equal(texts(), n + 1, raw);
+  }
+});
+
+// ─── Завантажити не вдалося ────────────────────────────────────────────────
+
+for (const [name, fail, reason] of [
+  ['429', 429, /HTTP 429/],
+  ['500', 500, /HTTP 500/],
+  ['503', 503, /HTTP 503/],
+  ['403', 403, /403/],
+  ['немає зв’язку', 'cut', /не відповів/],
+  ['404, хоча картка редакцію називає', 404, /HTTP 404/],
+]) {
+  test(`свіжого тексту не отримано (${name}): збережений із позначкою, без повтору й без запиту щоразу`, async () => {
+    const client = mk(undefined, CARD_KEPT);
+    await client.getText(LAW, OPEN);
+    clock(8);
+    fake.state.fail[TEXT(OPEN)] = Array(5).fill(fail);
+    for (let k = 0; k < 3; k++) {
+      const r = await client.getText(LAW, OPEN);
+      assert.match(r.text, /Друга норма без дати/);
+      assert.equal(dayOf(r.stale.savedAt), SAVED);
+      assert.match(r.stale.reason, reason);
+      assert.equal(client.hasText(LAW, OPEN), true, 'запиту до порталу зараз не буде');
+    }
+    assert.equal(count(TEXT(OPEN)), 2, 'рівно один запит');
+    clock(8, 31);
+    assert.equal(client.hasText(LAW, OPEN), false);
+    await client.getText(LAW, OPEN);
+    assert.equal(count(TEXT(OPEN)), 3, 'за пів години — ще один');
+  });
+}
+
+test('портал не віддає текстів: про інші збережені редакції теж не питаємо; 404 — лише про ту саму редакцію', async () => {
+  for (const [fail, asked] of [[500, 0], [404, 1]]) {
+    const client = mk();
+    for (const ed of [OPEN, OPEN2]) await client.getText(LAW, ed);
+    clock(8);
+    fake.requests.length = 0;
+    fake.state.fail[TEXT(OPEN)] = [fail];
+    await client.getText(LAW, OPEN);
+    const r = await client.getText(LAW, OPEN2);
+    assert.equal(Boolean(r.stale), !asked);
+    assert.equal(count(TEXT(OPEN2)), asked);
+    clock(0);
+  }
+});
+
+test('добовий ліміт і квота ключа: збережений текст із позначкою, без запиту', async () => {
+  const client = mk(undefined, CARD_KEPT);
+  await client.getText(LAW, OPEN);
+  clock(8);
+  await client.getCard(LAW);
+  const n = fake.requests.length;
+  client.cfg.dailyRequestLimit = 0; // доба нова, тож лічильник — з нуля
+  assert.equal(client.hasText(LAW, OPEN), true);
+  assert.match((await client.getText(LAW, OPEN)).stale.reason, /добового ліміту/);
+  client.cfg.dailyRequestLimit = 2000;
+  client.quotaFor = () => 1;
+  client._addKeyUsage('k1');
+  assert.match((await runWithKey('k1', () => client.getText(LAW, OPEN))).stale.reason, /добову квоту/);
+  assert.equal(fake.requests.length, n);
+  client.quotaFor = () => 0;
+  assert.equal((await client.getText(LAW, OPEN)).stale, undefined, 'щойно можна — свіжий');
+});
+
+test('картка показує, що редакцію змінено, а свіжого тексту немає: про це теж сказано', async () => {
+  const client = mk();
+  await client.getText(LAW, OPEN);
+  await client.getText(LAW, OPEN2);
+  edition(OPEN).size = 2000;
+  await client.getCard(LAW, { fresh: true });
+  fake.state.fail[TEXT(OPEN)] = [500];
+  assert.equal((await client.getText(LAW, OPEN)).stale.changed, true);
+  assert.equal((await client.getText(LAW, OPEN2)).stale, undefined);
+});
+
+// ─── Що бачить людина ──────────────────────────────────────────────────────
+
+/** Сервер MCP, у якого тексти редакцій eds уже збережено; потім минуло days днів. */
+async function served(eds, days, { env = {} } = {}) {
+  const client = mk(undefined, env);
+  const index = new IndexStore(client, client.cfg);
+  const links = new LinksStore(client, client.cfg);
+  const server = createMcpServer({ client, index, links, compat: true });
+  const mcp = new Client({ name: 't', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), mcp.connect(b)]);
+  await index.ensure();
+  await links.ensure();
+  for (const ed of eds) await client.getText(LAW, ed);
+  clock(days);
+  fake.requests.length = 0;
+  return {
+    client,
+    call: (name, args) => mcp.callTool({ name, arguments: args }),
+    text: async (name, args) => (await mcp.callTool({ name, arguments: args })).content.map((c) => c.text).join('\n'),
+    close: () => mcp.close(),
+  };
+}
+const ALL = [NOW, SOON, FAR, OPEN, OPEN2];
+const noTexts = () => (fake.state.fail = Object.fromEntries(ALL.map((ed) => [TEXT(ed), Array(20).fill(500)])));
+const line = (text, re) => text.split('\n').find((l) => re.test(l)) || '';
+const DRAFT = `Внести до Закону України «${TITLE}» такі зміни:\n1) у частині першій статті 1 слово «Стала» замінити словом «Нова»;\n2) у частині першій статті 2 слово «друга» замінити словом «інша».`;
+
+test('get_act_text, майбутня редакція: свіжого тексту немає — у шапці, коли збережено і що могло змінитися', async () => {
+  const s = await served(ALL, 8);
+  const good = await s.text('get_act_text', { nreg: LAW, edition: FAR });
+  assert.doesNotMatch(good, /збережен/);
+  noTexts();
+  const text = await s.text('get_act_text', { nreg: LAW, edition: OPEN });
+  assert.match(text, new RegExp(`збережений ${SAVED}`));
+  assert.match(text, /могла змінитися/);
+  assert.match(text, /HTTP 500/);
+  assert.match(text, /Друга норма без дати/);
+  assert.ok(text.includes(LINK(OPEN)));
+  assert.match(text, /Статус: Чинний/);
+  assert.doesNotMatch(text, /за карткою від|зараз не відповідає/, 'картка свіжа — збою не вигадуємо');
+  await s.close();
+});
+
+test('get_act_text, поточна редакція збережена ще до набрання чинності, свіжого тексту немає: сказано прямо', async () => {
+  const s = await served([SOON], 6);
+  inForce(SOON);
+  noTexts();
+  const text = await s.text('get_act_text', { nreg: LAW, article: '2' });
+  assert.match(text, new RegExp(`збережений ${SAVED}`));
+  assert.match(text, /могла змінитися/);
+  const fetched = JSON.parse((await s.call('fetch', { id: LAW })).content[0].text);
+  assert.match(fetched.text, new RegExp(`збережений ${SAVED}`));
+  assert.match(fetched.metadata.saved_copy, new RegExp(SAVED));
+  assert.doesNotMatch(fetched.metadata.saved_copy, /портал не відповідає/);
+  await s.close();
+});
+
+test('get_act_text, порівняння з майбутніми редакціями: «не змінюється» за старим текстом — лише із застереженням', async () => {
+  const s = await served(ALL, 8);
+  noTexts();
+  const text = await s.text('get_act_text', { nreg: LAW, element: 'частина перша статті 1' });
+  const rows = text.split('\n').filter((l) => /не змінюється/.test(l));
+  assert.equal(rows.length, 4 - 1, 'SOON за 8 днів — уже не майбутня');
+  for (const l of rows) {
+    assert.match(l, new RegExp(SAVED), l);
+    assert.match(l, /могла змінитися/, l);
+  }
+  const second = await s.text('get_act_text', { nreg: LAW, element: 'частина перша статті 2' });
+  assert.match(line(second, /ЗМІНЮЄТЬСЯ/), new RegExp(SAVED));
+  await s.close();
+});
+
+test('get_act_text, порівняння з майбутніми редакціями: свіжі тексти — без позначок, не більше одного запиту на текст', async () => {
+  const s = await served(ALL, 8);
+  const text = await s.text('get_act_text', { nreg: LAW, element: 'частина перша статті 1' });
+  assert.match(text, /не змінюється\./);
+  assert.doesNotMatch(text, /збережен|могла змінитися/);
+  assert.equal(texts(), 3);
+  await s.text('get_act_text', { nreg: LAW, element: 'частина перша статті 2' });
+  assert.equal(texts(), 3);
+  await s.close();
+});
+
+test('портал не відповідає зовсім: до позначки про копію картки додано дату збереженого тексту', async () => {
+  the().card.eds = the().card.eds.filter((e) => String(e.datred) !== SOON); // інакше за 8 днів вона вже чинна, і копія картки застаріла
+  const s = await served(ALL.filter((ed) => ed !== SOON), 8);
+  // Картку звірено з переліком документів; тексти — лише з кешу, без запитів.
+  fake.state.down = 500;
+  const text = await s.text('get_act_text', { nreg: LAW, edition: OPEN });
+  assert.match(text, /Портал Ради зараз не відповідає/);
+  assert.match(text, /могла змінитися/);
+  assert.equal(texts(), 0);
+  const compared = await s.text('get_act_text', { nreg: LAW, element: 'частина перша статті 1' });
+  for (const l of compared.split('\n').filter((x) => /не змінюється/.test(x))) assert.match(l, /могла змінитися/, l);
+  await s.close();
+});

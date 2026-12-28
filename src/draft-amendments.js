@@ -10,7 +10,7 @@ import { fmtDate, siteLink, summarizeCard } from './format.js';
 import { titleKey } from './index-store.js';
 import { buildRows } from './make-table.js';
 import { retryInBudget } from './rada-client.js';
-import { Copies, copyHead, copyMark, copyView } from './saved-copy.js';
+import { Copies, copyHead, copyMark, copyView, takeText } from './saved-copy.js';
 import { comparableText, displayNum, lawType, locate, locateScoped, nodeLabel, nodePath, parseStructure } from './structure.js';
 import { cyrillicLook, cyrillicNum } from './text.js';
 
@@ -498,7 +498,8 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     rep.error = date ? `на ${fmtDate(date)} акта ще не було` : 'у картці акта немає поточної редакції';
     return rep;
   }
-  const doc = parseStructure((await client.getText(nreg, edition, { mayRetry: mayRetry(), copies })).text);
+  const doc = parseStructure(takeText(s, await client.getText(nreg, edition, { mayRetry: mayRetry(), copies })));
+  if (s.copy) Object.assign(rep, { copy: s.copy, currentEdition: s.currentEdition }); // тепер — і старий текст
 
   // 1. Елементи і план для кожного.
   for (const ch of changes) {

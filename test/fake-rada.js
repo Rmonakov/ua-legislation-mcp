@@ -260,6 +260,7 @@ export function startFakeRada({ gzip = true } = {}) {
     // Збої порталу: шлях → що відповісти на наступні запити по черзі: код HTTP (500), { status, headers } — код із заголовками (429 з
     // Retry-After), 'hang' — не відповідати взагалі, 'cut' — обірвати зв'язок посеред відповіді; коли вичерпано — звичайна відповідь.
     fail: {},
+    acts: {}, // акти, які додає чи змінює сам тест: nreg → { card, texts: { РРРРММДД: текст } }, як в EXTRA_ACTS
     down: 0, // код HTTP на всі картки й тексти (портал не працює, а стрічка оновлень і переліки — так); 0 — портал працює
   };
   const server = http.createServer((req, res) => {
@@ -325,7 +326,7 @@ export function startFakeRada({ gzip = true } = {}) {
     if (p === '/laws/show/254к/96-вр.txt') return send(200, TEXT_CONST);
     {
       const m = p.match(/^\/laws\/(?:card|show)\/(.+?)(?:\/ed(\d{8}))?\.(json|txt)$/);
-      const extra = m && EXTRA_ACTS[m[1]];
+      const extra = m && (state.acts[m[1]] ?? EXTRA_ACTS[m[1]]);
       if (extra && m[3] === 'json' && !m[2]) return send(200, JSON.stringify(extra.card), 'application/json');
       if (extra && m[3] === 'txt' && m[2] && extra.texts[m[2]]) return send(200, extra.texts[m[2]]);
     }

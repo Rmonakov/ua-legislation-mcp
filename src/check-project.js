@@ -64,7 +64,7 @@ export const REPORT_FIELDS = {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
     structure: '—', results: 'зміни', future: '«Майбутня редакція»', error: '«Не перевірено»', unapplied: '«нову редакцію до змін, яких сервер не вніс, не звірено»',
   },
-  future: { edition: '—', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', more: '«є ще пізніші редакції»' },
+  future: { edition: '—', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', stale: '«у збереженому тексті така сама»', more: '«є ще пізніші редакції»' },
   tableBlock: { checked: '«збігаються X з Y»', matched: '«збігаються X з Y»', items: 'рядки таблиці', noColumns: '«звірка приблизна»' },
   tableItem: { line: 'рядок', side: 'колонка', text: 'приклад', against: '«Після змін» / «Офіційно»', status: '«не збігаються», «не зіставлено», «не звірено»', official: 'приклад', fragment: 'приклад' },
   // Верхній рівень трьох відповідей — як їх повертає перевірка і як бачать програми (reportView).
@@ -506,7 +506,9 @@ export function projectView(res) {
     const all = uniq(nregs.filter(Boolean));
     const from = all.filter(copyOf);
     if (!from.length) return '';
-    const days = uniq(from.map((n) => copyWords(copyOf(n)))).map((w, k) => (k ? w.replace(/^.* (?=\S+$)/u, '') : w)).join(', ');
+    const words = uniq(from.map((n) => copyWords(copyOf(n))));
+    const head = (w) => w.replace(/\S+$/u, '');
+    const days = words.map((w, k) => (k && head(w) === head(words[0]) ? w.slice(head(w).length) : w)).join(', '); // «… від 22.12.2026, 23.12.2026»
     return from.length === all.length ? days : `з них ${days}: ${firstOf(from.map((n) => actIn(n, 0, 60)))}`;
   };
   const mark = (nregs) => byCopy(nregs).replace(/^(?=з них)/u, '; ').replace(/^(?=за )/u, ' — ');
@@ -1040,7 +1042,11 @@ export function projectView(res) {
         put(mine.filter((c) => f.changed.includes(c.r.eId)), 'змінюється');
         put(mine.filter((c) => f.missing.includes(c.r.eId)), 'у ній уже немає');
         const bad = f.error && !f.unparsed.length;
-        put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
+        // Старий текст (stale): «не змінюється» за ним — ще не перевірено, тож так і кажемо про кожну зміну.
+        if (f.stale) {
+          put(mine.filter((c) => f.unparsed.includes(c.r.eId) || !c.r.eId), 'не вдалося порівняти');
+          put(mine.filter((c) => !hit.has(c.n)), 'у збереженому тексті така сама, а свіжого сервер не отримав');
+        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
         put(rest, 'не порівняно, бо сервер не розібрав зміни або не знайшов елемента');
       }
       const unknown = unknownNote('future', f);

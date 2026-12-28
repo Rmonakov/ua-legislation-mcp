@@ -13,7 +13,7 @@ import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { saysRefused } from './portal-pause.js';
 import { elementsBefore, findReferences } from './references.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
+import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, fromCopy, fullCopies, takeText } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -121,7 +121,7 @@ export async function checkAmendmentEffects({
         const s = summarizeCard(card);
         const ed = s.currentEdition;
         if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
-        const { text: t } = await client.getText(d.nreg, ed, { mayRetry: mayRetry(), copies });
+        const t = takeText(s, await client.getText(d.nreg, ed, { mayRetry: mayRetry(), copies }));
         const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed, ...(s.copy && { copy: s.copy }) };
         l.reviewed.push(r);
         for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
