@@ -105,6 +105,12 @@ const BR = /<br\s*\/?>/iu;
 // «Закону України …» (родовий відмінок) — продовження речення, не назва; «Положення цього пункту …» — абзац, а не «Положення про …». «Додаток» — лише «Додаток до постанови … від … №»:
 // у «Додаток 3 до Порядку (в редакції постанови … № 91)» постанова в дужках — та, що змінювала додаток, а не змінюваний акт.
 const HEADING_START = /^(?:Порядок|Положення(?=\s+про\s|\s*,|\s*$)|Правила|Інструкція|Перелік|Статут|Регламент|Методика|Обов|Вимоги|Технічн|Закон(?!\p{L})|Кодекс(?!\p{L})|Конституція|Постанова|Указ(?!\p{L})|Наказ(?!\p{L})|Розпорядження|Додаток(?:\s+\S+)?\s+до\s+(?:постанови|розпорядження|наказу|указу)\s+[^()]*№|(?:постанова|розпорядження|наказ|указ)\s|[УВ]\s+(?:постанові|розпорядженні|наказі|указі|Законі|Кодексі|Порядку|Положенні|Правилах|Інструкції|Переліку|Статуті|Регламенті|Методиці)\s)/u;
+// Реквізити акта окремим рядком під його назвою — весь рядок: «(Відомості Верховної Ради України, 2012 р., № 5, ст. 31)», «від 1 лютого 2020 р. № 100»,
+// «(від 01.02.2020 № 100-IX)», «№ 100». Після номера — ще хіба назва акта в лапках чи реєстрація в Мін'юсті. «(в редакції постанови …)» — не вони.
+const REQUISITES_START = /^\(?\s*(?:Відомост|ВВР(?!\p{L})|від\s|\d{1,2}[.\s]|№|N\s?\d)/iu;
+const GAZETTE = '(?:Відомост\\p{L}+\\s+Верховної\\s+Ради(?:\\s+України)?|ВВР)(?:\\s*\\(ВВР\\))?\\s*,?\\s*\\d{4}(?!\\d)';
+const GAZETTE_LINE = new RegExp(`^(?:\\(\\s*${GAZETTE}[^()]*\\)|${GAZETTE}[^()]*№[^()]*ст\\s?\\.\\s*\\d+(?:-\\d+)?(?:\\s*,?\\s*(?:із?|зі?)\\s+(?:наступними\\s+)?змінами)?)\\s*[.,:;]?$`, 'iu');
+const NUMBER_LINE = /^(\()?\s*(?:(?:від\s+)?(\d{1,2}(?:\s*\.\s*\d{1,2}\s*\.\s*|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4})(?:\s*(?:р\s?\.|року))?\s*)?(?:№|N)\s*(\d[\p{L}\d]*(?:\s*[./–—-]\s*[\p{L}\d]+)*)(?:\s*[«“„"]([^«»“”„"]+)[»”"]|\s*,?\s*(зареєстрован\p{L}*\s+[ву]\s+Мін[^()]{0,120}№\s*\d+\/\d+))?\s*(\))?\s*[.,:;]?$/iu;
 // Склеювання рядків PDF: абзац закінчується крапкою, «;», «:», «!», «?» (і, можливо, лапками чи дужкою після них);
 // новий абзац починається номером елемента чи заголовком.
 const PARA_END = /[.;:!?]["»”’)]*$/u;
@@ -198,6 +204,36 @@ export function parseTable(text, { codes = [] } = {}) {
     const next = (lines[n] || '').trim();
     return !/^\p{Ll}/u.test(next) || PARA_START.test(next) || PLACEHOLDER.test(next) || isMark(next);
   };
+  /** Текст рядка таблиці, у якому заповнено одну клітинку; '' — порожній рядок, null — клітинок кілька. */
+  const onlyCell = (raw) => {
+    const cells = (raw.includes('\t') ? raw.split('\t') : raw.split(/(?<!\\)\|/)).map((c) => c.replace(/\*\*/g, '').trim()).filter(Boolean);
+    return cells.length > 1 ? null : cells[0] || '';
+  };
+  /**
+   * Реквізити під назвою акта (рядок k — останній рядок назви; h — розбір назви): разом із назвою вони — заголовок таблиці. У PDF їх теж переносять
+   * на кілька рядків. Якщо дата чи номер у назві вже є, інші під нею — не реквізити цього акта. null — під назвою щось інше.
+   */
+  const requisitesBelow = (heading, h, k) => {
+    let s = '';
+    for (let n = k + 1, taken = 0; n < lines.length && taken < 4; n++) {
+      const cell = onlyCell(lines[n]);
+      if (cell === null) return null;
+      if (!cell || (pdfLike && (isJunk(cell) || PAGE_NUMBER.test(cell)))) continue;
+      s = s ? `${s} ${cell}` : cell;
+      taken++;
+      if (taken === 1 && !REQUISITES_START.test(s)) return null;
+      const num = s.match(NUMBER_LINE);
+      if (!GAZETTE_LINE.test(s) && !(num && Boolean(num[1]) === Boolean(num[6]))) continue;
+      if (num ? h.act.num || (num[2] && h.act.date) : h.act.gazette) return null;
+      // Без дужок і зайвих пробілів — так, як ці реквізити пишуть в одному рядку з назвою.
+      const plain = num ? [num[2] && `від ${num[2]}${/\p{L}/u.test(num[2]) ? ' р.' : ''}`, `№ ${num[3].replace(/\s+/g, '')}`, num[4] && `«${num[4]}»`, num[5]].filter(Boolean).join(' ') : s.startsWith('(') ? s : `(${s})`;
+      const full = parseActHeading(`${heading.replace(/[\s,]+(?:від)?$/iu, '')} ${plain}`, { codes });
+      // Розбір назви реквізитів не побачив — лишаємо рядок абзацом: про закони з однаковою назвою check_amendments спитає людину, а не вгадає.
+      if (!full?.act || (num ? !full.act.num : full.act.kind === 'law' && !full.act.gazette)) return null;
+      return { heading: `${heading} ${s}`, h: { ...full, attachment: full.attachment ?? h.attachment }, k: n };
+    }
+    return null;
+  };
   for (let k = 0; k < lines.length; k++) {
     let raw = lines[k];
     const line = k + 1;
@@ -232,7 +268,7 @@ export function parseTable(text, { codes = [] } = {}) {
       // PDF: назва акта — лише з нового абзацу; рядок посеред абзацу («Закону України “Про …” є суб’єктами») — продовження.
       const midPara = pdfLike && buf && !PARA_END.test(buf.text);
       if (!midPara && (HEADING_START.test(t) || CODE_TITLE.test(t) || boldHead)) {
-        let joined = t;
+        let joined = t.split(BR).join(' ');
         let used = 0;
         let h = parseActHeading(joined, { codes });
         // Абзац норми закінчується крапкою чи «;» — такий рядок не початок назви, навіть якщо починається словом «Технічний».
@@ -245,9 +281,10 @@ export function parseTable(text, { codes = [] } = {}) {
         if (h?.act) {
           flush();
           markTail();
+          k += used;
+          for (let more; (more = requisitesBelow(joined, h, k)); ) ({ heading: joined, h, k } = more);
           block = { heading: joined, line, act: h.act, attachment: h.attachment, paras: [], marks: [], pdf: pdfLike };
           blocks.push(block);
-          k += used;
           continue;
         }
       }
