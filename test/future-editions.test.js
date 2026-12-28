@@ -401,6 +401,56 @@ test('get_act_text, порівняння з майбутніми редакці�
   await s.close();
 });
 
+test('check_amendments і make_comparison_table: майбутню редакцію порівняно зі старим текстом — сказано, і зміна не «чиста»', async () => {
+  const s = await served(ALL, 1);
+  // Дати збереження не записано (кеш зі старої версії) — свіжість не підтверджено.
+  forget(s.client);
+  noTexts();
+  for (const tool of ['check_amendments', 'make_comparison_table']) {
+    const text = await s.text(tool, { text: DRAFT });
+    const row = line(text, /Майбутні редакції, які не перевірено/);
+    assert.match(row, /збережен/, tool);
+    assert.match(row, /могла змінитися/, tool);
+  }
+  const text = await s.text('check_amendments', { text: DRAFT });
+  assert.match(line(text, /ЗМІНЮЄТЬСЯ/), /збережен/);
+  const project = await s.call('check_project', { text: DRAFT });
+  const report = project.structuredContent.reportText;
+  assert.match(report, /Майбутня редакція[^\n]*збережен/);
+  assert.match(line(report, /Майбутня редакція/), /статт\S* 1/, 'і про зміну, якої старий текст не зачіпає');
+  assert.equal(project.structuredContent.counts.clean, 0);
+  await s.close();
+});
+
+test('перевірки на поточній редакції, збереженій до набрання чинності: кожне «є» і «можна застосувати» — з позначкою', async () => {
+  const s = await served([SOON], 6);
+  inForce(SOON);
+  noTexts();
+  const mark = new RegExp(`за збереженим текстом від ${SAVED}`);
+  const amendments = await s.text('check_amendments', { text: DRAFT });
+  assert.match(line(amendments, /можна застосувати/), mark);
+  assert.match(amendments, /Свіжого тексту[^\n]*не вдалося/);
+  assert.match(amendments, /могли змінитися/);
+  assert.ok(amendments.includes(LINK(SOON)));
+  assert.doesNotMatch(amendments, /зараз не відповідає|на день, коли її отримано/);
+  const refs = await s.text('check_references', { text: `Відповідно до частини першої статті 1 Закону України «${TITLE}» «Стала норма.»` });
+  assert.match(line(refs, /\| 1 \|/), mark);
+  assert.doesNotMatch(refs, /✔ (?:Статті|Цитати)/);
+  const effects = await s.text('check_amendment_effects', { text: `Внести до Закону України «${TITLE}» такі зміни:\n1) статтю 2 виключити.` });
+  assert.match(effects, /могли змінитися/);
+  assert.match(effects, new RegExp(SAVED));
+  const table = await s.text('make_comparison_table', { text: DRAFT });
+  assert.match(table, /могли змінитися/);
+  const draft = await s.text('draft_amendments', { nreg: LAW, changes: [{ element: 'частина перша статті 1', text: '1. Нова норма.' }] });
+  assert.match(draft, /могла змінитися/);
+  assert.match(draft, mark);
+  const project = await s.text('check_project', { text: DRAFT });
+  assert.match(project, /могли змінитися/);
+  assert.match(project, mark);
+  assert.equal(count(TEXT(SOON)), 1, 'на всі перевірки — один запит');
+  await s.close();
+});
+
 test('портал не відповідає зовсім: до позначки про копію картки додано дату збереженого тексту', async () => {
   the().card.eds = the().card.eds.filter((e) => String(e.datred) !== SOON); // інакше за 8 днів вона вже чинна, і копія картки застаріла
   const s = await served(ALL.filter((ed) => ed !== SOON), 8);

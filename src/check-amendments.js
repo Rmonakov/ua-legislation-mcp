@@ -10,7 +10,7 @@ import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, s
 import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, markStale, takeText } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
@@ -179,7 +179,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
         a.edition = editionOf(s);
         if (!a.edition) a.noEdition = true;
         else {
-          const doc = parseStructure((await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies })).text);
+          const doc = parseStructure(takeText(s, await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies })));
           a.structure = doc; // для порівняльної таблиці (make-table.js)
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
@@ -241,13 +241,14 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
     const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], unparsed: [], error: null };
     out.push(f);
     if (!withEid.length) continue;
-    const over = !a.summary.copy && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
+    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
     if (over) {
       f.error = saysRefused(String(over)) ? REFUSED_SHORT : 'не перевірено в цьому виклику (час)';
       continue;
     }
     try {
-      const fdoc = parseStructure((await client.getText(a.nreg, String(e.date), { mayRetry, copies })).text);
+      const got = await client.getText(a.nreg, String(e.date), { mayRetry, copies });
+      const fdoc = parseStructure(got.text);
       const seen = new Set();
       for (const r of withEid) {
         if (seen.has(r.eId)) continue;
@@ -261,6 +262,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
       if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, виділив неоднозначно, лічба абзаців чи частин у ній непевна або інший лише текст одразу після елемента; перевірте вручну (get_act_text з edition і find)`;
+      if (got.stale) markStale(f, got.stale);
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
     }

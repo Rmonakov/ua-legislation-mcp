@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopsPortal } from './rada-client.js';
 import { saysRefused } from './portal-pause.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, takeText } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
@@ -498,7 +498,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       a.edition = date ? editionAt(s.editions, date) : s.currentEdition;
       if (date && !a.edition) a.noEditionAtDate = true;
       if (a.needsText && a.edition) {
-        const { text: actText } = await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies });
+        const actText = takeText(s, await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies }));
         const doc = parseStructure(actText);
         nameDocuments(a.rows, doc);
         for (const row of a.rows) {
@@ -584,7 +584,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     for (const e of prev) {
       const key = `${a.nreg}@${e.date}`;
       if (!oldTexts.has(key)) {
-        const cached = a.summary.copy || client.hasText?.(a.nreg, e.date); // за копією запиту не буде: є текст у кеші або відмова
+        const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date); // за копією запиту не буде: є текст у кеші або відмова
         if (!cached && (stopReason || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
           if (stopReason && saysRefused(stopReason)) q.result.oldError = stopReason;
           else q.result.oldSkipped = true;
