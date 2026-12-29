@@ -354,12 +354,12 @@ function unreadFrom(tokens, end, before) {
     if (!cut || (cut[0][0] === ',' && !cut[0].includes('\n'))) return null; // після коми — лише перенесений рядок
     // «– пункту 5;» — новий рядок — «– статті 7 …», «пункту 5; та статті 7 …» — інше посилання: перелік триває, лише коли далі стоїть номер.
     const first = tokens.slice(0, end).find((x) => !CONNECT.has(x.t.toLowerCase()));
-    if (!first || !(first.num || oddNumber(stripEdge(first.t)) || LETTER_TOKEN.test(first.t))) return null;
+    if (!first || /\.$/u.test(first.t) || !(first.num || oddNumber(stripEdge(first.t)) || LETTER_TOKEN.test(first.t))) return null;
     const text = before.slice(Math.max(0, cut.index - 300), cut.index);
     const above = [...text.matchAll(TOKEN_DOTTED)].map((m) => new Token(m[0], m.index, true));
-    // «Пп. 1); 2) п. 3» — перелік; «1) … пунктом 3; 2) …», «2)» у новому рядку — нумерація самого тексту.
-    if (NUM_PAREN.test(first.t) && !(cut[0] === ';' && NUM_PAREN.test(above.at(-1)?.t || ''))) return null;
     const list = above.length ? numbersBefore(above, above.length) : null;
+    // «Пп. 1); 2) п. 3», «підпунктів 1);» — новий рядок — «2) пункту 3» — перелік; «1) … пунктом 3; 2) …», «1.2. …» — нумерація самого тексту.
+    if (NUM_PAREN.test(first.t) && !(NUM_PAREN.test(above.at(-1)?.t || '') && (cut[0] === ';' || PLURAL_ELEM.test(above[list?.k]?.t || '')))) return null;
     const elem = list && list.k >= 0 && list.k < above.length - 1 && !/[,;:)]$/u.test(above[list.k].t) && elemName(above[list.k].t);
     return elem && !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && elemRank(elem) < elemRank(elemName(tokens[end]?.t || '') || 'статт')
       ? { at: above[list.k].at - text.length - cut[0].length } : null;
