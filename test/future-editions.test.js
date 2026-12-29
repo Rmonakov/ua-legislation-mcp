@@ -701,3 +701,25 @@ test('403 на старий текст майбутньої редакції: р
     await s.close();
   }
 });
+
+test('403 на одну майбутню редакцію: решти редакцій того самого акта в цьому виклику не просимо, причину названо', async () => {
+  const one = `Внести до Закону України «${TITLE}» такі зміни:\n1) статтю 2 виключити.`;
+  for (const saved of [[NOW, SOON], [NOW]]) { // текст першої майбутньої редакції — старий у кеші або його немає зовсім
+    for (const [tool, args] of [
+      ['get_act_text', { nreg: LAW, element: 'частина перша статті 1' }],
+      ['draft_amendments', { nreg: LAW, changes: [{ element: 'частина перша статті 1', text: '1. Нова норма.' }] }],
+      ['check_amendments', { text: one }],
+      ['check_amendment_effects', { text: one }],
+    ]) {
+      const s = await served(saved, 0, { env: CARD_KEPT });
+      forget(s.client);
+      fake.state.fail = { [TEXT(SOON)]: [403] };
+      const answer = await s.text(tool, args);
+      const at = `${tool}, ${saved.length}`;
+      assert.deepEqual(fake.requests.map((r) => r.path).filter((p) => p.startsWith('/laws/')), [TEXT(SOON)], at);
+      if (tool !== 'check_amendment_effects') assert.match(answer, /403/, at); // там майбутніх редакцій не показують
+      assert.doesNotMatch(answer, /\(час\)|ще раз/, at);
+      await s.close();
+    }
+  }
+});

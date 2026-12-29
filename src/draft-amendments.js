@@ -592,7 +592,8 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     const { rows } = buildRows(doc, res.list, res.results);
     rep.rows = rows.map((r) => ({ element: r.element, left: r.left.map((p) => p.md), right: r.right.map((p) => p.md), notMade: Boolean(r.notMade) || r.ins.length > 0 }));
     const a = { nreg, summary: s, edition, results: res.results };
-    rep.future = (await futureCheck({ client, a, doc, overBudget: () => now() - started > budgetMs, mayRetry: mayRetry(), copies })).filter((f) => !f.more).map((f) => {
+    let stop = null;
+    rep.future = (await futureCheck({ client, a, doc, overBudget: () => stop || now() - started > budgetMs, mayRetry: mayRetry(), copies, onStop: (why) => (stop = why) })).filter((f) => !f.more).map((f) => {
       const ids = new Set(rep.items.filter((x) => x.verified).map((x) => x.eId));
       return { edition: f.label, changed: f.changed.filter((e) => ids.has(e)), missing: f.missing.filter((e) => ids.has(e)), error: f.error };
     });

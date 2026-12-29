@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
-import { RadaError, retryInBudget } from './rada-client.js';
+import { RadaError, retryInBudget, stopsPortal } from './rada-client.js';
 import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, nextTry, refusalsLine, saysRefused } from './portal-pause.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
@@ -254,10 +254,13 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
   const list = editions.slice(0, FUTURE_MAX_EDITIONS);
   const out = ['', '---', `Майбутні редакції — перевірено порівнянням цього елемента${copy ? ` (перелік редакцій — ${copyWords(copy)}; чи немає нових, не перевірено)` : ''}:`];
   const lines = (arr) => arr.slice(0, FUTURE_MAX_LINES).map((l) => `    ${l}`).join('\n') + (arr.length > FUTURE_MAX_LINES ? `\n    … (ще рядків: ${arr.length - FUTURE_MAX_LINES})` : '');
+  let stop = null; // портал відмовив (403, ліміт, квота) — решти редакцій у цьому виклику не просимо
   for (const [k, e] of list.entries()) {
     let label = `${fmtFutureEdition(e)}${e.basis ? `, підстава ${basisLabel(e.basis)}` : ''}`;
     try {
+      if (stop && !client.hasText(nreg, String(e.date))) throw stop;
       const { text, stale } = await client.getText(nreg, String(e.date), { mayRetry: mayRetry(list.length - k - 1), copies });
+      stop ||= stale?.stop;
       // Старий текст: висновок — лише про нього; чому не про свіжий і де звірити — далі в тому самому рядку.
       if (stale) label += ` — ${copyWords({ text: stale })}`;
       const check = stale ? `; ${staleNote(stale)}. Звірте: ${siteLink(nreg, String(e.date))}` : '';
@@ -309,6 +312,7 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
       }
       out.push(`  Повністю: get_act_text з edition=${e.date} і element=${r.eId}; офіційний текст: ${siteLink(nreg, String(e.date))}`);
     } catch (err) {
+      if (stopsPortal(err)) stop ||= err;
       out.push(`• ${label}: не вдалося перевірити (${err?.message || err}). Не робіть висновку щодо цієї редакції без перевірки.`);
     }
   }
