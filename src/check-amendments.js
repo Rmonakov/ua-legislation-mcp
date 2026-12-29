@@ -168,7 +168,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
   for (const { a, cached: inCache } of order) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
-    const cached = inCache || fromCopy(client, a.nreg, copies, () => wouldOverrun(a)); // портал не відповідає — копія запиту не потребує
+    // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
+    const cached = inCache || (stopReason && isCached(a)) || fromCopy(client, a.nreg, copies, () => wouldOverrun(a)); // портал не відповідає — копія запиту не потребує
     if (!cached && (stopReason || (fetched > 0 && wouldOverrun(a)))) {
       a.skipped = stopReason || 'time';
     } else {

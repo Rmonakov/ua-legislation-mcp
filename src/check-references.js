@@ -485,7 +485,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   for (const { a, cached: inCache } of order) {
     onProgress(done, order.length, `Перевірка: ${a.doc.title.slice(0, 80)}`);
     // Портал не відповідає — картка зі збереженої копії теж не потребує запиту.
-    const cached = inCache || fromCopy(client, a.nreg, copies, () => overBudget(a));
+    // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
+    const cached = inCache || (stopReason && isCached(a)) || fromCopy(client, a.nreg, copies, () => overBudget(a));
     if (!cached && (stopReason || ((fetched > 0 || mayOverrun === false) && overBudget(a)))) {
       a.skipped = stopReason || 'time';
       continue;

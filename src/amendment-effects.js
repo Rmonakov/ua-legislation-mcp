@@ -105,7 +105,7 @@ export async function checkAmendmentEffects({
       taken++;
       total++;
       const need = (client.peekCard(d.nreg) ? 0 : 1) + (ready ? 0 : 1);
-      const inCache = ready || fromCopy(client, d.nreg, copies, () => wouldOverrun(need)); // портал не відповідає — копія запиту не потребує
+      const inCache = ready || (stopReason && cached(d)) || fromCopy(client, d.nreg, copies, () => wouldOverrun(need)); // портал не відповідає — копія запиту не потребує
       if (!inCache && stopReason) {
         l.stopped++;
         continue;

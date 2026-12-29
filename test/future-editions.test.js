@@ -743,3 +743,48 @@ test('403 на майбутню редакцію, якої в кеші нема�
     await s.close();
   }
 });
+
+test('портал відмовив (403) на попередній акт: акт зі старим збереженим текстом перевіряємо за ним із позначкою, без нового запиту', async () => {
+  const STD = 'Закону України «Про стандартизацію»';
+  for (const failed of ['/laws/show/1315-18/ed20250828.txt', '/laws/card/1315-18.json']) {
+    for (const [tool, text] of [
+      ['check_references', `Відповідно до частини другої статті 23 ${STD} і статті 2 Закону України «${TITLE}».`],
+      ['check_amendments', `Внести до ${STD} такі зміни:\n1) частину другу статті 23 виключити.\n${DRAFT}`],
+    ]) {
+      clock(0);
+      Object.assign(fake.state, { fail: {}, acts: { [LAW]: act() } });
+      const s = await served([SOON], 6, { env: CARD_KEPT });
+      inForce(SOON);
+      await s.client.getCard(LAW, { fresh: true });
+      fake.requests.length = 0;
+      fake.state.fail = { [failed]: [403] };
+      const answer = await s.text(tool, { text });
+      const at = `${tool}, ${failed}: ${fake.requests.map((r) => r.path).join(' ')}\n${answer}`;
+      assert.match(answer, new RegExp(`за збереженим текстом від ${SAVED}`), at);
+      assert.equal(count(TEXT(SOON)), 0, at);
+      assert.equal(fake.requests.at(-1).path, failed, at);
+      await s.close();
+    }
+  }
+});
+
+test('наслідки змін: портал відмовив (403) на змінюваний чи пов’язаний акт — наступний, зі старим збереженим текстом, переглядаємо за ним із позначкою', async () => {
+  const other = 'Внести до Закону України «Про доступ до публічної інформації» такі зміни:\n1) статтю 1 виключити.\n';
+  for (const [name, text] of [['змінюваний', other + LINKED.text], ['пов’язаний', LINKED.text]]) {
+    clock(0);
+    // У переліку документів 777-20 — давніший за 2939-17: з пов'язаних актів його переглядають після нього.
+    Object.assign(fake.state, { fail: {}, acts: { [LAW]: act() }, docTxt: LINKED.docs.replace('1:20200101:777-IX', '1:20000101:777-IX'), linksCsv: LINKED.csv });
+    the().texts[SOON] = body(LINKED.norm, 'Друга.');
+    const s = await served([SOON], 6, { env: CARD_KEPT });
+    await s.client.getText('1315-18', '20250828');
+    inForce(SOON);
+    await s.client.getCard(LAW, { fresh: true });
+    fake.requests.length = 0;
+    fake.state.fail = { '/laws/card/2939-17.json': [403] };
+    const effects = await s.text('check_amendment_effects', { text });
+    assert.match(line(effects, new RegExp(`• ${LAW} — `)), new RegExp(`за збереженим текстом від ${SAVED}`), `${name}: ${effects}`);
+    assert.equal(count('/laws/card/2939-17.json'), 1, name);
+    assert.equal(count(TEXT(SOON)), 0, name);
+    await s.close();
+  }
+});

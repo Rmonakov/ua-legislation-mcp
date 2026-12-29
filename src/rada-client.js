@@ -549,6 +549,7 @@ export class RadaClient {
         throw this._refusal(kind);
       }
       if (res.status === 403) {
+        this._refreshFailed.set('', { at: Date.now(), reason: 'Портал повернув 403 (доступ заборонено)' }); // збережені тексти теж не оновлюємо
         throw new RadaError(
           'forbidden',
           'Портал повернув 403 (доступ заборонено). Можливі причини: тимчасове блокування IP захистом від DDoS або змінені вимоги порталу. Зачекайте кілька хвилин; якщо не минає — напишіть адміністратору lawup@rada.gov.ua (вкажіть IP і адресу запиту).',
