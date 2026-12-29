@@ -333,8 +333,9 @@ const titleNote = (written, official) => {
   return titleKey(written) === titleKey(official) ? { same: true } : { same: false, official };
 };
 
-const OF_LIST = 'у реченні названо кілька актів, а в останньому дослівно такого тексту немає — звірте з іншими';
-const OF_LIST_NEAR = 'у реченні названо кілька актів, а в останньому є лише схожий текст — звірте з ним і з іншими';
+// mark — «за збереженим текстом від …», коли текст останнього акта старий (copyMark).
+const ofList = (mark) => `у реченні названо кілька актів, а в останньому дослівно такого тексту немає${mark} — звірте з іншими`;
+const ofListNear = (mark) => `у реченні названо кілька актів, а в останньому є лише схожий текст${mark} — звірте з ним і з іншими`;
 const cutTailReason = (r) => `${{ exact: 'цей текст стоїть', forms: 'цей текст в інших формах слів стоїть' }[r.status] || `схожий текст («${short(r.diff.official, 200)}») стоїть`} одразу після названого елемента, а чий він, не видно: перед ним — примітка про виключений пункт. Перевірте, чи це абзац цього елемента${r.status === 'diff' ? NO_OLD : ''}`;
 const NO_OLD = '; попередніх редакцій не переглянуто';
 
@@ -565,8 +566,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             if (wide && ['exact', 'forms', 'diff'].includes(wide.status) && wide.status !== q.result.status) q.result = { status: 'not_checked', reason: cutTailReason(wide) };
             // «Частини шостої статті 8 Закону … та Порядку …, встановлено, що «…»»: цитата, найімовірніше, зі статті, названої перед Порядком, а
             // порядки часто переказують закон. Схожий текст у Порядку — не доказ, що цитата неточна, але його показуємо.
-            if (q.ofList === 'element' && q.result.status === 'diff') q.result = { status: 'not_checked', reason: OF_LIST_NEAR + NO_OLD, diff: q.result.diff };
-            else if (q.ofList === 'element' && q.result.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST + NO_OLD };
+            if (q.ofList === 'element' && q.result.status === 'diff') q.result = { status: 'not_checked', reason: ofListNear(copyMark(a.summary.copy)) + NO_OLD, diff: q.result.diff };
+            else if (q.ofList === 'element' && q.result.status === 'absent') q.result = { status: 'not_checked', reason: ofList(copyMark(a.summary.copy)) + NO_OLD };
           }
         }
       }
@@ -604,7 +605,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           const refused = err?.kind === 'rate_limited';
           const stop = refused ? err : stopOf(err);
           if (stop) stopReason = stop.message;
-          // Попередню редакцію за карткою змінено: чи був такий текст у ній, сказати не можна — ні «був», ні «немає» (після переліку актів — OF_LIST нижче).
+          // Попередню редакцію за карткою змінено: чи був такий текст у ній, сказати не можна — ні «був», ні «немає» (після переліку актів — ofList нижче).
           if (err?.outdated && q.result.status === 'absent' && !q.ofList) q.result = { status: 'not_checked', reason: `у чинній редакції такого тексту немає${copyMark(a.summary.copy)}, а попередньої не звірено. ${msg}` };
           else if (stop && !refused && !err.outdated) q.result.oldSkipped = true;
           else q.result.oldError = msg;
@@ -623,7 +624,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   }
   // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
   for (const q of quotes) {
-    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST, oldSkipped: q.result.oldSkipped, oldError: q.result.oldError, oldStale: q.result.oldStale };
+    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: ofList(copyMark(q.act.summary.copy)), oldSkipped: q.result.oldSkipped, oldError: q.result.oldError, oldStale: q.result.oldStale };
   }
   // Цитати актів, які не вдалося перевірити (ліміт часу, помилка порталу, немає редакції на дату).
   for (const q of quotes) {

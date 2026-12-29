@@ -608,10 +608,10 @@ test('відмова в доступі (403) на старий текст: ре�
 });
 
 /** Нова редакція замінила ту, яку збережено ще майбутньою; свіжого тексту попередньої портал не віддає. */
-async function replaced({ both = false } = {}) {
+async function replaced({ both = false, next = 'Зовсім інша друга норма.' } = {}) {
   const NEXT = ymd(6);
   the().card.eds.push({ datred: Number(NEXT), pidstava: '5100-20', size: 1012 });
-  the().texts[NEXT] = body('Стала норма.', 'Зовсім інша друга норма.');
+  the().texts[NEXT] = body('Стала норма.', next);
   const s = await served(both ? [SOON, NEXT] : [SOON], 7);
   Object.assign(the().card, { poddat: Number(NEXT), pidstava: '5100-20' });
   for (const ed of both ? [SOON, NEXT] : [SOON]) fake.state.fail[TEXT(ed)] = Array(5).fill(500);
@@ -936,13 +936,27 @@ test('дві цитати, а попередню редакцію за карт�
   await s.close();
 });
 
-test('перед цитатою названо кілька актів, а попередню редакцію останнього за карткою змінено: порада звірити з іншими лишається', async () => {
-  const s = await replaced();
+test('непевна лічба абзаців і довга причина, чому немає попередньої редакції: check_project показує і застереження, і посилання повністю', async () => {
+  const s = await replaced({ next: 'Перший рядок:\r\n{Абзац другий частини першої статті 2 виключено на підставі Закону № 5100-IX від 01.12.2026}\r\nзвіт містить детальні відомості про стан обліку зразків;\r\nінші відомості за рік.' });
+  edition(SOON).size = 3000;
+  await s.client.getCard(LAW, { fresh: true });
+  const text = `Абзацом другим частини першої статті 2 Закону України «${TITLE}» встановлено: «звіт містить вичерпні відомості про стан обліку зразків».`;
+  const row = line(await s.text('check_project', { text }), OUTDATED);
+  assert.match(row, /лічба абзаців тут непевна/);
+  assert.ok(row.includes(LINK(SOON)), row);
+  await s.close();
+});
+
+test('перед цитатою названо кілька актів, а попередню редакцію останнього за карткою змінено: порада звірити з іншими лишається, причина й позначка — теж', async () => {
+  const s = await replaced({ both: true });
   edition(SOON).size = 3000;
   await s.client.getCard(LAW, { fresh: true });
   const text = `Відповідно до Закону України від 01.01.2019 № 1-IX та Закону України «${TITLE}» встановлено: «Норма, якої ніколи й ніде не було записано.».`;
-  const row = line(await s.text('check_references', { text }), OUTDATED);
-  assert.match(row, /у реченні названо кілька актів/);
+  for (const tool of ['check_references', 'check_project']) {
+    const row = line(await s.text(tool, { text }), /у реченні названо кілька актів/);
+    for (const re of [OUTDATED, /HTTP 500/, MARK]) assert.match(row, re, tool);
+    assert.ok(row.includes(LINK(SOON)), tool);
+  }
   await s.close();
 });
 

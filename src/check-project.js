@@ -669,6 +669,9 @@ export function projectView(res) {
     return human(message);
   };
 
+  /** Чому цитати не звірено з попередньою редакцією — після крапки. */
+  const noOld = (message) => `. Попередню редакцію отримати не вдалося${outdated(message) ? `: ${portalReason(message)}` : ''}`;
+
   // ── Чого немає: «після пункту 6 іде пункт 8», «остання — 24» ──
   const missing = (error, c, own = null) => {
     const e = noTools(error);
@@ -1394,7 +1397,7 @@ export function projectView(res) {
     }
     const at = q.targetLabels?.length ? q.targetLabels.map((x) => describe(pathSteps(x).steps, 'loc') || x).join(', ') : '';
     const place = at ? `${at.startsWith('а') ? 'В' : 'У'} ${at}` : 'В акті';
-    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? `. Попередню редакцію отримати не вдалося${outdated(r.oldError) ? `: ${portalReason(r.oldError)}` : ''}` : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
+    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? noOld(r.oldError) : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
     const there = describe(pathSteps(r.where).steps) || r.where;
     const forms = ' (там збігаються не всі форми слів)';
     const say = {
@@ -1407,7 +1410,7 @@ export function projectView(res) {
     // Лічба абзаців непевна: «такого тексту немає» — лише за лічбою сервера, тож помилкою цього не називаємо.
     const shaky = q.row?.elements?.find((e) => e.found && e.countNote);
     if (!todo || shaky) {
-      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? `. Але лічба ${['parts', 'note'].includes(shaky.count?.kind) ? 'частин' : 'абзаців'} тут непевна (${shaky.count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про ${['parts', 'note'].includes(shaky.count?.kind) ? 'іншу частину' : 'інший абзац'}` : ''}` });
+      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${shaky ? `. Але лічба ${['parts', 'note'].includes(shaky.count?.kind) ? 'частин' : 'абзаців'} тут непевна (${shaky.count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про ${['parts', 'note'].includes(shaky.count?.kind) ? 'іншу частину' : 'інший абзац'}` : ''}`, later });
       return;
     }
     addFix({ group: GROUP.reference, lines: [q.line], acts: [v.nreg].filter(Boolean), quotes: [v.quote], where: `${label(q.line) ? `${label(q.line)}, ` : ''}рядок ${q.line}: цитата ${inQuotes(v.quote, 100)}`, wrong: `${wrong}${later}`, todo });
@@ -1416,7 +1419,7 @@ export function projectView(res) {
   if (doubtfulQuotes.length) {
     addSelf({
       kind: 'quotes', lines: uniq(doubtfulQuotes.map((x) => x.q.line)), acts: uniq(doubtfulQuotes.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, про які сервер не певен',
-      text: listed(doubtfulQuotes, ({ q, v, why }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${noDot(short(why, 360))}`, (x) => x.q.line),
+      text: listed(doubtfulQuotes, ({ q, v, why, later }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${noDot(short(why, 360))}${later}`, (x) => x.q.line),
     });
   }
 
@@ -1515,7 +1518,7 @@ export function projectView(res) {
   if (loose.length) {
     addSelf({
       kind: 'quotes', lines: uniq(loose.map((x) => x.q.line)), acts: uniq(loose.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, які сервер не звірив',
-      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? '. Попередню редакцію отримати не вдалося' : q.result.oldStale ? `. Попередню редакцію звірено${staleMark(q.result.oldStale)}` : ''}`, (x) => x.q.line),
+      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? noOld(q.result.oldError) : q.result.oldStale ? `. Попередню редакцію звірено${staleMark(q.result.oldStale)}` : ''}`, (x) => x.q.line),
     });
   }
   // Стан акта, який не означає ні «чинний», ні «втратив чинність».
