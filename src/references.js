@@ -266,11 +266,35 @@ const ENDS_LETTER = new RegExp(`(?:^|[\\s,;])${BARE_LETTER}$`, 'u'); // «2а» 
 const LETTER_TOKEN = new RegExp(`^${BARE_LETTER},?$`, 'u');
 const elemName = (tok) => abbrElem(tok, true) || (ELEM_RE.test(stripEdge(tok)) ? stripEdge(tok).toLowerCase().replace(/^стате\p{L}*/u, 'статті') : null);
 
+const SUPERSCRIPT = { '¹': 1, '²': 2, '³': 3, '⁴': 4, '⁵': 5, '⁶': 6, '⁷': 7, '⁸': 8, '⁹': 9, '⁰': 0 };
+/** Номер для порівняння: «5²» → «5.2», «1–3» → 3 (last) чи 1. */
+const numKey = (t, last) => stripEdge(t).replace(/[«»„“”"]|\.$/gu, '').split(/[–—]/u).at(last ? -1 : 0).replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]+/gu, (x) => `.${[...x].map((c) => SUPERSCRIPT[c]).join('')}`).toLowerCase();
+/** «2 закони України», «7 постанов» — кількість актів, а не номер у переліку. */
+const COUNTED_ACTS = /^(?:(?:закон|кодекс|указ|наказ|декрет|порядк)(?:и|ів|ам|ами|ах)|постанов(?:ам|ами|ах)?|(?:розпоряджен|рішен|положен)(?:ь|нями|нях))$/u;
 /**
- * Крапки з комою всередині такого переліку → коми (довжина та сама). Лише коли після номерів — вищий елемент («статті 42»), документ чи сам акт:
- * «статті 5; статті 7 іншого закону», «пункт 3 статті 5; 2 частини статті 7» — різні посилання.
+ * Чи продовжує номер first після крапки з комою перелік, що закінчився номером last (#252): «list» — так («пунктів 42.1; 42.2»), «maybe» — не видно
+ * («пункту 1; 2», «пунктів 5; 3»), null — ні: нумерація самого тексту («1.1. … пункту 5; 1.2. …») чи кількість («статтю 5; 2 закони»). elem — слово
+ * перед переліком, act — перше слово акта, якщо він стоїть одразу після номерів.
  */
-function joinLists(pre) {
+function listGoesOn(elem, last, first, act) {
+  const bare = stripEdge(elem);
+  const many = Boolean(abbrElem(elem, true)) || /^§/u.test(bare) || PLURAL_ELEM.test(bare) || /^(?:\p{L}+и|статті)$/iu.test(bare); // «статті 5; 7» — і однина, і множина
+  if (act && (!many || COUNTED_ACTS.test(act))) return null;
+  const [a, b] = [stripEdge(last), stripEdge(first)];
+  const inner = [a, b].map((x) => /\d\.\d/u.test(x));
+  const [x, y] = [numKey(a, true), numKey(b, false)];
+  const alike = inner[0] === inner[1] && /^\d/u.test(x) === /^\d/u.test(y);
+  const grows = /^\d/u.test(x) === /^\d/u.test(y) && y.localeCompare(x, 'uk', { numeric: true }) > 0;
+  const numbered = /\.$/u.test(b) && !/\.$/u.test(a); // «… пунктом 3; 2. …»
+  if (alike && grows && (!numbered || inner[0])) return many ? 'list' : 'maybe';
+  return many && !numbered && (alike || grows) ? 'maybe' : null;
+}
+
+/**
+ * Крапки з комою всередині такого переліку → коми (довжина та сама). Лише коли після номерів — вищий елемент («статті 42»), документ чи сам акт
+ * (act — його перше слово): «статті 5; статті 7 іншого закону», «пункт 3 статті 5; 2 частини статті 7» — різні посилання.
+ */
+function joinLists(pre, act) {
   let s = pre;
   for (let at = s.indexOf(';'); at >= 0; at = s.indexOf(';', at + 1)) {
     const left = s.slice(0, at).match(LIST_BEFORE);
@@ -279,6 +303,8 @@ function joinLists(pre) {
     const next = right[2].trim().match(/^\S+/u)?.[0] || '';
     const elem = elemName(next.match(GLUED_LEAD)?.[0] || next);
     if (next && !(elem ? elemRank(elem) > elemRank(elemName(left[1])) : /^\p{Lu}/u.test(next) || ANAPHOR_WORDS.has(next.toLowerCase()))) continue;
+    const items = (list) => list.split(/[\s,;]+/u).filter((x) => x && !CONNECT.has(x));
+    if (listGoesOn(left[1], items(left[2]).at(-1), items(right[1])[0], elem ? null : next || act) !== 'list') continue;
     s = `${s.slice(0, at)},${s.slice(at + 1)}`;
   }
   return s;
@@ -337,7 +363,7 @@ const NUM_PAREN = /^(?:\d{1,3}|\p{L})\)[,;]?$/u; // «1)», «а)»
  * Частина посилання перед tokens[end], якої не прочитано (#252): «п. 2а» у «п. 2а ст. 5» → {token} — слово, з якого вона починається. «Пунктів 2а; 2б
  * статті 5»: перелік обірвано крапкою з комою, а далі самі номери → {at} — скільки знаків до неї від кінця before (тексту перед tokens). Немає — null.
  */
-function unreadFrom(tokens, end, before) {
+function unreadFrom(tokens, end, before, act) {
   const isPublished = (k) => PUBLISHED_BEFORE.test(tokens.slice(0, k).map((x) => `${x.t} `).join(''));
   const last = tokens[end - 1].t;
   if (/^[^(]*[)\]][,;]?$/u.test(last) && !NUM_PAREN.test(last)) {
@@ -359,13 +385,13 @@ function unreadFrom(tokens, end, before) {
     const above = [...text.matchAll(TOKEN_DOTTED)].map((m) => new Token(m[0], m.index, true));
     const list = above.length ? numbersBefore(above, above.length) : null;
     // «Пп. 1); 2) п. 3», «підпунктів 1);» — новий рядок — «2) пункту 3» — перелік; «1) … пунктом 3; 2) …», «1.2. …» — нумерація самого тексту.
-    const last = above.at(-1)?.t || '';
-    const goesOn = () => PLURAL_ELEM.test(above[list?.k]?.t || '') && stripEdge(first.t).localeCompare(stripEdge(last), 'uk', { numeric: true }) > 0;
-    if (/\.$/u.test(first.t) && !/\.$/u.test(last)) return null;
-    if (NUM_PAREN.test(first.t) && !(NUM_PAREN.test(last) && (cut[0] === ';' || goesOn()))) return null;
     const elem = list && list.k >= 0 && list.k < above.length - 1 && !/[,;:)]$/u.test(above[list.k].t) && elemName(above[list.k].t);
+    if (!elem) return null;
     const next = elemName(tokens[end]?.t || ''); // немає — далі вже сам акт
-    return elem && !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && (!next || elemRank(elem) < elemRank(next))
+    const last = above.at(-1).t;
+    const goesOn = listGoesOn(above[list.k].t, last, first.t, next ? null : tokens[end]?.t || act);
+    if (!goesOn || (NUM_PAREN.test(first.t) && !(NUM_PAREN.test(last) && (cut[0] === ';' || goesOn === 'list')))) return null;
+    return !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && (!next || elemRank(elem) < elemRank(next))
       ? { at: above[list.k].at - text.length - cut[0].length } : null;
   }
   if (!left.odd || /[,;:)]$/u.test(tokens[k].t) || isPublished(k)) return null;
@@ -668,7 +694,8 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   // Лише в межах речення: після останнього «;», переходу рядка чи крапки перед великою літерою.
   // «Пункт 3 розд. IV Порядку» — крапка скорочення, а не кінець речення.
   const dot = [...pre.matchAll(/\.\s+(?=\p{Lu})/gu)].filter((m) => !unsure || ![ABBR_ROMAN, ABBR_CAPITAL].some((re) => re.test(pre.slice(Math.max(0, m.index - 8), m.index + 14)))).pop();
-  if (unsure && pre.includes(';')) pre = joinLists(pre);
+  const actWord = text.slice(pos, pos + 40).match(/^\p{L}+/u)?.[0] || 'акт';
+  if (unsure && pre.includes(';')) pre = joinLists(pre, actWord);
   const cut = Math.max(pre.lastIndexOf('\n'), pre.lastIndexOf(';'), dot ? dot.index : -1);
   const beforeCut = pre.slice(0, cut + 1);
   if (cut >= 0) {
@@ -684,7 +711,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   const endsAct = (at) => Boolean(acts?.endsAt(posOf(at)));
   // Непрочитана частина посилання перед tokens[end] — {unread: «п. 2а»} або нічого.
   const unreadOf = (end) => {
-    const u = unsure && end > 0 ? unreadFrom(tokens, end, beforeCut) : null;
+    const u = unsure && end > 0 ? unreadFrom(tokens, end, beforeCut, actWord) : null;
     if (!u) return {};
     const to = posOf(tokens[end - 1].at + tokens[end - 1].t.length);
     return { unread: text.slice(u.token === undefined ? preStart + u.at : posOf(tokens[u.token].at), to).replace(/^[(\[]+|[\s,;]+$/gu, '').replace(/\s+/gu, ' ') };
