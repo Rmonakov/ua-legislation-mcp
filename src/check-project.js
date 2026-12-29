@@ -158,8 +158,9 @@ export async function checkProject({
   };
   const portal = meter(client);
   const stage = (k) => (done, total, message) => onProgress(k * 100 + Math.round((100 * done) / (total || 1)), 300, message);
-  const common = { date, client: portal.client, index, dicts, copies: new Copies(), now };
+  const common = { date, client: portal.client, index, dicts, copies: new Copies({ listed: !date }), now };
   const rep = await checkAmendments({ ...common, text, table, budgetMs, onProgress: stage(0) });
+  common.copies.resume(); // портал не віддає лише текстів — стан і назви згаданих актів звіряємо за свіжими картками, як і без змін
   const refs = await checkReferences({ ...common, text, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(1) });
   const eff = await checkAmendmentEffects({ ...common, text, rep, links, linksState, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(2) });
   onProgress(300, 300, 'Готово');

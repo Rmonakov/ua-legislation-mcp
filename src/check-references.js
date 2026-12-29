@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { saysRefused } from './portal-pause.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
+import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
@@ -428,7 +428,7 @@ function nameDocuments(rows, doc) {
  * @param {(done:number,total:number,message:string)=>void} [p.onProgress]
  * @param {Copies} [p.copies] — збої порталу в цьому виклику (saved-copy.js); для check_project — спільні з іншими перевірками
  */
-export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, mayOverrun = null, copies = new Copies(), onProgress = () => {}, now = () => Date.now() }) {
+export async function checkReferences({ text, date = null, client, index, dicts = null, budgetMs = 40000, mayOverrun = null, copies = new Copies({ listed: !date }), onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   // Лише для перевірки посилань: додатки в ланцюжку елементів і Регламент КМУ за назвою (розбір змін їх читає по-своєму).
   const found = findReferences(text, { codes: index.codes(), annexes: true, regulation: true, unsure: true });
@@ -489,7 +489,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
     const cached = inCache || (stopReason && isCached(a)) || fromCopy(client, a.nreg, copies, () => overBudget(a));
     if (!cached && (stopReason || ((fetched > 0 || mayOverrun === false) && overBudget(a)))) {
-      a.skipped = stopReason || 'time';
+      a.skipped = stopReason || copies.refused?.message || 'time'; // після відмови порталу повторний виклик нічого не дасть
       continue;
     }
     if (!cached) fetched++;
@@ -583,6 +583,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   for (const q of quotes) {
     if (!q.result?.needOld) continue;
     const a = q.act;
+    if (a.summary.copy?.listed) q.result.oldError = 'картки акта сервер не отримав, тож попередніх редакцій не знає';
     const prev = a.summary.editions.filter((e) => !isUndeterminedDate(e.date) && e.date < a.edition).slice(-2).reverse();
     for (const e of prev) {
       const key = `${a.nreg}@${e.date}`;
@@ -1106,7 +1107,7 @@ export function reportText(v) {
   if (v.summaryText) out.push(v.summaryText, '');
   out.push('Перевірка посилань на акти України — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
   out.push(editionsLine(v.date, v.summary?.copies));
-  out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}${copyCount(v.summary?.copies?.cards, v.summary?.copies)}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
+  out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено ${cardsBy(v.summary?.copies?.line)}: ${v.checkedActs}${copyCount(v.summary?.copies?.cards, v.summary?.copies)}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
   if (!v.mentions) {
     out.push('', 'У тексті не знайдено згадок актів України з реквізитами (вид, дата, номер, назва в лапках) чи назв кодексів.');
   }

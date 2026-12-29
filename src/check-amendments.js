@@ -10,7 +10,7 @@ import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, s
 import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, markStale, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
@@ -27,8 +27,8 @@ const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Від�
 /** Перше речення повідомлення про помилку — що сталося, з кодом HTTP; далі в ньому йдуть пояснення й поради. */
 const firstSentence = (message) => String(message).split(/\.\s+(?=\p{Lu})/u)[0].replace(/\.$/, '');
 
-/** Коротка причина біля акта: від «Портал Ради не відповідає, а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
-const briefReason = (message) => firstSentence(message).replace(/^(Портал Ради не відповідає, а [^:]+):.*$/su, '$1');
+/** Коротка причина біля акта: від «Портал Ради не відповідає (чи: тимчасово не віддає …), а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
+const briefReason = (message) => firstSentence(message).replace(/^(Портал Ради (?:не відповідає|тимчасово не віддає [^:]*?), а [^:]+):.*$/su, '$1');
 
 /** Чому акт пропущено, словами. Повторити виклик радимо, лише коли не вистачило часу: після відмови порталу, ліміту чи квоти це нічого не дасть. */
 const skippedWhy = (skipped) =>
@@ -46,7 +46,8 @@ export function noTextReason(a) {
 
 /**
  * Кінець обох звітів, коли частини актів не взято. Викликати ще раз радимо лише про акти, на які не вистачило часу (late): після відмови, ліміту
- * чи квоти повтор нічого не дасть, а причину вже названо біля акта. done — «перевірено» чи «опрацьовано»; said — звіт до цього місця.
+ * чи квоти повтор нічого не дасть, а причину вже названо біля акта. done — «перевірено» чи «опрацьовано»; said — звіт до цього місця, без рядка про
+ * збережені копії: відмова, названа лише в ньому, не означає, що чогось не взято.
  */
 export function unreadTail(acts, { done, tool, said }) {
   if (saysRefused(said)) return ['', `Частину актів не ${done}: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`];
@@ -67,7 +68,7 @@ export function unreadTail(acts, { done, tool, said }) {
  * @param {number} p.budgetMs — скільки часу можна чекати на нові запити до порталу
  * @param {Copies} [p.copies] — збої порталу в цьому виклику (saved-copy.js); для check_project — спільні з іншими перевірками
  */
-export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, copies = new Copies(), onProgress = () => {}, now = () => Date.now() }) {
+export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, copies = new Copies({ listed: !date }), onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   // missed — і рядки, схожі на зміни, яких розбір не показав: «не розібрано», а не мовчки (правило 8 CLAUDE.md).
   const { instructions } = parseInstructions(text, { codes: index.codes(), missed: true });
@@ -171,7 +172,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
   for (const { a, cached: inCache } of order) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
     // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
-    const cached = inCache || (stopReason && isCached(a)) || fromCopy(client, a.nreg, copies, () => wouldOverrun(a)); // портал не відповідає — копія запиту не потребує
+    const cached = inCache || (stopReason && isCached(a)) || fromSaved(client, a.nreg, copies, (card) => editionOf(summarizeCard(card)), () => wouldOverrun(a)); // портал не відповідає чи відмовив — копія запиту не потребує
+    stopReason ??= copies.refused?.message ?? null;
     if (!cached && (stopReason || (fetched > 0 && wouldOverrun(a)))) {
       a.skipped = stopReason || 'time';
     } else {
@@ -208,7 +210,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
         }
       } catch (err) {
         a.error = err instanceof RadaError ? err.message : String(err?.message || err);
-        if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
+        if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = refusalMessage(err);
+        copies.noTexts(err);
         if (err?.outdated?.stop) stopReason = err.outdated.stop.message;
       }
     }
@@ -271,7 +274,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
       if (got.stale) markStale(f, got.stale);
       if (got.stale?.stop) onStop(got.stale.stop.message); // після 403 решти в цьому виклику не просимо
     } catch (err) {
-      f.error = `не вдалося перевірити (${err?.message || err})`;
+      f.error = err?.portal && saysRefused(err.message) ? REFUSED_SHORT : `не вдалося перевірити (${err?.message || err})`; // копія без цього тексту: чому, вже сказано на початку звіту
       if (stopOf(err)) onStop(stopOf(err).message);
       if (err?.outdated) f.outdated = err.message; // для check_project: чому не порівняно
     }
@@ -546,7 +549,7 @@ export function reportText(v) {
   if (v.effects) {
     out.push('', `Проєкт виключає, перенумеровує чи викладає в новій редакції елементи (${v.effects}). Щоб побачити, які акти посилаються саме на них, виклич check_amendment_effects з тим самим текстом${v.date ? ' і датою' : ''}.`);
   }
-  if (v.notChecked) out.push(...unreadTail(v.acts, { done: 'перевірено', tool: 'check_amendments', said: out.join('\n') }));
+  if (v.notChecked) out.push(...unreadTail(v.acts, { done: 'перевірено', tool: 'check_amendments', said: out.slice(v.copies ? 1 : 0).join('\n') }));
   out.push('', 'Перевірено автоматично: чи є елемент у редакції, чи трапляються слова рівно один раз, нумерація нових і перенумерованих елементів, номер на початку нової редакції. Зміст змін і правильність формулювань сервер не оцінює.');
   return out.join('\n');
 }

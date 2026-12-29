@@ -1,26 +1,34 @@
-// Робота, коли портал Ради не відповідає (задача 220): збережена копія замість відмови.
-// Тут — звірка копії з тим, що працює без картки, і ВСІ тексти про збій: для людини й для асистента. Змінювати їх — лише тут
-// (коротке правило для асистента є ще в SERVER_INSTRUCTIONS, src/server.js, і в навичці npa-ofitsiini-dzherela, розділи 3А і 3Б).
+// Робота, коли портал Ради не відповідає (задача 220) або відмовляє «429» (задача 266): збережена копія замість відмови.
+// Тут — звірка копії з тим, що працює без картки, і ВСІ тексти про збій і про збережене: для людини й для асистента. Змінювати їх — лише тут
+// (коротке правило для асистента є ще в SERVER_INSTRUCTIONS, src/server.js, і в навичці npa-ofitsiini-dzherela, розділи 3А і 3Б; тексти самої
+// відмови 429 — у portal-pause.js).
 // Правило 8 CLAUDE.md: копія ніколи не подається як перевірена; відома новіша редакція чи інший статус — відмова.
 
 import { SITE_BASE } from './config.js';
 import { fmtDate, isUndeterminedDate, siteLink, statusLabel, todayYmd } from './format.js';
+import { REFUSAL_ASSISTANT_ACT } from './portal-pause.js';
 
-/**
- * Збій порталу: HTTP 5xx, тайм-аут або обрив зв'язку. 403, 404, 429, інші 4xx, добовий ліміт і квота ключа — не збій: за них копії замість
- * відмови немає.
- */
+/** Збій порталу: HTTP 5xx, тайм-аут або обрив зв'язку. 403, 404, 429, інші 4xx, добовий ліміт і квота ключа — не збій. */
 export const isOutage = (err) => err?.name === 'RadaError' && (err.kind === 'network' || err.status >= 500);
+/** Портал відмовив «429» — щойно або ще діє пауза після такої відмови. */
+const isRefusal = (err) => err?.name === 'RadaError' && err.kind === 'rate_limited';
+/** Коли замість відмови можна показати збережене: збій порталу або 429. За 403, добового ліміту й квоти ключа — ні. */
+export const copyAllowed = (err) => isOutage(err) || isRefusal(err);
 
 /**
  * Збої порталу в межах ОДНОГО виклику інструмента. Об'єкт створює сам інструмент і передає в getCard, getText і peekCard (copies): це водночас
  * згода показати позначку «збережена копія» і пам'ять, щоб не питати портал про той самий акт двічі. Коли портал поспіль не віддав карток
  * двох актів (а після тайм-ауту, обриву чи 504 — одного: такої відповіді чекають довго, до cfg.timeoutMs), решту прострочених карток беремо з копії, не
- * питаючи, — інакше перевірка багатьох актів ніколи не вклалася б у свою межу часу. Між викликами й людьми нічого не лишається: наступний
- * виклик знову питає портал.
+ * питаючи, — інакше перевірка багатьох актів ніколи не вклалася б у свою межу часу. Після відмови 429 (refused) у цьому виклику портал більше не
+ * питаємо зовсім: далі — лише збережене. Між викликами й людьми нічого не лишається: наступний виклик знову питає портал.
+ * listed: true — інструмент уміє показати й акт, від якого є лише текст, а картки немає зовсім (RadaClient._listedCard): тоді відомо тільки одну
+ * редакцію, тож для перевірки на дату й для картки акта це не годиться.
  */
 export class Copies {
-  constructor() {
+  constructor({ listed = false } = {}) {
+    this.listed = listed;
+    this.refused = null; // відмова 429, після якої портал у цьому виклику нічого не віддасть
+    this.textsRefused = null; // відмова 429 лише на тексти, через яку перевірка вже зупинилася (noTexts): картки портал ще віддає
     this._acts = new Map(); // nreg → помилка порталу
     this._streak = 0;
     this._last = null;
@@ -28,12 +36,25 @@ export class Copies {
 
   /** Помилка, через яку картку цього акта беремо з копії без запиту; null — портал треба питати. */
   failure(nreg) {
-    return this._acts.get(nreg) || (this._streak >= 2 ? this._last : null);
+    return this._acts.get(nreg) || this.refused || (this._streak >= 2 ? this._last : null);
   }
 
-  /** Чи був у цьому виклику збій порталу. */
+  /** Чи був у цьому виклику збій порталу або відмова 429 на все. */
   get active() {
-    return this._acts.size > 0;
+    return this._acts.size > 0 || Boolean(this.refused);
+  }
+
+  /** Запам'ятати відмову 429 на все; інші помилки сюди не стосуються. */
+  refuse(err) {
+    if (isRefusal(err) && !err.pause?.textsOnly) this.refused ??= err;
+  }
+
+  /**
+   * Тексту акта портал не віддав, і перевірка, якій без тексту робити нічого, далі його не питає: решту актів вона бере зі збереженого (fromSaved).
+   * Відмова на текст майбутньої редакції сюди не стосується: картки й збережені тексти решти актів беремо як звичайно.
+   */
+  noTexts(err) {
+    if (isRefusal(err)) this.textsRefused ??= err.portal ?? err;
   }
 
   /** Чи в цьому виклику акт уже вирішено (портал не віддав картки або її взято з копії). */
@@ -45,6 +66,10 @@ export class Copies {
   add(nreg, err, { asked = false } = {}) {
     this._acts.set(nreg, err);
     if (!asked) return;
+    if (isRefusal(err)) {
+      this.refuse(err);
+      return;
+    }
     this._streak += err.kind === 'network' || err.status === 504 ? 2 : 1;
     this._last = err;
   }
@@ -52,6 +77,15 @@ export class Copies {
   /** Часу питати портал у цьому виклику вже немає, а щойно він не відповів: решту — з копій, а не «повторіть перевірку» щоразу. */
   late() {
     if (this._streak) this._streak = 2;
+  }
+
+  /**
+   * Портал не віддає лише текстів, а картки — так: наступна перевірка того самого виклику знову просить свіжі картки замість копій, узятих
+   * попередньою (fromSaved). Відмова на все (refused) лишається.
+   */
+  resume() {
+    this.textsRefused = null;
+    for (const [nreg, err] of this._acts) if (isRefusal(err) && !this.refused) this._acts.delete(nreg);
   }
 
   /** Портал віддав картку: про решту актів знову питаємо його. */
@@ -69,6 +103,25 @@ export function fromCopy(client, nreg, copies, late = () => false) {
   if (late()) copies.late();
   return Boolean(client.peekCard(nreg, copies)?.savedCopy);
 }
+
+/**
+ * Те саме для перевірок, яким без тексту акта робити нічого. Після відмови 429 беремо зі збереженого лише ті акти, від яких є і картка (чи запис
+ * переліку), і текст потрібної редакції; решту перевірка пропускає з причиною, як і раніше. Запитів не додає: коли портал не віддає лише текстів,
+ * свіжої картки тут теж не просимо. edition(card) — яка редакція потрібна.
+ */
+export function fromSaved(client, nreg, copies, edition, late) {
+  const refusal = copies.refused || copies.textsRefused;
+  if (!refusal) return fromCopy(client, nreg, copies, late);
+  const probe = new Copies({ listed: copies.listed });
+  probe.add(nreg, refusal);
+  const card = client.peekCard(nreg, probe);
+  if (!card?.savedCopy || !client.hasText(nreg, edition(card))) return false;
+  copies.add(nreg, refusal);
+  return true;
+}
+
+/** Первинна відмова порталу: причиною для решти актів не може бути застаріла копія одного з них (див. _outageError у rada-client.js). */
+export const refusalMessage = (err) => (err?.portal ?? err)?.message;
 
 /** Мілісекунди (або Date) → «22.12.2026» за київським часом. */
 export const dayOf = (at) => fmtDate(todayYmd(new Date(at)));
@@ -128,8 +181,12 @@ export function takeText(summary, got) {
   return got.text;
 }
 
-/** Копія самої картки, а не лише старий текст: тільки тоді невідомо, чи немає новішої редакції. */
-export const cardCopy = (copy) => (copy?.savedAt || copy?.savedOn ? copy : null); // savedOn — у даних відповіді (copyView)
+/** Копія самої картки (чи запис переліку замість неї — listed), а не лише старий текст: тільки тоді невідомо, чи немає новішої редакції. */
+export const cardCopy = (copy) => (copy?.savedAt || copy?.savedOn || copy?.listed ? copy : null); // savedOn — у даних відповіді (copyView)
+
+const savedOn = (copy) => copy.savedOn || dayOf(copy.savedAt);
+/** Дата переліку документів: у копії — мілісекунди, у даних відповіді (copyView) — уже день. */
+const indexDay = (copy) => (typeof copy.indexDate === 'string' ? copy.indexDate : dayOf(copy.indexDate));
 
 /** t — stale з getText або його запис у даних відповіді (copyView). */
 const savedDay = (t) => t.savedOn || (t.savedAt ? dayOf(t.savedAt) : null);
@@ -169,18 +226,20 @@ const textLine = (t, nreg, edition) =>
 
 // ─── Позначки ──────────────────────────────────────────────────────────────
 
+const cardWords = (copy) => (copy.listed ? `за збереженим текстом без картки акта, звіреним лише з переліком документів від ${indexDay(copy)}` : `за збереженою копією від ${savedOn(copy)}`);
+
 /**
- * «за збереженою копією від 22.12.2026» — у перевірках, біля кожного «є», «дослівно», «можна застосувати»; старий лише текст — «за збереженим
- * текстом від …».
+ * «за збереженою копією від 22.12.2026» — у перевірках, біля кожного «є», «дослівно», «можна застосувати»; картки немає зовсім — «за збереженим
+ * текстом без картки акта …»; старий лише текст — «за збереженим текстом від …».
  */
-export const copyWords = (copy) =>
-  [(copy.savedOn || copy.savedAt) && `за збереженою копією від ${copy.savedOn || dayOf(copy.savedAt)}`, copy.text && textWords(copy.text)].filter(Boolean).join(' і '); // savedOn — у даних відповіді (copyView)
+export const copyWords = (copy) => [cardCopy(copy) && cardWords(copy), copy.text && textWords(copy.text)].filter(Boolean).join(' і ');
 
 /** Та сама позначка як додаток до слова; копії немає — порожньо, тож відповідь за роботи порталу не змінюється. */
 export const copyMark = (copy) => (copy ? ` — ${copyWords(copy)}` : '');
 
 /** Статус у картці й шапці тексту: «Чинний (за карткою від 22.12.2026)». */
-export const statusByCard = (summary) => (cardCopy(summary.copy) ? `${statusLabel(summary.status.code)} (за карткою від ${dayOf(summary.copy.savedAt)})` : summary.status.label);
+export const statusByCard = (summary) =>
+  cardCopy(summary.copy) ? `${statusLabel(summary.status.code)} (${summary.copy.listed ? `за переліком документів від ${indexDay(summary.copy)}` : `за карткою від ${savedOn(summary.copy)}`})` : summary.status.label;
 
 const NO_INDEX = 'переліку документів на сервері ще немає';
 
@@ -191,13 +250,22 @@ function knownNote({ indexDate, feedDate, noIndex }) {
   return `за переліком від ${dayOf(indexDate)}${feed ? ` і ${feed}` : ''} — немає`;
 }
 
-const DOWN = 'Портал Ради зараз не відповідає.';
+const low = (s) => `${s.charAt(0).toLowerCase()}${s.slice(1)}`;
+const DOWN = 'Портал Ради зараз не відповідає';
+/** Чому взято збережене — перше речення відповіді: збій порталу або його відмова 429 (її причину записано в самій копії). */
+export const downReason = (copy) => copy.reason ?? DOWN;
+/** Поле копії з причиною: лише для відмови 429; про збій кажемо DOWN. */
+export const refusalOf = (err) => (isRefusal(err) ? { reason: firstSentence(err.portal?.message ?? err.message) } : {});
 const TEXTS_HEAD = 'Свіжого тексту отримати не вдалося';
+const LISTED_HEAD = 'За збереженим текстом без картки акта';
+const NO_FUTURE = 'Майбутніх редакцій без картки сервер не бачить.';
 
 /** Перший рядок відповіді про один акт. edition — редакція, текст чи картку якої показано. */
 export function copyLine(copy, edition) {
   const ed = !edition ? 'редакції в картці не названо' : isUndeterminedDate(edition) ? 'редакція, дату якої ще не визначено' : `редакція від ${fmtDate(edition)}`;
-  return `${DOWN} Це збережена копія: ${ed}, отримано ${dayOf(copy.savedAt)}. Чи немає новішої редакції, не перевірено (${knownNote(copy)}).`;
+  const newer = `Чи немає новішої редакції, не перевірено (${knownNote(copy)}).`;
+  if (copy.listed) return `${downReason(copy)}. Картки акта не отримано; це збережений текст: ${ed}. Редакцію і статус звірено лише за переліком документів від ${indexDay(copy)}. ${newer} ${NO_FUTURE}`;
+  return `${downReason(copy)}. Це збережена копія: ${ed}, отримано ${dayOf(copy.savedAt)}. ${newer}`;
 }
 
 /**
@@ -226,10 +294,19 @@ const isFull = (x) => !x.cardOnly && !x.noEdition;
 /** Скільки актів справді перевірено за збереженою копією — без тих, від яких є лише картка чи яких на дату ще не було. */
 export const fullCopies = (copies) => copies.filter(isFull).length;
 
+const FULL_HEAD = 'За збереженою копією перевірено актів';
+const CARDS_HEAD = 'Є лише збережена картка';
+const EARLY_HEAD = 'На задану дату акта ще не було (за збереженою карткою)';
+/** Чи каже рядок copiesLine про копії карток, а не лише про старі тексти чи тексти без картки. */
+const aboutCards = (line) => [FULL_HEAD, CARDS_HEAD, EARLY_HEAD].some((x) => line.includes(x));
+const aboutListed = (line) => Boolean(line?.includes(LISTED_HEAD));
+/** Чим визначено статус і назву актів у підсумку: карткою, а коли якоїсь картки немає — ще й переліком. */
+export const cardsBy = (line) => (aboutListed(line) ? 'за карткою чи переліком документів' : 'за карткою');
+
 /** Що саме збережене: копія картки (портал не відповідає), лише старий текст (картка свіжа, тож новіші редакції видно) чи і те, і те. line — copiesLine. */
-export function savedWord(line = DOWN) {
-  const texts = line.includes(TEXTS_HEAD);
-  return !line.startsWith(DOWN) ? 'за збереженим раніше текстом' : texts ? 'за збереженою копією чи збереженим раніше текстом' : 'за збереженою копією';
+export function savedWord(line = FULL_HEAD) {
+  const texts = line.includes(TEXTS_HEAD) || aboutListed(line);
+  return !aboutCards(line) ? 'за збереженим раніше текстом' : texts ? 'за збереженою копією чи збереженим раніше текстом' : 'за збереженою копією';
 }
 
 /** «; з них за збереженою копією: 2» — для рядків із підрахунками; copies — { line } звіту. */
@@ -262,21 +339,24 @@ export function copiesLine(all, total) {
   const copies = all.filter((x) => cardCopy(x.copy));
   const texts = textsLine(all.filter((x) => x.copy.text), total);
   if (!copies.length) return texts.join('\n');
-  const list = (acts) => actList(acts, (c) => `отримано ${dayOf(c.savedAt)}`);
-  const full = copies.filter(isFull);
+  const list = (acts) => actList(acts, (c) => (c.listed ? `перелік від ${indexDay(c)}` : `отримано ${dayOf(c.savedAt)}`));
+  const listed = copies.filter((x) => isFull(x) && x.copy.listed);
+  const full = copies.filter((x) => isFull(x) && !x.copy.listed);
   const cards = copies.filter((x) => x.cardOnly);
   const early = copies.filter((x) => x.noEdition);
   const notes = [...new Set(copies.map((x) => knownNote(x.copy)))];
-  const shown = [...full.slice(0, SHOW_COPIES), ...cards.slice(0, SHOW_COPIES), ...early.slice(0, SHOW_COPIES)]; // ті самі, що названо вище
+  const shown = [full, listed, cards, early].flatMap((x) => x.slice(0, SHOW_COPIES)); // ті самі, що названо вище
   const pages = shown.map((x) => `${x.nreg} — ${siteLink(x.nreg)}`);
   if (copies.length > shown.length) pages.push(`ще ${copies.length - shown.length} тут не названо`);
   return [
     [
-      DOWN,
-      ...(full.length ? [`За збереженою копією перевірено актів: ${full.length} з ${total} — ${list(full)}.`] : []),
-      ...(cards.length ? [`Є лише збережена картка, тексту редакції не отримано — статей, пунктів і змін не перевірено: ${list(cards)}.`] : []),
-      ...(early.length ? [`На задану дату акта ще не було (за збереженою карткою), тож змін і посилань не перевірено: ${list(early)}.`] : []),
+      ...[...new Set(copies.map((x) => downReason(x.copy)))].map((x) => `${x}.`),
+      ...(full.length ? [`${FULL_HEAD}: ${full.length} з ${total} — ${list(full)}.`] : []),
+      ...(listed.length ? [`${LISTED_HEAD} (редакцію і статус звірено лише за переліком документів) перевірено актів: ${listed.length} з ${total} — ${list(listed)}.`] : []),
+      ...(cards.length ? [`${CARDS_HEAD}, тексту редакції не отримано — статей, пунктів і змін не перевірено: ${list(cards)}.`] : []),
+      ...(early.length ? [`${EARLY_HEAD}, тож змін і посилань не перевірено: ${list(early)}.`] : []),
       `Чи немає новіших редакцій, не перевірено (${notes.join('; ')}).`,
+      ...(listed.length ? [NO_FUTURE] : []),
     ].join(' '),
     `Щоб звірити, чи немає новіших редакцій, відкрийте поточні сторінки актів і подивіться дату редакції та статус у шапці: ${pages.join('; ')}`,
     ...texts,
@@ -285,11 +365,21 @@ export function copiesLine(all, total) {
 
 /** Рядок «Редакції: …» у перевірках. «Поточні» про акти з копії сказати не можна: лише на день, коли її отримано (старий лише текст — інше). */
 export const editionsLine = (date, copies) =>
-  date ? `Редакції: чинні на ${fmtDate(date)}.` : `Редакції: поточні${copies?.line.startsWith(DOWN) ? '; для актів зі збереженої копії — поточні на день, коли її отримано' : ''}.`;
+  date ? `Редакції: чинні на ${fmtDate(date)}.` : `Редакції: поточні${copies && aboutCards(copies.line) ? '; для актів зі збереженої копії — поточні на день, коли її отримано' : ''}${aboutListed(copies?.line) ? '; для актів без картки — поточні за переліком документів' : ''}.`;
+
+/** Те саме одним рядком — для fetch, де даних мало (metadata.saved_copy). */
+export function copyNote(copy) {
+  if (!cardCopy(copy)) return `свіжого тексту не отримано; ${copyWords(copy)}`;
+  const why = copy.reason ? low(copy.reason) : 'портал не відповідає';
+  return copy.listed ? `${why}; збережений текст без картки акта, редакцію і статус звірено лише за переліком документів від ${indexDay(copy)}` : `${why}; збережена копія, отримано ${savedOn(copy)}`;
+}
 
 /** Копія для даних відповіді (structuredContent): лише дати, без часу. */
 export const copyView = (copy) => ({
-  ...(cardCopy(copy) && { savedOn: dayOf(copy.savedAt), indexDate: copy.indexDate ? dayOf(copy.indexDate) : null, feedDate: copy.feedDate ? dayOf(copy.feedDate) : null }),
+  ...(cardCopy(copy) && {
+    savedOn: copy.savedAt ? dayOf(copy.savedAt) : null, indexDate: copy.indexDate ? dayOf(copy.indexDate) : null, feedDate: copy.feedDate ? dayOf(copy.feedDate) : null,
+    ...(copy.listed && { listed: true }), ...(copy.reason && { reason: copy.reason }),
+  }),
   ...(copy.text && { text: { savedOn: savedDay(copy.text), reason: copy.text.reason } }),
 });
 
@@ -306,23 +396,25 @@ const INSERT = 'вставте потрібну статтю разом із р�
 
 const mine = (card, savedAt) => `збережена копія — редакція від ${fmtDate(card.poddat)}, отримано ${dayOf(savedAt)}`;
 
-/** Коротка причина, чому копію не показано, — рядок у звітах перевірок (err.message). */
-export function conflictMessage(nreg, card, savedAt, conflict) {
+const SILENT = 'Портал Ради не відповідає';
+
+/** Коротка причина, чому копію не показано, — рядок у звітах перевірок (err.message). reason — відмова 429 (refusalOf); збій — без неї. */
+export function conflictMessage(nreg, card, savedAt, conflict, reason = SILENT) {
   const newer = isUndeterminedDate(conflict.edition)
     ? 'є нова редакція, дату набрання чинності якої ще не визначено'
     : conflict.future
       ? `є майбутня редакція — від ${fmtDate(conflict.edition)}`
       : `є новіша редакція — від ${fmtDate(conflict.edition)}`;
   return conflict.edition
-    ? `Портал Ради не відповідає, а збережена копія ${conflict.future ? 'неповна' : 'застаріла'}: ${conflict.source} ${newer} (${mine(card, savedAt)}): ${siteLink(nreg, conflict.edition)}`
-    : `Портал Ради не відповідає, а статус акта розходиться: ${conflict.source} — «${conflict.status}», у збереженій копії — «${statusLabel(card.status)}» (${mine(card, savedAt)}): ${siteLink(nreg)}`;
+    ? `${reason}, а збережена копія ${conflict.future ? 'неповна' : 'застаріла'}: ${conflict.source} ${newer} (${mine(card, savedAt)}): ${siteLink(nreg, conflict.edition)}`
+    : `${reason}, а статус акта розходиться: ${conflict.source} — «${conflict.status}», у збереженій копії — «${statusLabel(card.status)}» (${mine(card, savedAt)}): ${siteLink(nreg)}`;
 }
 
 /**
  * Копія є, але ні перелік документів, ні стрічка оновлень про акт не кажуть нічого: чи вона ще поточна, судити нема з чого. index, feed — чи є ці
  * файли на сервері: «акта в переліку немає» і «самого переліку немає» — різне.
  */
-export function uncheckedMessage(nreg, card, savedAt, { index, feed }) {
+export function uncheckedMessage(nreg, card, savedAt, { index, feed }, reason = SILENT) {
   const why = index && feed
     ? 'у переліку документів і стрічці оновлень, які є на сервері, цього акта немає'
     : index
@@ -330,7 +422,7 @@ export function uncheckedMessage(nreg, card, savedAt, { index, feed }) {
       : feed
         ? `у стрічці оновлень, яка є на сервері, цього акта немає, а ${NO_INDEX}`
         : 'ні переліку документів, ні стрічки оновлень на сервері ще немає';
-  return `Портал Ради не відповідає, а звірити збережену копію нема з чим: ${why} (${mine(card, savedAt)}): ${siteLink(nreg)}`;
+  return `${reason}, а звірити збережену копію нема з чим: ${why} (${mine(card, savedAt)}): ${siteLink(nreg)}`;
 }
 
 /** Чого саме немає на сервері, коли портал не відповів: err.noCopy → речення для звітів перевірок і для відмови. */
@@ -340,8 +432,9 @@ export const NO_COPY = {
 };
 
 /**
- * Пояснення людині, коли портал не відповідає, а показати нічого: копії немає, вона застаріла чи звірити її нема з чим. err.doc — акт і
- * редакція (див. withDoc у rada-client.js); err.conflict, err.noCopy — чому копії не показано.
+ * Пояснення людині, коли портал не відповідає, а показати нічого: копії немає, вона застаріла чи звірити її нема з чим (останні два — і після
+ * відмови 429; решту про неї каже portalErrorText у server.js). err.doc — акт і редакція (див. withDoc у rada-client.js); err.conflict,
+ * err.noCopy — чому копії не показано.
  */
 export function outageText(err) {
   const { nreg, edition, editionUnknown, asked } = err.doc || {};
@@ -350,10 +443,10 @@ export function outageText(err) {
     const want = err.conflict ? asked : edition; // людина просила саме цю редакцію — посилання на неї, а не на поточну сторінку
     return [
       err.message,
-      'Копії як чинного тексту не показано. Збій на боці порталу Ради; сервер справний.',
+      `Копії як чинного тексту не показано. ${isRefusal(err) ? 'Сервер справний: нових даних зараз не віддає портал.' : 'Збій на боці порталу Ради; сервер справний.'}`,
       `Що робити: відкрийте ${want ? 'потрібну редакцію' : 'поточну сторінку акта'} самі за посиланням ${siteLink(nreg, want)} і ${INSERT}.`,
-      ...(err.noIndex ? [NO_INDEX_ASSISTANT] : []),
-      OUTAGE_ASSISTANT,
+      ...(err.noIndex && !isRefusal(err) ? [NO_INDEX_ASSISTANT] : []), // після 429 переліку портал теж не віддасть
+      isRefusal(err) ? REFUSAL_ASSISTANT_ACT : OUTAGE_ASSISTANT,
     ].join('\n');
   }
   const why = err.kind !== 'network'
@@ -372,6 +465,45 @@ export function outageText(err) {
     OUTAGE_ASSISTANT,
   ].join('\n');
 }
+
+// ─── Попередня редакція замість чинної (задача 266) ────────────────────────
+
+/** Чому чинної редакції не отримано — після двокрапки, без крапки в кінці. */
+function whyNoCurrent(err) {
+  const e = err.portal ?? err;
+  if (err.outdated) return low(err.message.replace(/\. Звірте: \S+$/u, ''));
+  return low(isRefusal(e) ? e.message.replace(/\.$/, '') : firstSentence(e.reason ?? e.message));
+}
+
+const PREVIOUS_ASSISTANT =
+  'Асистентові: текст нижче — не чинна норма. Не цитуйте його як чинний і не робіть за ним висновків про чинну редакцію; скажіть людині, що чинного тексту сервер не отримав, і дайте їй посилання на чинну редакцію.';
+
+/**
+ * Шапка відповіді, у якій замість чинної редакції — збережена попередня (RadaClient.previousText). «Чинний» тут не пишемо ніде: статус називаємо,
+ * лише коли він інший. err — чому чинної не отримано.
+ */
+export function previousHead(p, err) {
+  const gone = p.status.code !== 5;
+  const { count, exact } = p.between;
+  const between = count ? ` Між ними були ще редакції${exact ? '' : ' — щонайменше'}: ${count}.` : exact ? '' : ' Чи були між ними ще редакції, сервер не знає.';
+  return [
+    `${gone ? 'Поточної' : 'Чинної'} редакції від ${fmtDate(p.current.edition)}${p.current.source ? ` (${p.current.source})` : ''} не отримано: ${whyNoCurrent(err)}.`,
+    `Нижче — збережена попередня редакція від ${fmtDate(p.edition)}. Це не чинна редакція: відтоді акт змінено.${between}`,
+    `${gone ? 'Поточна' : 'Чинна'} редакція — відкрийте її самі: ${siteLink(p.nreg, p.current.edition)}`,
+    `Збережена попередня редакція: ${siteLink(p.nreg, p.edition)}`,
+    ...(gone ? [`Статус акта: ${statusLabel(p.status.code)}${p.status.source ? ` (${p.status.source})` : ''}`] : []),
+    ...(p.stale ? [textLine(p.stale, p.nreg, p.edition)] : []),
+    PREVIOUS_ASSISTANT,
+    p.title,
+    `nreg: ${p.nreg} | Попередня редакція від ${fmtDate(p.edition)} — не чинна`,
+    'Джерело: офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)',
+  ].join('\n');
+}
+
+/** Елемента, статті чи слів у попередній редакції немає — про чинну це нічого не каже. */
+export const PREVIOUS_MISSED = 'Це попередня редакція: чи є це в чинній, сервер не перевірив — подивіться за посиланням на чинну редакцію.';
+/** Текст показано частинами: між викликами портал міг віддати чинну редакцію, і продовження буде вже з неї. */
+export const PREVIOUS_MORE = 'Беручи продовження, звіряйте дату редакції на початку відповіді: щойно портал віддасть чинну, сервер покаже її.';
 
 // ─── Стан порталу (service_status) ─────────────────────────────────────────
 

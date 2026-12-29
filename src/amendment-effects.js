@@ -12,7 +12,7 @@ import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, firstSentence, fromCopy, fullCopies, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, firstSentence, fromSaved, fullCopies, refusalMessage, takeText } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -38,7 +38,7 @@ const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0]
  * @param {Copies} [p.copies] — як у checkAmendments
  */
 export async function checkAmendmentEffects({
-  text, date = null, client, index, links = null, linksState = 'ready', dicts = null, budgetMs = 40000, rep: ready = null, mayOverrun = null, copies = new Copies(),
+  text, date = null, client, index, links = null, linksState = 'ready', dicts = null, budgetMs = 40000, rep: ready = null, mayOverrun = null, copies = new Copies({ listed: !date }),
   perActLimit = PER_ACT_LIMIT, totalLimit = TOTAL_LIMIT, onProgress = () => {}, now = () => Date.now(),
 }) {
   const started = now();
@@ -105,7 +105,8 @@ export async function checkAmendmentEffects({
       taken++;
       total++;
       const need = (client.peekCard(d.nreg) ? 0 : 1) + (ready ? 0 : 1);
-      const inCache = ready || (stopReason && cached(d)) || fromCopy(client, d.nreg, copies, () => wouldOverrun(need)); // портал не відповідає — копія запиту не потребує
+      const inCache = ready || (stopReason && cached(d)) || fromSaved(client, d.nreg, copies, (card) => currentEdition(card, d), () => wouldOverrun(need)); // портал не відповідає чи відмовив — копія запиту не потребує
+      if (copies.refused && !stopReason) [stopReason, stopKind] = [copies.refused.message, 'rate_limited'];
       if (!inCache && stopReason) {
         l.stopped++;
         continue;
@@ -133,8 +134,9 @@ export async function checkAmendmentEffects({
         const msg = err instanceof RadaError ? err.message : String(err?.message || err);
         l.errors.push({ nreg: d.nreg, title: d.title, message: msg });
         if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) {
-          stopReason = msg;
+          stopReason = refusalMessage(err);
           stopKind = err.status === 403 ? 'forbidden' : err.kind;
+          copies.noTexts(err);
         }
         const stop = err?.outdated?.stop;
         if (stop) [stopReason, stopKind] = [stop.message, stop.status === 403 ? 'forbidden' : stop.kind];
