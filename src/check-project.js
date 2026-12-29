@@ -11,7 +11,7 @@ import { fmtDate, siteLink } from './format.js';
 import { titleKey } from './index-store.js';
 import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
-import { stopsPortal } from './rada-client.js';
+import { stopOf } from './rada-client.js';
 import { refusalReason } from './portal-pause.js';
 import { Copies, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, savedWord, staleMark } from './saved-copy.js';
 import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
@@ -64,7 +64,7 @@ export const REPORT_FIELDS = {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
     structure: '—', results: 'зміни', future: '«Майбутня редакція»', error: '«Не перевірено»', unapplied: '«нову редакцію до змін, яких сервер не вніс, не звірено»',
   },
-  future: { edition: '—', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', stale: '«у збереженому тексті така сама»', more: '«є ще пізніші редакції»' },
+  future: { edition: '—', outdated: '«збережений текст цієї редакції застарів»', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', stale: '«у збереженому тексті така сама»', more: '«є ще пізніші редакції»' },
   tableBlock: { checked: '«збігаються X з Y»', matched: '«збігаються X з Y»', items: 'рядки таблиці', noColumns: '«звірка приблизна»' },
   tableItem: { line: 'рядок', side: 'колонка', text: 'приклад', against: '«Після змін» / «Офіційно»', status: '«не збігаються», «не зіставлено», «не звірено»', official: 'приклад', fragment: 'приклад' },
   // Верхній рівень трьох відповідей — як їх повертає перевірка і як бачать програми (reportView).
@@ -125,7 +125,8 @@ function meter(client) {
       if (got.stale?.stop) m.stop = got.stale.stop; // свіжого тексту портал не дав і далі питати його не слід, хоч старий текст і є
       return got;
     } catch (err) {
-      if (stopsPortal(err)) m.stop = err;
+      const stop = stopOf(err);
+      if (stop) m.stop = stop;
       else if (err?.kind === 'rate_limited') m.paused = err;
       m.errors.set(String(err?.message || err), err);
       throw err;
@@ -653,7 +654,7 @@ export function projectView(res) {
   const portalReason = (message) => {
     const err = res.errors.get(String(message)) || (res.stop && res.stop.message === message ? res.stop : null);
     // Збережена копія є, але відомо, що вона застаріла (чи звірити її нема з чим), — причина вже названа словами, з посиланням.
-    if (err?.conflict || err?.noCopy === 'unchecked') return low(noDot(message));
+    if (err?.conflict || err?.noCopy === 'unchecked' || err?.outdated) return low(noDot(message));
     if (isOutage(err) && err.noCopy === 'text') return 'портал Ради не відповідає, а збереженого тексту цієї редакції на сервері немає; повторіть перевірку пізніше';
     if (isOutage(err) && err.noCopy === 'card') return 'портал Ради не відповідає, а збереженої копії на сервері немає; повторіть перевірку пізніше';
     if (err?.kind === 'daily_limit') return 'на сьогодні вичерпано ліміт запитів до порталу Ради; повторіть перевірку завтра';
@@ -1048,7 +1049,7 @@ export function projectView(res) {
         if (f.stale) {
           put(mine.filter((c) => f.unparsed.includes(c.r.eId) || !c.r.eId), 'не вдалося порівняти');
           put(mine.filter((c) => !hit.has(c.n)), 'у збереженому тексті така сама, а свіжого сервер не отримав');
-        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
+        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
         put(rest, 'не порівняно, бо сервер не розібрав зміни або не знайшов елемента');
       }
       const unknown = unknownNote('future', f);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
-import { RadaError, retryInBudget, stopsPortal } from './rada-client.js';
+import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, nextTry, refusalsLine, saysRefused } from './portal-pause.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyWords, dayOf, isOutage, outageText, portalStateLine, staleNote, statusByCard, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyWords, dayOf, isOutage, outageText, outdatedText, portalStateLine, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -136,7 +136,7 @@ function portalErrorText(err) {
 }
 
 function fail(err) {
-  const msg = isOutage(err) ? outageText(err) : portalRefused(err) ? portalErrorText(err) : err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
+  const msg = err?.outdated ? outdatedText(err, saysRefused(err.message) ? REFUSAL_ASSISTANT_ACT : undefined) : isOutage(err) ? outageText(err) : portalRefused(err) ? portalErrorText(err) : err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
   return { content: [{ type: 'text', text: msg }], isError: true };
 }
 
@@ -312,7 +312,7 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
       }
       out.push(`  Повністю: get_act_text з edition=${e.date} і element=${r.eId}; офіційний текст: ${siteLink(nreg, String(e.date))}`);
     } catch (err) {
-      if (stopsPortal(err)) stop ||= err;
+      stop ||= stopOf(err);
       out.push(`• ${label}: не вдалося перевірити (${err?.message || err}). Не робіть висновку щодо цієї редакції без перевірки.`);
     }
   }

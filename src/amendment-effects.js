@@ -136,6 +136,8 @@ export async function checkAmendmentEffects({
           stopReason = msg;
           stopKind = err.status === 403 ? 'forbidden' : err.kind;
         }
+        const stop = err?.outdated?.stop;
+        if (stop) [stopReason, stopKind] = [stop.message, stop.status === 403 ? 'forbidden' : stop.kind];
       }
     }
   }

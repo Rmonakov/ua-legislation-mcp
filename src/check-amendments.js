@@ -8,7 +8,7 @@ import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-tabl
 import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { titleKey } from './index-store.js';
-import { RadaError, retryInBudget, stopsPortal } from './rada-client.js';
+import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
 import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, markStale, takeText } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
@@ -206,6 +206,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
       } catch (err) {
         a.error = err instanceof RadaError ? err.message : String(err?.message || err);
         if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
+        if (err?.outdated?.stop) stopReason = err.outdated.stop.message;
       }
     }
     a.list.forEach((ins, k) => {
@@ -268,7 +269,8 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
       if (got.stale?.stop) onStop(got.stale.stop.message); // після 403 решти в цьому виклику не просимо
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
-      if (stopsPortal(err)) onStop(err.message);
+      if (stopOf(err)) onStop(stopOf(err).message);
+      if (err?.outdated) f.outdated = err.message; // для check_project: чому не порівняно
     }
   }
   if (later.length > FUTURE_MAX) out.push({ more: later.length - FUTURE_MAX });

@@ -4,7 +4,7 @@
 
 import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
-import { RadaError, retryInBudget, stopsPortal } from './rada-client.js';
+import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { saysRefused } from './portal-pause.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
@@ -573,7 +573,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     } catch (err) {
       a.error = err instanceof RadaError ? err.message : String(err?.message || err);
       a.conflict = err?.conflict || null; // збережена копія застаріла: у звіті — новіша редакція чи статус, а не те, що знає перелік
-      if (stopsPortal(err)) stopReason = a.error;
+      if (stopOf(err)) stopReason = stopOf(err).message;
     }
     done++;
   }
@@ -602,9 +602,11 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе. Після 429 текстів
           // теж більше не просимо, але «викличте ще раз» не радимо: коли портал їх віддасть, невідомо.
           const refused = err?.kind === 'rate_limited';
-          const stop = refused || stopsPortal(err);
-          if (stop) stopReason = msg;
-          if (stop && !refused) q.result.oldSkipped = true;
+          const stop = refused ? err : stopOf(err);
+          if (stop) stopReason = stop.message;
+          // Попередню редакцію за карткою змінено: чи був такий текст у ній, сказати не можна — ні «був», ні «немає».
+          if (err?.outdated && q.result.status === 'absent') q.result = { status: 'not_checked', reason: `у чинній редакції такого тексту немає, а попередньої (від ${fmtDate(e.date)}) не звірено. ${msg}` };
+          else if (stop && !refused && !err.outdated) q.result.oldSkipped = true;
           else q.result.oldError = msg;
           break;
         }

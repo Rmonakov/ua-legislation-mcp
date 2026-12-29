@@ -134,10 +134,10 @@ export const cardCopy = (copy) => (copy?.savedAt || copy?.savedOn ? copy : null)
 /** t — stale з getText або його запис у даних відповіді (copyView). */
 const savedDay = (t) => t.savedOn || (t.savedAt ? dayOf(t.savedAt) : null);
 const textWords = (t) => (savedDay(t) ? `за збереженим текстом від ${savedDay(t)}` : 'за збереженим раніше текстом (дати не записано)');
-const mayDiffer = (t) => (t.changed ? 'за карткою акта цю редакцію відтоді змінено' : 'відтоді ця редакція могла змінитися');
+const MAY_DIFFER = 'відтоді ця редакція могла змінитися';
 
 /** Чому «не змінюється» за старим текстом — ще не перевірено: для порівняння з майбутньою редакцією. */
-export const staleNote = (t) => `свіжого тексту отримати не вдалося (${t.reason}), а ${mayDiffer(t)}`;
+export const staleNote = (t) => `свіжого тексту отримати не вдалося (${t.reason}), а ${MAY_DIFFER}`;
 
 /** Позначка біля висновку, зробленого лише за старим текстом (попередня редакція для цитати); текст свіжий — порожньо. */
 export const staleMark = (t) => (t ? ` — ${textWords(t)}: ${staleNote(t)}` : '');
@@ -145,9 +145,24 @@ export const staleMark = (t) => (t ? ` — ${textWords(t)}: ${staleNote(t)}` : '
 /** Майбутня редакція в перевірках (futureCheck): позначка — у назві редакції, а сама вона — серед неперевірених. */
 export const markStale = (f, t) => Object.assign(f, { label: `${f.label} — ${textWords(t)}`, error: [f.error, staleNote(t)].filter(Boolean).join('; '), stale: true });
 
+/**
+ * Картка вже показує, що саме цю редакцію змінено, а свіжого тексту немає: старого не показуємо й висновків за ним не робимо (рішення 24.12.2026,
+ * п. 1). Рядок у звітах перевірок (err.message): when — коли сервер спробує знову (nextText).
+ */
+export const outdatedMessage = (nreg, edition, { savedAt, reason, when }) =>
+  `Текст цієї редакції, збережений ${dayOf(savedAt)}, застарів: за карткою акта її відтоді змінено, а свіжого отримати не вдалося — ${reason}${when ? `; ${when}` : ''}. Звірте: ${siteLink(nreg, edition)}`;
+
+/** Те саме — відповідь на запит самої цієї редакції. assistant — що робити асистентові (після 429 — своє). */
+export const outdatedText = (err, assistant = OUTAGE_ASSISTANT) => [
+  err.message,
+  'Старого тексту не показано: висновки за ним були б хибними. Це не означає, що редакції немає.',
+  `Що робити: відкрийте цю редакцію самі за цим посиланням і ${INSERT}.`,
+  assistant,
+].join('\n');
+
 /** Рядок над текстом акта. */
 const textLine = (t, nreg, edition) =>
-  `Увага: свіжого тексту цієї редакції отримати не вдалося (${t.reason}). Це текст, ${savedDay(t) ? `збережений ${savedDay(t)}` : 'збережений раніше (дати не записано)'}; ${mayDiffer(t)}. Щоб звірити, відкрийте її на офіційному сайті: ${siteLink(nreg, edition)}`;
+  `Увага: свіжого тексту цієї редакції отримати не вдалося (${t.reason}). Це текст, ${savedDay(t) ? `збережений ${savedDay(t)}` : 'збережений раніше (дати не записано)'}; ${MAY_DIFFER}. Щоб звірити, відкрийте її на офіційному сайті: ${siteLink(nreg, edition)}`;
 
 // ─── Позначки ──────────────────────────────────────────────────────────────
 
@@ -228,9 +243,9 @@ function textsLine(acts, total) {
   if (!acts.length) return [];
   const reasons = [...new Set(acts.map((x) => x.copy.text.reason))].join('; ');
   const pages = acts.slice(0, SHOW_COPIES).map((x) => `${x.nreg} — ${siteLink(x.nreg, x.edition)}`);
-  const got = (c) => `${savedDay(c.text) ? `збережено ${savedDay(c.text)}` : 'дати збереження не записано'}${c.text.changed ? '; за карткою акта редакцію відтоді змінено' : ''}`;
+  const got = (c) => `${savedDay(c.text) ? `збережено ${savedDay(c.text)}` : 'дати збереження не записано'}`;
   return [
-    `${TEXTS_HEAD} (${reasons}). За збереженим раніше текстом перевірено актів: ${acts.length} з ${total} — ${actList(acts, got)}.${acts.every((x) => x.copy.text.changed) ? '' : ' Відтоді ці редакції могли змінитися.'}`,
+    `${TEXTS_HEAD} (${reasons}). За збереженим раніше текстом перевірено актів: ${acts.length} з ${total} — ${actList(acts, got)}. Відтоді ці редакції могли змінитися.`,
     `Щоб звірити, відкрийте їх на офіційному сайті: ${pages.join('; ')}`,
   ];
 }
