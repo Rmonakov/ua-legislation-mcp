@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, PREVIOUS_MISSED, PREVIOUS_MORE, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousStatus, staleNote, statusByCard, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -764,8 +764,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           // Чинної редакції портал не віддав: є збережена раніша — показуємо її, прямо сказавши, що вона не чинна. Просили певну редакцію — іншої не даємо.
           const was = ed ? null : client.previousText(ref.nreg, err);
           if (!was) throw err;
-          const shown = await actBody(previousHead(was, err), was.text, args, null, `\n${PREVIOUS_MISSED}`);
-          return ok(/Продовження: offset=\d+/.test(shown) ? `${shown}\n${PREVIOUS_MORE}` : shown);
+          const shown = await actBody(previousHead(was, err), was.text, args, null, `\n${previousMissed(was)}`);
+          return ok(/Продовження: offset=\d+/.test(shown) ? `${shown}\n${previousMore(was)}` : shown);
         }
         const { edition: usedEd } = got;
         const summary = summarizeCard(got.card);

@@ -13,7 +13,7 @@ import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
 import { RadaClient } from '../src/rada-client.js';
 import { runWithKey } from '../src/request-context.js';
-import { dayOf, lostForce } from '../src/saved-copy.js';
+import { dayOf, lostForce, previousMore, previousStatus } from '../src/saved-copy.js';
 import { createMcpServer } from '../src/server.js';
 import { DOC_TXT, LINKS_CSV, R_TSV, startFakeRada } from './fake-rada.js';
 
@@ -380,9 +380,12 @@ test('сервер уже знає, що акт утратив чинність,
     assert.ok(t.startsWith(`Поточної редакції від 20.12.2026 (${source}) не отримано: `), `${name}\n${t}`);
     assert.ok(t.includes(`Поточна редакція — відкрийте її самі: ${site(LAW, '20261220')}`), t);
     assert.ok(t.includes(`Статус акта розходиться: ${source} — «Втратив чинність», за іншими даними сервера — інший. Звірте за посиланням на поточну редакцію.`), t);
-    assert.doesNotMatch(t, /[Чч]инної редакції від|Чинна редакція|Чинний/, name);
+    assert.doesNotMatch(t.replace('Це не чинна редакція', '').replace('не чинна норма', '').replace('Не цитуйте його як чинний', '').replace(' — не чинна', '').replace('утратив чинність', ''), /чинн\p{L}* (?:редакці|текст)|чинн(?:а|у|ої|ій|ий)(?!\p{L})/iu, `${name}\n${t}`);
+    assert.match(t, /скажіть людині, що тексту поточної редакції сервер не отримав, передайте їй рядок про статус акта/);
+    const no = await s.text('get_act_text', { nreg: LAW, element: 'стаття 999' });
+    assert.ok(no.includes('чи є це в поточній, сервер не перевірив — подивіться за посиланням на поточну редакцію'), no);
     const doc = JSON.parse((await s.call('fetch', { id: LAW })).content[0].text);
-    assert.equal(doc.metadata.status, 'не чинна редакція; поточна — від 20.12.2026, її тексту не отримано; статус акта — «Втратив чинність»', name);
+    assert.equal(doc.metadata.status, 'не чинна редакція; поточна — від 20.12.2026, її тексту не отримано; статус акта розходиться: ' + `${source} — «Втратив чинність», за іншими даними — інший`, name);
     await s.close();
   }
 });
@@ -393,6 +396,14 @@ test('статус акта для попередньої редакції: «ч
   assert.deepEqual(lostForce([x('Втратив чинність', 1), x('Втратив чинність', 2)]), { label: 'Втратив чинність', source: 'джерело 2', differs: false });
   assert.deepEqual(lostForce([x('Не набрав чинності', 1), x('Втратив чинність', 2), x('Чинний', 3)]), { label: 'Втратив чинність', source: 'джерело 2', differs: true });
   assert.deepEqual(lostForce([x('', 1)]), { label: null, source: null, differs: false });
+  const status = (...said) => previousStatus({ current: { edition: '20261220' }, status: lostForce(said) });
+  const head = 'не чинна редакція; поточна — від 20.12.2026, її тексту не отримано';
+  assert.equal(status(x('Чинний', 1)), head);
+  assert.equal(status(x('Втратив чинність', 1)), `${head}; статус акта — «Втратив чинність»`);
+  assert.equal(status(x('Дію зупинено', 1), x('Чинний', 2)), `${head}; статус акта розходиться: джерело 1 — «Дію зупинено», за іншими даними — інший`);
+  assert.equal(status(x('', 1)), `${head}; статус акта серверу не відомий`);
+  assert.match(previousMore({ status: null }), /щойно портал віддасть чинну, сервер/);
+  assert.match(previousMore({ status: lostForce([x('Втратив чинність', 1)]) }), /щойно портал віддасть поточну, сервер/);
 });
 
 test('ні картки, ні запису в переліку, а стрічка знає новішу редакцію: попередня — з назвою й статусом зі стрічки, а не збій програми', async () => {
@@ -622,6 +633,26 @@ test('check_project: свіжа картка, отримана посеред п
   } finally {
     Date.now = now;
   }
+});
+
+test('check_project: свіжу картку отримано для одного акта, а другий лишився на збереженій — позначка лише в нього', async () => {
+  const now = Date.now;
+  const s = await worked({ [LAW]: [], [INFO]: ['20250808'], [REG]: ['20251011'] });
+  await refusedOn(s, '1800');
+  // Картку постанови портал не віддає (500 двічі), тож її беремо з копії, а картку закону — свіжу.
+  fake.state.fail = { [cardOf(REG)]: [500, 500] };
+  fake.requests.length = 0;
+  Date.now = () => now() + 2 * 60_000;
+  try {
+    const t = await s.text('check_project', { text: `${CHANGES}\n4. У пункті 5 Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376, слова «Користувачі Реєстру» замінити словами «Особи».` });
+    assert.deepEqual(paths(), [cardOf(INFO), cardOf(REG), cardOf(REG)]);
+    const line = (part) => t.split('\n').filter((l) => l.startsWith('- ') && l.includes(part)).join('\n');
+    assert.ok(line('пункт 5').includes(MARK), t);
+    assert.ok(line('стаття 2 — замінити слова') && !line('стаття 2 — замінити слова').includes(MARK), t);
+  } finally {
+    Date.now = now;
+  }
+  await s.close();
 });
 
 test('check_project: пов’язаний акт, який збережено, переглянуто й під час паузи лише на тексти — з позначкою, без запиту', async () => {
