@@ -19,8 +19,8 @@ const SHOW_TEXT = 700;
 const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, a.minjust?.num, a.codeCandidates, a.gazette]);
 /** Закони з тією самою назвою, що в тексті (#229): котрий із них, не видно. */
 const sameTitle = (act, docs) => act.kind === 'law' && docs.length > 1 && docs.every((d) => titleKey(d.title) === titleKey(act.title));
-// Заголовок таблиці, у якому «(Відомості …)», дату чи номер закону розірвано на два рядки, і перший абзац під назвою — самі вони: «(Відомості …)»,
-// «від 2 травня 2023 р. № 5-IX», «№ 5-IX».
+// Заголовок таблиці, у якому «(Відомості …)», дату чи номер закону розірвано на два рядки, і перший абзац під назвою — самі вони, але в записі,
+// якого parseTable не прочитав (звичайні «(Відомості …)», «від 2 травня 2023 р. № 5-IX», «№ 5-IX» під назвою він бере в заголовок).
 const TORN_REQUISITES = /\(\s*(?:Відомост|ВВР)|[»”"][\s,]*(?:від(?!\p{L})|№|N(?!\p{L}))/iu;
 const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Відомост\p{L}+\s+Верховної\s+Ради|ВВР(?!\p{L})|(?:від\s+)?\d{1,2}(?:\.\d{1,2}\.|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4}(?!\d)|(?:№|N)\s*\d)/iu;
 
@@ -117,9 +117,9 @@ export async function checkAmendments({ text, table = null, date = null, client,
     if (!(r.state === 'found' ? [r.doc] : r.candidates).every((d) => same(d.title))) return r;
     const own = [...acts.values()].filter((a) => a.list.length && same(a.doc.title) && a.doc.types.some((t) => KIND_TYPES.law.includes(t)));
     if (r.state === 'found' && own.every((a) => a.doc === r.doc)) return r;
-    // «(Відомості …)» розірвано чи стоїть окремим рядком, як і «від … № …», — parseTable читає їх як абзац: у таблиці вони є, тож не вгадуємо.
+    // «(Відомості …)» чи «від … № …» розірвано або записано незвично — parseTable їх не прочитав: у таблиці вони є, тож не вгадуємо.
     if (TORN_REQUISITES.test(b.heading) || OWN_LINE_REQUISITES.test(b.paras[0]?.text || '')) {
-      return { state: 'ambiguous', reason: 'законів із такою назвою кілька, а дату, номер чи рік «Відомостей» сервер читає лише в одному рядку з назвою закону. Перенесіть їх у цей рядок' };
+      return { state: 'ambiguous', reason: 'законів із такою назвою кілька, а дати, номера чи року «Відомостей» у заголовку сервер не прочитав. Запишіть їх в одному рядку з назвою закону' };
     }
     if (own.length === 1 && ![...unresolvedActs.values()].some((u) => same(u.act.title))) {
       const org = own[0].doc.organs[0];
@@ -138,6 +138,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
     const a = acts.get(r.doc.nreg);
     (a.blocks ||= []).push(b);
     b.nreg = r.doc.nreg;
+    // Акт, який змінює проєкт, уже визначено за його текстом: дату чи номер, хибні лише в заголовку таблиці, інакше ніде не видно.
+    if (a.list.length) b.headIssues = r.issues.filter((x) => /не збіга(?:є|ю)ться/u.test(x) && !a.issues.includes(x));
   }
   // Назви акта в таблиці немає (у PDF акт часто названо лише в заголовку таблиці), а інструкції змінюють один акт —
   // таблиця стосується його. Затверджений документ — той, що в усіх інструкціях; якщо їх кілька — увесь текст акта.
@@ -201,6 +203,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
               : [...headLines(doc, scope), ...nodeLines(scope)];
             const textOf = (work) => ns.flatMap((n) => draft.line(n, work, b.wholeAct ? null : scope)).join('\n');
             b.result = compareBlock(b, textOf(new Map()), textOf(draft.work), { unapplied: a.unapplied });
+            if (b.headIssues?.length) b.result.notes = [{ line: b.line, note: `у заголовку таблиці ${b.headIssues.join('; ')}` }, ...(b.result.notes || [])];
           }
         }
       } catch (err) {
@@ -394,6 +397,7 @@ function tableView(rep) {
         items: (b.result?.items || []).filter((x) => x.status !== 'not_applied'),
         notApplied: (b.result?.items || []).filter((x) => x.status === 'not_applied').length,
         noColumns: Boolean(b.result?.noColumns),
+        ...(b.result?.notes && { notes: b.result.notes.map((x) => x.note) }),
         implicit: Boolean(b.implicit),
         implicitUnsure: Boolean(b.unsure),
         ...(b.twin && { twin: b.twin }),
@@ -441,6 +445,7 @@ function tableText(tv) {
         out.push(`  – рядок таблиці ${x.line} (${SIDE[x.side]}): подібного абзацу немає ні в офіційному тексті, ні в тексті після змін — «${short(x.text, 120)}»`);
       }
     }
+    for (const note of b.notes || []) out.push(`  – ${note.charAt(0).toUpperCase()}${note.slice(1)}.`);
     if (loose.length) {
       out.push(`  Не вдалося зіставити (колонку не визначено, подібних абзаців немає — це можуть бути підписи чи назви): ${loose.slice(0, 3).map((x) => `р. ${x.line} «${short(x.text, 60)}»`).join('; ')}${loose.length > 3 ? ` і ще ${loose.length - 3}` : ''}.`);
     }

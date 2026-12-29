@@ -6,7 +6,7 @@
 // рядки склеюємо в абзаци (до крапки, «;», «:» чи початку нового елемента), колонку визначає звірка.
 
 import { normalizeForMatch, parseActHeading } from './amendments.js';
-import { stems, stripStamps } from './references.js';
+import { prepareText, stems, stripStamps } from './references.js';
 import { changedFragment, ordinalValue } from './structure.js';
 
 export const COLUMN_OLD = 'Зміст положення акта законодавства';
@@ -15,58 +15,79 @@ export const COLUMN_NEW = 'Зміст відповідного положенн�
 const COLUMN_HEAD = /зміст\s+(?:відповідного\s+)?положення\s+(?:акта|проєкту|проекту)/iu;
 const PLACEHOLDER = /^(?:[.…\s]+|(?:(?:абзаци?|пункти?|підпункти?|частини?|статті|стаття|положення|норма|норми|речення|слова)\s+)?(?:відсутн|виключен)\p{L}*)[.;]?$/iu;
 const PLACEHOLDER_PREFIX = /^(?:(?:абзаци?|пункти?|підпункти?|частини?|положення|речення|норми?)\s+відсутн\p{L}*|нов(?:а|ий|і)\s+(?:норма|норми|абзаци?|пункт|редакція))\s+(?=\S)/iu;
-// Напис навпроти виключеного чи нового положення: «Виключити», «Норму виключено», «Пункт 3 виключається», «Рядок відсутній», «Відсутня норма».
-const MARK_VERB = /^(?:(?:виключ|вилуч)(?:ити|ається|аються|ен(?:о|ий|а|е|і))|відсутн(?:ій|я|є|і))$/iu;
+// Напис навпроти виключеного чи нового положення: «Виключити», «Норму виключено», «Пункт 3 скасовується», «Рядок відсутній», «Доповнено новим абзацом».
+const MARK_VERBS = [
+  ['gone', /^(?:виключ|вилуч)(?:ити|ається|аються|ен(?:о|ий|а|е|і))$/iu],
+  ['repealed', /^скас(?:увати|овується|овуються|ован(?:о|ий|а|е|і))$/iu],
+  ['none', /^відсутн(?:ій|я|є|і)$/iu],
+  ['added', /^доповн(?:ити|юється|юються|ен(?:о|ий|а|е|і))$/iu],
+];
 const MARK_ELEMENT = /^(?:(?:під)?пункт(?:и|у|ів)?|абзац(?:и|у|ів)?|частин(?:а|и|у)?|стат(?:тя|ті|тю|ей)|норм(?:а|и|у)?|положен(?:ня|ь)|позиці(?:я|ї|ю|й)|ряд(?:ок|ка|ки|ків)|(?:під)?розділ(?:и|у|ів)?|глав(?:а|и|у)?|додат(?:ок|ка|ки|ків)|приміт(?:ка|ки|ку|ок)|речен(?:ня|ь)|слов(?:о|а)|слів)$/iu;
+// Чим доповнено: «новим абзацом», «пунктами 5 і 6», «новою частиною третьою».
+const MARK_ADDED = /^(?:нов(?:им|ою|ими)|(?:під)?пункт(?:ом|ами)|абзац(?:ом|ами)|частин(?:ою|ами)|статт(?:ею|ями)|норм(?:ою|ами)|положення(?:м|ми)|позиці(?:єю|ями)|ряд(?:ком|ками)|(?:під)?розділ(?:ом|ами)|глав(?:ою|ами)|додатк(?:ом|ами)|приміт(?:кою|ками)|речення(?:м|ми)|слов(?:ом|ами))$/iu;
+const MARK_STAYS = /^(?:(?:за)?лиша(?:є|ю)ться|залиш(?:ити|ено))$/iu;
 // Номер елемента: «3», «7–9», «5¹», «II», «а», «другий», «двадцять перший» — і сполучник між номерами.
 const MARK_NUM = /^(?:\d[\d.\-–—¹²³⁰⁴-⁹]*|[IVXLCІХ]+|\p{L}|двадцять|тридцять|та|[-–—])$/iu;
 // Тире чи власний номер на початку рядка: «- », «3. », «3) », «3⁻¹. », «а) ».
 const OWN_NUMBER = /^(?:[-–—•]\s*)?(?:(?:\d+(?:[.-]\d+)*[⁻¹²³⁰⁴-⁹]*\s?[.)]|\p{L}\))\s*)?/u;
 /**
- * Чи весь абзац — такий напис: дієслово, а перед ним чи після нього — лише назви елементів і їхні номери. Будь-яке інше слово
- * («Комісія виключається», «Пункт 3 виключити з переліку») — уже речення. Слово в лапках («Вилучено») — позначка з тексту норми, а не напис;
- * лапки бувають лише навколо літери чи цифри елемента («а»).
+ * Вид напису, якщо весь абзац — напис, інакше null: gone — «Виключити», repealed — «Скасовано», none — «Пункт 6 відсутній», added — «Доповнено
+ * новим абзацом», new — «Нова норма», «Новий пункт 6», same — «Без змін», «Пункт 3 залишається без змін». Крім слів напису — лише назви елементів
+ * і їхні номери. Будь-яке інше слово («Комісія виключається», «Пункт 3 виключити з переліку», «Договір діє без змін») — уже речення. Слово в
+ * лапках («Вилучено») — позначка з тексту норми, а не напис; лапки бувають лише навколо літери чи цифри елемента («а»).
  */
-function isMark(text) {
-  if (text.length > 120) return false;
+function markKind(text) {
+  if (text.length > 120) return null;
   const bare = text.replace(/[.;]$/u, '').replace(OWN_NUMBER, '').replace(/^\(([^()]*)\)$/u, '$1')
     .replace(/[«“"](\p{L}|\d+)[»”"]/gu, '$1');
   const words = bare.split(/[\s,()]+/u).filter(Boolean);
-  const at = words.findIndex((w) => MARK_VERB.test(w));
-  if (at < 0) return false;
+  const isName = (w) => MARK_ELEMENT.test(w) || MARK_NUM.test(w) || Boolean(ordinalValue(w));
+  const named = (list) => !list.length || (list.some((w) => MARK_ELEMENT.test(w)) && list.every(isName));
+  const dropIf = (list, re) => (re.test(list.at(-1) ?? '') ? list.slice(0, -1) : list);
+  if (/^без$/iu.test(words.at(-2) ?? '') && /^змін$/iu.test(words.at(-1))) return named(dropIf(dropIf(words.slice(0, -2), MARK_STAYS), /^пропонується$/iu)) ? 'same' : null;
+  if (/^нов(?:а|ий|е|і)$/iu.test(words[0] ?? '')) {
+    if (/^нов/u.test(words[0]) && !/^\P{L}*\(/u.test(text)) return null; // «новий абзац» з малої літери — радше текст норми
+    const [first, ...rest] = words.slice(1);
+    return first && (MARK_ELEMENT.test(first) || /^редакція$/iu.test(first)) && rest.every(isName) ? 'new' : null;
+  }
+  const kindOf = (w) => MARK_VERBS.find(([, re]) => re.test(w))?.[0];
+  const at = words.findIndex(kindOf);
+  if (at < 0) return null;
+  const kind = kindOf(words[at]);
   const after = words.slice(at + 1);
-  const before = words.slice(0, at);
-  if (/^пропонується$/iu.test(before.at(-1))) before.pop();
-  if (before.length && after.length) return false;
-  const named = [...before, ...after];
-  return !named.length || (named.some((w) => MARK_ELEMENT.test(w)) && named.every((w) => MARK_ELEMENT.test(w) || MARK_NUM.test(w) || ordinalValue(w)));
+  const before = dropIf(words.slice(0, at), /^пропонується$/iu);
+  if (kind === 'added') return named(before) && (!after.length || (after.some((w) => MARK_ADDED.test(w) && !/^нов/iu.test(w)) && after.every((w) => isName(w) || MARK_ADDED.test(w)))) ? kind : null;
+  if (before.length && after.length) return null;
+  return named([...before, ...after]) ? kind : null;
 }
+const isMark = (text) => markKind(text) !== null;
 // Назва елемента в будь-якому відмінку («у пункті 7»), а не лише в тих, що бувають у написі.
 const ELEMENT_FORM = /^(?:(?:під)?пункт|абзац|частин|стат(?:т|е)|норм|положен|позиці|ряд(?:ок|к)|(?:під)?розділ|глав|додат(?:ок|к)|приміт|речен|слов|слів)\p{L}{0,3}$/iu;
-const EXCLUDE = /^(?:виключ|вилуч)(?:ити|ається|аються)$/iu;
+const EXCLUDE = /^(?:(?:виключ|вилуч)(?:ити|ається|аються)|скас(?:увати|овується|овуються))$/iu;
+const EXTEND = /^доповн(?:ити|юється|юються)$/iu;
 const isNumber = (w) => MARK_NUM.test(w) || Boolean(ordinalValue(w));
 /**
  * Чи рядок акта сам є зміною до іншого акта: «пункт 7 виключити;», «виключити з пункту 7 абзац другий», «у пункті 7 слова «…» виключити».
  * Перед дієсловом — елемент із номером (не через кому: «…вимоги пункту 5, виключається…») або рядок із нього починається; після — елемент,
  * а за ним номер, лапки чи кінець («виключити частину третю», але не «виключити частину майна»). Власний номер рядка («2) виключити
- * заявника») не рахується. «Виключено» — примітка про вже виключене, а не зміна.
+ * заявника») не рахується. «Виключено» — примітка про вже виключене, а не зміна. verb — EXCLUDE (виключити, скасувати) чи EXTEND (доповнити).
  */
-function isCommand(line) {
-  if (!/(?:виключ|вилуч)(?:ити|ається|аються)/iu.test(line)) return false;
-  if (/(?<!\p{L})слов(?:а|о)\s*[«“"]/iu.test(line)) return true;
+function isCommand(line, verb) {
+  if (!(verb === EXTEND ? /доповн(?:ити|юється|юються)/iu : /(?:виключ|вилуч)(?:ити|ається|аються)|скас(?:увати|овується|овуються)/iu).test(line)) return false;
+  if (/(?<!\p{L})слов(?:а|о|ом|ами)\s*[«“"]/iu.test(line)) return true;
   const words = line.replace(OWN_NUMBER, '').replace(/[«“"](\p{L})[»”"]/gu, '$1').match(/[,«“"]|[^\s,;:.()«»“”"]+/gu) || [];
   return words.some((w, i) => {
-    if (!EXCLUDE.test(w)) return false;
+    if (!verb.test(w)) return false;
     let b = i - 1;
     while (b >= 0 && (isNumber(words[b]) || (words[b] === ',' && b < i - 1))) b--;
     if (b >= 0 && ELEMENT_FORM.test(words[b]) && (b < i - 1 || b === 0)) return true;
-    const n = /^(?:з|із|зі|у|в|до)$/iu.test(words[i + 1] || '') ? i + 2 : i + 1;
+    const n = /^(?:з|із|зі|у|в|до|нов(?:им|ою|ими))$/iu.test(words[i + 1] || '') ? i + 2 : i + 1;
     const next = words[n + 1];
-    return ELEMENT_FORM.test(words[n] || '') && (!next || /[«“"]/u.test(next) || (isNumber(next) && !/^[зуйі]$/iu.test(next)));
+    return ELEMENT_FORM.test(words[n] || '') && (!next || /[«“"]/u.test(next) || (verb === EXTEND && /^так(?:ого|ими)$/iu.test(next)) || (isNumber(next) && !/^[зуйі]$/iu.test(next)));
   });
 }
-/** Напис із таблиці, що читається і як зміна до акта: «Пункт 3 виключити», але не «Виключити» чи «3) виключити». */
-const isNamedCommand = (text) => { const words = text.split(/[\s,;.()]+/u); return words.some((w) => EXCLUDE.test(w)) && words.some((w) => MARK_ELEMENT.test(w)); };
+/** Напис із таблиці, що читається і як зміна до акта: «Пункт 3 виключити», «Доповнити пунктом 5», але не «Виключити» чи «3) виключити». */
+const isNamedCommand = (text, verb) => { const words = text.split(/[\s,;.()]+/u); return words.some((w) => verb.test(w)) && words.some((w) => ELEMENT_FORM.test(w)); };
 /** Що лишається від абзацу з PDF, коли на його початку — напис із сусідньої клітинки («Відсутня Стаття 5 …» — і «Стаття 5 …», і «5 …»). */
 const afterMark = (text) => [...text.slice(0, 120).matchAll(/\s+/gu)]
   .filter((m) => isMark(text.slice(0, m.index))).map((m) => supNumber(text.slice(m.index + m[0].length)));
@@ -78,12 +99,22 @@ const pdfSpaces = (t) => t
   .replace(/([«“„(])\s+/gu, '$1')
   .replace(/\s+([»”)])/gu, '$1')
   .replace(/\s+([,;:])/gu, '$1');
+// Римський номер, розірваний пробілом («розділу І V»), — так, як його читають у тексті проєкту (prepareText). Лише де він схожий на розірваний:
+// в акті тисячі рядків. Правила — там само: «розділів І і V» та номер у лапках не зшиваються.
+const TORN_ROMAN = /(?:розділ|глав|книг|книзі|розд\.)\p{L}{0,3}\s+[IVXLІХ]{1,7}\s+[IVXLІХ]/iu;
+const joinRoman = (t) => (TORN_ROMAN.test(t) ? prepareText(t).text : t);
 // Позначки таблиці, яку склав сам сервер (make_comparison_table): це не текст положення.
 const SERVER_MARK = /^\[(?:Не складено автоматично|У чинній редакції не знайдено)[^\]]*\]$/u;
 const BR = /<br\s*\/?>/iu;
 // «Закону України …» (родовий відмінок) — продовження речення, не назва; «Положення цього пункту …» — абзац, а не «Положення про …». «Додаток» — лише «Додаток до постанови … від … №»:
 // у «Додаток 3 до Порядку (в редакції постанови … № 91)» постанова в дужках — та, що змінювала додаток, а не змінюваний акт.
 const HEADING_START = /^(?:Порядок|Положення(?=\s+про\s|\s*,|\s*$)|Правила|Інструкція|Перелік|Статут|Регламент|Методика|Обов|Вимоги|Технічн|Закон(?!\p{L})|Кодекс(?!\p{L})|Конституція|Постанова|Указ(?!\p{L})|Наказ(?!\p{L})|Розпорядження|Додаток(?:\s+\S+)?\s+до\s+(?:постанови|розпорядження|наказу|указу)\s+[^()]*№|(?:постанова|розпорядження|наказ|указ)\s|[УВ]\s+(?:постанові|розпорядженні|наказі|указі|Законі|Кодексі|Порядку|Положенні|Правилах|Інструкції|Переліку|Статуті|Регламенті|Методиці)\s)/u;
+// Реквізити акта окремим рядком під його назвою — весь рядок: «(Відомості Верховної Ради України, 2012 р., № 5, ст. 31)», «від 1 лютого 2020 р. № 100»,
+// «(від 01.02.2020 № 100-IX)», «№ 100». Після номера — ще хіба назва акта в лапках чи реєстрація в Мін'юсті. «(в редакції постанови …)» — не вони.
+const REQUISITES_START = /^\(?\s*(?:Відомост|ВВР(?!\p{L})|від\s|\d{1,2}[.\s]|№|N\s?\d)/iu;
+const GAZETTE = '(?:Відомост\\p{L}+\\s+Верховної\\s+Ради(?:\\s+(?:України|УРСР|Української\\s+РСР))?|ВВР)(?:\\s*\\(ВВР\\))?\\s*,?\\s*\\d{4}(?!\\d)';
+const GAZETTE_LINE = new RegExp(`^(?:\\(\\s*${GAZETTE}[^()]*\\)|${GAZETTE}[^()]*№[^()]*ст\\s?\\.\\s*\\d+(?:-\\d+)?(?:\\s*,?\\s*(?:із?|зі?)\\s+(?:наступними\\s+)?змінами)?)\\s*[.,:;]?$`, 'iu');
+const NUMBER_LINE = /^(\()?\s*(?:(?:від\s+)?(\d{1,2}(?:\s*\.\s*\d{1,2}\s*\.\s*|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4})(?:\s*(?:р\s?\.|року))?\s*)?(?:№|N)\s*(\d[\p{L}\d]*(?:\s*[./–—-]\s*[\p{L}\d]+)*)(?:\s*[«“„"]([^»”"ˮ]+)[»”"ˮ]|\s*,?\s*(зареєстрован\p{L}*\s+[ву]\s+Мін[^()]{0,120}№\s*\d+\/\d+))?\s*(\))?\s*[.,:;]?$/iu;
 // Склеювання рядків PDF: абзац закінчується крапкою, «;», «:», «!», «?» (і, можливо, лапками чи дужкою після них);
 // новий абзац починається номером елемента чи заголовком.
 const PARA_END = /[.;:!?]["»”’)]*$/u;
@@ -118,7 +149,7 @@ function isSignature(left, right) {
  * Розбір таблиці: блоки за рядками-назвами актів, у кожному — абзаци з колонкою (left / right / unknown).
  * @returns {{blocks: Array<{heading, line, act, attachment, paras: Array<{text, side, line}>, marks: Array<{text, side, line}>}>, wide: number,
  *   orphans: number, orphanParas: Array<{text, side, line}>, orphanMarks: Array<{text, side, line}>, pdfLike: boolean}}
- *   marks — написи («Виключити», «Рядок відсутній»): чи це справді напис, а не абзац акта, вирішує compareBlock.
+ *   marks — написи («Виключити», «Рядок відсутній», «Без змін»; kind — вид, див. markKind): чи це справді напис, а не абзац акта, вирішує compareBlock.
  *   Абзаци останніх рядків блоку, схожих на підпис, мають ще sign: [ліва клітинка, права клітинка].
  */
 export function parseTable(text, { codes = [] } = {}) {
@@ -140,14 +171,15 @@ export function parseTable(text, { codes = [] } = {}) {
     tail.clear();
   };
   const add = (t, side, line) => {
-    const s = t.replace(/\s+/g, ' ').trim();
+    const s = joinRoman(t.replace(/\s+/g, ' ').trim());
     const skip = PLACEHOLDER.test(s) || SERVER_MARK.test(s);
     if (!skip && !/\p{L}.*\p{L}/u.test(s)) return;
     tail.clear(); // таблиця триває (і «…» — теж її рядок)
     if (skip) return;
-    // Ліва колонка — чинний текст: навпроти нового положення там пишуть лише «… відсутній», а «пункт 7 виключити;» — рядок самого акта.
-    if (isMark(s) && (side !== 'left' || /відсутн/iu.test(s))) {
-      (block ? block.marks : orphanMarks).push({ text: s, side, line });
+    // Ліва колонка — чинний текст: навпроти нового положення там пишуть «… відсутній», «Доповнено», «Нова норма», а «пункт 7 виключити;» — рядок самого акта.
+    const kind = markKind(s);
+    if (kind && (side !== 'left' || !['gone', 'repealed'].includes(kind))) {
+      (block ? block.marks : orphanMarks).push({ text: s, side, line, kind, at: (block ? block.paras : orphanParas).length });
       return;
     }
     if (!block) {
@@ -175,6 +207,36 @@ export function parseTable(text, { codes = [] } = {}) {
     while (n < lines.length && (!lines[n].trim() || isJunk(lines[n].trim()) || PAGE_NUMBER.test(lines[n]))) n++;
     const next = (lines[n] || '').trim();
     return !/^\p{Ll}/u.test(next) || PARA_START.test(next) || PLACEHOLDER.test(next) || isMark(next);
+  };
+  /** Текст рядка таблиці, у якому заповнено одну клітинку; '' — порожній рядок, null — клітинок кілька. */
+  const onlyCell = (raw) => {
+    const cells = (raw.includes('\t') ? raw.split('\t') : raw.split(/(?<!\\)\|/)).map((c) => c.replace(/\*\*/g, '').trim()).filter(Boolean);
+    return cells.length > 1 ? null : cells[0] || '';
+  };
+  /**
+   * Реквізити під назвою акта (рядок k — останній рядок назви; h — розбір назви): разом із назвою вони — заголовок таблиці. У PDF їх теж переносять
+   * на кілька рядків. Якщо дата чи номер у назві вже є, інші під нею — не реквізити цього акта. null — під назвою щось інше.
+   */
+  const requisitesBelow = (heading, h, k) => {
+    let s = '';
+    for (let n = k + 1, taken = 0; n < lines.length && taken < 6; n++) {
+      const cell = onlyCell(lines[n]);
+      if (cell === null) return null;
+      if (!cell || (pdfLike && (isJunk(cell) || PAGE_NUMBER.test(cell)))) continue;
+      s = s ? `${s} ${cell}` : cell;
+      taken++;
+      if (taken === 1 && !REQUISITES_START.test(s)) return null;
+      const num = s.match(NUMBER_LINE);
+      if (!GAZETTE_LINE.test(s) && !(num && Boolean(num[1]) === Boolean(num[6]))) continue;
+      if (num ? h.act.num || (num[2] && h.act.date) : h.act.gazette) return null;
+      // Без дужок і зайвих пробілів — так, як ці реквізити пишуть в одному рядку з назвою.
+      const plain = num ? [num[2] && `від ${num[2]}${/\p{L}/u.test(num[2]) ? ' р.' : ''}`, `№ ${num[3].replace(/\s+/g, '')}`, num[4] && `«${num[4]}»`, num[5]].filter(Boolean).join(' ') : s.startsWith('(') ? s : `(${s})`;
+      const full = parseActHeading(`${heading.replace(/[\s,]+(?:від)?$/iu, '').replace(/(\d{4}) р \.$/u, '$1 р.')} ${plain}`, { codes });
+      // Розбір назви реквізитів не побачив — лишаємо рядок абзацом: про закони з однаковою назвою check_amendments спитає людину, а не вгадає.
+      if (!full?.act || (num ? !full.act.num : full.act.kind === 'law' && !full.act.gazette)) return null;
+      return { heading: `${heading} ${s}`, h: { ...full, attachment: full.attachment ?? h.attachment }, k: n };
+    }
+    return null;
   };
   for (let k = 0; k < lines.length; k++) {
     let raw = lines[k];
@@ -210,7 +272,7 @@ export function parseTable(text, { codes = [] } = {}) {
       // PDF: назва акта — лише з нового абзацу; рядок посеред абзацу («Закону України “Про …” є суб’єктами») — продовження.
       const midPara = pdfLike && buf && !PARA_END.test(buf.text);
       if (!midPara && (HEADING_START.test(t) || CODE_TITLE.test(t) || boldHead)) {
-        let joined = t;
+        let joined = t.split(BR).join(' ');
         let used = 0;
         let h = parseActHeading(joined, { codes });
         // Абзац норми закінчується крапкою чи «;» — такий рядок не початок назви, навіть якщо починається словом «Технічний».
@@ -223,9 +285,10 @@ export function parseTable(text, { codes = [] } = {}) {
         if (h?.act) {
           flush();
           markTail();
+          k += used;
+          for (let more; (more = requisitesBelow(joined, h, k)); ) ({ heading: joined, h, k } = more);
           block = { heading: joined, line, act: h.act, attachment: h.attachment, paras: [], marks: [], pdf: pdfLike };
           blocks.push(block);
-          k += used;
           continue;
         }
       }
@@ -316,11 +379,12 @@ const UNKNOWN_MIN = 0.75;
  * @param {string} before — офіційний текст (затвердженого документа чи акта)
  * @param {string} after — той самий текст після застосованих інструкцій
  * @param {{unapplied?: boolean}} opts — частину змін до цього акта сервер не застосував
- * @returns {{checked, matched, items: Array<{line, side, status: 'differs'|'not_found'|'not_applied', text, official?, against, fragment?}>}}
+ * @returns {{checked, matched, items: Array<{line, side, status: 'differs'|'not_found'|'not_applied', text, official?, against, fragment?}>,
+ *   notes?: Array<{line, note}>}} notes — застереження до написів «Без змін», готовими словами для людини (check_project показує їх як є)
  */
 export function compareBlock(block, before, after, { unapplied = false } = {}) {
   const prep = (t) => {
-    const lines = t.split('\n').map((x) => x.trim()).filter(Boolean);
+    const lines = t.split('\n').map((x) => joinRoman(x.trim())).filter(Boolean);
     return { lines, set: new Set(lines.map((x) => normalizeForMatch(x).t)), joined: normalizeForMatch(lines.join(' ')).t };
   };
   const B = prep(before);
@@ -332,15 +396,33 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
   const marks = block.marks || [];
   const texts = marks.length ? [...B.lines, ...A.lines] : [];
   const noNumbers = (t) => normalizeForMatch(t).t.replace(/\s*[.;]$/u, '').replace(/\d+/g, '#');
-  const markLines = new Set(texts.filter((l) => isMark(l) && !/ен(?:о|ий|а|е|і)[.;]?$/iu.test(l)).map(noNumbers));
-  const amends = texts.some(isCommand);
+  const ownLines = texts.filter((l) => isMark(l) && !/(?:виключ|вилуч)ен(?:о|ий|а|е|і)[.;]?$/iu.test(l));
+  const markLines = new Set(ownLines.map(noNumbers));
+  // «2) скасовано;» в акті, «2) скасовується;» у таблиці — помилка в тексті, а не напис.
+  const unnamed = (t) => !t.split(/[\s,;.()]+/u).some((w) => ELEMENT_FORM.test(w));
+  const ownKinds = new Set(ownLines.filter(unnamed).map(markKind).filter((k) => !['gone', 'none'].includes(k)));
+  const amends = [EXCLUDE, EXTEND].filter((verb) => texts.some((l) => isCommand(l, verb)));
   const besidePlain = (m) => {
     const left = m.side === 'right' ? block.paras.filter((p) => p.side === 'left' && p.line === m.line) : [];
-    return left.length > 0 && !left.some((p) => /(?<!\p{L})(?:виключ|вилуч|виклас|замін|доповн)/iu.test(p.text));
+    return left.length > 0 && !left.some((p) => /(?<!\p{L})(?:виключ|вилуч|скас|виклас|замін|доповн)/iu.test(p.text));
   };
-  const ownText = (m) => markLines.has(noNumbers(m.text)) || (amends && isNamedCommand(m.text) && !besidePlain(m));
+  const ownText = (m) => markLines.has(noNumbers(m.text)) || (ownKinds.has(m.kind) && unnamed(m.text)) || (amends.some((verb) => isNamedCommand(m.text, verb)) && !besidePlain(m));
   const own = marks.filter(ownText);
-  const all = own.length ? [...block.paras, ...own].sort((x, y) => x.line - y.line) : block.paras;
+  // PDF: абзац перед написом обірвано, а в акті він триває — це кінець речення з великої літери («ставлять відмітку» / «Скасовано.»), а не напис.
+  // Якщо ж після напису йде саме продовження абзацу, напис стоїть посередині: текст двох колонок чергується.
+  const endings = new Map(); // абзац → напис, який його закінчує
+  for (const m of block.pdf ? marks : []) {
+    if (['gone', 'none'].includes(m.kind) || !unnamed(m.text) || own.includes(m)) continue;
+    const prev = block.paras.filter((p) => p.line < m.line).at(-1);
+    if (!prev || PARA_END.test(prev.text) || marks.some((x) => x.line > prev.line && x.line < m.line)) continue;
+    const start = normalizeForMatch(prev.text).t.trim();
+    if (start.length < 20 || [B, A].some(({ set }) => set.has(start))) continue;
+    const rests = [B, A].flatMap(({ set }) => [...set].filter((l) => l.startsWith(`${start} `)).map((l) => l.slice(start.length + 1)));
+    const next = normalizeForMatch(block.paras.find((p) => p.line > m.line)?.text ?? '').t.trim().slice(0, 20);
+    if (rests.length && !(next && rests.some((l) => l.startsWith(next)))) endings.set(prev, m);
+  }
+  const whole = endings.size ? block.paras.map((p) => (endings.has(p) ? { ...p, text: `${p.text} ${endings.get(p).text}` } : p)) : block.paras;
+  const all = own.length ? [...whole, ...own].sort((x, y) => x.line - y.line) : whole;
   /** PDF: напис злився з початком сусідньої клітинки, а решта абзацу — дослівно початок абзацу акта (до чи після змін). */
   const glued = (text) => afterMark(text).map((x) => normalizeForMatch(x).t.trim())
     .some((x) => [B, A].some(({ set }) => set.has(x) || (x.length >= 20 && [...set].some((l) => l.startsWith(x)))));
@@ -392,5 +474,116 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
   const matched = paras.length - items.length;
   // Майже всі абзаци без колонки (текст таблиці з PDF): звірка лише приблизна — людині варто знати чому.
   const noColumns = Boolean(block.pdf) || (all.length >= 10 && all.filter((p) => p.side === 'unknown').length > 0.8 * all.length);
-  return { checked: paras.length + signatures.length, matched, items: [...items, ...signatures], noColumns };
+  const asText = new Set([...own, ...endings.values()]);
+  const notes = sameNotes(block, marks.filter((m) => !asText.has(m)), B, A, unapplied);
+  return { checked: paras.length + signatures.length, matched, items: [...items, ...signatures], noColumns, ...(notes.length && { notes }) };
+}
+
+/** Абзаци лівої клітинки (left) — написам і новим абзацам правої (right) за порядком: номер лівого → правий. score — наскільки пара слушна. */
+function alignCells(left, right, score) {
+  const best = Array.from({ length: left.length + 1 }, () => new Array(right.length + 1).fill(0));
+  const pair = left.map((l) => right.map((r) => score(l, r)));
+  for (let i = left.length - 1; i >= 0; i--) for (let k = right.length - 1; k >= 0; k--) best[i][k] = Math.max(best[i + 1][k], best[i][k + 1], pair[i][k] + best[i + 1][k + 1]);
+  const out = new Map();
+  for (let i = 0, k = 0; i < left.length && k < right.length;) {
+    if (best[i][k] === best[i + 1][k]) i++;
+    else if (best[i][k] === best[i][k + 1]) k++;
+    else out.set(i++, right[k++]);
+  }
+  return out;
+}
+
+/**
+ * Застереження до написів «Без змін»: навпроти стоїть положення, яке проєкт змінює чи виключає. Навпроти — ліва клітинка того самого рядка
+ * таблиці, а в тексті з PDF, де колонок не видно, — попередній абзац. Якщо в клітинці кілька абзаців і зміну частини з них праворуч показано
+ * (новий текст, «Виключити»), застереження — лише про ті, що лишилися.
+ */
+function sameNotes(block, marks, B, A, unapplied) {
+  const same = marks.filter((m) => m.kind === 'same' && m.side !== 'left');
+  if (!same.length) return [];
+  const { paras } = block;
+  const bare = (t) => normalizeForMatch(t).t.trim().replace(/\s*[.;,]$/u, '');
+  const inB = (p) => present(p.text, B.set, B.joined);
+  const inA = (p) => present(p.text, A.set, A.joined);
+  const afterBare = new Set(A.lines.map(bare));
+  const fresh = A.lines.filter((l) => !B.set.has(normalizeForMatch(l).t)); // рядки, які внесли зміни
+  const closeness = (t, lines) => Math.max(0, ...lines.map((l) => similarity(t, l)));
+  /** Абзац — новий текст (хай і з помилкою), а не чинний: у таблиці без колонок це кінець правої клітинки попереднього рядка. */
+  const newLine = (p) => A.set.has(normalizeForMatch(p.text).t) && !B.set.has(normalizeForMatch(p.text).t); // і коротший за чинний: речення виключено
+  const isNew = (p) => newLine(p) || (!inB(p) && (inA(p) || (p.side !== 'left' && closeness(p.text, fresh) > Math.max(0.5, closeness(p.text, B.lines)))));
+  const changed = (p) => {
+    if (B.set.has(normalizeForMatch(p.text).t)) return !afterBare.has(bare(p.text)); // цілий абзац: дописане речення — теж зміна
+    if (!/…|\.\.\./.test(p.text) && inB(p)) return !inA(p);
+    const near = closest(p.text, B.lines, block.pdf ? UNKNOWN_MIN : 0.5); // з помилкою чи пропуском «…»
+    return Boolean(near) && !afterBare.has(bare(near));
+  };
+  const beforeBare = new Set(B.lines.map(bare));
+  const lost = B.lines.filter((l) => !afterBare.has(bare(l)));
+  /** За незміненим абзацом зміни вставили новий абзац чи підпункт того самого пункту (не новий пункт), а в таблиці його немає. */
+  const extended = (p) => {
+    const at = A.lines.findIndex((l) => bare(l) === bare(p.text));
+    const next = at < 0 ? null : A.lines[at + 1];
+    if (!next || beforeBare.has(bare(next)) || (PARA_START.test(next) && !/^(?:\d+(?:[.-]\d+)*[⁻¹²³⁰⁴-⁹]*|\p{L})\)/u.test(next))) return false;
+    // Не нова редакція абзацу, який стояв тут раніше, і в таблиці нового тексту, схожого на нього, немає.
+    if (closest(next, lost, 0.5)) return false;
+    const n = bare(next);
+    // PDF розриває абзац на частини — і в таблиці, і в тексті проєкту.
+    const partOf = (x, y) => x.length >= 20 && y.includes(x);
+    return !paras.some((x) => (isNew(x) || !inB(x)) && (similarity(next, x.text) >= 0.5 || partOf(bare(x.text), n) || partOf(n, bare(x.text))));
+  };
+  const quote = (p) => {
+    const t = (block.pdf && afterMark(p.text)[0]) || p.text; // без напису з сусідньої клітинки
+    return t.length > 80 ? `${t.slice(0, 79)}…` : t; // check_project показує до 260 знаків застереження
+  };
+  const notes = new Map(); // напис → положення навпроти, зміни яких таблиця не показує
+  const note = (m, p) => notes.set(m, [...(notes.get(m) || []), p]);
+  const rowless = same.filter((m) => block.pdf && m.side === 'unknown'); // колонок не видно
+  const inRows = same.filter((m) => !rowless.includes(m));
+  for (const m of rowless) {
+    const prev = paras.filter((p) => p.line < m.line).at(-1);
+    if (prev && !isNew(prev) && !marks.some((x) => x.line > prev.line && x.line < m.line) && (changed(prev) || extended(prev))) note(m, prev);
+  }
+  if (inRows.length) {
+    const rows = [...new Set([...paras, ...marks].filter((x) => x.side !== 'unknown').map((x) => x.line))].sort((x, y) => x - y);
+    const rowOf = (m) => rows.filter((l) => l <= m.line).at(-1);
+    for (const row of new Set(inRows.map(rowOf))) {
+      const above = rows.filter((l) => l < row).at(-1) ?? 0;
+      const below = rows.find((l) => l > row) ?? Infinity;
+      const left = paras.filter((p) => ((p.line === row && p.side === 'left') || (p.side === 'unknown' && p.line > above && p.line < row)) && !isNew(p));
+      // Після напису можуть іти вже абзаци наступної лівої клітинки: там новий текст — лише той, що є після змін.
+      const inCell = (x) => (x.line === row && x.side === 'right') || (x.side === 'unknown' && x.line > row && x.line < below);
+      const first = Math.min(...inRows.filter((m) => rowOf(m) === row).map((m) => m.at));
+      const right = [
+        ...paras.map((p, i) => ({ p, at: i + 0.5 })).filter(({ p, at }) => inCell(p) && (isNew(p) || (!inB(p) && at < first))),
+        ...marks.filter((m) => inCell(m) && ['same', 'gone', 'repealed'].includes(m.kind)).map((m) => ({ m, at: m.at })),
+      ].sort((x, y) => x.at - y.at);
+      const pairs = alignCells(left, right.map(({ p, m }) => p || m), (l, r) => {
+        if (!r.kind) return similarity(l.text, r.text) >= 0.5 ? 3 : 0.9; // викладено зовсім інакше — теж показана зміна
+        return changed(l) === (r.kind !== 'same') ? 1.5 : 1;
+      });
+      const said = right.filter(({ m }) => m?.kind === 'same').map(({ m }) => m);
+      left.forEach((l, i) => {
+        const r = pairs.get(i);
+        if ((r && r.kind !== 'same') || !(changed(l) || extended(l))) return;
+        // Напис один на кілька абзаців — про абзац, якому пари немає, каже найближчий напис нижче.
+        note(r || said.find((m) => [...pairs].some(([k, x]) => k > i && x === m)) || said.at(-1), l);
+      });
+    }
+  }
+  const plain = same.filter((m) => !notes.has(m)).map((m) => m.line);
+  const rowsOf = (list) => `${list.slice(0, 10).join(', ')}${list.length > 10 ? ` і ще ${list.length - 10}` : ''}`;
+  // Разом — не більше чотирьох (п'яте буває про реквізити в заголовку): п'ять показує check_project. Про незастосовані зміни — першим.
+  const found = same.filter((m) => notes.has(m)).map((m) => {
+    const [p, ...more] = notes.get(m);
+    const what = changed(p) ? 'це положення інше або його немає' : 'за цим положенням іде новий абзац, якого в таблиці немає,';
+    return { line: m.line, note: `у рядку ${m.line} таблиці написано «Без змін», а після змін, які вніс сервер, ${what} — перевірте: «${quote(p)}»${more.length ? ` і ще абзаців цієї клітинки: ${more.length}` : ''}` };
+  });
+  const out = found.length > 3 ? found.slice(0, 2) : found;
+  const rest = found.slice(out.length).map((x) => x.line);
+  if (rest.length) out.push({ line: rest[0], note: `у рядках ${rowsOf(rest)} таблиці теж написано «Без змін», а зміни, які вніс сервер, цих положень стосуються — перевірте` });
+  if (unapplied && plain.length) {
+    const many = plain.length > 1;
+    out.unshift({ line: plain[0], note: `${many ? 'написи' : 'напис'} «Без змін» (${many ? 'рядки' : 'рядок'} ${rowsOf(plain)} таблиці) звірено лише з тими змінами, які сервер вніс: решти змін до цього акта він не застосував` });
+  }
+  return out;
 }
