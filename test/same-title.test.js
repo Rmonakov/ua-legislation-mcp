@@ -322,6 +322,9 @@ test('порівняльна таблиця: рік, дата чи номер о
       assert.doesNotMatch(out, /лише назва/u, line);
     }
   }
+  // «від» лишилося в рядку з назвою.
+  const cut = await changes(TEXT_2023, `Закон України «${SERVICE}» від\n7 червня 2001 р. № 9401-III\n${ROWS}`);
+  assert.deepEqual(cut.view.table.blocks.map((b) => [b.nreg, b.checked]), [['9401-14', 2]], cut.out);
   // Реквізити саме того закону, який змінює проєкт: таблиця збігається, застережень немає.
   for (const line of [`(${YEAR(2023)})`, 'від 2 травня 2023 р. № 9402-IX', '(від 2 травня 2023 року № 9402-IX)', '№ 9402-IX']) {
     const { view, out } = await changes(TEXT_2023, `Закон України «${SERVICE}»\n${line}\n${ROWS}`);
