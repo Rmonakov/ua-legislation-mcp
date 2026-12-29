@@ -231,7 +231,8 @@ const GLUED_NUM = `(?:\\d[.–—${NUM_CHARS}]*(?:[а-щьюяєіїґ](?![\\p{L
 const GLUED_RUN = new RegExp(`^${GLUED_ELEM}?${GLUED_NUM}(?:,${GLUED_ELEM}?${GLUED_NUM}|${GLUED_ELEM}${GLUED_NUM})*(?:,?${GLUED_ELEM})?$`, 'u'); // без «і» у прапорцях: «статті» — не «статт І»
 const GLUED_PART = new RegExp(`${GLUED_ELEM}(?=$|${GLUED_NUM})|${GLUED_NUM}`, 'gu');
 const GLUED_LEAD = new RegExp(`^${GLUED_ELEM}(?=$|${GLUED_NUM})`, 'u');
-const GLUED_LETTER = new RegExp(`^[(\\[]*${GLUED_ABBR}(?=[а-щьюяєіїґ]\\)[,;]?$)`, 'u'); // «пп.а)»; «пунктами)» — не «пунктам и)»
+// «пп.а)», «пп.а»; «пунктами)» — не «пунктам и)», «3 п.п» — не пункт.
+const GLUED_LETTER = new RegExp(`^[(\\[]*(?:${GLUED_ABBR}(?=[а-щьюяєіїґ]\\)[,;]?$)|(?!п\\.п)(?:[Пп]ідп|[Пп]п|[Пп]\\.п|[Пп])\\.(?=[а-щьюяєіїґ][,;]?$))`, 'u');
 // «2023 р., № 41, ст.2204», «2004, N 40-41, 42, ст.492» — стаття видання, де акт опубліковано, а не акта. «Наказу … 2023 р. № 41, ст.42 Кодексу» — ні.
 const PUBLISHED_BEFORE = /(?:19|20)\d{2}(?:\s*(?:р\.|року))?\s*,\s*(?:№|N)\s*\d(?:[\s\d,№N–—-]|\([^()]*\))*,\s*$/u;
 
@@ -266,7 +267,10 @@ const LIST_AFTER = new RegExp(`^[^\\S\\n]*(?:(?:та|і|й|або|чи)[^\\S\\n]
 
 const SUPERSCRIPT = { '¹': 1, '²': 2, '³': 3, '⁴': 4, '⁵': 5, '⁶': 6, '⁷': 7, '⁸': 8, '⁹': 9, '⁰': 0 };
 /** Номер для порівняння: «5²» → «5.2», «1–3» → 3 (last) чи 1. */
-const numKey = (t, last) => String(ordinalValue(stripEdge(t)) ?? stripEdge(t)).replace(/[«»„“”"]|\.$/gu, '').split(/[–—]/u).at(last ? -1 : 0).replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]+/gu, (x) => `.${[...x].map((c) => SUPERSCRIPT[c]).join('')}`).toLowerCase();
+const numKey = (t, last) => {
+  const one = stripEdge(t).split(/[–—]|(?<=\p{L}{2})-(?=\p{L})/u).at(last ? -1 : 0);
+  return String(ordinalValue(one) ?? one).replace(/[«»„“”"]|\.$/gu, '').replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]+/gu, (x) => `.${[...x].map((c) => SUPERSCRIPT[c]).join('')}`).toLowerCase();
+};
 /** «Статтю 5; 2 закони України» — кількість актів, «1 …; 2 Закон України» — нумерація: після переліку номерів акт стоїть у родовому відмінку. */
 const NOT_OF_ACT = /^(?:закон|кодекс|указ|наказ|декрет|порядок|(?:закон|кодекс|указ|наказ|декрет|порядк)(?:и|ам|ами|ах)|постанов(?:ам|ами|ах))$/iu;
 /** «Статей 5; 7 законів» — і перелік, і кількість. */
@@ -283,7 +287,8 @@ function listGoesOn(elem, last, first, { act, of }) {
   if (act && (NOT_OF_ACT.test(act) || (!many && OF_ACTS.test(act)))) return null;
   const [a, b] = [stripEdge(last), stripEdge(first)];
   const [x, y] = [numKey(a, true), numKey(b, false)];
-  if (many && [a, b].every((t) => /^\p{L}{2}/u.test(t))) return 'maybe'; // «двадцятої; двадцять першої»
+  if (many && [a, b].every((t) => /^\p{L}['’ʼ]?\p{L}/u.test(t))) return 'maybe'; // «двадцятої; двадцять першої», «п'ятої; …»
+  if (/^[вуз]$/u.test(b) && !/^\p{L}$/u.test(a)) return null; // «підпунктів «а» і «б»; з пункту 7» — прийменник
   if (/^\d/u.test(x) !== /^\d/u.test(y)) return null;
   const level = (t) => t.match(/^(?:\d+\.)+(?=\d)/u)?.[0] || ''; // «42.» у «42.1»
   const [from, to] = [level(a.split(/[–—]/u).at(-1)) || level(a), level(b)]; // «14.1.2–5»
@@ -297,9 +302,9 @@ function listGoesOn(elem, last, first, { act, of }) {
 /**
  * Крапки з комою всередині такого переліку → коми (довжина та сама). Лише коли інакше прочитати не можна: кожен номер починається з номера вищого
  * елемента після них («42.1; 42.2 статті 42»). «П. 1; 2 ст. 5», «пункти 1.3, 1.4; 2.2 ст. 7» можуть бути й нумерацією тексту чи різними
- * посиланнями — їх не склеюємо, а кажемо, що не прочитано (unreadFrom).
+ * посиланнями — їх не склеюємо, а кажемо, що не прочитано (unreadFrom). head — текст документа перед pre.
  */
-function joinLists(pre) {
+function joinLists(pre, head) {
   let s = pre;
   for (let at = s.indexOf(';'); at >= 0; at = s.indexOf(';', at + 1)) {
     const left = s.slice(0, at).match(LIST_BEFORE);
@@ -307,9 +312,11 @@ function joinLists(pre) {
     if (!right || PUBLISHED_BEFORE.test(s.slice(0, left.index)) || elemRank(elemName(right[2])) <= elemRank(elemName(left[1]))) continue;
     const [before, after] = [left[2], right[1]].map((list) => list.split(/[\s,;]+/u).filter((x) => x && !CONNECT.has(x)));
     if (![...before, ...after].every((x) => x.startsWith(`${right[3]}.`))) continue;
-    // «1.3. … п. 1.1; 1.4. ст. 1», «1.4 … п. 1.1; 1.5 ст. 1» — нумерація самого тексту, хоч вона й збігається з номером статті.
+    // «1.3. … п. 1.1; 1.4. ст. 1», «1.4 …; … п. 1.1; 1.5 ст. 1» — нумерація самого тексту, хоч вона й збігається з номером статті: такий номер є
+    // раніше в цьому рядку чи на початку іншого.
     if (/\.$/u.test(after[0]) && !/\.$/u.test(before.at(-1))) continue;
-    if (s.slice(0, left.index).split(/[;\n]/u).at(-1).split(/\s+/u).some((x) => x.startsWith(`${right[3]}.`))) continue;
+    const above = head() + s.slice(0, left.index);
+    if (new RegExp(`(?<![\\d.])${right[3]}\\.\\d`, 'u').test(above.slice(above.lastIndexOf('\n') + 1)) || new RegExp(`^[\\s«„“"(]*${right[3]}\\.\\d`, 'mu').test(above)) continue;
     s = `${s.slice(0, at)},${s.slice(at + 1)}`;
   }
   return s;
@@ -325,12 +332,25 @@ const oddNumber = (w) => (/^\d/u.test(w) ? /^[\d.¹²³⁴⁵⁶⁷⁸⁹⁰–�
 /** «Т. ч. в ст. 5», «і т. п. в ст. 5» — не частина і не пункт. */
 const isElemAt = (tokens, k) => Boolean(elemName(tokens[k].t)) && !/^т\.$/iu.test(tokens[k - 1]?.t || '');
 
+/** «Спірним пунктом є стаття 5», «підпункти а і б є частиною …» — дієслово; «пп. є», «д, е, є», «д і є» — літера підпункту. */
+function isVerb(tokens, i) {
+  if (stripEdge(tokens[i].t) !== 'є') return false;
+  const [prev, above] = [tokens[i - 1]?.t || '', tokens[i - 2]?.t || ''];
+  const isLetter = (t) => /^[«„“"]?\p{L}[»“”"]?[,;]?$/u.test(t);
+  return !(abbrElem(prev, true) || (isLetter(prev) && /[,;]$/u.test(prev)) || (/^(?:;|і|й|та|або|чи|,)$/u.test(prev) && isLetter(above)));
+}
+/** «Підпункти а і б є частина 2 …», «доповнити пунктом а статтю 5» — слово після літери не в родовому відмінку: літера не його. */
+const NOT_GENITIVE = /^(?:статт[яю]|частин[ау]|глав[ау]|абзац|(?:під)?(?:пункт|розділ)|параграф)$/u;
+
 /**
  * «Пп. а п. 2 ст. 5»: чи tokens[i] — літера підпункту без лапок. Ліворуч — лише такі самі літери й назва «підпункт» чи «пункт», праворуч (next) —
  * вищий елемент, ще одна літера або сам акт. «Пункт у статті 5», «пункти з розділу II» — прийменник: такі літери читаємо лише після «пп.», «п.».
  */
 function isBareLetter(tokens, i, next) {
-  if (!LETTER_TOKEN.test(tokens[i].t) || (next && !next.elem && !next.conn && !/^«/u.test(next.num || ''))) return false;
+  if (!LETTER_TOKEN.test(tokens[i].t) || (next && !next.elem && !next.conn && !/^«/u.test(next.num || '')) || isVerb(tokens, i)) return false;
+  let n = i + 1;
+  while (tokens[n] && (CONNECT.has(tokens[n].t.toLowerCase()) || LETTER_TOKEN.test(tokens[n].t))) n++;
+  if (NOT_GENITIVE.test(tokens[n]?.t || '') && !/,$/u.test(tokens[n - 1].t)) return false;
   let k = i - 1;
   while (k >= 0 && (CONNECT.has(tokens[k].t.toLowerCase()) || LETTER_TOKEN.test(tokens[k].t) || /^«/u.test(tokens[k].num?.num || ''))) k--;
   if (k < 0 || /[,;:)]$/u.test(tokens[k].t) || !isElemAt(tokens, k)) return false;
@@ -355,16 +375,32 @@ function numbersBefore(tokens, end) {
     else if (/^\p{L}$/u.test(w) && k > 0 && isElemAt(tokens, k - 1)) {
       // «Цей пункт у статті 5», «зміни вносять у пункт, а статті 5 не чіпають» — слово, а не номер.
       if (/[,;:)]$/u.test(prev) || isPreposition(t, prev, tokens[k + 1]?.t) || (/^[ій]$/u.test(w) && !abbrElem(prev, true))) return null;
+      // «Підпункту є пункту 2» — може бути й літера; «спірним пунктом є стаття 5», «такий пункт є у статті 5» — ні.
+      if (isVerb(tokens, k) && !(/^(?:під)?пункту$/iu.test(prev) && /^(?:(?:під)?(?:пункт|розділ)у|частини|статті|глави)$/u.test(tokens[k + 1]?.t || ''))) return null;
       odd = true;
-    } else if (CONNECT.has(t.toLowerCase()) || RANGE_DASH.test(t)) continue;
+    } else if (CONNECT.has(t.toLowerCase()) || RANGE_DASH.test(t) || t === ';') continue;
+    else if (k > 0 && isVerb(tokens, k)) return null;
     else if (/^\p{L}$/u.test(w) && ((tokens[k - 1]?.num && !NOT_LETTER_AFTER_NUM.test(w) && !/[,;)]$/u.test(prev)) || /^(?:\p{L}[,;]?|[ій]|та|[–—-])$/u.test(prev))) odd = true;
-    else if (k === 0 && LETTER_TOKEN.test(t) && !/^[вуз]$/u.test(w)) odd = true; // «пп. а; б п. 2» — після крапки з комою
+    // «Пп. а; б п. 2» — після крапки з комою; «…; у статті 7», «…; в пункті 7» — прийменник.
+    else if (k === 0 && LETTER_TOKEN.test(t) && (!/^[вуз]$/u.test(w) || abbrElem(tokens[1]?.t || '', true) || /^(?:під)?пункт(?:у|ів)$/u.test(tokens[1]?.t || ''))) odd = true;
     else return null;
   }
   return end - k > MAX_EXPAND ? null : { k, odd };
 }
 
 const NUM_PAREN = /^(?:\d{1,3}|\p{L})\)[,;]?$/u; // «1)», «а)»
+/** «Пп. 1 п. 2а ст. 5», «п. 3 ст. 5 та п. 2а ст. 7»: разом із «п. 2а» (k — його назва елемента) загубилося й те, що перед ним. Звідки. */
+function unreadStart(tokens, k, isPublished) {
+  let from = k;
+  while (--k >= 0) {
+    if (isElemAt(tokens, k) && !/[,;:)]$/u.test(tokens[k].t)) {
+      if (isPublished(k)) break;
+      from = k;
+    } else if (!(tokens[k].num && !/^[^(]*\)[,;]?$/u.test(tokens[k].t)) && !CONNECT.has(tokens[k].t.toLowerCase())) break;
+  }
+  return from;
+}
+
 /**
  * Частина посилання перед tokens[end], якої не прочитано (#252): «п. 2а» у «п. 2а ст. 5» → {token} — слово, з якого вона починається. «Пунктів 2а; 2б
  * статті 5»: перелік обірвано крапкою з комою, а далі самі номери → {at} — скільки знаків до неї від кінця before (тексту перед tokens). Немає — null.
@@ -380,7 +416,7 @@ function unreadFrom(tokens, end, before, act) {
   }
   const left = numbersBefore(tokens, end);
   if (!left) return null;
-  let { k } = left;
+  const { k } = left;
   if (k < 0) {
     const cut = before.match(/[;,]\s*$/u);
     if (!cut || (cut[0][0] === ',' && !cut[0].includes('\n'))) return null; // після коми — лише перенесений рядок
@@ -388,7 +424,8 @@ function unreadFrom(tokens, end, before, act) {
     const first = tokens.slice(0, end).find((x) => !CONNECT.has(x.t.toLowerCase()));
     if (!first || !(first.num || oddNumber(stripEdge(first.t)) || LETTER_TOKEN.test(first.t))) return null;
     const text = before.slice(Math.max(0, cut.index - 300), cut.index);
-    const above = [...text.matchAll(TOKEN_DOTTED)].map((m) => new Token(m[0], m.index, true));
+    const { spaced, back } = spaceGlued(text);
+    const above = [...spaced.matchAll(TOKEN_DOTTED)].map((m) => new Token(m[0], m.index, true));
     const list = above.length ? numbersBefore(above, above.length) : null;
     // «Пп. 1); 2) п. 3», «підпунктів 1);» — новий рядок — «2) пункту 3» — перелік; «1) … пунктом 3; 2) …», «1.2. …» — нумерація самого тексту.
     const elem = list && list.k >= 0 && list.k < above.length - 1 && !/[,;:)]$/u.test(above[list.k].t) && elemName(above[list.k].t);
@@ -397,19 +434,12 @@ function unreadFrom(tokens, end, before, act) {
     const last = above.at(-1).t;
     const goesOn = listGoesOn(above[list.k].t, last, first.t, next ? { of: tokens[end + 1]?.t.replace(/[^\d]+$/u, '') } : { act: tokens[end]?.t || act });
     if (!goesOn || (NUM_PAREN.test(first.t) && !(NUM_PAREN.test(last) && (cut[0] === ';' || goesOn === 'list')))) return null;
-    return !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && (!next || elemRank(elem) < elemRank(next))
-      ? { at: above[list.k].at - text.length - cut[0].length } : null;
+    const published = (i) => PUBLISHED_BEFORE.test(spaced.slice(0, above[i].at));
+    return !published(list.k) && (!next || elemRank(elem) < elemRank(next))
+      ? { at: back(above[unreadStart(above, list.k, published)].at) - text.length - cut[0].length } : null;
   }
   if (!left.odd || /[,;:)]$/u.test(tokens[k].t) || isPublished(k)) return null;
-  // «Пп. 1 п. 2а ст. 5», «п. 3 ст. 5 та п. 2а ст. 7»: разом із «п. 2а» загубилося й те, що перед ним.
-  let from = k;
-  while (--k >= 0) {
-    if (isElemAt(tokens, k) && !/[,;:)]$/u.test(tokens[k].t)) {
-      if (isPublished(k)) break;
-      from = k;
-    } else if (!(tokens[k].num && !/^[^(]*\)[,;]?$/u.test(tokens[k].t)) && !CONNECT.has(tokens[k].t.toLowerCase())) break;
-  }
-  return { token: from };
+  return { token: unreadStart(tokens, k, isPublished) };
 }
 
 const isRoman = (num) => /^[IVXL]+$/.test(num ?? '');
@@ -701,7 +731,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   // «Пункт 3 розд. IV Порядку» — крапка скорочення, а не кінець речення.
   const dot = [...pre.matchAll(/\.\s+(?=\p{Lu})/gu)].filter((m) => !unsure || ![ABBR_ROMAN, ABBR_CAPITAL].some((re) => re.test(pre.slice(Math.max(0, m.index - 8), m.index + 14)))).pop();
   const actWord = text.slice(pos, pos + 40).match(/^\p{L}+/u)?.[0] || 'акт';
-  if (unsure && pre.includes(';')) pre = joinLists(pre);
+  if (unsure && pre.includes(';')) pre = joinLists(pre, () => text.slice(0, from));
   const cut = Math.max(pre.lastIndexOf('\n'), pre.lastIndexOf(';'), dot ? dot.index : -1);
   const beforeCut = pre.slice(0, cut + 1);
   if (cut >= 0) {
