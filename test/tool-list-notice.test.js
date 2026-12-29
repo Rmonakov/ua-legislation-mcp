@@ -58,6 +58,7 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
     ...rest,
     RADA_BASE_URL: fake.url,
     RADA_PACE_SECONDS: '0',
+    RADA_CARD_TTL_MINUTES: '600000', // годинник сервера переведено, а час файлів у кеші справжній: інакше вночі щойно збережена картка вже «застаріла»
     RADA_CACHE_DIR: cache,
     RADA_GUIDES_DIR: guides,
     ...(keys.length && { RADA_KEYS_FILE: keysFile }),
@@ -297,6 +298,7 @@ test('тексти: простою мовою, з кроками; неперев
   const [chatgpt, claude, other] = all;
   // Адреса сервера містить ключ, а ключ показують один раз: хто з досади видалить підключення, може вже не під'єднатися.
   for (const t of all) assert.match(t, /запитайте того, хто дав вам адресу сервера.*[Пп]ідключення не видаляйте.*особистий ключ/);
+  for (const t of [chatgpt, other]) assert.match(t, /без його адреси знову під'єднатися не вийде/);
   assert.match(chatgpt, /ваш ChatGPT ще не взяв/);
   assert.match(chatgpt, /відкрийте сторінку плагінів https:\/\/chatgpt\.com\/settings\/plugins-settings — виберіть там цей сервер/);
   assert.match(chatgpt, /Refresh; у вас вона може називатися інакше/);
