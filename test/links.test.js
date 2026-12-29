@@ -184,7 +184,7 @@ test('get_act_links: портал не віддав links.csv — відмова
   try {
     const r = await s.call({ nreg: '1315-18' });
     assert.equal(r.isError, true);
-    assert.match(r.text, /Не вдалося отримати офіційний набір зв'язків links\.csv \(Портал повернув помилку HTTP 500\.\)/);
+    assert.match(r.text, /Не вдалося отримати офіційний набір зв'язків links\.csv \(Портал повернув помилку HTTP 500\. Сервер знову проситиме цей перелік не раніше \d\d:\d\d \(за Києвом\)\.\)/);
     assert.match(r.text, /не робіть висновків про зміни акта без них/);
   } finally {
     await s.close();
