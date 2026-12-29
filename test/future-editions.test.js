@@ -1061,3 +1061,51 @@ test('403 на редакцію, змінену за карткою: решти 
     await s.close();
   }
 });
+
+// ─── Разом із непрочитаною частиною посилання (#252) і написами в порівняльній таблиці (#253) ───
+
+test('старий текст, непрочитана частина посилання і «Без змін» у таблиці: застереження — в одному звіті, жодне не губить іншого', async () => {
+  const text = [
+    'Кабінет Міністрів України постановляє:',
+    `1. Внести до Закону України «${TITLE}» (Відомості Верховної Ради України, 2020 р., № 5, ст. 31) (далі – Закон) такі зміни:`,
+    '1) у частині першій статті 1 слово «Стала» замінити словом «Нова».',
+    '2. Рішення ухвалюють відповідно до п. 2а ст. 1 Закону.',
+  ].join('\n');
+  const table = [
+    'Зміст положення акта законодавства\tЗміст відповідного положення проєкту акта',
+    `Закон України «${TITLE}»`,
+    '(Відомості Верховної Ради України, 2020 р., № 5, ст. 31)',
+    '1. Стала норма.\tБез змін',
+    'Норма відсутня\tДоповнено',
+  ].join('\n');
+  const UNREAD = /частину посилання не прочитано: «п\. 2а», перевірте самі/;
+  const SAME = /у рядку 4 таблиці написано «Без змін».*«1\. Стала норма\.»/iu;
+  for (const own of [false, true]) {
+    const s = await old(SOON, { own, days: 6, current: true });
+    const refs = await s.text('check_references', { text });
+    const issue = line(refs, /^• рядок 4 — .*п\. 2а/);
+    const row = line(refs, /^\| 2 \| ст\. 1 Закону/);
+    const changes = await s.text('check_amendments', { text, table });
+    const project = await s.text('check_project', { text, table });
+    const unread = line(project, /Посилання, які сервер не перевірив/);
+    const tableRow = line(project, /^- \*\*Порівняльна таблиця/);
+    assert.match(issue, UNREAD);
+    assert.match(unread, UNREAD);
+    if (own) {
+      // Свіжого тексту немає, а старого не показуємо: ні «є» для статті, ні висновку за таблицею — причина замість них.
+      assert.match(issue, OUTDATED);
+      assert.match(row, /статті 1: не вдалося перевірити; частину посилання не прочитано/);
+      assert.match(line(project, /^- \*\*Не перевірено\*\*: .*порівняльна таблиця/), OUTDATED);
+      for (const out of [refs, changes, project]) assert.doesNotMatch(out, /за збереженим|Без змін|статті 1: є|можна застосувати —/, out);
+    } else {
+      assert.match(issue, MARK);
+      assert.match(row, new RegExp(`статті 1: є — ${MARK.source}; частину посилання не прочитано`));
+      assert.match(unread, MARK);
+      assert.match(changes, SAME);
+      assert.match(line(changes, /Абзаців звірено: 1; збігаються: 1; розбіжностей: 0/), MARK);
+      assert.match(tableRow, SAME);
+      assert.match(tableRow, MARK);
+    }
+    await s.close();
+  }
+});
