@@ -491,29 +491,32 @@ function isNumberish(tokens, k) {
   const w = stripEdge(tokens[k]?.t || '');
   return Boolean(tokens[k]?.num) ? !/^\d{4,}$/u.test(w) : oddNumber(w) || /^останн\p{L}+$/iu.test(w) || BIG_ORDINAL.test(w);
 }
-/** «(крім пункту 1) у частині другій»: чи «1)» перед tokens[k + 1] закриває раніше відкриту дужку, а не є номером «1)». */
-function closesParen(tokens, k) {
-  let closed = 0;
-  for (; k >= 0; k--) {
-    const { t } = tokens[k];
-    if (NUM_PAREN.test(t)) continue;
-    closed += t.split(')').length - 1;
-    const open = t.split('(').length - 1;
-    if (open > closed) return true;
-    closed -= open;
+/** Чия дужка в «1)» перед tokens[k + 1]: номера («підпункту 1) у …») — «own», відкрита раніше («(крім пункту 1) у …») — «closes», не видно — «maybe». */
+function parenOf(tokens, k, before) {
+  // Кожне «1)» ліворуч — або номер, або теж закриває дужку: рахуємо обидва прочитання.
+  let [most, least] = [0, 0];
+  for (const w of `${before} ${tokens.slice(0, k).map((x) => x.t).join(' ')}`.split(/\s+/u)) {
+    const [open, close] = [w.split('(').length - 1, w.split(')').length - 1];
+    most = Math.max(0, most + open - (NUM_PAREN.test(w) ? 0 : close));
+    least = Math.max(0, least + open - close);
   }
-  return false;
+  return !most ? 'own' : least ? 'closes' : 'maybe';
 }
-/** Чи tokens[k] перед «у» — номер із назвою елемента ліворуч: «пункту 2», «підпунктів 1) і 2)», «підпункту а». «1) у статті 5» — нумерація самого тексту. */
-function isOwnNumber(tokens, k) {
+/**
+ * Чи tokens[k] перед «у» — номер із назвою елемента ліворуч: «пункту 2», «підпунктів 1) і 2)», «підпункту а» → «own»; не видно, чия дужка, — «maybe».
+ * «1) у статті 5», «до пункту 5: 1) у статті 7» — нумерація самого тексту: null.
+ */
+function ownNumber(tokens, k, before) {
   const t = tokens[k]?.t || '';
-  if (/[,;:\]]$/u.test(t) || !(isNumberish(tokens, k) || LETTER_TOKEN.test(t) || NUM_PAREN.test(t))) return false;
-  if (!/\)$/u.test(t)) return true;
-  const left = NUM_PAREN.test(t) && !closesParen(tokens, k) ? numbersBefore(tokens, k + 1) : null;
-  return Boolean(left) && left.k >= 0;
+  if (/[,;:\]]$/u.test(t) || !(isNumberish(tokens, k) || LETTER_TOKEN.test(t) || NUM_PAREN.test(t))) return null;
+  if (!/\)$/u.test(t)) return 'own';
+  const left = NUM_PAREN.test(t) ? numbersBefore(tokens, k + 1) : null;
+  if (!left || left.k < 0 || tokens.slice(left.k, k).some((x) => /[:;]$/u.test(x.t))) return null;
+  const whose = parenOf(tokens, k, before);
+  return whose === 'closes' ? null : whose;
 }
 // «Перших двох абзаців», «перші п'ять частин».
-const CARDINAL = /^(?:дв(?:а|і|ох)|три|трьох|чотири|чотирьох|п['’ʼ]ят(?:ь|и|ьох)|ш(?:ість|ести|істьох)|с(?:ім|еми|імох)|в(?:ісім|осьми|ісьмох)|дев['’ʼ]ят(?:ь|и|ьох)|десят(?:ь|и|ьох))$/iu;
+const CARDINAL = /^(?:дв(?:а|і|ох|ома|ом)|три|трьо(?:х|ма|м)|чотири|чотирьо(?:х|м)|чотирма|п['’ʼ]ят(?:ь|и|ьох)|ш(?:ість|ести|істьох)|с(?:ім|еми|імох)|в(?:ісім|осьми|ісьмох)|дев['’ʼ]ят(?:ь|и|ьох)|десят(?:ь|и|ьох))$/iu;
 const isSentenceAt = (tokens, k) => /^речен(?:ь|н\p{L}{1,3})$/iu.test(tokens[k]?.t || '');
 /** «2 пункти», «5 частин» — скільки їх, а не котрий: таке мовчки минаємо. */
 const isCount = (name, nums) => nums.length === 1 && /^\d+$/u.test(nums[0]) && /^(?:(?:(?:під)?(?:пункт|розділ)|абзац|параграф)(?:и|ів)|частин|глав|статей)$/iu.test(name);
@@ -534,7 +537,7 @@ function namelessFrom(tokens, end, isPublished) {
   let from = -1;
   for (; k >= 0 && !(from >= 0 && /\)$/u.test(tokens[k].t)); k--) {
     if (isNumberish(tokens, k)) nums.push(stripEdge(tokens[from = k].t));
-    else if (from < 0 && CARDINAL.test(tokens[k].t) && /(?:і|х)$/u.test(tokens[k - 1]?.t || '') && isNumberish(tokens, k - 1)) continue;
+    else if (from < 0 && CARDINAL.test(tokens[k].t) && /(?:і|х|ми?)$/u.test(tokens[k - 1]?.t || '') && isNumberish(tokens, k - 1)) continue;
     else if (from < 0 || !(CONNECT.has(tokens[k].t.toLowerCase()) || ANY_DASH.test(tokens[k].t))) break;
   }
   if (from < 0) return -1;
@@ -546,13 +549,13 @@ function namelessFrom(tokens, end, isPublished) {
 }
 
 /** «Пунктом 2 у статті 5», «пункт 2 з частини першої»: елемент перед прийменником, якого не приєднано (joinWithin). Звідки починається; немає — -1. */
-function outsideFrom(tokens, end, isPublished) {
+function outsideFrom(tokens, end, isPublished, before) {
   if (end < 3 || !/^(?:[ув]|з|із|зі)$/iu.test(tokens[end - 1].t)) return -1;
   const above = tokens.slice(end).find((t) => elemName(t.t));
-  const under = (k) => (above ? isLower(elemName(tokens[k].t), elemName(above.t)) : end === tokens.length); // далі — сам акт: «статтю 5 у Законі …»
+  const under = (k) => !above || isLower(elemName(tokens[k].t), elemName(above.t)); // далі — сам акт чи документ: «статтю 5 у Законі …», «пункт 5 у Порядку …»
   // «Другої частин у статті 5», «2 пункту у статті 5».
   if (isElemAt(tokens, end - 2)) return under(end - 2) ? namelessFrom(tokens, end - 1, isPublished) : -1;
-  if (!isOwnNumber(tokens, end - 2)) return -1;
+  if (!ownNumber(tokens, end - 2, before)) return -1;
   const left = numbersBefore(tokens, end - 1);
   if (!left || left.k < 0 || /[,;:)]$/u.test(tokens[left.k].t) || isPublished(left.k)) return -1;
   return under(left.k) ? unreadStart(tokens, left.k, isPublished) : -1;
@@ -615,7 +618,7 @@ function unreadFrom(tokens, end, before, act) {
   }
   const from = [namelessFrom(tokens, end, isPublished), sentenceFrom(tokens, end, isPublished)].find((k) => k >= 0);
   if (from !== undefined) return { token: from };
-  const outside = outsideFrom(tokens, end, isPublished);
+  const outside = outsideFrom(tokens, end, isPublished, before);
   if (outside >= 0) return { token: outside, to: end - 1 };
   const left = numbersBefore(tokens, end);
   // «Другої частини першої статті 5»: слово, якого не прочитано, стоїть просто перед елементом зі своїм номером.
@@ -783,8 +786,8 @@ const IN_PREP = /^[ув]$/iu;
 const LOCATIVE_ELEM = /^(?:(?:частин|глав|книз|статт)і|(?:(?:під)?(?:пункт|розділ)|абзац|параграф)(?:і|ах)|(?:частин|глав|книг)ах|статтях)$/iu;
 const INSTRUMENTAL_ELEM = /(?:[оеє]м|[оеє]ю|[ая]ми)$/iu;
 // «Відповідно до пункту 2 у статті 5 … слова замінюються»: пункт 2 — підстава (чи не іншого акта), а не місце зміни; «посилання на пункт 2 у статті 5» —
-// про що сказано в статті 5.
-const GROUNDS_BEFORE = /(?:відповідно\s+до|згідно(?:\s+(?:з|із|зі))?|на\s+(?:виконання|підставі)|з\s+урахуванням)(?:\s+\p{L}+){0,2}\s*$/iu;
+// про що сказано в статті 5. Перелік слів — із запасом: зайве лише просить звірити самому.
+const GROUNDS_BEFORE = /(?<!\p{L})(?:відповідно|згідно|(?:виконанн|реалізаці|дотриманн|порушенн|(?:у|в)рахуванн)\p{L}*|(?:на\s+)?підстав[іи]|враховуючи|(?:не)?зважаючи|з\s+огляду|керуючись|всупереч|попри|внаслідок|у\s+зв['’ʼ]язку)(?:\s+\p{L}+){0,3}\s*$/iu;
 const MENTION_BEFORE = /(?:посиланн|згадк|вказівк)\p{L}*\s+(?:на|про)\s*$/iu;
 
 /**
@@ -1275,7 +1278,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       if (/,$/u.test(tok)) chain.unshift({ conn: true, idx: i });
       chain.unshift({ num: `«${tok[0]}»`, idx: i });
     }
-    else if (unsure && IN_PREP.test(tok) && chain.length && !chain[0].conn && !chain[0].prep && (((tokens[i - 1]?.num || (i > 0 && isBareLetter(tokens, i - 1, { prep: true }))) && isOwnNumber(tokens, i - 1)) || isOrdinalNamed(tokens, i - 1))) chain.unshift({ prep: true, idx: i });
+    else if (unsure && IN_PREP.test(tok) && chain.length && !chain[0].conn && !chain[0].prep && (((tokens[i - 1]?.num || (i > 0 && isBareLetter(tokens, i - 1, { prep: true }))) && ownNumber(tokens, i - 1, beforeCut) === 'own') || isOrdinalNamed(tokens, i - 1))) chain.unshift({ prep: true, idx: i });
     else break;
   }
   if (unsure) {
