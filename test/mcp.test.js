@@ -383,20 +383,24 @@ test('HTTP: з --port 0 сервер повідомляє справжній п�
   }
 });
 
-test('запуск сервера (stdio і HTTP) записує день, з якого в кеші є дати збереження текстів, без запитів до порталу; --check — ні (задача 254)', async () => {
-  const start = (dir) => path.join(dir, 'texts-start.json');
-  const before = fake.requests.length;
-  const s = fs.mkdtempSync(path.join(tmp, 's-'));
+test('запуск сервера (stdio і HTTP) і --check не оновлюють збережених текстів: лише коли до них звернуться (задача 254)', async () => {
+  /** Кеш давнішої версії: текст редакції, пізнішої за 24.11.2026, без дати збереження. */
+  const cache = (prefix) => {
+    const dir = fs.mkdtempSync(path.join(tmp, prefix));
+    fs.mkdirSync(path.join(dir, 'texts'));
+    fs.writeFileSync(path.join(dir, 'texts', '1315-18@20261201.txt'), 'Збережений текст');
+    return dir;
+  };
+  const texts = () => fake.requests.filter((r) => r.path.startsWith('/laws/show/')).length;
+  const before = texts();
+  const [s, h, c] = ['s-', 'h-', 'c-'].map(cache);
   const client = new Client({ name: 'test', version: '1.0.0' });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [CLI], env: env(s) }));
   await client.close();
-  const h = fs.mkdtempSync(path.join(tmp, 'h-'));
   await (await startHttp(h, ['--secret', 's3cr3t'])).stop();
-  for (const dir of [s, h]) assert.match(JSON.parse(fs.readFileSync(start(dir), 'utf8')).day, /^20\d{6}$/);
-  assert.equal(fake.requests.length, before);
-  const c = fs.mkdtempSync(path.join(tmp, 'c-'));
   await new Promise((resolve) => spawn(process.execPath, [CLI, '--check'], { env: env(c), stdio: 'ignore' }).on('exit', resolve));
-  assert.equal(fs.existsSync(start(c)), false);
+  assert.equal(texts(), before);
+  for (const dir of [s, h, c]) assert.deepEqual(fs.readdirSync(path.join(dir, 'texts')), ['1315-18@20261201.txt']);
 });
 
 test('HTTP: секрет не друкується в журналі запуску', async () => {

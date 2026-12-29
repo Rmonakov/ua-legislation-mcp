@@ -214,8 +214,6 @@ const logError = (msg) => process.stderr.write(`[ua-legislation-mcp] ${maskSecre
 const client = new RadaClient(cfg, { log });
 const index = new IndexStore(client, cfg, { log });
 const links = new LinksStore(client, cfg, { log });
-/** Перед роботою сервера (не для --check): з якого дня цей кеш має записи, коли збережено тексти редакцій. Без запитів до порталу. */
-const prepareCache = () => client.rememberStart();
 const compatFor = (mode) => (cfg.compatTools === 'on' ? true : cfg.compatTools === 'off' ? false : mode === 'http');
 
 async function runCheck() {
@@ -233,7 +231,6 @@ async function runCheck() {
 }
 
 async function runStdio() {
-  prepareCache();
   const server = createMcpServer({ client, index, links, compat: compatFor('stdio') });
   await server.connect(new StdioServerTransport());
   log(`stdio server started, cache: ${cfg.cacheDir}`);
@@ -274,7 +271,6 @@ function sendJson(res, status, obj) {
 }
 
 async function runHttp() {
-  prepareCache();
   const port = Number.isFinite(args.port) && args.port !== null ? args.port : Number(process.env.PORT) || 8787;
   const host = args.host || process.env.HOST || '127.0.0.1';
   const secret = (args.secret || process.env.RADA_MCP_SECRET || '').trim();

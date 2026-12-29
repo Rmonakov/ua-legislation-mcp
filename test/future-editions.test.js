@@ -33,7 +33,7 @@ function clock(days, minutes = 0) {
 }
 
 const ymd = (days) => todayYmd(new RealDate(RealDate.now() + days * DAY));
-const NOW = ymd(-400); // чинна редакція
+const NOW = '20251120'; // чинна редакція, давніша за першу версію сервера (24.11.2026): її тексту без запису не оновлюємо
 const SOON = ymd(5); // набере чинності за 5 днів
 const FAR = ymd(200);
 const OPEN = '30000101'; // без визначеної дати
@@ -119,7 +119,7 @@ test('чинна й минула редакції: збережений текс
   assert.equal(texts(), 2);
 });
 
-test('чинна й минула редакції зі старого кешу (дати збереження не записано): без строку і без запитів, хоч би який час файлу', async () => {
+test('чинна й минула редакції до 24.11.2026 зі старого кешу (дати збереження не записано): без строку і без запитів, хоч би який час файлу', async () => {
   const client = mk();
   for (const ed of [NOW, '20200101']) await client.getText(LAW, ed);
   forget(client);
@@ -554,30 +554,89 @@ test('одночасні звернення до того самого стар�
   assert.equal(count(TEXT(OPEN)), 3);
 });
 
-test('кеш давнішої версії: після запуску нової збережений до дати редакції текст один раз завантажується, коли дата настала; чинних не чіпає', async () => {
+/** Годинник на полудень дня day (РРРРММДД), хоч би коли запущено тести. */
+const at = (day) => clock((RealDate.UTC(day.slice(0, 4), day.slice(4, 6) - 1, day.slice(6), 10) - RealDate.now()) / DAY);
+/** Кеш давнішої версії (без дат збереження) з текстами редакцій eds, збереженими дня day; остання з eds — чинна. */
+async function oldCache(eds, day) {
+  Object.assign(the().card, { eds: eds.map((ed, k) => ({ datred: Number(ed), pidstava: `${6000 + k}-20`, size: 1000 + k })), poddat: Number(eds.at(-1)), pidstava: `${6000 + eds.length - 1}-20` });
+  the().texts = Object.fromEntries(eds.map((ed) => [ed, body('Стала норма.', `Норма, збережена ${ed}.`)]));
+  at(day);
   const dir = cacheDir();
-  const old = mk(dir);
-  for (const ed of ['20200101', NOW, SOON]) await old.getText(LAW, ed);
-  forget(old);
-  mk(dir).rememberStart();
-  assert.equal(texts(), 3, 'запуск нічого не завантажує');
-  clock(6);
-  inForce(SOON);
-  const client = mk(dir);
-  client.rememberStart(); // другий запуск дня не пересуває
-  assert.equal(client.hasText(LAW, SOON), false);
-  fake.state.fail[TEXT(SOON)] = [500];
-  assert.equal((await client.getText(LAW, SOON)).stale.savedAt, null);
-  clock(6, 31);
-  for (let k = 0; k < 2; k++) assert.equal((await client.getText(LAW, SOON)).stale, undefined);
-  assert.equal(count(TEXT(SOON)), 3, 'після відмови — ще один запит, далі без строку');
-  for (const ed of ['20200101', NOW]) await client.getText(LAW, ed);
-  assert.equal(texts(), 5);
+  const client = mk(dir, CARD_KEPT);
+  for (const ed of eds) await client.getText(LAW, ed);
+  forget(client);
+  fake.requests.length = 0;
+  return dir;
+}
+
+test('дати збереження не записано: редакцію від 24.11.2026 чи пізнішу оновлюємо один раз, коли до неї звернулися; давніші — жодного запиту', async () => {
+  const eds = ['20200101', '20261123', '20261124', '20261201'];
+  const dir = await oldCache(eds, '20261125');
+  at('20270215');
+  const client = mk(dir, CARD_KEPT);
+  for (const ed of eds) the().texts[ed] = body('Стала норма.', 'Остаточна норма.');
+  assert.deepEqual(eds.map((ed) => client.hasText(LAW, ed)), [true, true, false, false]);
+  assert.equal(texts(), 0);
+  for (let k = 0; k < 2; k++) {
+    for (const ed of eds) {
+      const r = await client.getText(LAW, ed);
+      assert.equal(r.stale, undefined);
+      assert.match(r.text, ed < '20261124' ? new RegExp(`збережена ${ed}`) : /Остаточна норма/, ed);
+    }
+  }
+  at('20280601');
+  for (const ed of eds) await mk(dir, CARD_KEPT).getText(LAW, ed);
+  assert.deepEqual(eds.map((ed) => count(TEXT(ed))), [0, 0, 1, 1], 'рівно один запит, далі без строку');
 });
 
-test('редакцію, що набрала чинності після запуску, збережено вже чинною: без жодного нового запиту', async () => {
+test('редакція від 01.01.2027, збережена давнішою версією ще до цієї дати: один раз оновлюємо, хоч би й нову версію вперше запустили пізніше', async () => {
+  const JAN = '20270101';
+  for (const start of ['20261230', JAN, '20270102', '20290301']) {
+    clock(0);
+    const dir = await oldCache([NOW, JAN], '20261220');
+    the().texts[JAN] = body('Стала норма.', 'Остаточна січнева норма.');
+    at(start);
+    for (let k = 0; k < 2; k++) assert.match((await mk(dir, CARD_KEPT).getText(LAW, JAN)).text, /Остаточна січнева норма/, start);
+    assert.deepEqual([count(TEXT(JAN)), count(TEXT(NOW))], [1, 0], start);
+  }
+});
+
+test('дати збереження не записано, а портал відмовив: збережений текст із позначкою, пів години — без повторів', async () => {
+  const dir = await oldCache([NOW, '20261201'], '20261125');
+  at('20270215');
+  const client = mk(dir, CARD_KEPT);
+  the().texts['20261201'] = body('Стала норма.', 'Остаточна норма.');
+  fake.state.fail[TEXT('20261201')] = [500];
+  for (let k = 0; k < 3; k++) {
+    const r = await client.getText(LAW);
+    assert.match(r.text, /збережена 20261201/);
+    assert.equal(r.stale.savedAt, null);
+    assert.match(r.stale.reason, /HTTP 500/);
+  }
+  assert.equal(count(TEXT('20261201')), 1);
+  const passed = Date.now() - RealDate.now();
+  clock(passed / DAY, 31);
+  for (let k = 0; k < 2; k++) assert.equal((await client.getText(LAW)).stale, undefined);
+  assert.equal(count(TEXT('20261201')), 2, 'за пів години — ще один, далі без строку');
+});
+
+test('людина бачить: текст збережено раніше, дати не записано, редакція могла змінитися', async () => {
+  const s = await served([NOW, SOON], 6);
+  forget(s.client);
+  inForce(SOON);
+  noTexts();
+  const text = await s.text('get_act_text', { nreg: LAW, edition: SOON });
+  assert.match(text, /збережений раніше \(дати не записано\); відтоді ця редакція могла змінитися/);
+  assert.ok(text.includes(LINK(SOON)));
+  const refs = await s.text('check_references', { text: `Відповідно до частини першої статті 1 Закону України «${TITLE}».` });
+  assert.match(line(refs, /\| 1 \|/), /є — за збереженим раніше текстом \(дати не записано\)/);
+  assert.doesNotMatch(await s.text('get_act_text', { nreg: LAW, edition: NOW }), /не записано|могла змінитися/);
+  assert.equal(texts(), 1);
+  await s.close();
+});
+
+test('редакцію збережено вже чинною: дату записано, жодного нового запиту', async () => {
   const client = mk();
-  client.rememberStart();
   clock(6);
   inForce(SOON);
   await client.getText(LAW, SOON);

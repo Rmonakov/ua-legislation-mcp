@@ -127,8 +127,8 @@ function isWritableDir(dir) {
 /** Майбутня редакція ще може змінитися: скільки її збережений текст віддаємо, не питаючи портал, і скільки не питаємо знову після невдачі. */
 const FUTURE_TEXT_MS = 7 * 86_400_000;
 const REFRESH_PAUSE_MS = 30 * 60_000;
-/** Коли з цим кешем уперше запущено версію, що записує дати збереження (rememberStart). */
-const START_FILE = 'texts-start.json';
+/** День першої версії сервера: редакцію, давнішу за нього, збережено вже чинною чи минулою, хоч би й без запису про дату. */
+const FIRST_VERSION_DAY = '20261124';
 
 /**
  * Що картка каже про редакцію: own — її підстава й обсяг тексту, before — попередні редакції (майбутні накопичують їхні зміни). Умови набрання
@@ -204,7 +204,6 @@ export class RadaClient {
     // Свіжого тексту майбутньої редакції не отримано: файл тексту (404 тощо) або '' (портал не віддає текстів узагалі) → { at, reason }.
     this._refreshFailed = new Map();
     this._refreshing = new Map(); // файл тексту → запит, який уже триває
-    this._start = null; // див. _startDay
     this._stateFile = path.join(this.dir, 'portal-state.json');
     this._state = {};
     // Чи відповідав портал на запит картки або тексту: { kind, ok, code } — для зведення збоїв (UsageLog.note). Ставить bin/cli.js.
@@ -833,8 +832,9 @@ export class RadaClient {
   /**
    * Чи міг текст редакції змінитися відтоді, як його збережено: null — ні, інакше { savedAt, changed }; changed — картка показує, що змінено саме цю редакцію. Доки редакція не набрала чинності, під тією
    * самою датою може з'явитися інший текст. Дата збереження — лише із запису поруч (*.meta.json), а не з часу файлу: кеш переносять між
-   * комп'ютерами. Запису немає — текст зберегла давніша версія: редакцію, чинну вже в день першого запуску нової (rememberStart), лишаємо як є — коли
-   * її збережено, не дізнатися, а завантажувати кожну таку знову — по запиту на текст; пізнішу — вважаємо старою (savedAt: null).
+   * комп'ютерами. Запису немає — текст зберегла давніша версія сервера. Редакцію від дня першої версії (FIRST_VERSION_DAY) чи пізнішу вона могла
+   * зберегти ще до набрання чинності, тож текст старий (savedAt: null): один запит, коли до нього звернуться, далі — із записом (рішення власника
+   * 29.12.2026). Давнішу лишаємо як є.
    * card() — картка для звірки або null.
    */
   _textAge(file, edition, card) {
@@ -843,26 +843,12 @@ export class RadaClient {
     const at = Date.parse(meta?.savedAt);
     const savedAt = at <= now ? at : null; // NaN чи дата «з майбутнього» — як без запису
     if (savedAt !== null && todayYmd(new Date(savedAt)) >= edition) return null;
-    if (savedAt === null) return edition <= todayYmd(new Date(now)) && edition <= this._startDay() ? null : { savedAt, changed: false };
+    if (savedAt === null) return edition < FIRST_VERSION_DAY ? null : { savedAt, changed: false };
     const known = card();
     const mark = known && editionMark(known, edition);
     const changed = Boolean(mark) && mark.own !== meta.own;
     const due = edition <= todayYmd(new Date(now)); // дата настала
     return changed || due || (mark && mark.before !== meta.before) || now - savedAt > FUTURE_TEXT_MS ? { savedAt, changed } : null;
-  }
-
-  /**
-   * Запам'ятовує день, коли з цим кешем уперше запустили версію, що записує дати збереження. Викликає сервер на старті (bin/cli.js): без запитів
-   * до порталу, один маленький файл. Текст редакції з пізнішою датою, але без запису, збережено давнішою версією — імовірно, ще до цієї дати.
-   */
-  rememberStart() {
-    if (!readJson(this._cachePath(START_FILE))?.day) this._writeCached(this._cachePath(START_FILE), JSON.stringify({ day: todayYmd() }));
-    this._start = null;
-  }
-
-  /** День першого запуску (РРРРММДД); невідомий — «99999999»: текстів без запису не перевіряємо. */
-  _startDay() {
-    return (this._start ||= String(readJson(this._cachePath(START_FILE))?.day || '99999999'));
   }
 
   /**
@@ -884,10 +870,10 @@ export class RadaClient {
     throw withDoc(Object.assign(new RadaError('outdated_text', outdatedMessage(nreg, edition, { savedAt, reason, when })), { outdated: { stop } }), nreg, edition);
   }
 
-  /** Зберігає текст; для редакції, яка ще не набрала чинності, — з датою й тим, що про неї каже картка. */
+  /** Зберігає текст; для редакції від дня першої версії сервера й пізнішої — з датою й тим, що про неї каже картка. */
   _saveText(file, edition, text, card) {
     const metaFile = `${file}.meta.json`;
-    if (!this._writeCached(file, text) || (edition <= todayYmd() && edition <= this._startDay() && !fs.existsSync(metaFile))) return;
+    if (!this._writeCached(file, text) || (edition < FIRST_VERSION_DAY && !fs.existsSync(metaFile))) return;
     this._writeCached(metaFile, JSON.stringify({ savedAt: new Date().toISOString(), ...editionMark(card, edition) }));
   }
 
