@@ -362,8 +362,10 @@ export function parseTargets(phrase, { allowDup = false, max = 30, strayDash = f
 // ─── Лапки ─────────────────────────────────────────────────────────────────
 
 const OPEN_RE = /[«„“"]/;
+// «статтями 155 —157 , 155 , 1 2 4 20 160»: пробіл перед комою після числа чи три окремі числа підряд.
+const TORN_WORDS = /\d\s+,\s*(?:\d|$)|(?<!\S)\d{1,2}(?:\s+\d{1,2}){2,}(?!\S)/u;
 const LOST_SUP = 'у тексті з PDF загубилися надрядкові номери (цифри на початку рядка) — перевірте номери вручну або передайте текст із Word';
-const CONTENT_HEAD = /(?:такого\s+змісту|(?:такій|новій)\s+редакції)\s*:?\s*$/iu;
+const CONTENT_HEAD = /(?:(?:такого|наступного)\s+змісту|(?<!\p{L})[ув]\s+(?:(?:такій|новій|наступній)\s+)?редакції|реченн(?:ям|ями))\s*:?\s*$/iu;
 const CLOSES_LINE = /[»”"“][\s.;,]*$/u;
 
 /**
@@ -595,28 +597,115 @@ const stripOuter = (s) => s.trim().replace(/^[«„“"]/, '').replace(/[»”"�
 // ─── Операції ──────────────────────────────────────────────────────────────
 
 const Q = '⟦(\\d+)⟧';
-// Кілька слів у лапках: «слова «А», «Б» виключити», «після слів «А» та «Б» доповнити …» — зміна кожного.
-const QS = '(⟦\\d+⟧(?:\\s*(?:,|та|і|й)\\s*⟦\\d+⟧)*)';
-// «слова та цифри», «слово і цифру», «словами та цифрами», «після слів та цифр».
-const both = (w) => `${w}(?:\\s+(?:та|і|й)\\s+${w})?`;
-const WORDS = both('(?:слова|слово|цифри|цифру|цифр|число|знаки|знак)');
-const WITH = both('(?:словами|словом|цифрами|цифрою|числом|знаками|знаком)');
-const AFTER_WORDS = both('(?:слів|слова|цифр|цифри|числа|знака|знаків)');
+// «слова та цифри», «слова, знаки та цифри», «словами і символами», «після слів та цифр».
+const listOf = (w) => `${w}(?:(?:\\s*,\\s*|\\s+(?:та|і|й)\\s+)${w}){0,3}`;
+const WORDS = listOf('(?:слова|слово|цифри|цифру|цифр|число|знаки|знак|символи|символ|літери|літеру)');
+const WITH = listOf('(?:словами|словом|цифрами|цифрою|числом|знаками|знаком|символами|символом|літерами|літерою)');
+const AFTER_WORDS = listOf('(?:слів|слова|цифр|цифри|числа|знаків|знака|символів|символу|літер|літери)');
+// Кілька слів у лапках: «слова «А», «Б» виключити», «після слів «А» та «Б» доповнити …», «слова «А» та слово «Б» виключити» — зміна кожного.
+const quotedList = (w) => `(⟦\\d+⟧(?:\\s*(?:,\\s*(?:та|і|й)?|та|і|й)\\s*(?:${w}\\s*)?⟦\\d+⟧)*)`;
+const QS = `${WORDS}\\s*${quotedList(WORDS)}`;
+const AFTER_QS = `після\\s+${AFTER_WORDS}\\s*${quotedList(`(?:після\\s+)?${AFTER_WORDS}`)}`;
+const NEW_Q = `(?:${WITH}|на\\s+${WORDS})\\s*:?\\s*${Q}`;
 const quoteIds = (s) => [...String(s).matchAll(/⟦(\d+)⟧/g)].map((x) => x[1]);
+const replaced = (m) => quoteIds(m[1]).map((old) => ({ old, new: m[2] }));
+const inserted = (m) => quoteIds(m[1]).map((after) => ({ after, new: m[2] }));
+const deleted = (m) => quoteIds(m[1]).map((old) => ({ old }));
+/** «слова «А», «Б» замінити відповідно словами «В», «Г»» — кожне своїм; скільки старих, стільки й нових, інакше null. */
+function pairwise(m) {
+  const [olds, news] = [quoteIds(m[1]), quoteIds(m[3])];
+  return Boolean(m[2]) !== Boolean(m[4]) && olds.length > 1 && olds.length === news.length ? olds.map((old, k) => ({ old, new: news[k] })) : null;
+}
+// Зміни слів. after — форма без дієслова, яку читаємо лише слідом за такою самою зміною: «…, а слова «В» – словами «Г»».
 const OPS = [
-  ['replace_words', new RegExp(`^${WORDS}\\s+${QS}\\s+замінити\\s+${WITH}\\s+${Q}$`, 'iu'), (m) => quoteIds(m[1]).map((old) => ({ old, new: m[2] }))],
-  ['delete_words', new RegExp(`^${WORDS}\\s+${QS}\\s+виключити$`, 'iu'), (m) => quoteIds(m[1]).map((old) => ({ old }))],
-  ['insert_after_words', new RegExp(`^після\\s+${AFTER_WORDS}\\s+${QS}\\s+доповнити\\s+${WITH}\\s+${Q}$`, 'iu'), (m) => quoteIds(m[1]).map((after) => ({ after, new: m[2] }))],
-  ['append_words', new RegExp(`^доповнити\\s+${WITH}\\s+${Q}$`, 'iu'), (m) => [{ new: m[1] }]],
-];
+  ['replace_words', `${QS}\\s*,?\\s*замінити\\s+${NEW_Q}(?!\\s*(?:,|та|і|й)\\s*⟦)`, replaced],
+  ['replace_words', `${QS}\\s*,?\\s*замінити\\s+(відповідно\\s+)?${WITH}\\s*:?\\s*${quotedList(WITH)}(\\s*,?\\s*відповідно)?`, pairwise],
+  ['replace_words', `замінити\\s+${QS}\\s*${NEW_Q}`, replaced],
+  ['replace_words', `${QS}\\s*(?:[–—-]\\s*)?${WITH}\\s*:?\\s*${Q}`, replaced, 'replace_words'],
+  ['delete_words', `${QS}\\s*,?\\s*виключити(?!\\p{L})`, deleted],
+  ['delete_words', `виключити\\s+${QS}`, deleted],
+  ['insert_after_words', `${AFTER_QS}\\s*,?\\s*(?:доповнити\\s+${WITH}|додати\\s+${WORDS})\\s*:?\\s*${Q}`, inserted],
+  ['insert_after_words', `доповнити\\s+${AFTER_QS}\\s*,?\\s*${WITH}\\s*:?\\s*${Q}`, inserted],
+  ['insert_after_words', `${AFTER_QS}\\s*(?:[–—-]\\s*)?${WITH}\\s*:?\\s*${Q}`, inserted, 'insert_after_words'],
+  ['append_words', `доповнити\\s+${WITH}\\s*:?\\s*${Q}`, (m) => [{ new: m[1] }]],
+].map(([name, re, read, after]) => ({ name, re: new RegExp(re, 'iuy'), read, after }));
+const NEXT_OP = /\s*,\s*(?:(?:а|та|і|й)\s+)?(?:також\s+)?|\s*(?:а\s+також|та|і|й|а)\s+/iuy;
+
+/**
+ * Зміни слів, записані одна за одною: «після слів «А» доповнити словами «Б», а після слів «В» — словами «Г»». Прочитано не все — null: частину
+ * зміни не видаємо за всю.
+ * @returns {{name:string, args:object}[]|null} args — номери лапок
+ */
+function wordOps(rest) {
+  const s = rest.trim();
+  const out = [];
+  for (let at = 0; ;) {
+    const last = out.at(-1)?.name;
+    let next = -1;
+    for (const { name, re, read, after } of OPS) {
+      if (after && after !== last) continue;
+      re.lastIndex = at;
+      const m = re.exec(s);
+      const args = m && read(m);
+      if (!args) continue;
+      out.push(...args.map((a) => ({ name, args: a })));
+      next = re.lastIndex;
+      break;
+    }
+    if (next < 0) return null;
+    if (next === s.length) return out;
+    NEXT_OP.lastIndex = next;
+    if (!NEXT_OP.test(s)) return null;
+    at = NEXT_OP.lastIndex;
+  }
+}
+
+/**
+ * Зміни одного речення стосуються чинного тексту: «слова «від 5 до 10» замінити словами «від 10 до 20», а слова «від 10 до 20» – словами «від 20 до 30»» —
+ * другу застосовуємо раніше, щоб вона не зачепила щойно вставленого.
+ */
+function untangle(ops) {
+  const left = [...ops];
+  const out = [];
+  while (left.length) {
+    const free = left.findIndex((a) => left.every((b) => a === b || !a.args.new || !(b.args.old ?? b.args.after) || !findWords(a.args.new, b.args.old ?? b.args.after).length));
+    out.push(...left.splice(Math.max(free, 0), 1));
+  }
+  return out;
+}
+
+const WITH_WORD = new RegExp(`(?<!\\p{L})${WITH}(?!\\p{L})`, 'iu');
+const VERB_FIRST = new RegExp(`^(доповнити|замінити|виключити)\\s+((?:[ув]\\s+)?(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|назв)[^⟦]*?)\\s+((?:після\\s+${AFTER_WORDS}|${WITH}|${WORDS})\\s*:?\\s*⟦)`, 'iu');
+/**
+ * Те саме звичними словами: «наступного змісту», «викласти в редакції: «…»», «доповнити … у такій редакції», «доповнити реченням «…»», «доповнити пункт 4
+ * після слова …» (дієслово — перед елементом). «В редакції, що додається» лишається: тексту в самій зміні немає.
+ */
+function plainWords(body, open) {
+  const own = open ? '(?=\\s*(?::|⟦|$))' : '(?=\\s*(?::|⟦))';
+  const s = body
+    .replace(new RegExp(`(?<!\\p{L})наступного\\s+змісту${own}`, 'iu'), 'такого змісту')
+    .replace(new RegExp(`(?<!\\p{L})([ув])\\s+(?:наступній\\s+)?редакції${own}`, 'iu'), '$1 такій редакції')
+    .replace(VERB_FIRST, '$2 $1 $3');
+  if (!/(?:^|\s)доповнити\s/iu.test(s) || /викласти|такого\s+змісту/iu.test(s)) return s;
+  const text = open ? /\s*:?\s*$/u : /\s*:?\s*⟦\d+⟧$|\s*:\s*$/u; // новий текст — у лапках одразу далі чи з наступного рядка
+  const at = s.search(text);
+  const said = at < 0 ? '' : s.slice(0, at);
+  if (/(?<!\p{L})[ув]\s+(?:такій|новій)\s+редакції$/iu.test(said)) return `${said.replace(/\S+\s+\S+\s+\S+$/u, 'такого змісту')}${s.slice(at)}`;
+  // Лише речення й абзац: у пункта чи розділу в лапках буває не текст, а літера чи назва («доповнити розділом «Збори»»).
+  return /(?:^|\s)доповнити\s(?:[^⟦]*\s)?(?:речення(?:м|ми)|абзац(?:ом|ами))(?:\s+\p{L}+(?:[,–\s-]+\p{L}+)*)?$/iu.test(said) && !WITH_WORD.test(said.slice(said.search(/доповнити/iu)))
+    ? `${said} такого змісту${s.slice(at)}`
+    : s;
+}
 // Що зробити, сказано прямо (saysChange): «… виключити;», «… викласти в такій редакції», «… доповнити словами …», «… замінити словами …».
-const COMMAND = new RegExp(`(?<!\\p{L})(?:виключити\\s*(?:[;.,]|$)|викласти\\s+[ув]\\s+(?:такій|новій)\\s+редакції|доповнити\\s(?:[^;.]*\\s)?(?:такого\\s+змісту|${WITH}\\s)|замінити\\s+(?:${WITH}\\s|[^;.]*(?:такого\\s+змісту|такій\\s+редакції)))`, 'iu');
+const COMMAND = new RegExp(`(?<!\\p{L})(?:виключити\\s*(?:[;.,]|$)|викласти\\s+[ув]\\s+(?:(?:такій|новій|наступній)\\s+)?редакції|доповнити\\s(?:[^;.]*\\s)?(?:(?:такого|наступного)\\s+змісту|${WITH}[\\s:])|замінити\\s+(?:${WITH}[\\s:]|[^;.]*(?:такого\\s+змісту|такій\\s+редакції)))`, 'iu');
 // «Після» — ознака інструкції лише перед «слів», «абзацу» тощо: у тексті нового закону «після його припинення» — не зміна.
 const VERB_RE = /(?:^|\s)(слова|слово|цифри|цифру|число|знаки|знак|після(?=\s+(?:слів|слова|цифр|цифри|числа|знак|абзац|пункт|підпункт|частин|статт|розділ|підрозділ|глав|речен|позиці|примітк|додат)\p{L}*)|доповнити|викласти|виключити|замінити|[ув]важати)(?=[\s:.;,]|$)/iu;
 // Заголовок статті в тексті нового закону («Стаття 27. Оскарження рішень …») — не інструкція.
 const ARTICLE_HEADING = /^Стаття\s+\d+[\d¹²³⁴⁵⁶⁷⁸⁹-]*\.\s+\p{Lu}/u;
 const ELEM_START = /^(?:(?:у|в|до)\s+)?(?:підпункт|пункт|абзац|статт|частин|розділ|глав)\p{L}*\s/iu;
-const UNSUPPORTED_RE = /в\s+усіх\s+відмінках|у\s+відповідному\s+відмінку|^(?:у|в|по)\s+тексті(?![\p{L}])/iu;
+const UNSUPPORTED_RE = /[ув]\s+(?:усіх|всіх)\s+(?:числах\s+(?:та|і)\s+)?відмінках|[ув]\s+відповідн(?:ому|их)\s+(?:числі\s+(?:та|і)\s+)?відмінк|^(?:у|в|по)\s+тексті(?![\p{L}])/iu;
+const WHOLE_TEXT = /^(?:у|в|по)\s+(?:(?:всьому|усьому)\s+)?тексті(?:\s+(?:Порядку|Положення|Правил|Інструкції|Методики|постанови|розпорядження|Закону|Кодексу))?\s*:\s*$/iu;
+const WHOLE_TEXT_REASON = 'зміни «в усіх відмінках» чи «у тексті» акта не перевіряються автоматично';
 const POSITION_RE = /(?:^|\s)позиці\p{L}*(?=[\s:.,;⟦]|$)/iu;
 // Приймач тексту непідтримуваної зміни не читає далі рядка, схожого на нову інструкцію: у тексті з PDF лапки позицій
 // часто не закриваються, і без цього він проковтнув би решту документа.
@@ -1678,6 +1767,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     return at > 0 && holds(was[at - 1]) && pathKey(was.slice(0, scope.length)) === pathKey(scope) ? was.slice(0, at) : null;
   };
 
+  let wholeText = false; // останній заголовок — «у тексті Порядку:»
   const pushSub = (scope, blockMark, mark, digits, pages) => {
     const inner = blockMark ? null : sub;
     sub = { scope: inner ? nest(inner.scope, scope) : scope, level: blockMark ? 0 : mark ? level : level + 0.5, parent: inner, digits: [...(inner?.digits || []), ...digits], pages: [...(inner?.pages || []), ...pages.map((d) => ({ d, scope }))] };
@@ -1884,6 +1974,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         pending = null;
         continue;
       }
+      if (blockMark || mark || isHeader(c)) wholeText = false;
+      if (isHeader(c) && WHOLE_TEXT.test(c)) {
+        // Зміни під ним — у всьому документі, а не в елементі з попереднього заголовка.
+        wholeText = true;
+        pending = null;
+        continue;
+      }
       if (isHeader(c)) {
         if (blockMark) c = c.slice(blockMark[0].length);
         // «3 у пункті 5:» — і цифра, яку прочитав supM: номер сторінки чи пункт 5³, вирішить pageNumberNote.
@@ -1999,8 +2096,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         lastInsert = null;
         return add(base, { status, reason, op: null, ...(unread ? { renumberUnread: unread } : {}) });
       };
+      body = plainWords(body, open);
       if (UNSUPPORTED_RE.test(c)) {
-        fail('unsupported', 'зміни «в усіх відмінках» чи «у тексті» акта не перевіряються автоматично');
+        fail('unsupported', WHOLE_TEXT_REASON);
         continue;
       }
       // Позиції переліків-таблиць і новий затверджений документ: не перевіряються, але їхній текст нового змісту
@@ -2122,6 +2220,10 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       }
       let targetText = body.slice(0, vm.index).trim();
       let rest = body.slice(vm.index).trim();
+      if (wholeText && !targetText) {
+        fail('unsupported', WHOLE_TEXT_REASON);
+        continue;
+      }
       // «пункт 2 постанови виключити» — елемент самої постанови, а не затвердженого нею документа.
       const own = targetText.match(/^(.+?)\s+(?:цієї\s+|зазначеної\s+)?(?:постанови|розпорядження)$/iu);
       if (own && ['resolution', 'kmu_order'].includes(act.kind) && /^(?:(?:у|в)\s+)?(?:під)?(?:пункт|абзац)/iu.test(own[1])) {
@@ -2430,25 +2532,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       }
 
       // Операції зі словами; кілька підряд: «після слів «А» доповнити словами «Б», а після слів «В» доповнити словами «Г»».
-      const parts = rest.split(/\s*,\s*(?:а\s+)?(?:також\s+)?(?=(?:слова|слово|цифри|після|доповнити)\s)/iu);
-      const parsed = [];
-      const qt = (id) => quotes[Number(id)];
-      for (const part of parts) {
-        const ops = OPS.map(([name, re, fn]) => {
-          const m = part.trim().match(re);
-          return m ? fn(m).map((a) => ({ name, args: Object.fromEntries(Object.entries(a).map(([k, v]) => [k, qt(v)])) })) : null;
-        }).find(Boolean);
-        if (!ops) {
-          parsed.length = 0;
-          break;
-        }
-        parsed.push(...ops);
-      }
-      if (!parsed.length || !targets[0].length) {
-        fail('unrecognized', !parsed.length ? 'вид зміни не розпізнано' : 'не названо елемент, у якому змінюються слова');
+      const parsed = wordOps(rest)?.map(({ name, args }) => ({ name, args: Object.fromEntries(Object.entries(args).map(([k, v]) => [k, quotes[Number(v)]])) }));
+      if (!parsed || !targets[0].length) {
+        fail('unrecognized', !parsed ? 'вид зміни не розпізнано' : 'не названо елемент, у якому змінюються слова');
         continue;
       }
-      for (const tg of targets) for (const op of parsed) add(base, { status: 'parsed', op: op.name, target: tg, targetRef: toRef(tg), words: op.args });
+      const spread = targets.length > 1 && parsed.length > 1 ? out.length + 1 : null; // кілька слів у кількох елементах — одна фраза
+      for (const tg of targets) for (const op of untangle(parsed)) add(base, { ...(spread && { spread }), status: 'parsed', op: op.name, target: tg, targetRef: toRef(tg), words: op.args });
       pending = null;
     }
     // Відкритий текст нового змісту триває в наступних рядках.
@@ -3656,6 +3746,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     if (/\(\s*\)/u.test(String(look ?? ''))) {
       return result(ins, 'unrecognized', { ...base, problems: [`у словах «${look}» порожні дужки — імовірно, виключаються лише дужки без їхнього вмісту; сервер так не перевіряє — перевірте вручну`] });
     }
+    if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
     const hint = isSpecial ? null : wordsHint(draft, loc.node, look);
     return result(ins, 'no_words', { ...base, problems: [`в елементі немає слів «${look}»`, ...(hint ? [hint] : [])] });
   }
@@ -4183,10 +4274,12 @@ function applyInsert(doc, ins, draft, renumber = null) {
       }
       const ints = sibs.map((c) => plainInt(c.num)).filter((x) => x != null);
       const earlier = nums.map(plainInt).filter((x) => x != null && x < Number(num));
+      // Новий пункт 2 перед чинним 2 («пункти 2–4 вважати 3–5»): останній — уже 5.
+      const moved = added.filter((a) => own.some((c) => same(c, a.num))).length;
       const last = Math.max(0, ...ints, ...earlier);
       // Останні елементи виключено й лишилися лише примітки: новий іде після виключеного.
       const lastEx = () => Math.max(last, ...[...(excluded ??= excludedNums(parent, type))].map(plainInt).filter((x) => x != null));
-      if (Number(num) !== last + 1 && Number(num) !== lastEx() + 1) problems.push(`останній ${NOM[type]} у «${p.path}» має номер ${last}; новий мав би бути ${last + 1}, а не ${num}`);
+      if (Number(num) !== last + 1 && Number(num) !== lastEx() + 1 && !(moved && Number(num) === last + moved + 1)) problems.push(`останній ${NOM[type]} у «${p.path}» має номер ${last}; новий мав би бути ${last + 1}, а не ${num}`);
     }
   }
   // Проєкт міг рахувати лише чинні частини, а номерів у тексті немає: помилку не доведено (#208).
@@ -5134,6 +5227,13 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     }
     byN.set(ins.n, { ins, r, unsureOk, unsure });
     out.push(r);
+  }
+  // «В абзацах першому і другому слова «А» та «Б» замінити …»: чи кожне з них має бути в кожному абзаці, не сказано. Слова є в іншому — не помилка.
+  for (const { ins, r } of byN.values()) {
+    if (r.status !== 'no_words' || !ins.spread) continue;
+    const look = ins.words.old ?? ins.words.after;
+    const other = [...byN.values()].find((v) => v.ins.spread === ins.spread && v.r.status !== 'no_words' && (v.ins.words.old ?? v.ins.words.after) === look);
+    if (other) Object.assign(r, result(ins, 'unrecognized', { problems: [`тут немає слів «${look}» — вони є в іншому: ${other.r.ref}; у зміні названо кілька елементів і кілька слів, тож це може бути не помилка — перевірте вручну`] }));
   }
   // Текст акта після змін (для порівняльної таблиці).
   out.draft = draft;
