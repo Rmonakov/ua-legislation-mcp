@@ -717,9 +717,29 @@ test('403 на одну майбутню редакцію: решти редак
       const answer = await s.text(tool, args);
       const at = `${tool}, ${saved.length}`;
       assert.deepEqual(fake.requests.map((r) => r.path).filter((p) => p.startsWith('/laws/')), [TEXT(SOON)], at);
-      if (tool !== 'check_amendment_effects') assert.match(answer, /403/, at); // там майбутніх редакцій не показують
+      // Наслідки змін майбутніх редакцій не показують, а переглянуто все: казати, що перегляд зупинено, нема чого.
+      if (tool === 'check_amendment_effects') assert.doesNotMatch(answer, /Перегляд зупинено/, at);
+      else assert.match(answer, /403/, at);
       assert.doesNotMatch(answer, /\(час\)|ще раз/, at);
       await s.close();
     }
+  }
+});
+
+test('403 на майбутню редакцію, якої в кеші немає: іншу, збережену раніше, показуємо зі збереженого з позначкою, а не відмовляємо', async () => {
+  for (const [tool, args] of [
+    ['get_act_text', { nreg: LAW, element: 'частина перша статті 2' }],
+    ['draft_amendments', { nreg: LAW, changes: [{ element: 'частина перша статті 2', text: '1. Нова норма.' }] }],
+    ['check_amendments', { text: `Внести до Закону України «${TITLE}» такі зміни:\n1) статтю 2 виключити.` }],
+  ]) {
+    const s = await served([NOW, FAR], 0, { env: CARD_KEPT });
+    forget(s.client);
+    fake.state.fail = { [TEXT(SOON)]: [403] };
+    const answer = await s.text(tool, args);
+    const far = answer.split('\n').find((l) => l.includes(`${FAR.slice(6)}.${FAR.slice(4, 6)}.${FAR.slice(0, 4)}`) && /збережен/.test(l));
+    assert.ok(far, `${tool}: ${answer}`);
+    assert.doesNotMatch(far, /не вдалося перевірити/, tool);
+    assert.deepEqual(fake.requests.map((r) => r.path).filter((p) => p.startsWith('/laws/')), [TEXT(SOON)], tool);
+    await s.close();
   }
 });

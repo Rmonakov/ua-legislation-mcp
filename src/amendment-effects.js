@@ -768,7 +768,9 @@ export function effectsText(v, { stopKind = null } = {}) {
     out.push(...notReviewed(a, v, stopKind));
   }
   if (v.acts.some((a) => a.notChecked) || v.notChecked) out.push(...notCheckedActs(v));
-  if (v.stopReason) out.push('', `Перегляд зупинено: ${v.stopReason}`);
+  // Усе потрібне було в кеші — відмова порталу перегляду не зупинила.
+  const missed = v.notChecked || v.acts.some((a) => a.notChecked || a.linked?.notReviewedStopped || a.linked?.notReviewedTime || a.linked?.errors.length);
+  if (v.stopReason && missed) out.push('', `Перегляд зупинено: ${v.stopReason}`);
   out.push(
     '',
     'Сервер шукає згадки з назвою чи реквізитами змінюваного акта, а в самому акті — «цього Порядку (Закону …)» і посилання без назви документа.',

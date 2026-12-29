@@ -958,8 +958,7 @@ export class RadaClient {
       if (!(err instanceof RadaError)) throw err;
       const e = this._textError(err, nreg, ed, listed);
       const reason = firstSentence(e.reason ?? e.message);
-      // Ліміт, квота й чинна пауза минають самі — їх щоразу видно й без запису.
-      if (!e.held && e.kind !== 'daily_limit' && e.kind !== 'key_quota') this._refreshFailed.set(['not_found', 'parse'].includes(e.kind) ? file : '', { at: Date.now(), reason });
+      if (['not_found', 'parse'].includes(e.kind)) this._refreshFailed.set(file, { at: Date.now(), reason }); // вада цієї редакції, а не порталу
       return { reason, stop: stopsPortal(e) ? e : null };
     }
   }
@@ -984,6 +983,10 @@ export class RadaClient {
     const e = textError(err, nreg, edition, listed);
     if (e?.doc?.editionListed) this._notePortal('text', 'HTTP 404');
     if (isOutage(e)) Object.assign(e, { noCopy: 'text', reason: e.message, message: `${e.message} ${NO_COPY.text}` });
+    // Портал відмовив: пів години свіжих текстів замість збережених не просимо. Ліміт, квота й чинна пауза минають самі — їх видно й без запису.
+    if (e instanceof RadaError && !e.held && !['not_found', 'parse', 'daily_limit', 'key_quota'].includes(e.kind)) {
+      this._refreshFailed.set('', { at: Date.now(), reason: firstSentence(e.reason ?? e.message) });
+    }
     return e;
   }
 
