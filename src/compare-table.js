@@ -502,32 +502,37 @@ function sameNotes(block, marks, B, A, unapplied) {
   const same = marks.filter((m) => m.kind === 'same' && m.side !== 'left');
   if (!same.length) return [];
   const { paras } = block;
-  const norm = (t) => normalizeForMatch(t).t.trim();
-  const bare = (t) => norm(t).replace(/\s*[.;,]$/u, '');
+  const bare = (t) => normalizeForMatch(t).t.trim().replace(/\s*[.;,]$/u, '');
   const inB = (p) => present(p.text, B.set, B.joined);
   const inA = (p) => present(p.text, A.set, A.joined);
   const afterBare = new Set(A.lines.map(bare));
   const fresh = A.lines.filter((l) => !B.set.has(normalizeForMatch(l).t)); // рядки, які внесли зміни
   const closeness = (t, lines) => Math.max(0, ...lines.map((l) => similarity(t, l)));
   /** Абзац — новий текст (хай і з помилкою), а не чинний: у таблиці без колонок це кінець правої клітинки попереднього рядка. */
-  const isNew = (p) => !inB(p) && (inA(p) || (p.side !== 'left' && closeness(p.text, fresh) > Math.max(0.5, closeness(p.text, B.lines))));
+  const newLine = (p) => A.set.has(normalizeForMatch(p.text).t) && !B.set.has(normalizeForMatch(p.text).t); // і коротший за чинний: речення виключено
+  const isNew = (p) => newLine(p) || (!inB(p) && (inA(p) || (p.side !== 'left' && closeness(p.text, fresh) > Math.max(0.5, closeness(p.text, B.lines)))));
   const changed = (p) => {
     if (B.set.has(normalizeForMatch(p.text).t)) return !afterBare.has(bare(p.text)); // цілий абзац: дописане речення — теж зміна
     if (!/…|\.\.\./.test(p.text) && inB(p)) return !inA(p);
     const near = closest(p.text, B.lines, block.pdf ? UNKNOWN_MIN : 0.5); // з помилкою чи пропуском «…»
     return Boolean(near) && !afterBare.has(bare(near));
   };
-  /** За незміненим абзацом зміни вставили новий без номера (того самого пункту), а в таблиці його немає. */
+  const beforeBare = new Set(B.lines.map(bare));
+  const lost = B.lines.filter((l) => !afterBare.has(bare(l)));
+  /** За незміненим абзацом зміни вставили новий абзац чи підпункт того самого пункту (не новий пункт), а в таблиці його немає. */
   const extended = (p) => {
-    const next = A.lines[A.lines.findIndex((l) => norm(l) === norm(p.text)) + 1];
-    return Boolean(next) && inB(p) && fresh.includes(next) && !PARA_START.test(next) && !closest(next, B.lines, 0.5) && !closest(next, paras.map((x) => x.text), 0.5);
+    const at = A.lines.findIndex((l) => bare(l) === bare(p.text));
+    const next = at < 0 ? null : A.lines[at + 1];
+    if (!next || beforeBare.has(bare(next)) || (PARA_START.test(next) && !/^(?:\d+|\p{L})\)/u.test(next))) return false;
+    // Не нова редакція абзацу, який стояв тут раніше, і в таблиці нового тексту, схожого на нього, немає.
+    return !closest(next, lost, 0.5) && !closest(next, paras.filter((x) => isNew(x) || !inB(x)).map((x) => x.text), 0.5);
   };
   const quote = (p) => {
     const t = (block.pdf && afterMark(p.text)[0]) || p.text; // без напису з сусідньої клітинки
     return t.length > 120 ? `${t.slice(0, 119)}…` : t;
   };
-  const notes = new Map(); // напис → перше положення навпроти, зміни якого таблиця не показує
-  const note = (m, p) => p && !notes.has(m) && notes.set(m, p);
+  const notes = new Map(); // напис → положення навпроти, зміни яких таблиця не показує
+  const note = (m, p) => notes.set(m, [...(notes.get(m) || []), p]);
   const rowless = same.filter((m) => block.pdf && m.side === 'unknown'); // колонок не видно
   const inRows = same.filter((m) => !rowless.includes(m));
   for (const m of rowless) {
@@ -545,7 +550,7 @@ function sameNotes(block, marks, B, A, unapplied) {
       const inCell = (x) => (x.line === row && x.side === 'right') || (x.side === 'unknown' && x.line > row && x.line < below);
       const first = Math.min(...inRows.filter((m) => rowOf(m) === row).map((m) => m.at));
       const right = [
-        ...paras.map((p, i) => ({ p, at: i + 0.5 })).filter(({ p, at }) => inCell(p) && !inB(p) && (at < first || isNew(p))),
+        ...paras.map((p, i) => ({ p, at: i + 0.5 })).filter(({ p, at }) => inCell(p) && (isNew(p) || (!inB(p) && at < first))),
         ...marks.filter((m) => inCell(m) && ['same', 'gone', 'repealed'].includes(m.kind)).map((m) => ({ m, at: m.at })),
       ].sort((x, y) => x.at - y.at);
       const pairs = alignCells(left, right.map(({ p, m }) => p || m), (l, r) => {
@@ -563,15 +568,15 @@ function sameNotes(block, marks, B, A, unapplied) {
   }
   const plain = same.filter((m) => !notes.has(m)).map((m) => m.line);
   const rowsOf = (list) => `${list.slice(0, 10).join(', ')}${list.length > 10 ? ` і ще ${list.length - 10}` : ''}`;
-  // Разом — не більше п'яти: стільки застережень показує check_project. Про незастосовані зміни — першим.
+  // Разом — не більше чотирьох (п'яте буває про реквізити в заголовку): п'ять показує check_project. Про незастосовані зміни — першим.
   const found = same.filter((m) => notes.has(m)).map((m) => {
-    const p = notes.get(m);
+    const [p, ...more] = notes.get(m);
     const what = changed(p) ? 'це положення інше або його немає' : 'за цим положенням іде новий абзац, якого в таблиці немає,';
-    return { line: m.line, note: `у рядку ${m.line} таблиці написано «Без змін», а після змін, які вніс сервер, ${what} — перевірте: «${quote(p)}»` };
+    return { line: m.line, note: `у рядку ${m.line} таблиці написано «Без змін», а після змін, які вніс сервер, ${what} — перевірте: «${quote(p)}»${more.length ? ` і ще абзаців цієї клітинки: ${more.length}` : ''}` };
   });
-  const out = found.length > 4 ? found.slice(0, 3) : found;
+  const out = found.length > 3 ? found.slice(0, 2) : found;
   const rest = found.slice(out.length).map((x) => x.line);
-  if (rest.length) out.push({ line: rest[0], note: `у рядках ${rowsOf(rest)} таблиці теж написано «Без змін», а після змін, які вніс сервер, ці положення інші або їх немає — перевірте` });
+  if (rest.length) out.push({ line: rest[0], note: `у рядках ${rowsOf(rest)} таблиці теж написано «Без змін», а зміни, які вніс сервер, цих положень стосуються — перевірте` });
   if (unapplied && plain.length) {
     const many = plain.length > 1;
     out.unshift({ line: plain[0], note: `${many ? 'написи' : 'напис'} «Без змін» (${many ? 'рядки' : 'рядок'} ${rowsOf(plain)} таблиці) звірено лише з тими змінами, які сервер вніс: решти змін до цього акта він не застосував` });

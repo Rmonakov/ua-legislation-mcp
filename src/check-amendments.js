@@ -139,7 +139,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
     (a.blocks ||= []).push(b);
     b.nreg = r.doc.nreg;
     // Акт, який змінює проєкт, уже визначено за його текстом: дату чи номер, хибні лише в заголовку таблиці, інакше ніде не видно.
-    if (a.list.length) b.headIssues = r.issues.filter((x) => /не збіга(?:є|ю)ться/u.test(x) && !a.issues.includes(x)).map((x) => ({ line: b.line, note: `у заголовку таблиці ${x}` }));
+    if (a.list.length) b.headIssues = r.issues.filter((x) => /не збіга(?:є|ю)ться/u.test(x) && !a.issues.includes(x));
   }
   // Назви акта в таблиці немає (у PDF акт часто названо лише в заголовку таблиці), а інструкції змінюють один акт —
   // таблиця стосується його. Затверджений документ — той, що в усіх інструкціях; якщо їх кілька — увесь текст акта.
@@ -201,7 +201,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
               : [...headLines(doc, scope), ...nodeLines(scope)];
             const textOf = (work) => ns.flatMap((n) => draft.line(n, work, b.wholeAct ? null : scope)).join('\n');
             b.result = compareBlock(b, textOf(new Map()), textOf(draft.work), { unapplied: a.unapplied });
-            if (b.headIssues?.length) b.result.notes = [...b.headIssues, ...(b.result.notes || [])];
+            if (b.headIssues?.length) b.result.notes = [{ line: b.line, note: `у заголовку таблиці ${b.headIssues.join('; ')}` }, ...(b.result.notes || [])];
           }
         }
       } catch (err) {
