@@ -1096,6 +1096,7 @@ test('старий текст, непрочитана частина посил�
       assert.match(issue, OUTDATED);
       assert.match(row, /статті 1: не вдалося перевірити; частину посилання не прочитано/);
       assert.match(line(project, /^- \*\*Не перевірено\*\*: .*порівняльна таблиця/), OUTDATED);
+      assert.match(line(changes.slice(changes.indexOf('Порівняльна таблиця')), /^ {2}не вдалося перевірити: /), OUTDATED);
       for (const out of [refs, changes, project]) assert.doesNotMatch(out, /за збереженим|Без змін|статті 1: є|можна застосувати —/, out);
     } else {
       assert.match(issue, MARK);
