@@ -285,7 +285,7 @@ function joinLists(pre) {
 }
 
 const NOT_LETTER_AFTER_NUM = /^[вузоіїйєяж]$/iu; // «пункту 2 у статті 5», «пункту 2 і статті 5» — не номер
-/** «Пункт у статті 5», «пункти з розділу II» — прийменник; «підпунктів а, б і в пункту 2», «пп. в п. 2» — літера: «в пункту» не кажуть. */
+/** «Пункт у статті 5», «пункти з розділу II» — прийменник; «підпунктів а, б і в пункту 2», «пп. в п. 2» — літера: «в пункту» не кажуть; «з,» з комою — теж. */
 const isPreposition = (letter, elemTok, nextTok) => /^[вуз]$/u.test(letter) && !abbrElem(elemTok, true)
   && !(letter !== 'з' && /^(?:(?:під)?(?:пункт|розділ)(?:у|ів)|абзац(?:у|ів)|статей)$/u.test(nextTok || ''));
 /** Номер, якого сервер не читає: «2а», «2/1», «1-ої», «першої-третьої», «а-в». Дата, рік («2020р.») — не номер. */
@@ -304,7 +304,7 @@ function isBareLetter(tokens, i, next) {
   while (k >= 0 && (CONNECT.has(tokens[k].t.toLowerCase()) || LETTER_TOKEN.test(tokens[k].t) || /^«/u.test(tokens[k].num?.num || ''))) k--;
   if (k < 0 || /[,;:)]$/u.test(tokens[k].t) || !isElemAt(tokens, k)) return false;
   const elem = elemName(tokens[k].t);
-  return /^(?:під)?пункт/iu.test(elem) && (!next?.elem || elemRank(next.elem) > elemRank(elem)) && !isPreposition(stripEdge(tokens[i].t), tokens[k].t, tokens[i + 1]?.t);
+  return /^(?:під)?пункт/iu.test(elem) && (!next?.elem || elemRank(next.elem) > elemRank(elem)) && !isPreposition(tokens[i].t, tokens[k].t, tokens[i + 1]?.t);
 }
 
 /**
@@ -323,7 +323,7 @@ function numbersBefore(tokens, end) {
     if (oddNumber(w)) odd = true;
     else if (/^\p{L}$/u.test(w) && k > 0 && isElemAt(tokens, k - 1)) {
       // «Цей пункт у статті 5», «зміни вносять у пункт, а статті 5 не чіпають» — слово, а не номер.
-      if (/[,;:)]$/u.test(prev) || isPreposition(w, prev, tokens[k + 1]?.t) || (/^[ій]$/u.test(w) && !abbrElem(prev, true))) return null;
+      if (/[,;:)]$/u.test(prev) || isPreposition(t, prev, tokens[k + 1]?.t) || (/^[ій]$/u.test(w) && !abbrElem(prev, true))) return null;
       odd = true;
     } else if (CONNECT.has(t.toLowerCase()) || RANGE_DASH.test(t)) continue;
     else if (/^\p{L}$/u.test(w) && ((tokens[k - 1]?.num && !NOT_LETTER_AFTER_NUM.test(w) && !/[,;)]$/u.test(prev)) || /^(?:\p{L},?|[ій]|та|[–—-])$/u.test(prev))) odd = true;
@@ -351,10 +351,14 @@ function unreadFrom(tokens, end, before) {
   let { k } = left;
   if (k < 0) {
     const cut = before.match(/[;,]\s*$/u);
-    // Після «;» номер із дужкою в новому рядку — нумерація самого тексту; після коми — лише перенесений рядок.
-    if (!cut || (cut[0][0] === ',' && !cut[0].includes('\n')) || (NUM_PAREN.test(tokens[0].t) && cut[0] !== ';')) return null;
+    if (!cut || (cut[0][0] === ',' && !cut[0].includes('\n'))) return null; // після коми — лише перенесений рядок
+    // «– пункту 5;» — новий рядок — «– статті 7 …», «пункту 5; та статті 7 …» — інше посилання: перелік триває, лише коли далі стоїть номер.
+    const first = tokens.slice(0, end).find((x) => !CONNECT.has(x.t.toLowerCase()));
+    if (!first || !(first.num || oddNumber(stripEdge(first.t)) || LETTER_TOKEN.test(first.t))) return null;
     const text = before.slice(Math.max(0, cut.index - 300), cut.index);
     const above = [...text.matchAll(TOKEN_DOTTED)].map((m) => new Token(m[0], m.index, true));
+    // «Пп. 1); 2) п. 3» — перелік; «1) … пунктом 3; 2) …», «2)» у новому рядку — нумерація самого тексту.
+    if (NUM_PAREN.test(first.t) && !(cut[0] === ';' && NUM_PAREN.test(above.at(-1)?.t || ''))) return null;
     const list = above.length ? numbersBefore(above, above.length) : null;
     const elem = list && list.k >= 0 && list.k < above.length - 1 && !/[,;:)]$/u.test(above[list.k].t) && elemName(above[list.k].t);
     return elem && !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && elemRank(elem) < elemRank(elemName(tokens[end]?.t || '') || 'статт')
