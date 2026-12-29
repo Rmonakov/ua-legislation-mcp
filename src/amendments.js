@@ -527,14 +527,14 @@ const BLOCK_HEAD = { test: (s) => BLOCK_HEAD_RE.test(s) && ACT_REQUISITES.test(s
 
 // Лапку нового тексту не закрито або вкладену закрито не там (#130, #272): наступна зміна починається з нового рядка — з елемента чи дієслова —
 // і в тому самому реченні каже, що зробити. Слів «такі зміни:» перед нею в новому тексті немає: інакше це текст, який сам вносить зміни.
-const NEXT_CHANGE = /^(?:\d{1,2}\s+){0,3}(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*|[а-щьюяєіїґ]\)\s+)?(?:(?:[ув]|після)\s+)?(?:\p{L}+\s+речення|(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|назв|слов[ао]|цифр|доповнити|викласти|виключити|замінити)\p{L}*)\s/iu;
+const NEXT_CHANGE = /^(?:\d{1,2}\s+){0,3}(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*|[а-щьюяєіїґ]\)\s+)?(?:(?:[ув]|після)\s+)?(?:\p{L}+\s+речення|(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|додат|назв|слов[ао]|цифр|доповнити|викласти|виключити|замінити)\p{L}*)\s/iu;
 const OWN_CHANGES = /(?:внести|вносяться|внесення)\s[\s\S]{0,600}?змін|такі\s+зміни\s*:/iu;
 const NOT_COMMAND = /(?<!\p{L})(?:мож(?:е|уть|на|ливо)|повин\p{L}+|має|мають|право|прав[аі]|необхідно|забороня\p{L}+|пропону\p{L}+|якщо|щоб)(?!\p{L})/iu;
 /**
  * Чи закінчено речення s перед новим рядком next: «…;», «….», «…»;». Сама закривна лапка — ще ні, якщо next продовжує зміну («слова «…»» / «замінити
  * словами …», «слова «…»» / «абзацу другого виключити»).
  */
-const endsBefore = (s, next) => /[;.][»”"“]?\s*$/u.test(s.slice(-8)) || (/[»”"“]\s*$/u.test(s.slice(-8)) && /^\S{1,5}[.)]\s|^[ув]\s|^(?:(?:під)?(?:пункт|розділ)и?|абзаци?|частину|статтю|главу)\s/iu.test(next));
+const endsBefore = (s, next) => /[;.][»”"“]?\s*$/u.test(s.slice(-8)) || (/[»”"“]\s*$/u.test(s.slice(-8)) && /^\S{1,5}[.)]\s|^[ув]\s|^(?:(?:під)?(?:пункт|розділ)и?|абзаци?|частину|статтю|главу|додаток)\s/iu.test(next));
 
 /**
  * Чи схожий рядок s на окрему зміну: «пункт 8 виключити;», «2) у пункті 9: слова … замінити словами …». Якщо перед ним (before) новий текст закрито
@@ -549,12 +549,24 @@ function saysChange(s, before) {
   return Boolean(m) && !NOT_COMMAND.test(said.slice(0, m.index));
 }
 
+/** Чи є в новому тексті після закритої лапки ще одна зміна: «…”; дописка 2) пункт 5 викласти в такій редакції: …». */
+function swallows(text) {
+  const { at } = quoteBalance(text, 1);
+  return at >= 0 && /^\s*[;.]/u.test(text.slice(at + 1)) && COMMAND.test(withoutQuoted(text.slice(at + 1))) && !OWN_CHANGES.test(text.slice(0, at));
+}
+
+/** Кінець рядка j (t) з початком наступного: «частину восьму доповнити новими абзацами другим» / «– четвертим такого змісту:» — одна зміна. */
+function withNext(lines, j, t) {
+  const more = /[\p{L}\d,–-]$/u.test(t) ? lines.slice(j + 1, j + 4).find((l) => l.t.trim()) : null;
+  return more ? `${t} ${more.t.trim()}` : t;
+}
+
 /** Рядок j — уже наступна зміна, а не продовження нового тексту text. Заголовок «у пункті 9:» — якщо зміна одразу під ним. */
 function nextChangeAt(lines, j, text) {
   const t = lines[j].t.trim();
   if (!NEXT_CHANGE.test(t) || !endsBefore(text, t)) return false;
   const head = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu.test(t) ? lines.slice(j + 1, j + 4).find((l) => l.t.trim()) : null;
-  return (saysChange(t, text) || Boolean(head && saysChange(head.t.trim(), t))) && !OWN_CHANGES.test(text);
+  return (saysChange(withNext(lines, j, t), text) || Boolean(head && saysChange(head.t.trim(), t))) && !OWN_CHANGES.test(text);
 }
 
 /**
@@ -1526,6 +1538,11 @@ function missedNotes(out, src) {
       status: x.block ? 'unrecognized' : 'unsupported', reason: x.block ? MISSED_BLOCK_REASON : MISSED_REASON,
     });
   }
+  for (const x of out) {
+    const before = x.renumber && out.find((y) => y.n === x.renumber.after);
+    const between = before && out.find((y) => y.missed && y.line >= before.line && y.line <= x.line);
+    if (between) x.renumber.missed = between.line;
+  }
 }
 
 /**
@@ -1610,11 +1627,22 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     }
   }
 
-  // «… щомісяця.» / «у пункті 3: …»: підготовка тексту зшила рядки, бо лапку не закрито, — наступну зміну повертаємо на окремий рядок.
+  // «… щомісяця.» / «у пункті 3: …»: підготовка тексту зшила рядки, бо лапку не закрито чи наступна зміна — з малої літери: повертаємо її на
+  // окремий рядок. Коли новий текст («…»;») перед нею закрито, досить того, що вона починається як зміна: інакше вона стала б частиною цього тексту.
+  const closed = (t) => {
+    const text = t.replace(/^\s*[«„“"]/u, '');
+    const { at } = quoteBalance(text, 1); // лапку відкрито на початку рядка чи в рядках вище
+    return at >= 0 && /^[\s;.,]*[;.][\s;.,]*$/u.test(text.slice(at + 1));
+  };
   for (let li = lines.length - 1; li >= 0; li--) {
     const { t, at } = lines[li];
     const cuts = [];
-    for (let k = t.indexOf(' '); k > 0; k = t.indexOf(' ', k + 1)) if (/[\r\n\f]/.test(src[map[at + k]]) && endsBefore(t.slice(Math.max(0, k - 8), k), t.slice(k + 1, k + 40)) && saysChange(t.slice(k + 1, k + 3001), t.slice(Math.max(0, k - 8), k))) cuts.push(k);
+    for (let k = t.indexOf(' '); k > 0; k = t.indexOf(' ', k + 1)) {
+      if (!/[\r\n\f]/.test(src[map[at + k]])) continue;
+      const before = t.slice(Math.max(0, k - 8), k);
+      const next = withNext(lines, li, t.slice(k + 1)).slice(0, 3000);
+      if ((endsBefore(before, next) && saysChange(next, before)) || (NEXT_CHANGE.test(next) && closed(t.slice((cuts.at(-1) ?? -1) + 1, k)))) cuts.push(k);
+    }
     if (cuts.length) lines.splice(li, 1, ...[-1, ...cuts].map((k, i) => ({ t: t.slice(k + 1, cuts[i]), at: at + k + 1 })));
   }
   // «Внести зміну до пункту 18 Порядку …, доповнивши його після абзацу четвертого …» — звичайним записом (gerundLines).
@@ -2511,6 +2539,12 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         ins.status = 'unrecognized';
         ins.reason = 'немає тексту нового елемента';
       }
+      if (ins.op === 'insert_element') nameNew(ins);
+    }
+    // Новий текст закрито, а далі в ньому ще одна зміна («…»; (дописка) 2) пункт 5 викласти …»): де він кінчається, не видно.
+    if (ins.status === 'parsed' && ins.content?.some(swallows)) {
+      ins.status = 'unrecognized';
+      ins.reason = 'не видно, де закінчується новий текст: після закритих лапок у ньому є ще одна зміна — перевірте вручну';
     }
   }
   // PDF ставить надрядковий номер окремим рядком над інструкцією: «1» / «8. В абзаці шостому … пункту 48 …» (пункт 48¹).
@@ -3216,20 +3250,52 @@ function ownLines(node) {
 /** Стаття з нумерованими частинами: її абзаци рахуємо лише підряд по всіх частинах (wholeLines), перші рядки частин — не її абзаци. */
 const partedArticle = (node) => node.type === 'article' && !node.own.length && node.children.some((c) => c.type === 'para' && c.rawNum != null);
 
+/**
+ * Один текст у лапках на кілька абзаців: ділимо за рядками; якщо не сходиться — ще й за «;» (перелік в одному рядку) або лише за рядками, що
+ * закінчуються розділовим знаком (PDF переносить довгий абзац на кілька рядків).
+ */
+function contentWays(text) {
+  const clean = (xs) => xs.map((x) => x.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
+  return [clean(text.split(/\n/)), clean(text.split(/(?<=;)\s+|\n/)), clean(text.split(/(?<=[.;:!?»”])\s*\n/))];
+}
+
 /** Ділить один текст у лапках на кілька абзаців («…; …;» або рядки). */
 function splitContents(contents, count) {
-  if (contents.length === 1 && count > 1) {
-    // Один текст у лапках на кілька абзаців: ділимо за рядками; якщо не сходиться — ще й за «;» (перелік в одному рядку)
-    // або лише за рядками, що закінчуються розділовим знаком (PDF переносить довгий абзац на кілька рядків).
-    const clean = (xs) => xs.map((x) => x.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
-    const ways = [
-      clean(contents[0].split(/\n/)),
-      clean(contents[0].split(/(?<=;)\s+|\n/)),
-      clean(contents[0].split(/(?<=[.;:!?»”])\s*\n/)),
-    ];
-    return ways.find((w) => w.length === count) || ways[1];
+  if (contents.length !== 1 || count < 2) return contents;
+  const ways = contentWays(contents[0]);
+  return ways.find((w) => w.length === count) || ways[1];
+}
+
+/**
+ * «Доповнити новими абзацами такого змісту: …», «доповнити новим підпунктом такого змісту: «3) …»»: кількості чи номерів у самій зміні не названо
+ * (#272). Беремо їх із нового тексту: абзаци — рядки, що закінчуються розділовим знаком (countUnsure: PDF міг і зшити їх), номери — з початку рядків.
+ */
+function nameNew(ins) {
+  const it = ins.insert;
+  const texts = ins.content || [];
+  if (!it || it.nums.length || !texts.length) return;
+  if (it.type === 'subpara') {
+    if (it.count < 2) return;
+    const [, byMark, rows] = texts.length === 1 ? contentWays(texts[0]) : [null, null, texts];
+    const n = rows.length > 1 ? rows.length : byMark.length;
+    if (n > 2) Object.assign(it, { count: n, countUnsure: true });
+    return;
   }
-  return contents;
+  const mark = { article: /^Стаття\s+\S+\s?\./u, para: /^\d\S*\s?\./u, point: /^\d\S*\s?[.)]/u, subpoint: /^\d\S*\s?[.)]/u }[it.type];
+  if (!mark) return;
+  const next = (num) => { const m = String(num).match(/^(.*?)(\d+)$/u); return `${m[1]}${Number(m[2]) + 1}`; };
+  const first = String(texts[0]).trim();
+  const style = first.match(mark)?.[0].slice(-1);
+  const nums = [];
+  for (const line of texts.join('\n').split('\n').map((x) => x.trim())) {
+    const p = mark.test(line) && line.match(mark)[0].slice(-1) === style ? parseTargets(`${NOM[it.type]} ${leadingNum(line)}`) : null;
+    const num = p?.ok && p.list.length === 1 && p.list[0].length === 1 ? p.list[0][0].num : null;
+    if (!nums.length && !num) return;
+    if (!nums.length || num === next(nums.at(-1))) nums.push(num);
+  }
+  // «Новим пунктом: «5. … 6. …»», «новими пунктами: «5. …»» — скільки їх насправді, не видно.
+  if ((it.count > 1) !== (nums.length > 1)) return;
+  Object.assign(it, { nums, count: nums.length, numsFromText: true });
 }
 
 /**
@@ -3421,7 +3487,12 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   if (ins.status === 'unsupported') return result(ins, 'unsupported', { problems: [ins.reason] });
   if (ins.status !== 'parsed') return result(ins, 'unrecognized', { problems: [ins.reason || 'інструкцію не розпізнано'] });
   if (ins.op === 'renumber') return result(ins, 'unrecognized', { problems: ['перенумерація перевіряється разом із попередньою зміною (applyAll)'] });
-  if (ins.op === 'insert_element') return applyInsert(doc, ins, draft, renumber);
+  if (ins.op === 'insert_element') {
+    const r = applyInsert(doc, ins, draft, renumber);
+    // Номера в самій зміні не названо, його взято з нового тексту (nameNew): не підійшов — ще не помилка проєкту.
+    if (!ins.insert.numsFromText || r.status !== 'numbering') return r;
+    return { ...r, status: 'unrecognized', label: STATUS_LABEL.unrecognized, problems: [...r.problems, `номер «${ins.insert.nums.map(displayNum).join(', ')}» узято з тексту нового елемента, у самій зміні його не названо, — перевірте вручну`] };
+  }
   if (ins.op === 'replace_elements') return applyReplaceElements(doc, ins, draft);
 
   const loc = at || find(doc, ins, ins.target);
@@ -3951,6 +4022,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (ins.insert.afterMoved && !afterNumbered) return result(ins, 'unrecognized', { ...base, problems: [afterMovedText(ins.insert)] });
   if (afterNumbered) return insertAfterNumbered(doc, ins, parent, draft, { base, contents, done });
   if (type === 'subpara') {
+    const unsure = ins.insert.countUnsure ? { countUnsure: true } : {};
     const own = after && whole && partedArticle(parent) ? [] : ownLines(parent);
     const total = own.length;
     let pos = total;
@@ -3974,7 +4046,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
       if (byWhole) {
         const at = plainInt(a.num);
         if (nums.some((x, k) => Number(x) !== at + 1 + k)) return result(ins, 'numbering', { ...base, problems: [`після абзацу ${at} нові абзаци мали б мати номери ${span(at + 1, at + nums.length)}, а в тексті змін — ${nums.join(', ')}`] });
-        return done({ kind: 'after', line: byWhole.n, add: contents }, { type, parent, pos: at, count, total: whole.length });
+        return done({ kind: 'after', line: byWhole.n, add: contents }, { type, parent, pos: at, count, total: whole.length, ...unsure });
       }
       if (a.type !== 'subpara' || !plainInt(a.num) || Number(a.num) > total) {
         const nested = a.type === 'subpara' && plainInt(a.num) && parent.dotted && dottedDescendants(parent).length ? nestedSubparaText(doc, parent, Number(a.num)) : null;
@@ -4010,7 +4082,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
     const edit = pos < total ? { kind: 'before', line: own[pos].n, add: contents } : { kind: 'after', line: all[all.length - 1], add: contents };
     if (edit.line == null) return result(ins, 'unrecognized', { ...base, problems: ['не вдалося визначити місце вставки'] });
     const notes = pos === total ? goneTailNote(parent, 'новий абзац сервер ставить перед рядком, що стоїть після цього елемента') : [];
-    return { ...done(edit, { type, parent, pos, count, total }), problems: notes };
+    return { ...done(edit, { type, parent, pos, count, total, ...unsure }), problems: notes };
   }
 
   // «Статтю 38 доповнити частиною такого змісту: «…»» у статті без нумерованих частин: номерів частин у тексті немає,
@@ -4243,7 +4315,7 @@ function insertAfterNumbered(doc, ins, parent, draft, { base, contents, done }) 
   if (nums.length && ![total, withRows.length, own].some((n) => nums.every((x, k) => Number(x) === n + 1 + k))) {
     return result(ins, 'numbering', { ...base, problems: [`у «${base.path}» абзаців: ${total}${withRows.length > total ? ` (разом із рядками пунктів — ${withRows.length})` : ''}; новий абзац після ${name} мав би мати номер ${span(total + 1, total + nums.length)}, а в тексті змін — ${nums.join(', ')}`] });
   }
-  const r = done({ kind: 'after', line: end, add: contents }, { type, parent, pos: total, count, total });
+  const r = done({ kind: 'after', line: end, add: contents }, { type, parent, pos: total, count, total, ...(ins.insert.countUnsure ? { countUnsure: true } : {}) });
   return { ...r, problems: goneTailNote(parent, 'новий абзац сервер ставить перед рядком, що стоїть після цього елемента') };
 }
 
@@ -5081,7 +5153,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if ((!r.ok && !unsureOk && !((r.wholeCount || r.partsCount) && ins.op === 'insert_element')) || !r.info) continue;
     if (renumbered.has(ins.n)) continue;
     if (ins.op === 'insert_element' && r.info.type === 'subpara' && r.info.pos < r.info.total) {
-      r.problems.push(`${r.wholeCount ? 'за цією лічбою ' : ''}після вставки абзаци ${span(r.info.pos + 1, r.info.total)} стають ${span(r.info.pos + 1 + r.info.count, r.info.total + r.info.count)}, але в тексті змін про це не сказано`);
+      const shift = r.info.countUnsure ? 'змінять номери' : `стають ${span(r.info.pos + 1 + r.info.count, r.info.total + r.info.count)}`;
+      r.problems.push(`${r.wholeCount ? 'за цією лічбою ' : ''}після вставки абзаци ${span(r.info.pos + 1, r.info.total)} ${shift}, але в тексті змін про це не сказано`);
     }
     if (ins.op === 'replace_elements' && r.info.replaced) {
       const { from, to } = r.info.replaced;
@@ -5183,6 +5256,13 @@ const unsureNums = (parent) => unsureLetters(parent).filter((x) => /^\d+$/.test(
 
 /** «… вважати відповідно …» — чи збігається з тим, що дає попередня вставка чи виключення. renumbers — номери змін, після яких є перенумерація. */
 function checkRenumber(ins, byN, renumbers = []) {
+  const r = compareRenumber(ins, byN, renumbers);
+  // Перед перенумерацією є зміна, якої сервер не розібрав (missedNotes): зсув міг бути від неї. Різна кількість номерів — помилка й так.
+  if (r.status !== 'numbering' || !ins.renumber.missed || ins.renumber.from.length !== ins.renumber.to.length) return r;
+  return { ...r, status: 'unrecognized', label: STATUS_LABEL.unrecognized, problems: [...r.problems, `але перед перенумерацією є рядок ${ins.renumber.missed}, якого сервер не розібрав, — перевірте нумерацію вручну`] };
+}
+
+function compareRenumber(ins, byN, renumbers) {
   const from = ins.renumber.from.map((x) => x[x.length - 1]);
   const to = ins.renumber.to.map((x) => x[x.length - 1]);
   // «підпункти 4–13 вважати підпунктами 5–15»: помилка видна й без тексту акта.
