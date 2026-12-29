@@ -2783,9 +2783,25 @@ function siblingsBetween(a, b) {
   return from >= 0 && to > from ? all.slice(from, to + 1) : null;
 }
 
+/** Номери, яких бракує між сусідніми елементами проміжку: 41-2, 41-4 → 41-3; 41-1, 43 → 42; II, IV → III. Чи було 41-1 між 41 і 42, не видно — мовчимо. */
+function skippedNumbers(from, to) {
+  const pair = (num) => {
+    const [n, sup] = [containerValue(String(num).split('-')[0]), Number(String(num).split('-')[1] ?? 0)];
+    return n && Number.isInteger(sup) ? [n, sup] : null;
+  };
+  const [p, q] = [pair(from), pair(to)];
+  if (!p || !q) return [];
+  const roman = /^\p{L}/u.test(from) && /^\p{L}/u.test(to);
+  const out = [];
+  for (let n = p[0] + 1; n < q[0] + (q[1] ? 1 : 0) && out.length < 30; n++) out.push(roman ? toRoman(n) : String(n));
+  for (let s = p[0] === q[0] ? p[1] + 1 : 1; s < q[1] && out.length < 30; s++) out.push(`${q[0]}-${s}`);
+  return out;
+}
+const toRoman = (n) => ['', 'X', 'XX', 'XXX', 'XL', 'L', 'LX', 'LXX', 'LXXX', 'XC'][Math.floor(n / 10) % 10] + ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX'][n % 10];
+
 /**
  * Посилання з проміжком → окремі: «підпунктів «а» – «в» пункту 2» → «а», «б», «в» — рівно ті, що стоять у переліку самого акта («а-1» теж). Літери, які в
- * переліках часто пропускають («ґ», «є», «і», «ї», «й», «ь», «щ»), якщо їх немає, не згадуємо; іншої немає — error: могли виключити, тож не «немає».
+ * переліках часто пропускають («ґ», «є», «і», «ї», «й», «ь», «щ»), якщо їх немає, не згадуємо; іншої літери чи номера немає — error: могли виключити, тож не «немає».
  * Перелік не видно (краю немає, неоднозначно) — самі краї, а решта — error. Посилання без проміжку — саме воно.
  * @returns {Array<{ref: string, error?: string}>}
  */
@@ -2804,7 +2820,9 @@ export function rangeRefs(doc, ref, { title = null } = {}) {
     for (const [k, node] of nodes.entries()) {
       if (!k) continue;
       const [from, to] = [nodes[k - 1].num, node.num];
-      for (const c of letters ? skippedLetters(from, to) : []) out.push({ num: `«${c}»`, error: `у переліку акта між «${from}» і «${to}» літери «${c}» немає — можливо, її виключено. Звірте з офіційним текстом.` });
+      const say = (error) => `${error}. Звірте з офіційним текстом.`;
+      if (letters) for (const c of skippedLetters(from, to)) out.push({ num: `«${c}»`, error: say(`у переліку акта між «${from}» і «${to}» літери «${c}» немає — можливо, її виключено`) });
+      else for (const c of skippedNumbers(from, to)) out.push({ num: c, error: say(`в акті між ${from} і ${to} номера ${c} немає — можливо, елемент виключено`) });
       out.push({ num: k === nodes.length - 1 ? b : named(node.num) });
     }
   } else {
