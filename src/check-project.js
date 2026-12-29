@@ -11,9 +11,9 @@ import { fmtDate, siteLink } from './format.js';
 import { titleKey } from './index-store.js';
 import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
-import { stopsPortal } from './rada-client.js';
+import { stopOf } from './rada-client.js';
 import { refusalReason } from './portal-pause.js';
-import { Copies, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, savedWord, staleMark } from './saved-copy.js';
 import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
@@ -47,7 +47,7 @@ export const REPORT_FIELDS = {
   // check_references: цитата
   quote: {
     status: 'розділ', where: '«є в іншому місці»', short: '«такого виразу немає»', forms: '«Цитати збігаються не в усіх словах»', exact: '«крім форм слів»', diff: '«У проєкті … Офіційно …»', needOld: '—',
-    oldSkipped: '«повторіть перевірку»', oldError: '«попередню редакцію отримати не вдалося»', oldEdition: '«був у редакції від …»', oldMatch: '«крім форм слів»', changedIn: '«його змінено …»', reason: '«не звірив»',
+    oldSkipped: '«повторіть перевірку»', oldError: '«попередню редакцію отримати не вдалося»', oldEdition: '«був у редакції від …»', oldMatch: '«крім форм слів»', oldStale: '«за збереженим текстом від …»', changedIn: '«його змінено …»', reason: '«не звірив»',
   },
   refAct: {
     nreg: '—', doc: '—', rows: '—', needsText: '—', summary: 'стан, назва, майбутні редакції', edition: '«За якими текстами перевірено»',
@@ -64,7 +64,7 @@ export const REPORT_FIELDS = {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
     structure: '—', results: 'зміни', future: '«Майбутня редакція»', error: '«Не перевірено»', unapplied: '«нову редакцію до змін, яких сервер не вніс, не звірено»',
   },
-  future: { edition: '—', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', more: '«є ще пізніші редакції»' },
+  future: { edition: '—', outdated: '«збережений текст цієї редакції застарів»', label: 'заголовок пункту', changed: '«змінюється»', missing: '«у ній уже немає»', unparsed: '«не вдалося порівняти»', error: '«не встигли / не вдалося порівняти»', stale: '«у збереженому тексті така сама»', more: '«є ще пізніші редакції»' },
   tableBlock: { checked: '«збігаються X з Y»', matched: '«збігаються X з Y»', items: 'рядки таблиці', noColumns: '«звірка приблизна»' },
   tableItem: { line: 'рядок', side: 'колонка', text: 'приклад', against: '«Після змін» / «Офіційно»', status: '«не збігаються», «не зіставлено», «не звірено»', official: 'приклад', fragment: 'приклад' },
   // Верхній рівень трьох відповідей — як їх повертає перевірка і як бачать програми (reportView).
@@ -75,7 +75,7 @@ export const REPORT_FIELDS = {
     summaryText: '— (довідка окремого інструмента)', date: 'дата редакцій', mentions: '—', acts: '—', checkedActs: '—', items: 'згадки', unresolved: '«не розпізнав»', selfRefs: '«посилання на сам проєкт»', drafts: '«згадки інших проєктів»',
     euActs: '«Акти ЄС»', future: '«Майбутня редакція»', quotes: 'цитати', skipped: '«Не перевірено»', indexDate: '«станом на …»', summary: '— (лічильники тих самих записів)',
   },
-  amendments: { date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
+  amendments: { stopReason: '«ліміт порталу»', date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
   amendmentsView: {
     date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', placeWarnings: '«не певен, що це те місце» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
     unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', copies: 'перший рядок і позначки «за збереженою копією»',
@@ -121,9 +121,12 @@ function meter(client) {
       m.fetched++;
     }
     try {
-      return await call();
+      const got = await call();
+      if (got.stale?.stop) m.stop = got.stale.stop; // свіжого тексту портал не дав і далі питати його не слід, хоч старий текст і є
+      return got;
     } catch (err) {
-      if (stopsPortal(err)) m.stop = err;
+      const stop = stopOf(err);
+      if (stop) m.stop = stop;
       else if (err?.kind === 'rate_limited') m.paused = err;
       m.errors.set(String(err?.message || err), err);
       throw err;
@@ -506,7 +509,9 @@ export function projectView(res) {
     const all = uniq(nregs.filter(Boolean));
     const from = all.filter(copyOf);
     if (!from.length) return '';
-    const days = uniq(from.map((n) => copyWords(copyOf(n)))).map((w, k) => (k ? w.replace(/^.* (?=\S+$)/u, '') : w)).join(', ');
+    const words = uniq(from.map((n) => copyWords(copyOf(n))));
+    const head = (w) => w.replace(/\S+$/u, '');
+    const days = words.map((w, k) => (k && head(w) === head(words[0]) ? w.slice(head(w).length) : w)).join(', '); // «… від 22.12.2026, 23.12.2026»
     return from.length === all.length ? days : `з них ${days}: ${firstOf(from.map((n) => actIn(n, 0, 60)))}`;
   };
   const mark = (nregs) => byCopy(nregs).replace(/^(?=з них)/u, '; ').replace(/^(?=за )/u, ' — ');
@@ -645,22 +650,27 @@ export function projectView(res) {
     });
     return noDot(t);
   };
+  /** Збережений текст застарів за карткою: причину, годину й посилання вже названо в самому повідомленні. */
+  const outdated = (message) => Boolean(res.errors.get(String(message))?.outdated);
   /** Причина помилки порталу — словами для людини. */
   const portalReason = (message) => {
     const err = res.errors.get(String(message)) || (res.stop && res.stop.message === message ? res.stop : null);
     // Збережена копія є, але відомо, що вона застаріла (чи звірити її нема з чим), — причина вже названа словами, з посиланням.
-    if (err?.conflict || err?.noCopy === 'unchecked') return low(noDot(message));
+    if (err?.conflict || err?.noCopy === 'unchecked' || err?.outdated) return low(noDot(message));
     if (isOutage(err) && err.noCopy === 'text') return 'портал Ради не відповідає, а збереженого тексту цієї редакції на сервері немає; повторіть перевірку пізніше';
     if (isOutage(err) && err.noCopy === 'card') return 'портал Ради не відповідає, а збереженої копії на сервері немає; повторіть перевірку пізніше';
     if (err?.kind === 'daily_limit') return 'на сьогодні вичерпано ліміт запитів до порталу Ради; повторіть перевірку завтра';
     if (err?.kind === 'key_quota') return 'вичерпано вашу добову квоту звернень до порталу Ради; повторіть перевірку завтра або зверніться до адміністратора сервера';
     if (err?.kind === 'rate_limited') return refusalReason(err.pause ?? {});
-    if (err?.status === 403) return 'портал Ради тимчасово не дає доступу; повторіть перевірку за кілька хвилин';
+    if (err?.status === 403) return 'портал Ради тимчасово не дає доступу; повторіть перевірку пізніше';
     if (err?.kind === 'not_found') return 'на порталі Ради немає картки або тексту цієї редакції';
     if (err?.kind === 'network') return 'портал Ради не відповів; повторіть перевірку пізніше';
     if (err?.kind) return 'портал Ради відповів помилкою; повторіть перевірку пізніше';
     return human(message);
   };
+
+  /** Чому цитати не звірено з попередньою редакцією — після крапки. */
+  const noOld = (message) => `. Попередню редакцію отримати не вдалося${outdated(message) ? `: ${portalReason(message)}` : ''}`;
 
   // ── Чого немає: «після пункту 6 іде пункт 8», «остання — 24» ──
   const missing = (error, c, own = null) => {
@@ -1040,7 +1050,11 @@ export function projectView(res) {
         put(mine.filter((c) => f.changed.includes(c.r.eId)), 'змінюється');
         put(mine.filter((c) => f.missing.includes(c.r.eId)), 'у ній уже немає');
         const bad = f.error && !f.unparsed.length;
-        put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
+        // Старий текст (stale): «не змінюється» за ним — ще не перевірено, тож так і кажемо про кожну зміну.
+        if (f.stale) {
+          put(mine.filter((c) => f.unparsed.includes(c.r.eId) || !c.r.eId), 'не вдалося порівняти');
+          put(mine.filter((c) => !hit.has(c.n)), 'у збереженому тексті така сама, а свіжого сервер не отримав');
+        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
         put(rest, 'не порівняно, бо сервер не розібрав зміни або не знайшов елемента');
       }
       const unknown = unknownNote('future', f);
@@ -1094,13 +1108,19 @@ export function projectView(res) {
     } else {
       head = external ? `знайдені названо вище, але перелік може бути неповним` : l.eligible ? 'у переглянутому немає, але перелік може бути неповним' : "в офіційному переліку зв'язків таких актів не вказано, але перелік може бути неповним";
       if (l.eligible) details.push(`переглянуто ${l.reviewed.length} з ${ofActs(l.eligible)}`);
-      const old = l.reviewed.filter((r) => r.copy).length;
+      const old = l.reviewed.filter((r) => cardCopy(r.copy)).length;
       if (old) details.push(`за збереженими копіями — ${old}, їхніх новіших редакцій сервер не бачив`);
+      const oldTexts = l.reviewed.filter((r) => r.copy && !cardCopy(r.copy)).length;
+      if (oldTexts) details.push(`за збереженим раніше текстом — ${oldTexts}, свіжого сервер не отримав`);
       if (l.notReviewedTime) details.push(`не встигли — ${l.notReviewedTime}, повторіть перевірку`);
       const limited = l.errors.filter((x) => x.message === res.stop?.message);
       if (l.notReviewedStopped + limited.length) details.push(`${res.stop?.kind === 'rate_limited' ? 'портал не віддав' : 'не отримано через ліміт порталу'} — ${l.notReviewedStopped + limited.length}`);
       if (l.overLimit.length) details.push(`понад межу перегляду — ${l.overLimit.length}, перевірте їх вручну: ${firstOf(l.overLimit.map((d) => actIn(d.nreg, 0, 60)), 3, ', ')}`);
-      if (l.errors.length > limited.length) details.push(`не вдалося отримати: ${firstOf(l.errors.filter((x) => !limited.includes(x)).map((x) => actIn(x.nreg, 0, 60)), 3, ', ')}`);
+      const failed = l.errors.filter((x) => !limited.includes(x));
+      const lost = failed.filter((x) => !outdated(x.message));
+      if (lost.length) details.push(`не вдалося отримати: ${firstOf(lost.map((x) => actIn(x.nreg, 0, 60)), 3, ', ')}`);
+      const aged = failed.filter((x) => outdated(x.message));
+      if (aged.length) details.push(`не перевірено: ${firstOf(aged.map((x) => `${actIn(x.nreg, 0, 60)} — ${portalReason(x.message)}`), 3, '; ')}`);
       if (l.notInIndex) details.push(`нових актів, яких сервер ще не знає, — ${l.notInIndex}`);
       if (date && l.reviewed.length) details.push('ці акти — у поточних редакціях, а не на дату');
       if (l.inactive) details.push(`нечинних, яких не переглядали, — ${l.inactive}`);
@@ -1378,20 +1398,20 @@ export function projectView(res) {
     }
     const at = q.targetLabels?.length ? q.targetLabels.map((x) => describe(pathSteps(x).steps, 'loc') || x).join(', ') : '';
     const place = at ? `${at.startsWith('а') ? 'В' : 'У'} ${at}` : 'В акті';
-    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? '. Попередню редакцію отримати не вдалося' : '';
+    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? noOld(r.oldError) : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
     const there = describe(pathSteps(r.where).steps) || r.where;
     const forms = ' (там збігаються не всі форми слів)';
     const say = {
       diff: () => [`У проєкті: «${inner(r.diff.quote)}». Офіційно: «${inner(r.diff.official)}»`, 'Виправити цитату за офіційним текстом'],
       elsewhere: () => [`${place} такого тексту немає, він є в іншому місці: ${there}${r.exact === false ? forms : ''}`, 'Виправити номер елемента'],
-      old: () => [`У чинній редакції інакше: такий текст був у редакції від ${fmtDate(r.oldEdition)} (шукали в усьому акті${r.oldMatch === 'forms' ? '; збігаються не всі форми слів' : ''})${r.changedIn ? `, його змінено ${fmtDate(r.changedIn.date)}` : ''}`, 'Оновити цитату за чинною редакцією'],
+      old: () => [`У чинній редакції інакше: такий текст був у редакції від ${fmtDate(r.oldEdition)} (шукали в усьому акті${r.oldMatch === 'forms' ? '; збігаються не всі форми слів' : ''})${r.changedIn ? `, його змінено ${fmtDate(r.changedIn.date)}` : ''}${staleMark(r.oldStale)}`, 'Оновити цитату за чинною редакцією'],
       absent: () => [`${place} такого ${r.short ? 'виразу' : 'тексту'} немає`, 'Звірити цитату з офіційним текстом'],
     }[r.status];
     const [wrong, todo] = unknown || !say ? [unknown || `сервер позначив її «${v.label || r.status}»`, null] : say();
     // Лічба абзаців непевна: «такого тексту немає» — лише за лічбою сервера, тож помилкою цього не називаємо.
     const shaky = q.row?.elements?.find((e) => e.found && e.countNote);
     if (!todo || shaky) {
-      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${later}${shaky ? `. Але лічба ${['parts', 'note'].includes(shaky.count?.kind) ? 'частин' : 'абзаців'} тут непевна (${shaky.count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про ${['parts', 'note'].includes(shaky.count?.kind) ? 'іншу частину' : 'інший абзац'}` : ''}` });
+      doubtfulQuotes.push({ q, v, why: `${todo ? low(wrong) : wrong}${shaky ? `. Але лічба ${['parts', 'note'].includes(shaky.count?.kind) ? 'частин' : 'абзаців'} тут непевна (${shaky.count?.short || 'перед ним є виключені абзаци'}) — можливо, йдеться про ${['parts', 'note'].includes(shaky.count?.kind) ? 'іншу частину' : 'інший абзац'}` : ''}`, later });
       return;
     }
     addFix({ group: GROUP.reference, lines: [q.line], acts: [v.nreg].filter(Boolean), quotes: [v.quote], where: `${label(q.line) ? `${label(q.line)}, ` : ''}рядок ${q.line}: цитата ${inQuotes(v.quote, 100)}`, wrong: `${wrong}${later}`, todo });
@@ -1400,7 +1420,7 @@ export function projectView(res) {
   if (doubtfulQuotes.length) {
     addSelf({
       kind: 'quotes', lines: uniq(doubtfulQuotes.map((x) => x.q.line)), acts: uniq(doubtfulQuotes.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, про які сервер не певен',
-      text: listed(doubtfulQuotes, ({ q, v, why }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${noDot(short(why, 360))}`, (x) => x.q.line),
+      text: listed(doubtfulQuotes, ({ q, v, why, later }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${noDot(short(why, 360))}${later}`, (x) => x.q.line),
     });
   }
 
@@ -1499,7 +1519,7 @@ export function projectView(res) {
   if (loose.length) {
     addSelf({
       kind: 'quotes', lines: uniq(loose.map((x) => x.q.line)), acts: uniq(loose.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, які сервер не звірив',
-      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? '. Попередню редакцію отримати не вдалося' : ''}`, (x) => x.q.line),
+      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? noOld(q.result.oldError) : q.result.oldStale ? `. Попередню редакцію звірено${staleMark(q.result.oldStale)}` : ''}`, (x) => x.q.line),
     });
   }
   // Стан акта, який не означає ні «чинний», ні «втратив чинність».
@@ -1826,7 +1846,7 @@ export function projectText(v) {
   } else {
     const all = c.total + c.missed;
     const third = all ? `без зауважень — ${changesWord(c.clean)} з ${all}` : 'змін до інших актів сервер не впізнав';
-    const saved = v.copies?.acts ? `; актів за збереженою копією — ${v.copies.acts}` : '';
+    const saved = v.copies?.acts ? `; актів ${savedWord(v.copies.line)} — ${v.copies.acts}` : '';
     out.push(!c.fix && !c.self && !v.incomplete.length ? `**Перевірка проєкту: зауважень у сервера немає; ${third}${saved}**` : `**Перевірка проєкту: виправити — ${c.fix}, перевірити самостійно — ${c.self}, ${third}${saved}**`);
   }
   if (c.unparsed + c.missed > 1) out.push('', `Сервер не розібрав ${changesWord(c.unparsed + c.missed).replace(/ зміна$/u, ' зміну')} із ${c.total + c.missed} — їх перевіряє людина.`);

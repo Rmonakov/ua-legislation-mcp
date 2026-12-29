@@ -182,6 +182,12 @@ export const refusalMessage = (p) => [
   ...(p.others ? [`Картки актів і переліки сервер знову проситиме з ${clock(p.others)} (за Києвом).`] : []),
 ].join(' ');
 
+/** Коли сервер сам знову проситиме перелік, який не завантажився (doc.txt, links.csv): після невдачі — не частіше ніж раз на пів години. */
+export const nextTry = (retryAt) => `Сервер знову проситиме цей перелік не раніше ${clock(retryAt)} (за Києвом).`;
+
+/** Те саме про свіжий текст редакції — частиною речення; null — добовий ліміт чи квота: до завтра. */
+export const nextText = (retryAt) => (retryAt ? `сервер знову проситиме його не раніше ${clock(retryAt)} (за Києвом)` : 'знову просити його сервер зможе завтра');
+
 /**
  * Те саме про відмову, через яку немає переліку (doc.txt, links.csv) й досі: годин, що вже минули, не називаємо. retryAt — коли сервер сам
  * знову його проситиме (великих файлів після відмови — не частіше ніж раз на пів години); кажемо, якщо це пізніше, ніж назвав портал.
@@ -189,7 +195,7 @@ export const refusalMessage = (p) => [
 export function earlierRefusal(p, retryAt = 0, now = Date.now()) {
   const past = p.until <= now;
   const text = p.named && past ? `Портал Ради ${refuses(p)}.` : refusalMessage({ ...p, others: p.others > now ? p.others : null });
-  return retryAt > Math.max(now, p.until) ? `${text} Сервер знову проситиме цей перелік не раніше ${clock(retryAt)} (за Києвом).` : text;
+  return retryAt > Math.max(now, p.until) ? `${text} ${nextTry(retryAt)}` : text;
 }
 
 /** Те саме частиною речення — для звіту check_project. */
