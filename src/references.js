@@ -1933,8 +1933,9 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
     // «Закон України про вигадані пасіки (далі – Закон)»: акт у реченні названо, а розпізнати його сервер не зміг. «Проєкт Закону … (далі – Закон)» — ні.
     const unknown = () => {
       const s = text.slice(Math.max(0, a.defStart - 400), a.defStart).split(/\n|[.;]\s+(?=\p{Lu})/u).pop();
-      const act = [...s.matchAll(/(?<!\p{L})\p{Lu}\p{L}+/gu)].filter((x) => kindRe.test(x[0])).pop();
-      return act && !DRAFT_WORDS.test(s.slice(0, act.index).trim().split(/\s+/u).pop());
+      const act = [...s.matchAll(/(?<!\p{L})\p{Lu}\p{L}+/gu)].filter((x) => kindRe.test(x[0]) && (ACT_WORD.test(x[0]) || /^Кодекс\p{L}{0,3}$/u.test(x[0]))).pop();
+      const before = act && s.slice(0, act.index).trim().split(/\s+/u).pop().toLowerCase();
+      return act && !DRAFT_WORDS.test(before) && !SELF_WORDS.has(before);
     };
     if (!above && !near() && !(kind && unknown())) return null;
     return {
