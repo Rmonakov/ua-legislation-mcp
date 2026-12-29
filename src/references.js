@@ -262,7 +262,7 @@ const LIST_ITEM = `(?:(?!(?:19|20)\\d{2}(?!\\d))\\d[.–—${NUM_CHARS}]*(?:[а-
 const LIST_SEP = '(?:[^\\S\\n]*[,;][^\\S\\n]*(?:(?:та|і|й|або|чи)[^\\S\\n]+)?|[^\\S\\n]+(?:та|і|й|або|чи)[^\\S\\n]+)';
 const LIST_BEFORE = new RegExp(`(?<!\\p{L})(${GLUED_ELEM})[^\\S\\n]*(${LIST_ITEM}(?:${LIST_SEP}${LIST_ITEM})*)[^\\S\\n]*$`, 'u');
 const LIST_AFTER = new RegExp(`^[^\\S\\n]*(?:(?:та|і|й|або|чи)[^\\S\\n]+)?(${LIST_ITEM}(?:${LIST_SEP}${LIST_ITEM})*)[^\\S\\n]*(?=$|\\s|[а-я«"„“§])([^]*)$`, 'u');
-const ENDS_LETTER = new RegExp(`${BARE_LETTER}$`, 'u');
+const ENDS_LETTER = new RegExp(`(?:^|[\\s,;])${BARE_LETTER}$`, 'u'); // «2а» — номер, а не літера
 const LETTER_TOKEN = new RegExp(`^${BARE_LETTER},?$`, 'u');
 const elemName = (tok) => abbrElem(tok, true) || (ELEM_RE.test(stripEdge(tok)) ? stripEdge(tok).toLowerCase().replace(/^стате\p{L}*/u, 'статті') : null);
 
@@ -308,14 +308,13 @@ function isBareLetter(tokens, i, next) {
 }
 
 /**
- * Частина посилання перед tokens[end], якої не прочитано (#252): «п. 2а» у «п. 2а ст. 5», «пп. 1); 2)» у «пп. 1); 2) п. 3» → номер слова, з якого
- * вона починається; before — текст перед tokens (до крапки з комою). Немає такої — null.
+ * Номери ліворуч від tokens[end]: k — де назва їхнього елемента (-1 — до початку рядка самі номери), odd — чи є серед них такий, якого сервер не
+ * читає. Стоїть там щось інше — null.
  */
-function unreadFrom(tokens, end, before) {
+function numbersBefore(tokens, end) {
   let odd = false;
-  if (/^[^(]*[)\]][,;]?$/u.test(tokens[end - 1].t) && !/^(?:\d{1,3}|\p{L})\)/u.test(tokens[end - 1].t)) return null; // «(…, ст. 42а), статтю 5 …» — дужку закрито
   let k = end - 1;
-  for (; k >= 0 && end - k <= 12; k--) {
+  for (; k >= 0 && end - k <= MAX_EXPAND; k--) {
     const { t, num } = tokens[k];
     const w = stripEdge(t);
     const prev = tokens[k - 1]?.t || '';
@@ -330,18 +329,48 @@ function unreadFrom(tokens, end, before) {
     else if (/^\p{L}$/u.test(w) && ((tokens[k - 1]?.num && !NOT_LETTER_AFTER_NUM.test(w) && !/[,;)]$/u.test(prev)) || /^(?:\p{L},?|[ій]|та|[–—-])$/u.test(prev))) odd = true;
     else return null;
   }
-  if (k < 0) {
-    // «Підпунктів 1); 2) пункту 3»: перелік обірвано крапкою з комою, а далі номер із дужкою — теж перелік чи вже нумерація тексту.
-    const cut = end > 0 && /^(?:\d{1,3}|\p{L})\)[,;]?$/u.test(tokens[0].t) && before.match(UNREAD_LIST);
-    return cut && elemRank(elemName(cut[1])) < elemRank(elemName(tokens[end]?.t || '') || 'статт') ? { at: cut.index - before.length } : null;
+  return end - k > MAX_EXPAND ? null : { k, odd };
+}
+
+const NUM_PAREN = /^(?:\d{1,3}|\p{L})\)[,;]?$/u; // «1)», «а)»
+/**
+ * Частина посилання перед tokens[end], якої не прочитано (#252): «п. 2а» у «п. 2а ст. 5» → {token} — слово, з якого вона починається. «Пунктів 2а; 2б
+ * статті 5»: перелік обірвано крапкою з комою, а далі самі номери → {at} — скільки знаків до неї від кінця before (тексту перед tokens). Немає — null.
+ */
+function unreadFrom(tokens, end, before) {
+  const isPublished = (k) => PUBLISHED_BEFORE.test(tokens.slice(0, k).map((x) => `${x.t} `).join(''));
+  const last = tokens[end - 1].t;
+  if (/^[^(]*[)\]][,;]?$/u.test(last) && !NUM_PAREN.test(last)) {
+    // «(…, ст. 42а), статтю 5 …» — дужку закрито; «ст. 5 (п. 2а) Закону» — частина того самого посилання.
+    let j = end - 1;
+    while (j > 0 && !tokens[j].t.startsWith('(')) j--;
+    if (/[,;]$/u.test(last) || j < 1 || !tokens[j - 1].num || /[,;:)]$/u.test(tokens[j - 1].t) || !isElemAt(tokens, j)) return null;
   }
-  if (!odd || end - k > 12 || /[,;:)]$/u.test(tokens[k].t) || PUBLISHED_BEFORE.test(tokens.slice(0, k).map((x) => `${x.t} `).join(''))) return null;
-  // «Пп. 1 п. 2а ст. 5»: разом із «п. 2а» не прочитано й «пп. 1».
+  const left = numbersBefore(tokens, end);
+  if (!left) return null;
+  let { k } = left;
+  if (k < 0) {
+    const cut = before.match(/[;,]\s*$/u);
+    // Після «;» номер із дужкою в новому рядку — нумерація самого тексту; після коми — лише перенесений рядок.
+    if (!cut || (cut[0][0] === ',' && !cut[0].includes('\n')) || (NUM_PAREN.test(tokens[0].t) && cut[0] !== ';')) return null;
+    const text = before.slice(Math.max(0, cut.index - 300), cut.index);
+    const above = [...text.matchAll(TOKEN_DOTTED)].map((m) => new Token(m[0], m.index, true));
+    const list = above.length ? numbersBefore(above, above.length) : null;
+    const elem = list && list.k >= 0 && list.k < above.length - 1 && !/[,;:)]$/u.test(above[list.k].t) && elemName(above[list.k].t);
+    return elem && !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && elemRank(elem) < elemRank(elemName(tokens[end]?.t || '') || 'статт')
+      ? { at: above[list.k].at - text.length - cut[0].length } : null;
+  }
+  if (!left.odd || /[,;:)]$/u.test(tokens[k].t) || isPublished(k)) return null;
+  // «Пп. 1 п. 2а ст. 5», «п. 3 ст. 5 та п. 2а ст. 7»: разом із «п. 2а» загубилося й те, що перед ним.
   let from = k;
-  while (k > 0 && (tokens[k - 1].num || isElemAt(tokens, k - 1))) if (isElemAt(tokens, --k)) from = k;
+  while (--k >= 0) {
+    if (isElemAt(tokens, k) && !/[,;:)]$/u.test(tokens[k].t)) {
+      if (isPublished(k)) break;
+      from = k;
+    } else if (!(tokens[k].num && !/^[^(]*\)[,;]?$/u.test(tokens[k].t)) && !CONNECT.has(tokens[k].t.toLowerCase())) break;
+  }
   return { token: from };
 }
-const UNREAD_LIST = new RegExp(`(?<!\\p{L})(${GLUED_ELEM})[^\\S\\n]*(?:\\d{1,3}|\\p{L})\\)(?:[;,]?[^\\S\\n]*(?:(?:та|і|й)[^\\S\\n]+)?(?:\\d{1,3}|\\p{L})\\))*;$`, 'u');
 
 const isRoman = (num) => /^[IVXL]+$/.test(num ?? '');
 
@@ -2019,6 +2048,8 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
         if (el.loose) loose.push(el.loose);
         if (a.unsure) {
           if (unsure && el.refs.length) mentions.push(unsureMention(a.target.kind, { ...el, end: e }, a.unsure));
+          // «П. 2а Закону»: ні чий це закон, ні що за пункт, — теж сказати, а не мовчати (#252).
+          else if (unsure && el.unread) mentions.push({ ...unsureMention(a.target.kind, { ...el, start: s, end: e }, a.unsure), raw: `${el.unread} ${text.slice(s, e).replace(/\s+/g, ' ')}`, elementsUnread: el.unread });
           k += a.stems.length - 1;
           break;
         }
