@@ -726,6 +726,7 @@ test('інструкції сервера, повідомлення про зб�
     assert.match(s, /check_references/);
   }
   for (const s of [SERVER_INSTRUCTIONS, skill]) assert.match(s, /«за збереженою копією/);
+  assert.match(SERVER_INSTRUCTIONS, /«за збереженою копією», «… текстом» лишай/); // старий текст редакції за свіжої картки (задача 254)
   const [, a, b] = skill.match(/### А\.([\s\S]*?)### Б\.([\s\S]*?)### В\./);
   assert.match(a, /«за збереженою копією від …»/);
   assert.match(b, /«сервером не перевірено»/);

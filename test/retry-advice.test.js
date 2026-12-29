@@ -180,3 +180,35 @@ test('check_amendment_effects: на акт не вистачило часу — 
   const res = await checkAmendmentEffects({ text: TWO_LAWS, client, index, budgetMs: 1500, now: () => 0 });
   assert.match(effectsText(effectsView(res), { stopKind: res.stopKind }), /• Змінюваний акт 2939-17 — не перевірено в цьому виклику — викличте ще раз з тим самим текстом/);
 });
+
+test('добовий ліміт обсягу: пошук і зв’язки кажуть, що він оновиться завтра, а години не вигадують', async () => {
+  setTime('12:00');
+  const s = await connect();
+  s.client.cfg.dailyByteLimit = 0;
+  for (const [tool, args] of [['search_acts', { query: 'відсутній акт' }], ['get_act_links', { nreg: '1315-18' }]]) {
+    const text = allText(await s.call(tool, args));
+    assert.match(text, /добового ліміту обсягу/, tool);
+    assert.match(text, /оновиться завтра/, tool);
+    assert.doesNotMatch(text, /не раніше \d/, tool);
+    assert.doesNotMatch(text, SOON, tool);
+  }
+  await s.close();
+});
+
+test('портал відмовив (403) ще на змінюваних актах, а час вийшов: пов’язаних не просимо й повторити виклик не радимо', async () => {
+  const s = await connect();
+  await s.index.ensure();
+  await s.links.ensure();
+  await s.client.getText('1315-18', '20250828');
+  fake.requests.length = 0;
+  fake.state.fail = { '/laws/card/2939-17.json': [403] };
+  const res = await checkAmendmentEffects({
+    text: `${DRAFT}\nВнести до Закону України «Про стандартизацію» такі зміни:\n1) статтю 2 виключити.`,
+    client: s.client, index: s.index, links: s.links, budgetMs: -1,
+  });
+  const text = effectsText(effectsView(res), res);
+  assert.match(text, /Перегляд зупинено: Портал повернув 403/);
+  assert.doesNotMatch(text, /[Вв]икличте (?:check_amendment_effects )?ще раз/);
+  assert.deepEqual(fake.requests.map((r) => r.path).filter((p) => p.startsWith('/laws/')), ['/laws/card/2939-17.json']);
+  await s.close();
+});

@@ -13,7 +13,7 @@ import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { stopsPortal } from './rada-client.js';
 import { refusalReason } from './portal-pause.js';
-import { Copies, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, savedWord, staleMark } from './saved-copy.js';
 import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
@@ -47,7 +47,7 @@ export const REPORT_FIELDS = {
   // check_references: цитата
   quote: {
     status: 'розділ', where: '«є в іншому місці»', short: '«такого виразу немає»', forms: '«Цитати збігаються не в усіх словах»', exact: '«крім форм слів»', diff: '«У проєкті … Офіційно …»', needOld: '—',
-    oldSkipped: '«повторіть перевірку»', oldError: '«попередню редакцію отримати не вдалося»', oldEdition: '«був у редакції від …»', oldMatch: '«крім форм слів»', changedIn: '«його змінено …»', reason: '«не звірив»',
+    oldSkipped: '«повторіть перевірку»', oldError: '«попередню редакцію отримати не вдалося»', oldEdition: '«був у редакції від …»', oldMatch: '«крім форм слів»', oldStale: '«за збереженим текстом від …»', changedIn: '«його змінено …»', reason: '«не звірив»',
   },
   refAct: {
     nreg: '—', doc: '—', rows: '—', needsText: '—', summary: 'стан, назва, майбутні редакції', edition: '«За якими текстами перевірено»',
@@ -75,7 +75,7 @@ export const REPORT_FIELDS = {
     summaryText: '— (довідка окремого інструмента)', date: 'дата редакцій', mentions: '—', acts: '—', checkedActs: '—', items: 'згадки', unresolved: '«не розпізнав»', selfRefs: '«посилання на сам проєкт»', drafts: '«згадки інших проєктів»',
     euActs: '«Акти ЄС»', future: '«Майбутня редакція»', quotes: 'цитати', skipped: '«Не перевірено»', indexDate: '«станом на …»', summary: '— (лічильники тих самих записів)',
   },
-  amendments: { date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
+  amendments: { stopReason: '«ліміт порталу»', date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
   amendmentsView: {
     date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', placeWarnings: '«не певен, що це те місце» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
     unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', copies: 'перший рядок і позначки «за збереженою копією»',
@@ -121,7 +121,9 @@ function meter(client) {
       m.fetched++;
     }
     try {
-      return await call();
+      const got = await call();
+      if (got.stale?.stop) m.stop = got.stale.stop; // свіжого тексту портал не дав і далі питати його не слід, хоч старий текст і є
+      return got;
     } catch (err) {
       if (stopsPortal(err)) m.stop = err;
       else if (err?.kind === 'rate_limited') m.paused = err;
@@ -1100,8 +1102,10 @@ export function projectView(res) {
     } else {
       head = external ? `знайдені названо вище, але перелік може бути неповним` : l.eligible ? 'у переглянутому немає, але перелік може бути неповним' : "в офіційному переліку зв'язків таких актів не вказано, але перелік може бути неповним";
       if (l.eligible) details.push(`переглянуто ${l.reviewed.length} з ${ofActs(l.eligible)}`);
-      const old = l.reviewed.filter((r) => r.copy).length;
+      const old = l.reviewed.filter((r) => cardCopy(r.copy)).length;
       if (old) details.push(`за збереженими копіями — ${old}, їхніх новіших редакцій сервер не бачив`);
+      const oldTexts = l.reviewed.filter((r) => r.copy && !cardCopy(r.copy)).length;
+      if (oldTexts) details.push(`за збереженим раніше текстом — ${oldTexts}, свіжого сервер не отримав`);
       if (l.notReviewedTime) details.push(`не встигли — ${l.notReviewedTime}, повторіть перевірку`);
       const limited = l.errors.filter((x) => x.message === res.stop?.message);
       if (l.notReviewedStopped + limited.length) details.push(`${res.stop?.kind === 'rate_limited' ? 'портал не віддав' : 'не отримано через ліміт порталу'} — ${l.notReviewedStopped + limited.length}`);
@@ -1383,13 +1387,13 @@ export function projectView(res) {
     }
     const at = q.targetLabels?.length ? q.targetLabels.map((x) => describe(pathSteps(x).steps, 'loc') || x).join(', ') : '';
     const place = at ? `${at.startsWith('а') ? 'В' : 'У'} ${at}` : 'В акті';
-    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? '. Попередню редакцію отримати не вдалося' : '';
+    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? '. Попередню редакцію отримати не вдалося' : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
     const there = describe(pathSteps(r.where).steps) || r.where;
     const forms = ' (там збігаються не всі форми слів)';
     const say = {
       diff: () => [`У проєкті: «${inner(r.diff.quote)}». Офіційно: «${inner(r.diff.official)}»`, 'Виправити цитату за офіційним текстом'],
       elsewhere: () => [`${place} такого тексту немає, він є в іншому місці: ${there}${r.exact === false ? forms : ''}`, 'Виправити номер елемента'],
-      old: () => [`У чинній редакції інакше: такий текст був у редакції від ${fmtDate(r.oldEdition)} (шукали в усьому акті${r.oldMatch === 'forms' ? '; збігаються не всі форми слів' : ''})${r.changedIn ? `, його змінено ${fmtDate(r.changedIn.date)}` : ''}`, 'Оновити цитату за чинною редакцією'],
+      old: () => [`У чинній редакції інакше: такий текст був у редакції від ${fmtDate(r.oldEdition)} (шукали в усьому акті${r.oldMatch === 'forms' ? '; збігаються не всі форми слів' : ''})${r.changedIn ? `, його змінено ${fmtDate(r.changedIn.date)}` : ''}${staleMark(r.oldStale)}`, 'Оновити цитату за чинною редакцією'],
       absent: () => [`${place} такого ${r.short ? 'виразу' : 'тексту'} немає`, 'Звірити цитату з офіційним текстом'],
     }[r.status];
     const [wrong, todo] = unknown || !say ? [unknown || `сервер позначив її «${v.label || r.status}»`, null] : say();
@@ -1504,7 +1508,7 @@ export function projectView(res) {
   if (loose.length) {
     addSelf({
       kind: 'quotes', lines: uniq(loose.map((x) => x.q.line)), acts: uniq(loose.map((x) => x.v.nreg).filter(Boolean)), title: 'Цитати, які сервер не звірив',
-      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? '. Попередню редакцію отримати не вдалося' : ''}`, (x) => x.q.line),
+      text: listed(loose, ({ q, v }) => `рядок ${q.line} — ${inQuotes(v.quote, 70)}: ${human(q.result.reason)}${q.result.diff ? `. В останньому акті: «${inner(q.result.diff.official)}»` : ''}${q.result.oldError ? '. Попередню редакцію отримати не вдалося' : q.result.oldStale ? `. Попередню редакцію звірено${staleMark(q.result.oldStale)}` : ''}`, (x) => x.q.line),
     });
   }
   // Стан акта, який не означає ні «чинний», ні «втратив чинність».
@@ -1831,7 +1835,7 @@ export function projectText(v) {
   } else {
     const all = c.total + c.missed;
     const third = all ? `без зауважень — ${changesWord(c.clean)} з ${all}` : 'змін до інших актів сервер не впізнав';
-    const saved = v.copies?.acts ? `; актів за збереженою копією — ${v.copies.acts}` : '';
+    const saved = v.copies?.acts ? `; актів ${savedWord(v.copies.line)} — ${v.copies.acts}` : '';
     out.push(!c.fix && !c.self && !v.incomplete.length ? `**Перевірка проєкту: зауважень у сервера немає; ${third}${saved}**` : `**Перевірка проєкту: виправити — ${c.fix}, перевірити самостійно — ${c.self}, ${third}${saved}**`);
   }
   if (c.unparsed + c.missed > 1) out.push('', `Сервер не розібрав ${changesWord(c.unparsed + c.missed).replace(/ зміна$/u, ' зміну')} із ${c.total + c.missed} — їх перевіряє людина.`);

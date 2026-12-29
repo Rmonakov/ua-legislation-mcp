@@ -12,7 +12,7 @@ import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyView, editionsLine, firstSentence, fromCopy, fullCopies, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, firstSentence, fromCopy, fullCopies, takeText } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -62,8 +62,9 @@ export async function checkAmendmentEffects({
   }
 
   // Пов'язані акти за links.csv: спершу з кешу, далі чинні (новіші першими), ще не чинні; нечинні лише рахуємо.
-  let stopReason = null;
-  // Вид зупинки (з err.kind / err.status, не з тексту) — для поради в рядку «після зупинки».
+  // Портал уже відмовив (ліміт, квота, 403, 429) на самих змінюваних актах — пов'язаних у цьому виклику теж не просимо.
+  let stopReason = rep.stopReason || null;
+  // Вид зупинки (з err.kind / err.status, не з тексту) — для поради в рядку «після зупинки»; null — порада загальна.
   let stopKind = null;
   let fetched = 0;
   let total = 0;
@@ -121,6 +122,8 @@ export async function checkAmendmentEffects({
         const ed = s.currentEdition;
         if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
         const t = takeText(s, await client.getText(d.nreg, ed, { mayRetry: mayRetry(), copies }));
+        const stop = s.copy?.text?.stop;
+        if (stop) [stopReason, stopKind] = [stop.message, stop.status === 403 ? 'forbidden' : stop.kind];
         const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed, ...(s.copy && { copy: s.copy }) };
         l.reviewed.push(r);
         for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
@@ -603,6 +606,7 @@ export function effectsView(res) {
         status: h.self ? null : h.act.status,
         edition: h.self ? e.edition : h.act.edition,
         link: siteLink(h.self ? e.nreg : h.act.nreg, h.self ? e.edition : h.act.edition),
+        ...(h.act?.copy?.text && { copy: copyView(h.act.copy) }),
         where: h.where || null,
         snippet: h.snippet,
         ...(h.twin && { twin: true }),
@@ -671,7 +675,7 @@ export function effectsView(res) {
   };
 }
 
-const actLine = (a) => `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}: ${a.link}`;
+const actLine = (a) => `Змінюваний акт: ${a.nreg} — ${short(a.title, 140)}${a.status ? ` (${a.status.toLowerCase()})` : ''}, редакція від ${fmtDate(a.edition)}${a.copy?.text ? copyMark(a.copy) : ''}: ${a.link}`;
 
 /**
  * Неперевірені зміни — усі з v.unverified, без «і ще N»: пропущене людина прочитала б як перевірене. Акт із редакцією й
@@ -722,7 +726,7 @@ export function effectsText(v, { stopKind = null } = {}) {
   const sev = (counts.delete || 0) + (counts.renumber || 0);
   out.push('', `Підсумок: виключаються чи перенумеровуються елементів — ${sev}; викладаються в новій редакції — ${counts.restate || 0}.`);
   out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).`);
-  for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a)}`);
+  for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a, v.copies)}`);
   out.push(...annexedNote, ...unverifiedNote(v));
 
   for (const a of v.acts) {
@@ -747,7 +751,7 @@ export function effectsText(v, { stopKind = null } = {}) {
           continue;
         }
         const h0 = hs[0];
-        out.push(`   • ${h0.nreg} — ${short(h0.title, 110)} (${String(h0.status || '').toLowerCase()}), редакція від ${fmtDate(h0.edition)}: ${h0.link}`);
+        out.push(`   • ${h0.nreg} — ${short(h0.title, 110)} (${String(h0.status || '').toLowerCase()}), редакція від ${fmtDate(h0.edition)}${copyMark(h0.copy)}: ${h0.link}`);
         for (const h of hs) out.push(`     ${hitLine(h)}${t.kind === 'renumber' ? ` → після змін: ${t.newLabel}` : ''}`);
       }
     }
@@ -758,7 +762,7 @@ export function effectsText(v, { stopKind = null } = {}) {
       if (a.complete) {
         out.push(`У самому акті і в усіх чинних і ще не чинних актах (${n}), що за офіційним набором зв'язків посилаються на нього, посилань не знайдено на: ${list}.`);
       } else {
-        out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, `Це не означає, що посилань немає: ${[a.byCopy && 'частину актів переглянуто за збереженими копіями, а їхніх новіших редакцій сервер не бачив', !a.seenAll && 'переглянуто не все (див. «Не переглянуто»)'].filter(Boolean).join('; ')}.`);
+        out.push(`У самому акті${n ? ` і в переглянутих актах (${n})` : ''} посилань не знайдено на: ${list}.`, `Це не означає, що посилань немає: ${[...savedWhy(a), !a.seenAll && 'переглянуто не все (див. «Не переглянуто»)'].filter(Boolean).join('; ')}.`);
       }
     }
     out.push(...notReviewed(a, v, stopKind));
@@ -790,13 +794,22 @@ function shortList(targets) {
   return [...groups].map(([doc, list]) => (doc ? `${doc}: ${list.join(', ')}` : list.join(', '))).join('; ');
 }
 
-function completeness(a) {
+/** Чому за збереженим «посилань немає» сказати не можна: копія картки — не видно новіших редакцій, старий лише текст — він міг змінитися. */
+function savedWhy(a) {
+  const all = [a.copy, ...(a.linked?.reviewed || []).map((r) => r.copy)].filter(Boolean);
+  return [
+    all.some(cardCopy) && 'частину актів переглянуто за збереженими копіями, а їхніх новіших редакцій сервер не бачив',
+    all.some((c) => !cardCopy(c)) && 'частину актів переглянуто за збереженим раніше текстом, а свіжого сервер не отримав',
+  ];
+}
+
+function completeness(a, copies) {
   const l = a.linked;
   if (!l) return 'пов\'язані акти не переглядались.';
   if (l.state === 'no_dokid') return 'не вдалося визначити внутрішній номер акта — інші акти не переглянуто.';
   if (l.state === 'building') return "набір зв'язків links.csv ще завантажується — повторіть виклик за хвилину; поки переглянуто лише сам акт.";
   if (l.state !== 'ready') return "офіційний набір зв'язків links.csv недоступний — інші акти не переглянуто, переглянуто лише сам акт.";
-  const parts = [`переглянуто ${l.reviewed.length} з ${l.eligible} чинних і ще не чинних актів, що посилаються на нього за links.csv${copyCount(l.reviewed.filter((r) => r.copy).length)}`];
+  const parts = [`переглянуто ${l.reviewed.length} з ${l.eligible} чинних і ще не чинних актів, що посилаються на нього за links.csv${copyCount(l.reviewed.filter((r) => r.copy).length, copies)}`];
   if (l.listIncomplete) parts.push(`перелік зв'язків неповний (у картці акта — ${l.inCard}, у відкритому наборі — ${l.inLinks})`);
   else if (l.cardUnknown) parts.push("кількість зв'язків з карткою акта не звірено — перелік може бути неповним");
   return `${parts.join('; ')}.${a.complete ? '' : ' Висновку «інших посилань немає» зробити не можна.'}`;

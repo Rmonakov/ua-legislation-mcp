@@ -31,7 +31,7 @@ export const SERVER_INSTRUCTIONS = `Офіційна база «Законода
 5. Статус і майбутні редакції — get_act_card. Чи зачіпає майбутня редакція конкретну норму, бери з get_act_text з element: сервер сам порівнює («не змінюється» або «ЗМІНЮЄТЬСЯ»: було, стане), а не з пошуку в законах-підставах. «Не вдалося перевірити» — так і скажи.
 6. Довгий акт не бери цілком: точний елемент (element: «частина друга статті 23», «пункт 14 Порядку»), статтю (article), зміст (outline) або пошук (find). Елемент чи слова «не знайдено», «НЕМАЄ» (також у check_references, check_project) — ще не доказ: перш ніж казати, що немає, чи писати зауваження, переглянь статтю чи вищий елемент і пошукай (find) у тій самій редакції (з урахуванням попередніх змін проєкту). Є на своєму місці дослівно — зауваження не пиши, а в кінці додай блок «Для розробників сервера»: інструмент, nreg, редакція, елемент, що показав find; без тексту людини.
 7. Надрядкові номери в тексті бази злиті («Стаття 141.» = стаття 14¹). Номер елемента для цитати бери з рядка «Елемент:».
-8. Зайвого в порталу не запитуй. Збій порталу: позначку «за збереженою копією» лишай; отримане не від сервера познач «сервером не перевірено» і згодом передай у check_references.
+8. Зайвого в порталу не запитуй. Позначки «за збереженою копією», «… текстом» лишай; отримане не від сервера познач «сервером не перевірено» і згодом передай у check_references.
 9. check_references звіряє реквізити, назви, статус, згадані статті й пункти, цитати норм у лапках — передавай увесь текст, а не акти по одному. Не пиши, що все перевірено; «не перевірено» так і подай; просить — повтори з тим самим текстом. Нерозпізнані згадки перевір окремо (search_acts, get_act_card).
 10. Проєкт акта перевіряй check_project: увесь текст і порівняльна таблиця, якщо є; звіт подай без змін. Подробиці змін — check_amendments. «Перевірте, чи це той елемент» («… документ») — покажи людині обидва тексти (обидві назви), рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
 11. Без check_project для змін, що виключають, перенумеровують чи викладають наново елементи, виклич ще check_amendment_effects з тим самим текстом: де на них посилаються. Переглянуто не все — не кажи людині, що посилань немає.
@@ -87,7 +87,7 @@ const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: 
 
 /**
  * Чому переліку (doc.txt, links.csv) немає і коли сервер спробує знову: помилка останнього завантаження; після 429 — без годин, що вже минули.
- * Добовий ліміт оновиться аж завтра — сказано в самій помилці, тож години не називаємо.
+ * Добовий ліміт (запитів чи обсягу) оновиться аж завтра — сказано в самій помилці, тож години не називаємо.
  */
 function loadError({ lastError: err, retryAt }) {
   if (err?.pause) return earlierRefusal(err.pause, retryAt);
@@ -258,7 +258,9 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
     let label = `${fmtFutureEdition(e)}${e.basis ? `, підстава ${basisLabel(e.basis)}` : ''}`;
     try {
       const { text, stale } = await client.getText(nreg, String(e.date), { mayRetry: mayRetry(list.length - k - 1), copies });
-      if (stale) label += ` — ${copyWords({ text: stale })}: ${staleNote(stale)}`;
+      // Старий текст: висновок — лише про нього; чому не про свіжий і де звірити — далі в тому самому рядку.
+      if (stale) label += ` — ${copyWords({ text: stale })}`;
+      const check = stale ? `; ${staleNote(stale)}. Звірте: ${siteLink(nreg, String(e.date))}` : '';
       const fdoc = parseStructure(text);
       const f = locate(fdoc, r.eId);
       const lost = !f.found && unparsedHeading(doc, fdoc, r.eId);
@@ -286,15 +288,15 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
         continue;
       }
       if (!f.found) {
-        out.push(`• ${label}: цього елемента в редакції немає (виключено або перенумеровано). Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        out.push(`• ${label}: цього елемента в редакції немає (виключено або перенумеровано)${check || `. Офіційний текст: ${siteLink(nreg, String(e.date))}`}`);
         continue;
       }
       const d = diffLines(r.text, f.text);
       if (d.same) {
-        out.push(`• ${label}: не змінюється.`);
+        out.push(`• ${label}: не змінюється${check || '.'}`);
         continue;
       }
-      out.push(`• ${label}: ЗМІНЮЄТЬСЯ.`);
+      out.push(`• ${label}: ЗМІНЮЄТЬСЯ${check || '.'}`);
       if (d.removed.length === d.added.length && d.removed.length <= FUTURE_MAX_LINES && d.removed.some((l) => l.length > FUTURE_LONG_LINE)) {
         // Довгі рядки змінено попарно — показуємо лише змінений фрагмент із контекстом.
         d.removed.forEach((old, k) => {

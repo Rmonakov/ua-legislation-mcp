@@ -129,7 +129,7 @@ export function takeText(summary, got) {
 }
 
 /** Копія самої картки, а не лише старий текст: тільки тоді невідомо, чи немає новішої редакції. */
-export const cardCopy = (copy) => (copy?.savedAt ? copy : null);
+export const cardCopy = (copy) => (copy?.savedAt || copy?.savedOn ? copy : null); // savedOn — у даних відповіді (copyView)
 
 /** t — stale з getText або його запис у даних відповіді (copyView). */
 const savedDay = (t) => t.savedOn || (t.savedAt ? dayOf(t.savedAt) : null);
@@ -138,6 +138,9 @@ const mayDiffer = (t) => (t.changed ? 'за карткою акта цю ред�
 
 /** Чому «не змінюється» за старим текстом — ще не перевірено: для порівняння з майбутньою редакцією. */
 export const staleNote = (t) => `свіжого тексту отримати не вдалося (${t.reason}), а ${mayDiffer(t)}`;
+
+/** Позначка біля висновку, зробленого лише за старим текстом (попередня редакція для цитати); текст свіжий — порожньо. */
+export const staleMark = (t) => (t ? ` — ${textWords(t)}: ${staleNote(t)}` : '');
 
 /** Майбутня редакція в перевірках (futureCheck): позначка — у назві редакції, а сама вона — серед неперевірених. */
 export const markStale = (f, t) => Object.assign(f, { label: `${f.label} — ${textWords(t)}`, error: [f.error, staleNote(t)].filter(Boolean).join('; '), stale: true });
@@ -171,6 +174,7 @@ function knownNote({ indexDate, feedDate, noIndex }) {
 }
 
 const DOWN = 'Портал Ради зараз не відповідає.';
+const TEXTS_HEAD = 'Свіжого тексту отримати не вдалося';
 
 /** Перший рядок відповіді про один акт. edition — редакція, текст чи картку якої показано. */
 export function copyLine(copy, edition) {
@@ -204,8 +208,14 @@ const isFull = (x) => !x.cardOnly && !x.noEdition;
 /** Скільки актів справді перевірено за збереженою копією — без тих, від яких є лише картка чи яких на дату ще не було. */
 export const fullCopies = (copies) => copies.filter(isFull).length;
 
-/** «; з них за збереженою копією: 2» — для рядків із підрахунками. */
-export const copyCount = (n) => (n ? `; з них за збереженою копією: ${n}` : '');
+/** Що саме збережене: копія картки (портал не відповідає), лише старий текст (картка свіжа, тож новіші редакції видно) чи і те, і те. line — copiesLine. */
+export function savedWord(line = DOWN) {
+  const texts = line.includes(TEXTS_HEAD);
+  return !line.startsWith(DOWN) ? 'за збереженим раніше текстом' : texts ? 'за збереженою копією чи збереженим раніше текстом' : 'за збереженою копією';
+}
+
+/** «; з них за збереженою копією: 2» — для рядків із підрахунками; copies — { line } звіту. */
+export const copyCount = (n, copies) => (n ? `; з них ${savedWord(copies?.line)}: ${n}` : '');
 
 /** «Назва» (nreg; редакція від …, отримано …) через кому, не більше SHOW_COPIES. */
 const actList = (acts, got) => [
@@ -218,8 +228,9 @@ function textsLine(acts, total) {
   if (!acts.length) return [];
   const reasons = [...new Set(acts.map((x) => x.copy.text.reason))].join('; ');
   const pages = acts.slice(0, SHOW_COPIES).map((x) => `${x.nreg} — ${siteLink(x.nreg, x.edition)}`);
+  const got = (c) => `${savedDay(c.text) ? `збережено ${savedDay(c.text)}` : 'дати збереження не записано'}${c.text.changed ? '; за карткою акта редакцію відтоді змінено' : ''}`;
   return [
-    `Свіжого тексту отримати не вдалося (${reasons}). За текстом, збереженим раніше, перевірено актів: ${acts.length} з ${total} — ${actList(acts, (c) => (savedDay(c.text) ? `збережено ${savedDay(c.text)}` : 'дати збереження не записано'))}. Відтоді ці редакції могли змінитися.`,
+    `${TEXTS_HEAD} (${reasons}). За збереженим раніше текстом перевірено актів: ${acts.length} з ${total} — ${actList(acts, got)}.${acts.every((x) => x.copy.text.changed) ? '' : ' Відтоді ці редакції могли змінитися.'}`,
     `Щоб звірити, відкрийте їх на офіційному сайті: ${pages.join('; ')}`,
   ];
 }
