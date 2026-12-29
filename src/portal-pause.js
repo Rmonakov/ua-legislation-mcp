@@ -3,6 +3,7 @@
 
 import fs from 'node:fs';
 import { fmtDate, todayYmd } from './format.js';
+import { SharedFile } from './shared-file.js';
 
 const MIN_PAUSE_MS = 60_000;
 const DAY_MS = 86_400_000;
@@ -42,6 +43,9 @@ export const cleanHeader = (value) =>
 // ─── Пауза ─────────────────────────────────────────────────────────────────
 
 const SCOPES = ['all', 'text'];
+/** Файл паузи зайнятий: скільки спроб і через скільки. Коротко, бо на це чекає відповідь людині. */
+const TRIES = 3;
+const busyWait = () => new Promise((r) => setTimeout(r, 10));
 
 /** Запис паузи з файлу або null. Файл міг зіпсуватися чи бути чужим: довше за добу пауза не триває. */
 function pauseOf(x) {
@@ -61,38 +65,26 @@ function parseJson(raw) {
  * Пауза після 429 — спільна для процесів з однією текою кешу й переживає перезапуск. Файл окремий: pace.json кожен запит перезаписує цілком,
  * зокрема й попередня версія програми поруч. Дві паузи: text — лише на тексти актів, all — на всі запити. Відмова на текст зупиняє
  * тексти на стільки, скільки назвав портал, а решту — на хвилину: картки портал при цьому віддає. Відмова на інше зупиняє все.
- * locked(fn) — виконати fn під замком, спільним для процесів; write(file, data) — атомарний запис.
+ * locked(fn) — виконати fn під замком, спільним для процесів (fn(false) — замка немає: тека недоступна); warn — рядок у журнал сервера.
  */
 export class PortalPause {
-  constructor(file, { locked, write }) {
-    this.file = file;
+  constructor(file, { locked, warn }) {
+    this._file = new SharedFile(file, { tries: TRIES, warn });
     this._locked = locked;
-    this._write = write;
     this._mem = {}; // паузи, які записував цей процес: діють і тоді, коли файл не записався чи не читається
-    this._skip = null; // вміст файла, вже врахований у _mem (записати поверх нього не вдалося)
-    this._last = null; // останній прочитаний вміст файла
-  }
-
-  _raw() {
-    try {
-      this._last = fs.readFileSync(this.file, 'utf8');
-    } catch (err) {
-      // Windows на мить не дає читати файл, поки його замінює інший процес: паузу, про яку вже знаємо, не забуваємо.
-      if (err.code === 'ENOENT') this._last = null;
-    }
-    return this._last;
+    this._seen = []; // вміст файлів, уже врахований у _mem: удруге не рахуємо, хоч би записати поверх нього й не вдалося
   }
 
   /**
    * Чинні паузи: { all, text } — запис { at, until, named, short, texts } або null; moved — годинник перевели назад: пауза почалася «в майбутньому»,
    * тож рахуємо її від «зараз» (settle запише це), інакше вона тривала б до тієї дати.
    */
-  read(now = Date.now(), raw = this._raw()) {
-    const disk = raw === null || raw === this._skip ? {} : parseJson(raw);
+  read(now = Date.now(), raws = this._file.read().raws) {
+    const known = [...raws.map((raw, i) => (raw === null || raw === this._seen[i] ? {} : parseJson(raw))), this._mem];
     const out = { moved: false };
     for (const scope of SCOPES) {
       out[scope] = null;
-      for (const p of [pauseOf(disk[scope]), pauseOf(this._mem[scope])]) {
+      for (const p of known.map((x) => pauseOf(x[scope]))) {
         if (!p) continue;
         if (p.at > now) {
           out.moved = true;
@@ -114,29 +106,22 @@ export class PortalPause {
     await this._save(add);
   }
 
-  /** Записує паузу, перераховану після переведення годинника; звичайно нічого не робить. */
+  /** Перед перевіркою паузи: чекає, доки файл прочитається, і записує паузу, перераховану після переведення годинника; звичайно нічого не робить. */
   async settle() {
+    for (let i = 1; i < TRIES && this._file.read().busy; i++) await busyWait();
     if (this.read().moved) await this._save({});
   }
 
   async _save(add) {
-    const attempt = () => {
-      const raw = this._raw();
-      const now = this.read(Date.now(), raw);
-      const next = Object.fromEntries(SCOPES.map((k) => [k, add[k] && add[k].until >= (now[k]?.until ?? 0) ? add[k] : now[k]]));
-      try {
-        this._write(this.file, JSON.stringify(next));
-        this._skip = null;
-        return true;
-      } catch {
-        this._skip = raw;
-        return false;
-      } finally {
-        this._mem = next;
-      }
+    const attempt = (n) => {
+      const { raws } = this._file.read();
+      const now = this.read(Date.now(), raws);
+      this._mem = Object.fromEntries(SCOPES.map((k) => [k, add[k] && add[k].until >= (now[k]?.until ?? 0) ? add[k] : now[k]]));
+      this._seen = raws;
+      return this._file.save(JSON.stringify(this._mem), n);
     };
-    // Windows відмовляє в заміні файла, поки його читає інший процес, — за мить вийде. Не вийшло — пауза лише в межах цього процесу.
-    for (let i = 0; i < 3 && !(await this._locked(attempt)); i++) await new Promise((r) => setTimeout(r, 10));
+    // Windows відмовляє в заміні файла, поки його читає інший процес, — за мить вийде. Не вийшло — у запасний файл: відповідь людині не чекає.
+    for (let i = 1; !(await this._locked((locked) => attempt(locked ? i : Infinity))); i++) await busyWait();
   }
 
   /**
