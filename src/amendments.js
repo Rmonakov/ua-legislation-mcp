@@ -1113,9 +1113,84 @@ const actView = (m) => (m ? { kind: m.kind, issuer: m.issuer, date: m.date, num:
  *   instruction: {n, line, raw, status: 'parsed'|'unrecognized'|'unsupported', reason?, op, act, attachment, target, targetRef,
  *     words?, content?, insert?, renumber?}
  */
-const GERUND_CHANGE = /^(.*?)[Вв]нести\s+(?:зміну|зміни)\s+до\s+((?:(?:абзацу|пункту|підпункту|статті|частини)\s+[^\s,]+\s+)+)((?:\p{Lu}|постанов|розпорядженн|наказ|указ)\S*\s.+?),\s*(доповнивши|виклавши|замінивши|виключивши)\s+(?:його|її)\s+(.+)$/u;
+const GERUND = /(?<!\p{L})(доповнивши|виклавши|замінивши|виключивши)(?!\p{L})/giu;
 const GERUND_INF = { доповнивши: 'доповнити', виклавши: 'викласти', замінивши: 'замінити', виключивши: 'виключити' };
-const TARGET_ACC = { пункту: 'пункт', підпункту: 'підпункт', абзацу: 'абзац', статті: 'статтю', частини: 'частину' };
+const ACC = { ...NOM, article: 'статтю', para: 'частину', chapter: 'главу', note: 'примітку' };
+// Перед чим у записі «пункт 3 … словами …» стоїть дієслово: нове — в орудному відмінку, «в такій редакції».
+const NEW_WORDS = /(?<!\p{L})(?:слов(?:ом|ами)|цифр(?:ою|ами)|числ(?:ом|ами)|знак(?:ом|ами)|(?:такою|такими|новою|новими?|одн(?:им|ією)|двома|трьома)\s+\p{L}|(?:(?:під)?(?:пункт|розділ)|абзац)(?:ом|ами)|(?:статт|частин|глав|приміт)\p{L}*(?:ою|ею|ями|ами)|речення(?:м|ми)|позиці(?:єю|ями))/iu;
+const VERB_PLACE = { доповнивши: NEW_WORDS, замінивши: NEW_WORDS, виклавши: /(?<!\p{L})[ув]\s+(?:(?:такій|новій)\s+)?редакції(?!\p{L})/iu, виключивши: /[.;](?=\s|$)|$/u };
+// Переказ у пояснювальній записці: «Проєктом постанови пропонується внести зміну …, виклавши …» — не зміна.
+const RETOLD = /(?:пропону|передбача|про[єе]кт)\p{L}*(?!\p{L})[^.;]*$/iu;
+
+/** Рядок s тієї самої довжини, де замість текстів у лапках (і всього після незакритої лапки) та дужок — пробіли. */
+function withoutQuoted(s) {
+  const quoted = quoteMatcher(s, 100000);
+  let out = '';
+  for (let k = 0; k < s.length; ) {
+    const q = OPEN_RE.test(s[k]) && opensAt(s, k) ? quoted(k) : undefined;
+    if (q === null) return withoutParens(out.padEnd(s.length));
+    const to = q ? q.end : k + 1;
+    out += q ? ' '.repeat(to - k) : s[k];
+    k = to;
+  }
+  return withoutParens(out);
+}
+
+/** «пункту 2 розділу II Порядку …» → [«пункту 2 розділу II», «Порядку …»]; без елемента на початку — [«», усе]. */
+function splitElements(target) {
+  const words = target.split(/\s+/);
+  let k = 0;
+  while (k < words.length && (elemKind(words[k]) || numOf(words[k]) || CONNECT.test(words[k]) || DASH.test(words[k]) || /^\p{L}+,$/u.test(words[k]) && numOf(words[k]))) k++;
+  return elemKind(words[0]) ? [words.slice(0, k).join(' '), words.slice(k).join(' ')] : ['', target];
+}
+
+/**
+ * Зміна одним реченням: «Внести зміну до пункту 2 Порядку …, затвердженого постановою …, виклавши абзац другий в такій редакції: …» — те саме,
+ * що «Внести до пункту 2 Порядку … такі зміни:» + «абзац другий викласти в такій редакції: …» (#272). Дію, якої не читаємо, теж записуємо
+ * окремим рядком: зміна має бути у звіті, хоч би й «не розпізнано».
+ * @returns {Array<{t: string, at: number}>|null} рядки, які читає звичайний розбір (at — місце в line), або null — такої зміни в рядку немає
+ */
+function gerundLines(line) {
+  const plain = withoutQuoted(line);
+  const verbs = [...plain.matchAll(GERUND)];
+  if (!verbs.length) return null;
+  const starts = [...plain.matchAll(/(?<!\p{L})[Вв]нести\s/gu)].map((m) => m.index);
+  const start = starts.filter((x) => x < verbs[0].index).at(-1);
+  if (start == null) return null;
+  const pre = line.slice(0, start);
+  if (line[start] === 'в' && RETOLD.test(pre)) return null;
+  const said = line.slice(start, verbs[0].index);
+  const m = said.match(/^[Вв]нести\s+(?:такі\s+)?змін[уи]\s+(до|[ув])\s+(.+?)[\s,]*$/su) || said.match(/^[Вв]нести\s+(до|[ув])\s+(.+?),?\s+(?:такі\s+)?змін[уи][\s,]*$/su);
+  if (!m) return null;
+  const [, prep, target] = m;
+  const [elements, doc] = splitElements(target.replace(/\s+/gu, ' '));
+  const p = elements ? parseTargets(elements) : null;
+  const many = Boolean(p?.ok) && p.list.length > 1;
+  // Далі в рядку — ще одне «Внести …»: його читаємо окремо.
+  const next = starts.find((x) => x > verbs[0].index);
+  const cut = next == null ? line.length : next - (plain.slice(0, next).match(/(?:\s\d+\.)?\s+$/u)?.[0].trimStart().length ?? 0);
+  const mine = verbs.filter((v) => v.index < cut);
+  const changes = mine.map((v, i) => {
+    const from = v.index + v[0].length;
+    const to = mine[i + 1]?.index ?? cut;
+    const whose = plain.slice(from, to).match(/^\s+(?:його|її|їх)(?!\p{L})/iu);
+    const at = from + (whose?.[0].length ?? 0);
+    const last = i === mine.length - 1;
+    const text = last ? line.slice(at, to) : line.slice(at, to).replace(/[\s,;]*(?:(?<!\p{L})(?:та|і|й|а\s+також))?\s*$/iu, '');
+    const verb = v[0].toLowerCase();
+    const place = plain.slice(at, at + text.length).search(VERB_PLACE[verb]);
+    const inf = GERUND_INF[verb];
+    const what = place < 0 ? `${inf} ${text.trim()}` : `${text.slice(0, place).trim()} ${inf} ${text.slice(place).trim()}`;
+    // «його» — названий елемент (або весь документ); кілька елементів заголовком не назвати — вони лишаються в самій зміні.
+    const own = many ? elements : whose && elements ? ACC[elemKind(elements.split(' ')[0])] : '';
+    // «до пунктів 2 і 3 …, замінивши в абзаці другому …» — у якому з пунктів, не читаємо: таку зміну розбір поверне як нерозпізнану.
+    const blur = own && many && ELEMENT_NAMED.test(plain.slice(at, place < 0 ? to : at + place)) ? ':' : '';
+    return { t: `${own}${blur} ${what}`.replace(/\s+([.;,])/gu, '$1').trim(), at: v.index };
+  });
+  const head = many ? `Внести до ${doc}` : `Внести ${prep} ${target}`;
+  const rest = line.slice(cut);
+  return [{ t: `${pre}${head} такі зміни:`, at: 0 }, ...changes, ...(rest.trim() ? (gerundLines(rest) || [{ t: rest, at: 0 }]).map((x) => ({ t: x.t, at: cut + x.at })) : [])];
+}
 
 // «… виклавши її в редакції, що додається», «додаток 1 викласти в новій редакції (додається)», «… в редакції згідно з додатком»:
 // нова редакція — окремим документом.
@@ -1380,6 +1455,7 @@ function annexedNotes(out, srcLines, { codes, docAct }) {
     const refs = findReferences(l, { codes }).mentions.filter((m) => m.num || m.date || m.title);
     const act = refs.length === 1 ? refs[0] : changes ? docAct : null;
     const here = out.filter((x) => x.line === line);
+    if (edition && out.some((x) => x.annexed && x.line < line && line - x.line <= 3)) continue; // ту саму зміну вже записано за її першим рядком
     if (here.length) {
       for (const x of here.filter((y) => y.status === 'unrecognized')) Object.assign(x, { status: 'unsupported', reason, op: null, annexed: true }, x.act ? {} : { act: actView(act) });
       continue;
@@ -1495,15 +1571,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     }
   }
 
-  // «Внести зміну до пункту 18 Порядку …, затвердженого постановою …, доповнивши його після абзацу четвертого …» — те саме,
-  // що «Внести до пункту 18 Порядку … такі зміни:» + «пункт доповнити після абзацу четвертого …».
   for (let li = lines.length - 1; li >= 0; li--) {
-    const m = lines[li].t.match(GERUND_CHANGE);
-    if (!m) continue;
-    const [, pre, target, act, verb, rest] = m;
-    const kind = TARGET_ACC[target.trim().split(/\s+/)[0].toLowerCase()];
-    if (!kind) continue;
-    lines.splice(li, 1, { t: `${pre}Внести до ${target.trim()} ${act} такі зміни:`, at: lines[li].at }, { t: `${kind} ${GERUND_INF[verb.toLowerCase()]} ${rest}`, at: lines[li].at });
+    const said = gerundLines(lines[li].t);
+    if (said) lines.splice(li, 1, ...said.map((x) => ({ t: x.t, at: lines[li].at + x.at })));
   }
   markChangesHeads(lines);
 
@@ -1868,6 +1938,11 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       if (unsupported) {
         fail('unsupported', unsupported);
         if (CONTENT_HEAD.test(c) || open || /такою\s+позицією|позиціями/iu.test(c)) pending = { contentRaw: [], sink: true };
+        continue;
+      }
+      // «викласти в редакції, що додається» — і тоді, коли PDF розірвав ці слова між рядками (annexedNotes читає по рядку).
+      if (act && ANNEXED_EDITION.test(c) && !open && !/⟦\d+⟧\s*[.;,]?\s*$/u.test(c)) {
+        fail('unsupported', ANNEXED_EDITION_REASON).annexed = true;
         continue;
       }
       if (!act) {
