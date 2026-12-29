@@ -519,6 +519,18 @@ function namelessFrom(tokens, end, isPublished) {
   return isSentenceAt(tokens, k) ? k : from;
 }
 
+/** «Пунктом 2 у статті 5», «пункт 2 з частини першої»: елемент перед прийменником, якого не приєднано (joinWithin). Звідки починається; немає — -1. */
+function outsideFrom(tokens, end, isPublished) {
+  if (end < 3 || !/^(?:[ув]|з|із|зі)$/iu.test(tokens[end - 1].t)) return -1;
+  const above = tokens.slice(end).find((t) => elemName(t.t));
+  // «Другої частин у статті 5», «2 пункту у статті 5».
+  if (isElemAt(tokens, end - 2)) return above && isLower(elemName(tokens[end - 2].t), elemName(above.t)) ? namelessFrom(tokens, end - 1, isPublished) : -1;
+  if (!isNumberish(tokens, end - 2) || /[,;:)\]]$/u.test(tokens[end - 2].t)) return -1;
+  const left = numbersBefore(tokens, end - 1);
+  if (!above || !left || left.k < 0 || /[,;:)]$/u.test(tokens[left.k].t) || isPublished(left.k)) return -1;
+  return isLower(elemName(tokens[left.k].t), elemName(above.t)) ? unreadStart(tokens, left.k, isPublished) : -1;
+}
+
 // «Першого», «третього» — одна форма; «частини першої та першому реченні» — різні, тож «першої» — не до речення.
 const wordForm = (w) => (/^\d/u.test(w) ? '1' : w.toLowerCase().replace(/є$/u, 'е').replace(/ім$/u, 'им').match(/(?:ого|ому|им|е|их)$/u)?.[0] ?? w);
 /** Речення сервер не перевіряє (#271): «першого речення частини другої», «речення першого частини другої» — звідки починається; немає — -1. */
@@ -576,6 +588,8 @@ function unreadFrom(tokens, end, before, act) {
   }
   const from = [namelessFrom(tokens, end, isPublished), sentenceFrom(tokens, end, isPublished)].find((k) => k >= 0);
   if (from !== undefined) return { token: from };
+  const outside = outsideFrom(tokens, end, isPublished);
+  if (outside >= 0) return { token: outside, to: end - 1 };
   const left = numbersBefore(tokens, end);
   // «Другої частини першої статті 5»: слово, якого не прочитано, стоїть просто перед елементом зі своїм номером.
   if (!left && ordinalValue(last) && elemName(tokens[end]?.t || '') && !NOT_ORDINAL_AFTER.test(tokens[end - 2]?.t || '')) return { token: elemName((tokens[end - 2]?.t || '').replace(/^[^\p{L}]+/u, '')) ? end - 2 : end - 1 };
@@ -702,7 +716,7 @@ function leadOrdinals(chain, tokens) {
   const word = (t) => (t?.num && ordinalValue(t.num.split(' ').pop()) ? t.num : null);
   for (let k = chain.length - 1; k > 0; k--) {
     const name = chain[k]?.elem && tokens[chain[k].idx].t;
-    if (!name || /[,;:)]$/u.test(name) || !word(chain[k - 1]) || (chain[k + 1] && !chain[k + 1].elem && !chain[k + 1].conn)) continue;
+    if (!name || /[,;:)]$/u.test(name) || !word(chain[k - 1]) || (chain[k + 1] && !chain[k + 1].elem && !chain[k + 1].conn && !chain[k + 1].prep)) continue;
     // «У першій частині Порядку» — буває й просто «на початку»: частина без статті — не елемент.
     if (/^частин/u.test(chain[k].elem) && !chain[k + 1]) continue;
     let from = k - 1;
@@ -736,6 +750,40 @@ function leadOrdinals(chain, tokens) {
 const isOrdinalNamed = (tokens, k) => k > 0 && isElemAt(tokens, k) && !/[,;:)\]]$/u.test(tokens[k].t) && Boolean(ordinalValue(tokens[k - 1].t));
 /** «Другого пункту Порядку …, затвердженого …»: чи елемент документа перед його назвою. «Другої частини Порядку» — ні (див. leadOrdinals). */
 const isOrdinalElem = (tokens, k) => isOrdinalNamed(tokens, k) && !/^частин/iu.test(elemName(tokens[k].t));
+
+// ─── «Пункту 2 у статті 5» (#271) ───────────────────────────────────────────
+const IN_PREP = /^[ув]$/iu;
+const LOCATIVE_ELEM = /^(?:(?:частин|глав|книз|статт)і|(?:(?:під)?(?:пункт|розділ)|абзац|параграф)(?:і|ах)|(?:частин|глав|книг)ах|статтях)$/iu;
+const INSTRUMENTAL_ELEM = /(?:[оеє]м|[оеє]ю|[ая]ми)$/iu;
+// «Відповідно до пункту 2 у статті 5 … слова замінити»: пункт 2 — підстава (чи не іншого акта), а не місце зміни; «посилання на пункт 2 у статті 5» —
+// про що сказано в статті 5.
+const GROUNDS_BEFORE = /(?:відповідно\s+до|згідно\s+(?:з|із|зі)|на\s+(?:виконання|підставі)|з\s+урахуванням)(?:\s+\p{L}+){0,2}\s*$/iu;
+const MENTION_BEFORE = /(?:посиланн|згадк|вказівк)\p{L}*\s+(?:на|про)\s*$/iu;
+const AMENDS_AFTER = /(?<!\p{L})(?:замін|виклас|виклад|доповн|виключ|внес|змін|вважа)\p{L}*(?:ти|но)(?!\p{L})/iu;
+
+/**
+ * «Пункту 2 у статті 5» → «пункту 2 статті 5»: прибирає з ланцюжка прийменник «у» («в») між номером дрібнішого елемента й більшим елементом у місцевому
+ * відмінку. Де не видно, чи пункт 2 — зі статті 5, ланцюжок починається після прийменника, а про решту скаже unreadFrom.
+ */
+function joinWithin(chain, tokens, { lead, after }) {
+  for (let p = chain.length - 1; p >= 0; p--) {
+    if (!chain[p].prep) continue;
+    let own = p - 1;
+    while (own >= 0 && !chain[own].elem && !chain[own].prep) own--;
+    const [low, top] = [chain[own], chain[p + 1]];
+    const name = low?.elem && stripEdge(tokens[low.idx].t);
+    const above = top?.elem && tokens.slice(top.idx, (chain[p + 2]?.idx ?? top.idx) + 2).find((t) => elemName(t.t))?.t;
+    const before = lead(chain[0].idx);
+    const joined = name && own < p - 1 && above && chain[p + 2] && !chain[p + 2].elem && isLower(low.elem, top.elem)
+      && (abbrElem(above, true) || LOCATIVE_ELEM.test(stripEdge(above))) && !(INSTRUMENTAL_ELEM.test(name) && !low.abbr)
+      && !MENTION_BEFORE.test(before) && !(GROUNDS_BEFORE.test(before) && AMENDS_AFTER.test(after()));
+    if (joined) chain.splice(p, 1);
+    else {
+      chain.splice(0, p + 1);
+      return;
+    }
+  }
+}
 
 /** Ланцюжок перед назвою акта: проміжки — rangeOf. Лише для check_references. */
 function joinRanges(chain) {
@@ -1058,7 +1106,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
   const unreadOf = (end) => {
     const u = unsure && end > 0 ? unreadFrom(tokens, end, beforeCut, actWord) : null;
     if (!u) return {};
-    const upTo = tokens[end - 1];
+    const upTo = tokens[(u.to ?? end) - 1];
     const to = posOf(upTo.at + upTo.t.length);
     return { unread: text.slice(u.token === undefined ? preStart + u.at : posOf(tokens[u.token].at), to).replace(/^(?:[(\[]+|[«"“„{]+(?=\p{L}{3})|\d+\.(?=\p{L}))|[\s,;]+$/gu, '').replace(/\s+/gu, ' ') };
   };
@@ -1201,11 +1249,13 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       if (/,$/u.test(tok)) chain.unshift({ conn: true, idx: i });
       chain.unshift({ num: `«${tok[0]}»`, idx: i });
     }
+    else if (unsure && IN_PREP.test(tok) && chain.length && !chain[0].conn && !chain[0].prep && ((tokens[i - 1]?.num && !/[,;:)\]]$/u.test(tokens[i - 1].t)) || isOrdinalNamed(tokens, i - 1))) chain.unshift({ prep: true, idx: i });
     else break;
   }
   if (unsure) {
     joinTens(chain);
     leadOrdinals(chain, tokens);
+    joinWithin(chain, tokens, { lead: (k) => pre.slice(0, tokens[k].at), after: () => text.slice(pos, pos + 400).split(/[;\n]|\.\s+(?=\p{Lu})/u)[0] });
   }
   while (chain.length && !chain[0].elem) chain.shift();
   if (unsure) joinRanges(chain);
