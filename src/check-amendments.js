@@ -185,7 +185,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
           a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
-          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry(), copies });
+          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
           for (const b of a.blocks || []) {
             const scope = b.attachment ? findAttachment(doc, b.attachment) : doc.root;
             if (!scope) {
@@ -233,7 +233,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
  * Майбутні редакції (пізніші за перевірену): чи змінюється в них кожен знайдений елемент — порівняння за eId, як у get_act_text.
  * Тексти майбутніх редакцій великі, тож лише в межах ліміту часу; що не встигли — так і кажемо.
  */
-export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies = null }) {
+export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies = null, onStop = () => {} }) {
   const later = a.summary.editions.filter((e) => e.date !== a.edition && (isUndeterminedDate(e.date) || e.date > a.edition));
   if (!later.length) return [];
   const withEid = a.results.filter((r) => r.eId);
@@ -244,7 +244,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
     if (!withEid.length) continue;
     const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
     if (over) {
-      f.error = saysRefused(String(over)) ? REFUSED_SHORT : 'не перевірено в цьому виклику (час)';
+      f.error = over === true ? 'не перевірено в цьому виклику (час)' : saysRefused(over) ? REFUSED_SHORT : `не перевірено: ${firstSentence(over)}`;
       continue;
     }
     try {
@@ -264,6 +264,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
       }
       if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, виділив неоднозначно, лічба абзаців чи частин у ній непевна або інший лише текст одразу після елемента; перевірте вручну (get_act_text з edition і find)`;
       if (got.stale) markStale(f, got.stale);
+      if (got.stale?.stop) onStop(got.stale.stop.message); // після 403 решти в цьому виклику не просимо
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
     }

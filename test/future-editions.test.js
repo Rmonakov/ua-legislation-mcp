@@ -465,7 +465,7 @@ test('портал не відповідає зовсім: до позначки
   await s.close();
 });
 
-// ─── Зауваження перевірки гілки ────────────────────────────────────────────
+// ─── Копія картки, одночасні звернення, кеш давнішої версії, 403, старий текст у висновках ───
 
 test('картка — зі збереженої копії і вже показує зміну редакції: текст, збережений раніше за неї, — з позначкою, хоч йому й менше 7 днів', async () => {
   const s = await served([OPEN, OPEN2], 0);
@@ -672,4 +672,32 @@ test('позначки «копія картки» і «старий текст�
   const text = await s.text('check_project', { text: DRAFT });
   assert.match(text, new RegExp(`за збереженою копією від ${SAVED} і за збереженим текстом від ${SAVED}`));
   await s.close();
+});
+
+test('спільний запит уперся в квоту чужого ключа: той, чия квота ціла, отримує свіжий текст', async () => {
+  const client = mk(undefined, CARD_KEPT);
+  await client.getText(LAW, OPEN);
+  clock(8);
+  the().texts[OPEN] = body('Стала норма.', 'Свіжа друга норма.');
+  client._addKeyUsage('k1');
+  let checks = 0;
+  client.quotaFor = (key) => (key === 'k1' && checks++ ? 1 : 0); // квота k1 скінчилася, поки його запит чекав у черзі
+  const [first, second, third] = await Promise.all(['k1', 'k2', 'k3'].map((k) => runWithKey(k, () => client.getText(LAW, OPEN))));
+  assert.match(first.stale.reason, /добову квоту/);
+  for (const r of [second, third]) assert.match(r.text, /Свіжа друга норма/);
+  assert.equal(count(TEXT(OPEN)), 2, 'один запит — від першого, чия квота ціла');
+});
+
+test('403 на старий текст майбутньої редакції: решти актів і редакцій у цьому виклику не просимо і «(час)» причиною не називаємо', async () => {
+  const text = `${DRAFT}\nВнести до Закону України «Про стандартизацію» такі зміни:\n1) статтю 2 виключити.`;
+  for (const tool of ['check_amendments', 'check_amendment_effects']) {
+    const s = await served([NOW, SOON], 0, { env: CARD_KEPT });
+    forget(s.client);
+    fake.state.fail[TEXT(SOON)] = [403];
+    const answer = await s.text(tool, { text });
+    assert.match(answer, /403/, tool);
+    assert.doesNotMatch(answer, /\(час\)|ще раз/, tool);
+    assert.deepEqual(fake.requests.map((r) => r.path).filter((p) => p.startsWith('/laws/')), [TEXT(SOON)], tool);
+    await s.close();
+  }
 });

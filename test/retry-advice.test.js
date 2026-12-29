@@ -9,6 +9,7 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
+import { checkAmendments } from '../src/check-amendments.js';
 import { loadConfig } from '../src/config.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
@@ -210,5 +211,25 @@ test('портал відмовив (403) ще на змінюваних акт�
   assert.match(text, /Перегляд зупинено: Портал повернув 403/);
   assert.doesNotMatch(text, /[Вв]икличте (?:check_amendment_effects )?ще раз/);
   assert.deepEqual(fake.requests.map((r) => r.path).filter((p) => p.startsWith('/laws/')), ['/laws/card/2939-17.json']);
+  await s.close();
+});
+
+test('на один змінюваний акт забракло часу, а на пов’язаних портал відмовив (403): повторити виклик не радимо', async () => {
+  const s = await connect();
+  await s.index.ensure();
+  await s.links.ensure();
+  await s.client.getText('1315-18', '20250828');
+  fake.state.fail = { '/laws/card/2939-17.json': [403] };
+
+
+  const rep = await checkAmendments({ text: 'Внести до Закону України «Про стандартизацію» такі зміни:\n1) частину другу статті 23 виключити.', client: s.client, index: s.index });
+  const other = { doc: { title: 'Про публічні закупівлі' }, nreg: '922-19', list: [], skipped: 'time' };
+  rep.acts.set('922-19', other);
+  const res = await checkAmendmentEffects({ text: '', rep, client: s.client, index: s.index, links: s.links });
+
+  const text = effectsText(effectsView(res), res);
+  assert.match(text, /Перегляд зупинено: Портал повернув 403/);
+  assert.match(text.split('\n').find((l) => /Змінюваний акт 922-19/.test(l)) || '', /не вистачило часу/);
+  assert.doesNotMatch(text, /ще раз/);
   await s.close();
 });

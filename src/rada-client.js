@@ -909,9 +909,7 @@ export class RadaClient {
       if (!old) return saved;
       const held = card.savedCopy ? 'Портал Ради зараз не відповідає' : this._refreshHeld(file);
       if (held) return { ...saved, stale: { ...old, reason: held } };
-      // Хто просить той самий текст, поки його завантажують, чекає на той самий запит.
-      if (!this._refreshing.has(file)) this._refreshing.set(file, this._refreshText(file, nreg, ed, card, listed).finally(() => this._refreshing.delete(file)));
-      const { text, reason, stop } = await this._refreshing.get(file);
+      const { text, reason, stop } = await this._sharedRefresh(file, nreg, ed, card, listed);
       return text === undefined ? { ...saved, stale: { ...old, reason, ...(stop && { stop }) } } : { text, edition: ed, card, fromCache: false };
     }
     // Редакції не просили — у поясненні посилання на поточну сторінку: дата з копії могла застаріти.
@@ -935,6 +933,19 @@ export class RadaClient {
     }
     if (usedEd) this._saveText(this._textFile(nreg, usedEd), usedEd, text, card);
     return { text, edition: usedEd, card, fromCache: false };
+  }
+
+  /** Хто просить той самий текст, поки його завантажують, чекає на той самий запит. Він уперся в квоту чужого ключа — просимо від свого. */
+  async _sharedRefresh(file, ...args) {
+    for (;;) {
+      const going = this._refreshing.get(file);
+      if (!going) break;
+      const got = await going;
+      if (got.stop?.kind !== 'key_quota') return got;
+    }
+    const own = this._refreshText(file, ...args).finally(() => this._refreshing.delete(file));
+    this._refreshing.set(file, own);
+    return own;
   }
 
   /** Свіжий текст замість збереженого: { text } або { reason, stop }. Рівно один запит, без повтору: показати однаково є що. */

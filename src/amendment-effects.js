@@ -844,7 +844,7 @@ function notReviewed(a, { limits, stopReason }, stopKind) {
 function notCheckedActs(v) {
   const out = [];
   for (const a of v.acts.filter((x) => x.notChecked)) {
-    const why = a.notChecked === 'time' ? 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом' : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
+    const why = a.notChecked === 'time' ? (v.stopReason ? 'не перевірено: не вистачило часу цього виклику' : 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом') : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
     out.push(`• Змінюваний акт ${a.nreg} — ${why}; його наслідки не перевірено.`);
   }
   if (v.notChecked && !out.length) out.push(`• Інструкцій, не перевірених у цьому виклику: ${v.notChecked}.`);

@@ -133,7 +133,7 @@ export const cardCopy = (copy) => (copy?.savedAt || copy?.savedOn ? copy : null)
 
 /** t — stale з getText або його запис у даних відповіді (copyView). */
 const savedDay = (t) => t.savedOn || (t.savedAt ? dayOf(t.savedAt) : null);
-const textWords = (t) => (savedDay(t) ? `за збереженим текстом від ${savedDay(t)}` : 'за давно збереженим текстом (дати не записано)');
+const textWords = (t) => (savedDay(t) ? `за збереженим текстом від ${savedDay(t)}` : 'за збереженим раніше текстом (дати не записано)');
 const mayDiffer = (t) => (t.changed ? 'за карткою акта цю редакцію відтоді змінено' : 'відтоді ця редакція могла змінитися');
 
 /** Чому «не змінюється» за старим текстом — ще не перевірено: для порівняння з майбутньою редакцією. */
