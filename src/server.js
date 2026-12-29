@@ -101,6 +101,16 @@ function ok(text) {
   return { content: [{ type: 'text', text }, ...refusedNote(text)] };
 }
 
+/**
+ * Рядок для людини від самого сервера (оновити перелік інструментів) — окремо від звіту: своїм блоком після нього і своїм полем на початку
+ * даних (деякі асистенти бачать лише їх). Текст звіту, reportText і summaryText не змінюються.
+ */
+function withNotice(r, notice) {
+  return { ...r, content: [...r.content, { type: 'text', text: notice }], ...(r.structuredContent && { structuredContent: { serverNotice: notice, ...r.structuredContent } }) };
+}
+/** Відповідь цих інструментів ChatGPT читає як рівно один блок JSON — нічого не додаємо. */
+const ONE_BLOCK_TOOLS = new Set(['search', 'fetch']);
+
 /** Звіт перевірки з даними. Нагадування — і в даних, на початку: деякі асистенти бачать лише їх і читають від початку. */
 function checked(report, data) {
   const note = refusedNote(report);
@@ -350,8 +360,10 @@ export function composeInstructions(extraGuides, { feedback = false } = {}) {
  * stats — лише лічильники (src/usage-stats.js), без аргументів і тексту відповіді.
  * usageReport({ days, tools }) → текст зведення роботи сервера. bin/cli.js передає його лише для ключа з позначкою; без нього інструмента
  * usage_report немає зовсім — ні в переліку, ні за назвою.
+ * notice() → рядок для людини (src/tool-list-notice.js), який треба додати до цієї відповіді, або null. Питаємо лише тоді, коли інструмент
+ * уже відповів і без помилки: помилка рядка не показує й денної спроби не витрачає.
  */
-export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null, usageReport = null }) {
+export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null, usageReport = null, notice = null }) {
   const linkStore = links || linksFor(client);
   // Методики органу (RADA_GUIDES_DIR) читаються під час створення сервера: у HTTP-режимі — на кожне звернення,
   // тож новий чи змінений файл діє без перезапуску.
@@ -383,6 +395,22 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         };
       });
     };
+  }
+  // Перед лічильниками журналу: у них — розмір самої відповіді, без цього рядка.
+  if (notice) {
+    const register = server.registerTool.bind(server);
+    server.registerTool = (name, config, handler) =>
+      register(
+        name,
+        config,
+        ONE_BLOCK_TOOLS.has(name)
+          ? handler
+          : async (...a) => {
+              const r = await handler(...a);
+              const line = r?.isError ? null : await notice();
+              return line ? withNotice(r, line) : r;
+            },
+      );
   }
   if (onToolResult) {
     const register = server.registerTool.bind(server);
