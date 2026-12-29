@@ -364,7 +364,8 @@ function unreadFrom(tokens, end, before) {
     if (/\.$/u.test(first.t) && !/\.$/u.test(last)) return null;
     if (NUM_PAREN.test(first.t) && !(NUM_PAREN.test(last) && (cut[0] === ';' || goesOn()))) return null;
     const elem = list && list.k >= 0 && list.k < above.length - 1 && !/[,;:)]$/u.test(above[list.k].t) && elemName(above[list.k].t);
-    return elem && !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && elemRank(elem) < elemRank(elemName(tokens[end]?.t || '') || 'статт')
+    const next = elemName(tokens[end]?.t || ''); // немає — далі вже сам акт
+    return elem && !PUBLISHED_BEFORE.test(text.slice(0, above[list.k].at)) && (!next || elemRank(elem) < elemRank(next))
       ? { at: above[list.k].at - text.length - cut[0].length } : null;
   }
   if (!left.odd || /[,;:)]$/u.test(tokens[k].t) || isPublished(k)) return null;
