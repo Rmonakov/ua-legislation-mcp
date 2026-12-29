@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
-import { RadaError, retryInBudget } from './rada-client.js';
-import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, refusalsLine, saysRefused } from './portal-pause.js';
+import { RadaError, retryInBudget, stopOf } from './rada-client.js';
+import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, nextTry, refusalsLine, saysRefused } from './portal-pause.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, copiedAct, copiesLine, copyHead, copyWords, dayOf, isOutage, outageText, portalStateLine, statusByCard } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyWords, dayOf, isOutage, outageText, outdatedText, portalStateLine, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -31,7 +31,7 @@ export const SERVER_INSTRUCTIONS = `Офіційна база «Законода
 5. Статус і майбутні редакції — get_act_card. Чи зачіпає майбутня редакція конкретну норму, бери з get_act_text з element: сервер сам порівнює («не змінюється» або «ЗМІНЮЄТЬСЯ»: було, стане), а не з пошуку в законах-підставах. «Не вдалося перевірити» — так і скажи.
 6. Довгий акт не бери цілком: точний елемент (element: «частина друга статті 23», «пункт 14 Порядку»), статтю (article), зміст (outline) або пошук (find). Елемент чи слова «не знайдено», «НЕМАЄ» (також у check_references, check_project) — ще не доказ: перш ніж казати, що немає, чи писати зауваження, переглянь статтю чи вищий елемент і пошукай (find) у тій самій редакції (з урахуванням попередніх змін проєкту). Є на своєму місці дослівно — зауваження не пиши, а в кінці додай блок «Для розробників сервера»: інструмент, nreg, редакція, елемент, що показав find; без тексту людини.
 7. Надрядкові номери в тексті бази злиті («Стаття 141.» = стаття 14¹). Номер елемента для цитати бери з рядка «Елемент:».
-8. Зайвого в порталу не запитуй. Збій порталу: позначку «за збереженою копією» лишай; отримане не від сервера познач «сервером не перевірено» і згодом передай у check_references.
+8. Зайвого в порталу не запитуй. Позначки «за збереженою копією», «… текстом» лишай; отримане не від сервера познач «сервером не перевірено» і згодом передай у check_references.
 9. check_references звіряє реквізити, назви, статус, згадані статті й пункти, цитати норм у лапках — передавай увесь текст, а не акти по одному. Не пиши, що все перевірено; «не перевірено» так і подай; просить — повтори з тим самим текстом. Нерозпізнані згадки перевір окремо (search_acts, get_act_card).
 10. Проєкт акта перевіряй check_project: увесь текст і порівняльна таблиця, якщо є; звіт подай без змін. Подробиці змін — check_amendments. «Перевірте, чи це той елемент» («… документ») — покажи людині обидва тексти (обидві назви), рішення за нею. «Не розпізнано» перевір вручну; не подавай неперевірене як перевірене.
 11. Без check_project для змін, що виключають, перенумеровують чи викладають наново елементи, виклич ще check_amendment_effects з тим самим текстом: де на них посилаються. Переглянуто не все — не кажи людині, що посилань немає.
@@ -85,8 +85,14 @@ const adoptDate = (d) => d?.organs?.map((o) => o.date).filter(Boolean).sort()[0]
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
 
-/** Чому переліку (doc.txt, links.csv) немає: помилка останнього завантаження; після 429 — без годин, що вже минули. */
-const loadError = (store) => (store.lastError?.pause ? earlierRefusal(store.lastError.pause, store.retryAt) : store.lastError?.message);
+/**
+ * Чому переліку (doc.txt, links.csv) немає і коли сервер спробує знову: помилка останнього завантаження; після 429 — без годин, що вже минули.
+ * Добовий ліміт (запитів чи обсягу) оновиться аж завтра — сказано в самій помилці, тож години не називаємо.
+ */
+function loadError({ lastError: err, retryAt }) {
+  if (err?.pause) return earlierRefusal(err.pause, retryAt);
+  return err && err.kind !== 'daily_limit' && retryAt > Date.now() ? `${err.message} ${nextTry(retryAt)}` : err?.message;
+}
 
 /** Нагадування асистентові, коли у відповіді чогось бракує через відмову порталу (429), — окремим блоком: сам звіт людина отримує без нього. */
 const refusedNote = (text) => (saysRefused(text) ? [{ type: 'text', text: REFUSAL_ASSISTANT }] : []);
@@ -130,7 +136,7 @@ function portalErrorText(err) {
 }
 
 function fail(err) {
-  const msg = isOutage(err) ? outageText(err) : portalRefused(err) ? portalErrorText(err) : err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
+  const msg = err?.outdated ? outdatedText(err, saysRefused(err.message) ? REFUSAL_ASSISTANT_ACT : undefined) : isOutage(err) ? outageText(err) : portalRefused(err) ? portalErrorText(err) : err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
   return { content: [{ type: 'text', text: msg }], isError: true };
 }
 
@@ -200,7 +206,7 @@ function textHeader(summary, edition) {
   const today = todayYmd();
   let edNote = '';
   if (edition && summary.currentEdition && edition !== summary.currentEdition) {
-    edNote = edition > today ? ' (майбутня редакція, ще не набрала чинності)' : ` (не поточна; поточна${summary.copy ? ` ${copyWords(summary.copy)}` : ''} — від ${fmtDate(summary.currentEdition)})`;
+    edNote = edition > today ? ' (майбутня редакція, ще не набрала чинності)' : ` (не поточна; поточна${cardCopy(summary.copy) ? ` ${copyWords(cardCopy(summary.copy))}` : ''} — від ${fmtDate(summary.currentEdition)})`;
   }
   const lines = [
     ...(summary.copy ? copyHead(summary, edition) : []),
@@ -239,7 +245,8 @@ const FUTURE_LONG_LINE = 200;
 /**
  * Порівнює елемент із тим самим елементом (за eId) у кожній майбутній редакції акта.
  * Тексти майбутніх редакцій портал віддає звичайним шляхом /edРРРРММДД.txt (умовні дати 3000010N для «дата не визначена»);
- * вони незмінні й кешуються назавжди. Якщо текст отримати не вдалося — так і кажемо (не видаємо неперевірене за перевірене).
+ * вони ще можуть змінитися, тож за збереженим текстом (stale) кажемо, коли його збережено. Якщо тексту отримати не вдалося — так і кажемо (не
+ * видаємо неперевірене за перевірене).
  * mayRetry(more) — чи вміщається в межу часу виклику повтор після помилки порталу, коли попереду ще more редакцій.
  * copy, copies — картку взято зі збереженої копії (портал не відповідає): тексти редакцій — лише з кешу, а перелік їх — за копією.
  */
@@ -247,10 +254,16 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
   const list = editions.slice(0, FUTURE_MAX_EDITIONS);
   const out = ['', '---', `Майбутні редакції — перевірено порівнянням цього елемента${copy ? ` (перелік редакцій — ${copyWords(copy)}; чи немає нових, не перевірено)` : ''}:`];
   const lines = (arr) => arr.slice(0, FUTURE_MAX_LINES).map((l) => `    ${l}`).join('\n') + (arr.length > FUTURE_MAX_LINES ? `\n    … (ще рядків: ${arr.length - FUTURE_MAX_LINES})` : '');
+  let stop = null; // портал відмовив (403, ліміт, квота) — решти редакцій у цьому виклику не просимо
   for (const [k, e] of list.entries()) {
-    const label = `${fmtFutureEdition(e)}${e.basis ? `, підстава ${basisLabel(e.basis)}` : ''}`;
+    let label = `${fmtFutureEdition(e)}${e.basis ? `, підстава ${basisLabel(e.basis)}` : ''}`;
     try {
-      const { text } = await client.getText(nreg, String(e.date), { mayRetry: mayRetry(list.length - k - 1), copies });
+      if (stop && !client.hasText(nreg, String(e.date))) throw stop;
+      const { text, stale } = await client.getText(nreg, String(e.date), { mayRetry: mayRetry(list.length - k - 1), copies });
+      stop ||= stale?.stop;
+      // Старий текст: висновок — лише про нього; чому не про свіжий і де звірити — далі в тому самому рядку.
+      if (stale) label += ` — ${copyWords({ text: stale })}`;
+      const check = stale ? `; ${staleNote(stale)}. Звірте: ${siteLink(nreg, String(e.date))}` : '';
       const fdoc = parseStructure(text);
       const f = locate(fdoc, r.eId);
       const lost = !f.found && unparsedHeading(doc, fdoc, r.eId);
@@ -278,15 +291,15 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
         continue;
       }
       if (!f.found) {
-        out.push(`• ${label}: цього елемента в редакції немає (виключено або перенумеровано). Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        out.push(`• ${label}: цього елемента в редакції немає (виключено або перенумеровано)${check || `. Офіційний текст: ${siteLink(nreg, String(e.date))}`}`);
         continue;
       }
       const d = diffLines(r.text, f.text);
       if (d.same) {
-        out.push(`• ${label}: не змінюється.`);
+        out.push(`• ${label}: не змінюється${check || '.'}`);
         continue;
       }
-      out.push(`• ${label}: ЗМІНЮЄТЬСЯ.`);
+      out.push(`• ${label}: ЗМІНЮЄТЬСЯ${check || '.'}`);
       if (d.removed.length === d.added.length && d.removed.length <= FUTURE_MAX_LINES && d.removed.some((l) => l.length > FUTURE_LONG_LINE)) {
         // Довгі рядки змінено попарно — показуємо лише змінений фрагмент із контекстом.
         d.removed.forEach((old, k) => {
@@ -299,6 +312,7 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
       }
       out.push(`  Повністю: get_act_text з edition=${e.date} і element=${r.eId}; офіційний текст: ${siteLink(nreg, String(e.date))}`);
     } catch (err) {
+      stop ||= stopOf(err);
       out.push(`• ${label}: не вдалося перевірити (${err?.message || err}). Не робіть висновку щодо цієї редакції без перевірки.`);
     }
   }
@@ -472,7 +486,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const note = [why, ...abbreviationNote(r)].join('\n');
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
         if (r.found.candidates.length) return ok([note, 'Можливі збіги:', ...r.found.candidates.map((c) => `${c.nreg} — ${c.title}`)].join('\n'));
-        if (r.state === 'unavailable' && index.lastError?.pause) return ok(`${note}\nНічого не знайдено, але це не означає, що акта немає: повного пошуку зараз немає (${loadError(index)}).`);
+        // «За хвилину» — лише поки перелік справді завантажується: після невдачі сервер не проситиме його ще пів години.
+        if (r.state !== 'building') return ok(`${note}\nНічого не знайдено, але це не означає, що акта немає: повного пошуку зараз немає${index.lastError ? ` (${loadError(index)})` : ''}.`);
         return ok(`${note}\nНічого не знайдено. Спробуйте ще раз за хвилину — тоді спрацює повний пошук.`);
       } catch (err) {
         return fail(err);
@@ -546,8 +561,8 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           const why = linkStore.lastError ? ` (${loadError(linkStore)})` : '';
           return { ...ok(`Не вдалося отримати офіційний набір зв'язків links.csv${why}. Зв'язків не показано — не робіть висновків про зміни акта без них; перевірте картку (get_act_card).${linkStore.lastError?.pause ? ` Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}` : ''}`), isError: true };
         }
-        if (idxState === 'unavailable' && index.lastError?.pause) {
-          return { ...ok(`Перелік документів бази недоступний (${loadError(index)}). Зв'язків не показано — не робіть висновків про зміни акта без них. Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}`), isError: true };
+        if (idxState === 'unavailable') {
+          return { ...ok(`Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Зв'язків не показано — не робіть висновків про зміни акта без них. Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}`), isError: true };
         }
         if (idxState !== 'ready') return ok('Локальний перелік документів ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.');
 
@@ -668,8 +683,10 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const ref = parseDocRef(nreg);
         const ed = normalizeEdition(edition) || ref.edition;
         const copies = new Copies();
-        const { text, edition: usedEd, card } = await client.getText(ref.nreg, ed, { copies });
-        const summary = summarizeCard(card);
+        const got = await client.getText(ref.nreg, ed, { copies });
+        const { edition: usedEd } = got;
+        const summary = summarizeCard(got.card);
+        const text = takeText(summary, got);
         const head = textHeader(summary, usedEd);
         const maxChars = max_chars ?? 30000;
 
@@ -682,7 +699,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         // Для поточної редакції елемент порівнюється з майбутніми — модель не мусить вгадувати, чи зміниться норма.
         const future =
           future_editions !== false && usedEd === summary.currentEdition && summary.futureEditions.length
-            ? { client, nreg: ref.nreg, editions: summary.futureEditions, mayRetry: retryInBudget({ client, started, budgetMs: checkBudget(client) }), copy: summary.copy, copies }
+            ? { client, nreg: ref.nreg, editions: summary.futureEditions, mayRetry: retryInBudget({ client, started, budgetMs: checkBudget(client) }), copy: cardCopy(summary.copy), copies }
             : null;
         if (element) return ok(await elementText(head, text, element, offset ?? 0, maxChars, future));
         if (article) {
@@ -1347,8 +1364,10 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       async ({ id }) => {
         try {
           const ref = parseDocRef(id);
-          const { text, edition, card } = await client.getText(ref.nreg, ref.edition, { copies: new Copies() });
-          const s = summarizeCard(card);
+          const got = await client.getText(ref.nreg, ref.edition, { copies: new Copies() });
+          const { edition } = got;
+          const s = summarizeCard(got.card);
+          const text = takeText(s, got);
           const LIMIT = 400000;
           const lead = s.copy ? `${copyHead(s, edition).join('\n')}\n---\n` : '';
           const body = text.length > LIMIT ? `${text.slice(0, LIMIT)}\n[Текст обрізано: ${text.length} символів. Для окремих статей використовуйте get_act_text.]` : text;
@@ -1360,7 +1379,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             metadata: {
               nreg: s.nreg,
               status: statusByCard(s),
-              ...(s.copy && { saved_copy: `портал не відповідає; збережена копія, отримано ${dayOf(s.copy.savedAt)}` }),
+              ...(s.copy && { saved_copy: cardCopy(s.copy) ? `портал не відповідає; збережена копія, отримано ${dayOf(s.copy.savedAt)}` : `свіжого тексту не отримано; ${copyWords(s.copy)}` }),
               edition: edition || '',
               future_editions: s.futureEditions.map((e) => e.date).join(','),
               future_editions_text: futureEditionsText(s.futureEditions),

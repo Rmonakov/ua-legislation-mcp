@@ -645,7 +645,7 @@ export function tableReportText(v) {
     for (const a of missing) if (a.error && a.error.replace(/\.$/, '') !== a.noText) full.set(a.error, [...(full.get(a.error) || []), a.nreg]);
     for (const [message, nregs] of full) out.push(`Докладніше (${nregs.join(', ')}): ${message}`);
   }
-  out.push('', `Змін у тексті: ${v.total}; застосовано й показано в таблиці: ${v.applied}${copyCount(v.copies?.applied)}.`);
+  out.push('', `Змін у тексті: ${v.total}; застосовано й показано в таблиці: ${v.applied}${copyCount(v.copies?.applied, v.copies)}.`);
   if (v.notMade.length) {
     out.push('', `${NOT_MADE} (у таблиці позначено — заповніть ці рядки вручну):`);
     // Причина, що вже містить підпис («перевірте, чи це той документ: …», #168), — без повтору і з назвами повністю.

@@ -297,8 +297,9 @@ test('порівняльна таблиця: у заголовку рік або
   for (const [text, heading] of [
     [TEXT_2023, `Закон України «${SERVICE}» (${YEAR(2030)})`],
     [market, `Закон України № 9999-IX «${MARKET}»`],
-    [TEXT_2023, `Закон України «${SERVICE}»\n(${YEAR(2001)})`], // рік окремим рядком сервер ще не читає, але й не вгадує
-    [TEXT_2023, `Закон України «${SERVICE}» (${YEAR(2001).replace(' Ради', '\nРади')})`],
+    [TEXT_2023, `Закон України «${SERVICE}»\n(${YEAR(2030)})`], // те саме окремим рядком
+    [market, `Закон України «${MARKET}»\n№ 9999-IX`],
+    [TEXT_2023, `Закон України «${SERVICE}» (${YEAR(2001).replace(' Ради', '\nРади')})`], // рік розірвано на два рядки: не вгадуємо
   ]) {
     const { view, got, out } = await changes(text, `${heading}\n${ROWS}`);
     assert.equal(got[0][1], 'ok', out);
@@ -307,7 +308,7 @@ test('порівняльна таблиця: у заголовку рік або
   }
 });
 
-test('порівняльна таблиця: рік, дата чи номер окремим рядком під назвою — «акт не визначено» і що зробити, а не «лише назва»', async () => {
+test('порівняльна таблиця: рік, дата чи номер окремим рядком під назвою — той самий закон, що й в одному рядку', async () => {
   const old = `1. У Законі України «${WATCH}» (${YEAR(1991)}):\n1) у статті 1 слово «вигаданим» замінити словом «дієвим».`;
   for (const [text, title, lines] of [
     [TEXT_2023, SERVICE, [`(${YEAR(2001)})`, 'від 7 червня 2001 р. № 9401-III', 'від 07.06.2001 № 9401-III', '(від 7 червня 2001 р. № 9401-III)', '7 червня 2001 р. № 9401-III', '№ 9401-III',
@@ -316,15 +317,24 @@ test('порівняльна таблиця: рік, дата чи номер о
   ]) {
     for (const line of lines) {
       const { view, out } = await changes(text, `Закон України «${title}»\n${line}\n${ROWS}`);
-      assert.deepEqual(view.table.blocks, [], `${line}\n${out}`);
-      assert.match(view.table.unresolved[0].reason, /законів із такою назвою кілька.*в одному рядку з назвою/u, line);
+      assert.deepEqual(view.table.blocks.map((b) => [b.nreg, b.checked, b.line]), [[title === SERVICE ? '9401-14' : '9416-18', 2, 1]], `${line}\n${out}`);
+      assert.deepEqual(view.table.unresolved, [], line);
       assert.doesNotMatch(out, /лише назва/u, line);
     }
   }
+  // «від» лишилося в рядку з назвою.
+  const cut = await changes(TEXT_2023, `Закон України «${SERVICE}» від\n7 червня 2001 р. № 9401-III\n${ROWS}`);
+  assert.deepEqual(cut.view.table.blocks.map((b) => [b.nreg, b.checked]), [['9401-14', 2]], cut.out);
+  // Реквізити саме того закону, який змінює проєкт: таблиця збігається, застережень немає.
+  for (const line of [`(${YEAR(2023)})`, 'від 2 травня 2023 р. № 9402-IX', '(від 2 травня 2023 року № 9402-IX)', '№ 9402-IX']) {
+    const { view, out } = await changes(TEXT_2023, `Закон України «${SERVICE}»\n${line}\n${ROWS}`);
+    assert.deepEqual(view.table.blocks.map((b) => [b.nreg, b.checked, b.matched, b.items.length]), [['9402-20', 2, 2, 0]], `${line}\n${out}`);
+  }
   // Дату чи номер розірвано на два рядки (PDF).
-  for (const heading of [`Закон України «${SERVICE}» від 7 червня\n2001 р. № 9401-III`, `Закон України «${SERVICE}» №\n9401-III`, `Закон України «${SERVICE}», від 7 червня\n2001 р. № 9401-III`, `Закон України «${SERVICE}» від\n7 червня 2001 р. № 9401-III`]) {
+  for (const heading of [`Закон України «${SERVICE}» від 7 червня\n2001 р. № 9401-III`, `Закон України «${SERVICE}» №\n9401-III`, `Закон України «${SERVICE}», від 7 червня\n2001 р. № 9401-III`]) {
     const { view, out } = await changes(TEXT_2023, `${heading}\n${ROWS}`);
     assert.deepEqual(view.table.blocks, [], `${heading}\n${out}`);
+    assert.match(view.table.unresolved[0].reason, /законів із такою назвою кілька.*в одному рядку з назвою/u, heading);
   }
   // Норма, що починається з «від», числа чи слова «Відомості», — не реквізити закону: заголовок справді лише з назвою.
   for (const norm of ['Від 5 до 10 звітів рада подає щороку.', 'Від 5 до 1000 звітів рада подає щороку.', 'Відомості про службу є відкритими.']) {

@@ -8,9 +8,9 @@ import { COLUMN_NEW, COLUMN_OLD, compareBlock, parseTable } from './compare-tabl
 import { KIND_TYPES, editionAt, resolveMention } from './check-references.js';
 import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { titleKey } from './index-store.js';
-import { RadaError, retryInBudget } from './rada-client.js';
+import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
-import { Copies, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, markStale, takeText } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
 
 const FUTURE_MAX = 3;
@@ -19,8 +19,8 @@ const SHOW_TEXT = 700;
 const actKey = (a) => JSON.stringify([a.kind, a.issuer, a.date, a.num, a.title, a.minjust?.num, a.codeCandidates, a.gazette]);
 /** Закони з тією самою назвою, що в тексті (#229): котрий із них, не видно. */
 const sameTitle = (act, docs) => act.kind === 'law' && docs.length > 1 && docs.every((d) => titleKey(d.title) === titleKey(act.title));
-// Заголовок таблиці, у якому «(Відомості …)», дату чи номер закону розірвано на два рядки, і перший абзац під назвою — самі вони: «(Відомості …)»,
-// «від 2 травня 2023 р. № 5-IX», «№ 5-IX».
+// Заголовок таблиці, у якому «(Відомості …)», дату чи номер закону розірвано на два рядки, і перший абзац під назвою — самі вони, але в записі,
+// якого parseTable не прочитав (звичайні «(Відомості …)», «від 2 травня 2023 р. № 5-IX», «№ 5-IX» під назвою він бере в заголовок).
 const TORN_REQUISITES = /\(\s*(?:Відомост|ВВР)|[»”"][\s,]*(?:від(?!\p{L})|№|N(?!\p{L}))/iu;
 const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Відомост\p{L}+\s+Верховної\s+Ради|ВВР(?!\p{L})|(?:від\s+)?\d{1,2}(?:\.\d{1,2}\.|\s+(?:січ|лют|берез|квіт|трав|черв|лип|серп|верес|жовт|листопад|груд)\p{L}*\s+)\d{4}(?!\d)|(?:№|N)\s*\d)/iu;
 
@@ -117,9 +117,9 @@ export async function checkAmendments({ text, table = null, date = null, client,
     if (!(r.state === 'found' ? [r.doc] : r.candidates).every((d) => same(d.title))) return r;
     const own = [...acts.values()].filter((a) => a.list.length && same(a.doc.title) && a.doc.types.some((t) => KIND_TYPES.law.includes(t)));
     if (r.state === 'found' && own.every((a) => a.doc === r.doc)) return r;
-    // «(Відомості …)» розірвано чи стоїть окремим рядком, як і «від … № …», — parseTable читає їх як абзац: у таблиці вони є, тож не вгадуємо.
+    // «(Відомості …)» чи «від … № …» розірвано або записано незвично — parseTable їх не прочитав: у таблиці вони є, тож не вгадуємо.
     if (TORN_REQUISITES.test(b.heading) || OWN_LINE_REQUISITES.test(b.paras[0]?.text || '')) {
-      return { state: 'ambiguous', reason: 'законів із такою назвою кілька, а дату, номер чи рік «Відомостей» сервер читає лише в одному рядку з назвою закону. Перенесіть їх у цей рядок' };
+      return { state: 'ambiguous', reason: 'законів із такою назвою кілька, а дати, номера чи року «Відомостей» у заголовку сервер не прочитав. Запишіть їх в одному рядку з назвою закону' };
     }
     if (own.length === 1 && ![...unresolvedActs.values()].some((u) => same(u.act.title))) {
       const org = own[0].doc.organs[0];
@@ -138,6 +138,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
     const a = acts.get(r.doc.nreg);
     (a.blocks ||= []).push(b);
     b.nreg = r.doc.nreg;
+    // Акт, який змінює проєкт, уже визначено за його текстом: дату чи номер, хибні лише в заголовку таблиці, інакше ніде не видно.
+    if (a.list.length) b.headIssues = r.issues.filter((x) => /не збіга(?:є|ю)ться/u.test(x) && !a.issues.includes(x));
   }
   // Назви акта в таблиці немає (у PDF акт часто названо лише в заголовку таблиці), а інструкції змінюють один акт —
   // таблиця стосується його. Затверджений документ — той, що в усіх інструкціях; якщо їх кілька — увесь текст акта.
@@ -168,7 +170,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
   for (const { a, cached: inCache } of order) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
-    const cached = inCache || fromCopy(client, a.nreg, copies, () => wouldOverrun(a)); // портал не відповідає — копія запиту не потребує
+    // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
+    const cached = inCache || (stopReason && isCached(a)) || fromCopy(client, a.nreg, copies, () => wouldOverrun(a)); // портал не відповідає — копія запиту не потребує
     if (!cached && (stopReason || (fetched > 0 && wouldOverrun(a)))) {
       a.skipped = stopReason || 'time';
     } else {
@@ -179,12 +182,13 @@ export async function checkAmendments({ text, table = null, date = null, client,
         a.edition = editionOf(s);
         if (!a.edition) a.noEdition = true;
         else {
-          const doc = parseStructure((await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies })).text);
+          const doc = parseStructure(takeText(s, await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies })));
+          if (s.copy?.text?.stop) stopReason = s.copy.text.stop.message;
           a.structure = doc; // для порівняльної таблиці (make-table.js)
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
           a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
-          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry(), copies });
+          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
           for (const b of a.blocks || []) {
             const scope = b.attachment ? findAttachment(doc, b.attachment) : doc.root;
             if (!scope) {
@@ -199,11 +203,13 @@ export async function checkAmendments({ text, table = null, date = null, client,
               : [...headLines(doc, scope), ...nodeLines(scope)];
             const textOf = (work) => ns.flatMap((n) => draft.line(n, work, b.wholeAct ? null : scope)).join('\n');
             b.result = compareBlock(b, textOf(new Map()), textOf(draft.work), { unapplied: a.unapplied });
+            if (b.headIssues?.length) b.result.notes = [{ line: b.line, note: `у заголовку таблиці ${b.headIssues.join('; ')}` }, ...(b.result.notes || [])];
           }
         }
       } catch (err) {
         a.error = err instanceof RadaError ? err.message : String(err?.message || err);
         if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) stopReason = a.error;
+        if (err?.outdated?.stop) stopReason = err.outdated.stop.message;
       }
     }
     a.list.forEach((ins, k) => {
@@ -225,14 +231,14 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
   // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
   const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
-  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null };
+  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason };
 }
 
 /**
  * Майбутні редакції (пізніші за перевірену): чи змінюється в них кожен знайдений елемент — порівняння за eId, як у get_act_text.
  * Тексти майбутніх редакцій великі, тож лише в межах ліміту часу; що не встигли — так і кажемо.
  */
-export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies = null }) {
+export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies = null, onStop = () => {} }) {
   const later = a.summary.editions.filter((e) => e.date !== a.edition && (isUndeterminedDate(e.date) || e.date > a.edition));
   if (!later.length) return [];
   const withEid = a.results.filter((r) => r.eId);
@@ -241,13 +247,14 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
     const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], unparsed: [], error: null };
     out.push(f);
     if (!withEid.length) continue;
-    const over = !a.summary.copy && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
+    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
     if (over) {
-      f.error = saysRefused(String(over)) ? REFUSED_SHORT : 'не перевірено в цьому виклику (час)';
+      f.error = over === true ? 'не перевірено в цьому виклику (час)' : saysRefused(over) ? REFUSED_SHORT : `не перевірено: ${firstSentence(over)}`;
       continue;
     }
     try {
-      const fdoc = parseStructure((await client.getText(a.nreg, String(e.date), { mayRetry, copies })).text);
+      const got = await client.getText(a.nreg, String(e.date), { mayRetry, copies });
+      const fdoc = parseStructure(got.text);
       const seen = new Set();
       for (const r of withEid) {
         if (seen.has(r.eId)) continue;
@@ -261,8 +268,12 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
       if (f.unparsed.length) f.error = `не вдалося перевірити елементів: ${f.unparsed.length} — розбір цієї редакції їх не виділив, виділив неоднозначно, лічба абзаців чи частин у ній непевна або інший лише текст одразу після елемента; перевірте вручну (get_act_text з edition і find)`;
+      if (got.stale) markStale(f, got.stale);
+      if (got.stale?.stop) onStop(got.stale.stop.message); // після 403 решти в цьому виклику не просимо
     } catch (err) {
       f.error = `не вдалося перевірити (${err?.message || err})`;
+      if (stopOf(err)) onStop(stopOf(err).message);
+      if (err?.outdated) f.outdated = err.message; // для check_project: чому не порівняно
     }
   }
   if (later.length > FUTURE_MAX) out.push({ more: later.length - FUTURE_MAX });
@@ -386,6 +397,7 @@ function tableView(rep) {
         items: (b.result?.items || []).filter((x) => x.status !== 'not_applied'),
         notApplied: (b.result?.items || []).filter((x) => x.status === 'not_applied').length,
         noColumns: Boolean(b.result?.noColumns),
+        ...(b.result?.notes && { notes: b.result.notes.map((x) => x.note) }),
         implicit: Boolean(b.implicit),
         implicitUnsure: Boolean(b.unsure),
         ...(b.twin && { twin: b.twin }),
@@ -433,6 +445,7 @@ function tableText(tv) {
         out.push(`  – рядок таблиці ${x.line} (${SIDE[x.side]}): подібного абзацу немає ні в офіційному тексті, ні в тексті після змін — «${short(x.text, 120)}»`);
       }
     }
+    for (const note of b.notes || []) out.push(`  – ${note.charAt(0).toUpperCase()}${note.slice(1)}.`);
     if (loose.length) {
       out.push(`  Не вдалося зіставити (колонку не визначено, подібних абзаців немає — це можуть бути підписи чи назви): ${loose.slice(0, 3).map((x) => `р. ${x.line} «${short(x.text, 60)}»`).join('; ')}${loose.length > 3 ? ` і ще ${loose.length - 3}` : ''}.`);
     }
@@ -454,7 +467,7 @@ export function reportText(v) {
   }
   const docWarnings = v.docWarnings || 0;
   const placeWarnings = v.placeWarnings || 0;
-  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено${v.acts.some((a) => a.late) ? ' в цьому виклику' : ''}: ${v.notChecked}` : ''}${copyCount(v.copies?.items)}.`);
+  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено${v.acts.some((a) => a.late) ? ' в цьому виклику' : ''}: ${v.notChecked}` : ''}${copyCount(v.copies?.items, v.copies)}.`);
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {

@@ -36,7 +36,7 @@ for (const [nreg, element] of cases) {
   const key = safeName(nreg);
   // Чинна редакція — найпізніша з тих, що вже набрали чинності (майбутні в кеші пропускаємо).
   const edition = files
-    .filter((f) => f.startsWith(`${key}@`))
+    .filter((f) => f.startsWith(`${key}@`) && f.endsWith('.txt')) // поруч лежать записи дати збереження (*.meta.json)
     .map((f) => f.slice(key.length + 1, -4))
     .filter((d) => d <= today)
     .sort()
