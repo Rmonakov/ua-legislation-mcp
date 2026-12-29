@@ -180,6 +180,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
         if (!a.edition) a.noEdition = true;
         else {
           const doc = parseStructure(takeText(s, await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies })));
+          if (s.copy?.text?.stop) stopReason = s.copy.text.stop.message;
           a.structure = doc; // для порівняльної таблиці (make-table.js)
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
@@ -225,7 +226,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
   // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
   const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
-  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null };
+  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason };
 }
 
 /**
@@ -456,7 +457,7 @@ export function reportText(v) {
   }
   const docWarnings = v.docWarnings || 0;
   const placeWarnings = v.placeWarnings || 0;
-  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено${v.acts.some((a) => a.late) ? ' в цьому виклику' : ''}: ${v.notChecked}` : ''}${copyCount(v.copies?.items)}.`);
+  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${v.notChecked ? `; не перевірено${v.acts.some((a) => a.late) ? ' в цьому виклику' : ''}: ${v.notChecked}` : ''}${copyCount(v.copies?.items, v.copies)}.`);
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {

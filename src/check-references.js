@@ -7,7 +7,7 @@ import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopsPortal } from './rada-client.js';
 import { saysRefused } from './portal-pause.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
 
@@ -499,6 +499,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       if (date && !a.edition) a.noEditionAtDate = true;
       if (a.needsText && a.edition) {
         const actText = takeText(s, await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies }));
+        if (s.copy?.text?.stop) stopReason = s.copy.text.stop.message;
         const doc = parseStructure(actText);
         nameDocuments(a.rows, doc);
         for (const row of a.rows) {
@@ -592,7 +593,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
         }
         if (!cached) fetched++;
         try {
-          oldTexts.set(key, plainTokens((await client.getText(a.nreg, e.date, { mayRetry: mayRetry(), copies })).text));
+          const got = await client.getText(a.nreg, e.date, { mayRetry: mayRetry(), copies });
+          if (got.stale?.stop) stopReason = got.stale.stop.message;
+          oldTexts.set(key, { toks: plainTokens(got.text), stale: got.stale });
         } catch (err) {
           const msg = err instanceof RadaError ? err.message : String(err?.message || err);
           // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе. Після 429 текстів
@@ -605,17 +608,19 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           break;
         }
       }
-      const match = containsQuote(q.parts, oldTexts.get(key));
+      const { toks, stale } = oldTexts.get(key);
+      const match = containsQuote(q.parts, toks);
+      if (stale) q.result.oldStale = stale;
       if (match) {
         const next = a.summary.editions.find((x) => x.date > e.date);
-        q.result = { ...q.result, status: 'old', oldEdition: e.date, oldMatch: match, changedIn: next ? { date: next.date, basis: next.basis } : null };
+        q.result = { ...q.result, status: 'old', oldStale: stale, oldEdition: e.date, oldMatch: match, changedIn: next ? { date: next.date, basis: next.basis } : null };
         break;
       }
     }
   }
   // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
   for (const q of quotes) {
-    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST, oldSkipped: q.result.oldSkipped, oldError: q.result.oldError };
+    if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: OF_LIST, oldSkipped: q.result.oldSkipped, oldError: q.result.oldError, oldStale: q.result.oldStale };
   }
   // Цитати актів, які не вдалося перевірити (ліміт часу, помилка порталу, немає редакції на дату).
   for (const q of quotes) {
@@ -639,7 +644,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       names--;
     }
     try {
-      nameDocuments(a.rows, parseStructure((await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies })).text));
+      const got = await client.getText(a.nreg, a.edition, { mayRetry: mayRetry(), copies });
+      if (!got.stale) nameDocuments(a.rows, parseStructure(got.text));
+      if (got.stale?.stop) names = 0;
     } catch {
       names = 0;
     }
@@ -786,7 +793,7 @@ function quoteView(q) {
       break;
     case 'old': {
       const by = r.changedIn ? ` (змінено редакцією від ${fmtDate(r.changedIn.date)}${r.changedIn.basis ? `, підстава — ${basisLabel(r.changedIn.basis)}` : ''})` : '';
-      notes.push(`у чинній редакції інакше; у редакції від ${fmtDate(r.oldEdition)} такий текст був (${r.oldMatch === 'forms' ? 'з точністю до форм слів' : 'дослівно'}; шукали в усьому тексті тієї редакції)${by}`);
+      notes.push(`у чинній редакції інакше; у редакції від ${fmtDate(r.oldEdition)} такий текст був (${r.oldMatch === 'forms' ? 'з точністю до форм слів' : 'дослівно'}; шукали в усьому тексті тієї редакції)${by}${staleMark(r.oldStale)}`);
       break;
     }
     case 'absent':
@@ -798,6 +805,7 @@ function quoteView(q) {
   if (['diff', 'absent', 'not_checked'].includes(r.status)) {
     if (r.oldSkipped) notes.push(RETRY_OLD);
     else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError}`);
+    else if (r.oldStale) notes.push(`попередню редакцію звірено${staleMark(r.oldStale)}`);
   }
   const mark = r.status === 'not_checked' ? '' : copyMark(a?.summary?.copy);
   return {
@@ -819,7 +827,7 @@ function quoteView(q) {
 }
 
 /** Розділ звіту про цитати (форму погодив власник 10.12.2026). */
-function quotesText(qs) {
+function quotesText(qs, copies) {
   const out = [''];
   if (!qs.length) {
     out.push('Цитати: у тексті не знайдено цитат норм (тексту в лапках поруч із назвою акта, статті чи пункту). Переказ без лапок сервер не перевіряє.');
@@ -829,7 +837,7 @@ function quotesText(qs) {
     .map((st) => [st, qs.filter((q) => q.status === st).length])
     .filter(([, n]) => n)
     .map(([st, n]) => `${QUOTE_COUNT[st]} ${n}`);
-  out.push(`Цитати: ${qs.length} — ${counts.join(', ')}${copyCount(qs.filter((q) => q.copy).length)}. Переказ без лапок сервер не перевіряє.`);
+  out.push(`Цитати: ${qs.length} — ${counts.join(', ')}${copyCount(qs.filter((q) => q.copy).length, copies)}. Переказ без лапок сервер не перевіряє.`);
   // Термін (1–2 слова) в іншій формі — узгодження з реченням: лише в таблиці, не серед тих, що потребують уваги.
   const att = qs.filter((q) => (q.status !== 'exact' && !(q.status === 'forms' && q.short)) || q.oldSkipped);
   if (att.length) {
@@ -875,7 +883,7 @@ export function reportView(rep) {
     ? []
     : [...rep.acts.values()]
         .filter((a) => a.summary?.futureEditions?.length)
-        .map((a) => ({ nreg: a.nreg, title: a.summary.title, editions: a.summary.futureEditions.map(fmtFutureEdition), ...(a.summary.copy && { copy: copyView(a.summary.copy) }) }));
+        .map((a) => ({ nreg: a.nreg, title: a.summary.title, editions: a.summary.futureEditions.map(fmtFutureEdition), ...(cardCopy(a.summary.copy) && { copy: copyView(a.summary.copy) }) }));
   const summary = summaryOf(rep, items, unresolved);
   return {
     // Готова довідка — і для програм, що бачать лише дані; першою, щоб не загубилася, коли даних багато.
@@ -958,6 +966,7 @@ function summaryOf(rep, items, unresolved) {
     line: copiesLine(copied, rep.acts.size),
     acts: fullCopies(copied),
     cards: copied.length, // разом із тими, від яких є лише картка
+    noNewer: copied.filter((x) => cardCopy(x.copy)).length, // старий лише текст — картка свіжа, і новіші редакції видно
     mentions: items.filter((x) => isCopied(x.nreg)).length,
     elements: rep.rows.filter((row) => row.r.state === 'found' && isCopied(row.r.doc.nreg)).reduce((n, row) => n + (row.elements || []).filter((e) => e.found || !e.unverifiable).length, 0),
     quotes: (rep.quotes || []).filter((q) => q.act?.summary?.copy && q.result.status !== 'not_checked').length,
@@ -1033,16 +1042,16 @@ export function summaryText(sm) {
   if (c?.lines) out.push(`• Передано на перевірку текст: ${c.lines} ${plural(c.lines, 'рядок', 'рядки', 'рядків')}, ${c.chars} ${plural(c.chars, 'знак', 'знаки', 'знаків')} — від «${c.first}» до «${c.last}». Якщо це не весь текст, решту не перевірено.`);
   const a = sm.acts;
   if (!a.mentions) out.push(sm.unresolved ? '• Акти: розпізнаних згадок немає (нерозпізнані — див. «Не перевірено»).' : '• Акти: згадок актів України з реквізитами чи назвою не знайдено.');
-  else if (a.problems) out.push(`⚠ Акти: ${mentionsWord(a.mentions)} — потребують уваги ${a.problems}${linesText(a.problemLines)}: реквізити, назва чи чинність не збігаються з базою або не перевірено${copyCount(cp.mentions)}.`);
-  else if (a.indexOnly) out.push(`• Акти: ${mentionsWord(a.mentions)} — розбіжностей не знайдено, але ${a.indexOnly} з них звірено лише з переліком документів, без картки акта (див. «Не перевірено»)${copyCount(cp.mentions)}.`);
-  else out.push(`${good(cp.mentions)} Акти: ${mentionsWord(a.mentions)} — реквізити, назви й чинність збігаються з базою${copyCount(cp.mentions)}.`);
+  else if (a.problems) out.push(`⚠ Акти: ${mentionsWord(a.mentions)} — потребують уваги ${a.problems}${linesText(a.problemLines)}: реквізити, назва чи чинність не збігаються з базою або не перевірено${copyCount(cp.mentions, cp)}.`);
+  else if (a.indexOnly) out.push(`• Акти: ${mentionsWord(a.mentions)} — розбіжностей не знайдено, але ${a.indexOnly} з них звірено лише з переліком документів, без картки акта (див. «Не перевірено»)${copyCount(cp.mentions, cp)}.`);
+  else out.push(`${good(cp.mentions)} Акти: ${mentionsWord(a.mentions)} — реквізити, назви й чинність збігаються з базою${copyCount(cp.mentions, cp)}.`);
   const e = sm.elements;
   if (e.total) {
-    if (e.missing) out.push(`⚠ Статті й пункти: ${e.total} — немає в редакції: ${e.missing}${linesText(e.missingLines)}${copyCount(cp.elements)}.`);
-    else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»)${copyCount(cp.elements)}.`);
+    if (e.missing) out.push(`⚠ Статті й пункти: ${e.total} — немає в редакції: ${e.missing}${linesText(e.missingLines)}${copyCount(cp.elements, cp)}.`);
+    else if (e.unchecked) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але частину не перевірено (див. «Не перевірено»)${copyCount(cp.elements, cp)}.`);
     else if (e.lostSup) out.push(`• Статті й пункти: ${e.total} — але частину номерів треба перевірити (наступний рядок).`);
-    else if (e.recount || e.recountParts) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу ${[e.recountParts && 'частин', e.recount && 'абзаців'].filter(Boolean).join(' і ')} (${e.recount && e.recountParts ? 'наступні рядки' : 'наступний рядок'})${copyCount(cp.elements)}.`);
-    else out.push(`${good(cp.elements)} Статті й пункти: ${e.total} — є в редакціях${copyCount(cp.elements)}.`);
+    else if (e.recount || e.recountParts) out.push(`• Статті й пункти: ${e.total} — відсутніх не знайдено, але звірте лічбу ${[e.recountParts && 'частин', e.recount && 'абзаців'].filter(Boolean).join(' і ')} (${e.recount && e.recountParts ? 'наступні рядки' : 'наступний рядок'})${copyCount(cp.elements, cp)}.`);
+    else out.push(`${good(cp.elements)} Статті й пункти: ${e.total} — є в редакціях${copyCount(cp.elements, cp)}.`);
     if (e.lostSup) {
       const both = e.lostSupBoth || 0;
       const why = [
@@ -1062,10 +1071,10 @@ export function summaryText(sm) {
   if (q.total) {
     const parts = [q.exact ? `дослівно ${q.exact}` : '', q.forms ? `дослівно, крім форм слів, ${q.forms} — перевірте пари слів` : '', q.problems ? `не збігаються з офіційним текстом ${q.problems}${linesText(q.problemLines)}` : ''].filter(Boolean);
     const mark = q.problems ? '⚠' : q.forms || q.unchecked ? '•' : good(cp.quotes);
-    out.push(`${mark} Цитати: ${q.total}${parts.length ? ` — ${parts.join('; ')}` : ''}${copyCount(cp.quotes)}.`);
+    out.push(`${mark} Цитати: ${q.total}${parts.length ? ` — ${parts.join('; ')}` : ''}${copyCount(cp.quotes, cp)}.`);
   }
   const not = [];
-  if (cp.cards) not.push(`чи немає новіших редакцій актів, які взято зі збереженої копії: ${cp.cards}`);
+  if (cp.noNewer) not.push(`чи немає новіших редакцій актів, які взято зі збереженої копії: ${cp.noNewer}`);
   if (sm.skippedTime) not.push(`актів у цьому виклику: ${sm.skippedTime} — викличте check_references ще раз з тим самим текстом`);
   if (sm.skippedOther) not.push(`актів: ${sm.skippedOther} — ${sm.skippedReason}`);
   if (a.unchecked) not.push(`згадок, які не вдалося перевірити: ${a.unchecked}`);
@@ -1087,7 +1096,7 @@ export function reportText(v) {
   if (v.summaryText) out.push(v.summaryText, '');
   out.push('Перевірка посилань на акти України — офіційна база «Законодавство України» (портал відкритих даних ВРУ, data.rada.gov.ua)');
   out.push(editionsLine(v.date, v.summary?.copies));
-  out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}${copyCount(v.summary?.copies?.cards)}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
+  out.push(`Згадок актів: ${v.mentions} (різних актів: ${v.acts}; перевірено за карткою: ${v.checkedActs}${copyCount(v.summary?.copies?.cards, v.summary?.copies)}).` + (v.selfRefs ? ` Посилань на сам документ («цього Закону» тощо): ${v.selfRefs} — не перевіряються.` : '') + (v.drafts ? ` Згадок проєктів актів («проєкту постанови …»): ${v.drafts} — їх у базі ще немає.` : ''));
   if (!v.mentions) {
     out.push('', 'У тексті не знайдено згадок актів України з реквізитами (вид, дата, номер, назва в лапках) чи назв кодексів.');
   }
@@ -1110,7 +1119,7 @@ export function reportText(v) {
       out.push(`• рядок ${u.line} — ${short(u.mention, 160)}: ${u.reason}.${c}`);
     }
   }
-  out.push(...quotesText(v.quotes));
+  out.push(...quotesText(v.quotes, v.summary?.copies));
   if (v.future.length) {
     out.push('', 'Майбутні редакції згаданих актів (чи зачіпають вони згадані норми — перевірте get_act_text з element: сервер порівняє елемент):');
     for (const f of v.future) out.push(`• ${f.nreg} — ${short(f.title, 100)}: ${f.editions.join('; ')}${copyMark(f.copy)}`);
