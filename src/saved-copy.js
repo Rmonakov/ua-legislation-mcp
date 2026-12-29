@@ -145,12 +145,15 @@ export const staleMark = (t) => (t ? ` — ${textWords(t)}: ${staleNote(t)}` : '
 /** Майбутня редакція в перевірках (futureCheck): позначка — у назві редакції, а сама вона — серед неперевірених. */
 export const markStale = (f, t) => Object.assign(f, { label: `${f.label} — ${textWords(t)}`, error: [f.error, staleNote(t)].filter(Boolean).join('; '), stale: true });
 
+/** Після слова «редакція» чи «редакції». */
+const datedWords = (edition) => (isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`);
+
 /**
  * Картка вже показує, що саме цю редакцію змінено, а свіжого тексту немає: старого не показуємо й висновків за ним не робимо (рішення 24.12.2026,
  * п. 1). Рядок у звітах перевірок (err.message): when — коли сервер спробує знову (nextText).
  */
 export const outdatedMessage = (nreg, edition, { savedAt, reason, when }) =>
-  `Текст цієї редакції, збережений ${dayOf(savedAt)}, застарів: за карткою акта її відтоді змінено, а свіжого отримати не вдалося — ${reason}${when ? `; ${when}` : ''}. Звірте: ${siteLink(nreg, edition)}`;
+  `Текст редакції${datedWords(edition)}, збережений ${dayOf(savedAt)}, застарів: за карткою акта її відтоді змінено, а свіжого отримати не вдалося — ${reason}${when ? `; ${when}` : ''}. Звірте: ${siteLink(nreg, edition)}`;
 
 /** Те саме — відповідь на запит самої цієї редакції. assistant — що робити асистентові (після 429 — своє). */
 export const outdatedText = (err, assistant = OUTAGE_ASSISTANT) => [
@@ -359,7 +362,7 @@ export function outageText(err) {
       ? `Збій на боці порталу Ради; сервер справний. ${said}`
       : `Немає зв'язку з порталом Ради: збій на його боці або немає доступу до інтернету; сервер справний. ${said}`;
   const none = NO_COPY[err.noCopy] ? ` ${edition ? NO_COPY[err.noCopy] : NO_COPY[err.noCopy].replace('цієї редакції', 'поточної редакції')}` : '';
-  const dated = isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`;
+  const dated = datedWords(edition);
   return [
     `${why} Офіційних даних не отримано.${none}`,
     `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${dated}, сервер перевірити не зміг.` : ''}`,

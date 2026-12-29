@@ -604,8 +604,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           const refused = err?.kind === 'rate_limited';
           const stop = refused ? err : stopOf(err);
           if (stop) stopReason = stop.message;
-          // Попередню редакцію за карткою змінено: чи був такий текст у ній, сказати не можна — ні «був», ні «немає».
-          if (err?.outdated && q.result.status === 'absent') q.result = { status: 'not_checked', reason: `у чинній редакції такого тексту немає, а попередньої (від ${fmtDate(e.date)}) не звірено. ${msg}` };
+          // Попередню редакцію за карткою змінено: чи був такий текст у ній, сказати не можна — ні «був», ні «немає» (після переліку актів — OF_LIST нижче).
+          if (err?.outdated && q.result.status === 'absent' && !q.ofList) q.result = { status: 'not_checked', reason: `у чинній редакції такого тексту немає${copyMark(a.summary.copy)}, а попередньої не звірено. ${msg}` };
           else if (stop && !refused && !err.outdated) q.result.oldSkipped = true;
           else q.result.oldError = msg;
           break;

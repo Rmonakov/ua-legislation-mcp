@@ -650,6 +650,8 @@ export function projectView(res) {
     });
     return noDot(t);
   };
+  /** Збережений текст застарів за карткою: причину, годину й посилання вже названо в самому повідомленні. */
+  const outdated = (message) => Boolean(res.errors.get(String(message))?.outdated);
   /** Причина помилки порталу — словами для людини. */
   const portalReason = (message) => {
     const err = res.errors.get(String(message)) || (res.stop && res.stop.message === message ? res.stop : null);
@@ -660,7 +662,7 @@ export function projectView(res) {
     if (err?.kind === 'daily_limit') return 'на сьогодні вичерпано ліміт запитів до порталу Ради; повторіть перевірку завтра';
     if (err?.kind === 'key_quota') return 'вичерпано вашу добову квоту звернень до порталу Ради; повторіть перевірку завтра або зверніться до адміністратора сервера';
     if (err?.kind === 'rate_limited') return refusalReason(err.pause ?? {});
-    if (err?.status === 403) return 'портал Ради тимчасово не дає доступу; повторіть перевірку за кілька хвилин';
+    if (err?.status === 403) return 'портал Ради тимчасово не дає доступу; повторіть перевірку пізніше';
     if (err?.kind === 'not_found') return 'на порталі Ради немає картки або тексту цієї редакції';
     if (err?.kind === 'network') return 'портал Ради не відповів; повторіть перевірку пізніше';
     if (err?.kind) return 'портал Ради відповів помилкою; повторіть перевірку пізніше';
@@ -1111,7 +1113,11 @@ export function projectView(res) {
       const limited = l.errors.filter((x) => x.message === res.stop?.message);
       if (l.notReviewedStopped + limited.length) details.push(`${res.stop?.kind === 'rate_limited' ? 'портал не віддав' : 'не отримано через ліміт порталу'} — ${l.notReviewedStopped + limited.length}`);
       if (l.overLimit.length) details.push(`понад межу перегляду — ${l.overLimit.length}, перевірте їх вручну: ${firstOf(l.overLimit.map((d) => actIn(d.nreg, 0, 60)), 3, ', ')}`);
-      if (l.errors.length > limited.length) details.push(`не вдалося отримати: ${firstOf(l.errors.filter((x) => !limited.includes(x)).map((x) => actIn(x.nreg, 0, 60)), 3, ', ')}`);
+      const failed = l.errors.filter((x) => !limited.includes(x));
+      const lost = failed.filter((x) => !outdated(x.message));
+      if (lost.length) details.push(`не вдалося отримати: ${firstOf(lost.map((x) => actIn(x.nreg, 0, 60)), 3, ', ')}`);
+      const aged = failed.filter((x) => outdated(x.message));
+      if (aged.length) details.push(`не перевірено: ${firstOf(aged.map((x) => `${actIn(x.nreg, 0, 60)} — ${portalReason(x.message)}`), 3, '; ')}`);
       if (l.notInIndex) details.push(`нових актів, яких сервер ще не знає, — ${l.notInIndex}`);
       if (date && l.reviewed.length) details.push('ці акти — у поточних редакціях, а не на дату');
       if (l.inactive) details.push(`нечинних, яких не переглядали, — ${l.inactive}`);
@@ -1388,7 +1394,7 @@ export function projectView(res) {
     }
     const at = q.targetLabels?.length ? q.targetLabels.map((x) => describe(pathSteps(x).steps, 'loc') || x).join(', ') : '';
     const place = at ? `${at.startsWith('а') ? 'В' : 'У'} ${at}` : 'В акті';
-    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? '. Попередню редакцію отримати не вдалося' : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
+    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? `. Попередню редакцію отримати не вдалося${outdated(r.oldError) ? `: ${portalReason(r.oldError)}` : ''}` : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
     const there = describe(pathSteps(r.where).steps) || r.where;
     const forms = ' (там збігаються не всі форми слів)';
     const say = {

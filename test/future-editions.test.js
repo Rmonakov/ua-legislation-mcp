@@ -186,6 +186,17 @@ for (const [name, change] of [
   });
 }
 
+test('змінилися лише попередні редакції, а свіжого тексту немає: збережений — із позначкою, а не відмова', async () => {
+  const client = mk();
+  await client.getText(LAW, OPEN);
+  the().card.eds.push({ datred: Number(ymd(100)), pidstava: '5500-20', size: 1015 });
+  await client.getCard(LAW, { fresh: true });
+  fake.state.fail[TEXT(OPEN)] = [500];
+  const r = await client.getText(LAW, OPEN);
+  assert.match(r.text, /Друга норма/);
+  assert.match(r.stale.reason, /HTTP 500/);
+});
+
 test('зміна іншої редакції — пізнішої чи лише умови набрання чинності — зайвого запиту не додає', async () => {
   const client = mk();
   await client.getText(LAW, OPEN);
@@ -386,6 +397,7 @@ async function old(ed, { own, days = 8, current = false, code = 500, eds = [NOW,
   fake.state.fail = { [TEXT(ed)]: Array(9).fill(code) };
   return s;
 }
+const LINKDATE = (ed) => ed.replace(/^(\d{4})(\d\d)(\d\d)$/, '$3.$2.$1');
 const OUTDATED = new RegExp(`збережений ${SAVED}, застарів: за карткою акта її відтоді змінено`);
 const MARK = new RegExp(`за збереженим текстом від ${SAVED}`);
 const noTexts = () => (fake.state.fail = Object.fromEntries(ALL.map((ed) => [TEXT(ed), Array(20).fill(500)])));
@@ -596,13 +608,13 @@ test('відмова в доступі (403) на старий текст: ре�
 });
 
 /** Нова редакція замінила ту, яку збережено ще майбутньою; свіжого тексту попередньої портал не віддає. */
-async function replaced() {
+async function replaced({ both = false } = {}) {
   const NEXT = ymd(6);
   the().card.eds.push({ datred: Number(NEXT), pidstava: '5100-20', size: 1012 });
   the().texts[NEXT] = body('Стала норма.', 'Зовсім інша друга норма.');
-  const s = await served([SOON], 7);
+  const s = await served(both ? [SOON, NEXT] : [SOON], 7);
   Object.assign(the().card, { poddat: Number(NEXT), pidstava: '5100-20' });
-  fake.state.fail[TEXT(SOON)] = Array(5).fill(500);
+  for (const ed of both ? [SOON, NEXT] : [SOON]) fake.state.fail[TEXT(ed)] = Array(5).fill(500);
   return s;
 }
 
@@ -840,6 +852,7 @@ test('get_act_text: змінену за карткою редакцію не п�
       assert.match(text, OUTDATED);
       assert.match(text, /HTTP 500/);
       assert.ok(text.includes(LINK(FAR)));
+      assert.ok(text.startsWith(`Текст редакції від ${LINKDATE(FAR)}, збережений`), text);
       assert.doesNotMatch(text, /далекої редакції|повторіть запит|ще раз/);
       assert.match(row, /не вдалося перевірити/);
       assert.match(row, OUTDATED);
@@ -868,6 +881,9 @@ test('check_references: статтю й цитату поточної редак
     if (own) {
       assert.match(refs, OUTDATED);
       assert.doesNotMatch(refs, /за збереженим|НЕМАЄ|такого тексту немає|дослівно|✔ (?:Статті|Цитати)/);
+      const project = await s.text('check_project', { text });
+      assert.match(project, OUTDATED);
+      assert.doesNotMatch(project, /за збереженим|НЕМАЄ|такого тексту немає/);
     } else {
       for (const re of [/\| 1 \| частиною першою статті 1/i, /\| дослівно/, /такого тексту немає/, /НЕМАЄ/]) assert.match(line(refs, re), MARK, String(re));
     }
@@ -892,6 +908,54 @@ test('цитата, якої в чинній редакції немає, а п�
     clock(0);
     Object.assign(fake.state, { fail: {}, acts: { [LAW]: act() } });
   }
+});
+
+test('цитати немає в чинній редакції за старим текстом, а попередню за карткою змінено: позначка «за збереженим текстом» лишається', async () => {
+  const s = await replaced({ both: true });
+  edition(SOON).size = 3000;
+  await s.client.getCard(LAW, { fresh: true });
+  const text = `Частиною першою статті 2 Закону України «${TITLE}» встановлено: «Норма, якої ніколи й ніде не було записано.».`;
+  for (const tool of ['check_references', 'check_project']) {
+    const row = line(await s.text(tool, { text }), OUTDATED);
+    assert.match(row, new RegExp(`такого тексту немає — ${MARK.source}`), tool);
+  }
+  await s.close();
+});
+
+test('дві цитати, а попередню редакцію за карткою змінено і портал відмовив (403): обидві — «не перевірено» з тією ж причиною', async () => {
+  const s = await replaced();
+  edition(SOON).size = 3000;
+  await s.client.getCard(LAW, { fresh: true });
+  fake.state.fail[TEXT(SOON)] = Array(5).fill(403);
+  fake.requests.length = 0;
+  const quote = (q) => `Частиною першою статті 2 Закону України «${TITLE}» встановлено: «${q}».`;
+  const refs = await s.text('check_references', { text: [quote('Норма, якої ніколи й ніде не було записано.'), quote('Друга норма з найближчої редакції.')].join('\n') });
+  for (const n of [1, 2]) assert.match(line(refs, new RegExp(`^• рядок ${n} — .*не перевірено — у чинній`)), OUTDATED);
+  assert.doesNotMatch(refs, /немає в цьому елементі|ще раз/);
+  assert.equal(count(TEXT(SOON)), 1);
+  await s.close();
+});
+
+test('перед цитатою названо кілька актів, а попередню редакцію останнього за карткою змінено: порада звірити з іншими лишається', async () => {
+  const s = await replaced();
+  edition(SOON).size = 3000;
+  await s.client.getCard(LAW, { fresh: true });
+  const text = `Відповідно до Закону України від 01.01.2019 № 1-IX та Закону України «${TITLE}» встановлено: «Норма, якої ніколи й ніде не було записано.».`;
+  const row = line(await s.text('check_references', { text }), OUTDATED);
+  assert.match(row, /у реченні названо кілька актів/);
+  await s.close();
+});
+
+test('цитата відрізняється від чинного тексту, а попередню редакцію за карткою змінено: check_project називає причину', async () => {
+  const s = await replaced();
+  edition(SOON).size = 3000;
+  await s.client.getCard(LAW, { fresh: true });
+  const text = `Частиною першою статті 2 Закону України «${TITLE}» встановлено: «Зовсім інша третя норма.».`;
+  const project = await s.text('check_project', { text });
+  const row = line(project, /Попередню редакцію отримати не вдалося/);
+  assert.match(row, OUTDATED);
+  assert.match(row, /HTTP 500/);
+  await s.close();
 });
 
 test('check_amendments, make_comparison_table, draft_amendments і check_project: майбутня редакція, змінена за карткою, — серед неперевірених, з причиною', async () => {
@@ -952,6 +1016,9 @@ test('check_amendment_effects: пов’язаний чи сам змінюва�
       assert.match(line(effects, new RegExp(`• ${LAW} — `)), OUTDATED);
       assert.doesNotMatch(effects, /за збереженим/);
       assert.match(effects, /Не переглянуто:/);
+      const project = line(await s.text('check_project', { text: LINKED.text }), OUTDATED);
+      for (const re of [/HTTP 500/, /не раніше \d\d:\d\d/]) assert.match(project, re);
+      assert.ok(project.includes(LINK(SOON)));
     } else assert.match(effects, /За збереженим раніше текстом/);
     const self = await s.text('check_amendment_effects', { text: `Внести до Закону України «${TITLE}» такі зміни:\n1) статтю 2 виключити.` });
     if (own) {
@@ -973,6 +1040,7 @@ test('403 на редакцію, змінену за карткою: решти 
     const text = await s.text(tool, args);
     assert.match(text, /застарів/, tool);
     assert.match(text, /403/, tool);
+    assert.doesNotMatch(text, /за кілька хвилин/, tool);
     assert.equal(text.split(LINK(SOON)).length <= 3, true, `${tool}: посилання на цю редакцію — лише в її рядку`);
     for (const l of text.split('\n').filter((x) => /^• .*500[123]-20/.test(x))) assert.doesNotMatch(l, /застарів/, l);
     assert.deepEqual(fake.requests.map((r) => r.path).filter((p) => p.startsWith('/laws/')), [TEXT(SOON)], tool);
