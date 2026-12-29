@@ -1584,7 +1584,8 @@ export function tornDigits(srcLines, from, to = from) {
 
 const DRAFT_WORDS = /^(проєкт|проект)(у|ом|і|и|ів|ах)?$/i;
 const ALIAS_DEF = /^\s*\(\s*(?:на)?далі\s*[–—-]+\s*([^()]{2,100}?)\s*\)/u;
-// «(далі – Закон)» і «(Відомості …; далі – Закон)».
+// «(далі – Закон)» і «(Відомості …; далі – Закон)». Друга форма — лише з назвою скорочення: «(перший рік – за статтею 2 Закону, далі – за статтею 5
+// Закону)» — звичайне речення (isAliasName, insideParen).
 const ALIAS_DEF_ANY = /(?:\(\s*|[;,]\s*|\s)(?:на)?далі\s*[–—-]+\s*([^()]{2,100}?)\s*\)/gu;
 const ALIAS_AT_END = new RegExp(`${ALIAS_DEF_ANY.source}$`, 'u');
 const aliasName = (s) => s.replace(/\s+/g, ' ').replace(/^[«“„"]|[»”"]$/gu, '').trim();
@@ -1597,6 +1598,23 @@ const ABOUT_ACT = /^\(\s*(?:Відомост\p{L}*\s+Верховної\s+Рад
  * Визначення скорочення після назви акта, що закінчується в позиції at: «(далі – Закон)», «(Відомості …) (далі – Закон)», «(Відомості …; далі –
  * Закон)» → {name, start, end}; start — де саме починається «далі»: акти, названі в дужці раніше («(в редакції Закону …)»), лишаються згадками.
  */
+function insideParen(text, at) {
+  let depth = 0;
+  for (let k = at - 1; k >= Math.max(0, at - 1500); k--) {
+    if (text[k] === ')') depth++;
+    else if (text[k] === '(' && depth-- === 0) return true;
+  }
+  return false;
+}
+/** «Закон», «Закон № 771», «Порядок ведення», «ПКУ» — назва; «за статтею 5 Закону», «Законом встановлено» — ні. */
+const isAliasName = (name) => /^(?:Закон|Кодекс|Постанова|Указ|Наказ|Розпорядження|Рішення)(?=$|\s+(?:№|N|про\s|\d|\p{Lu}))/u.test(name)
+  || (/^(?:закон|кодекс|постанова|указ|наказ|розпорядження|рішення)\s/u.test(name) && /\d/u.test(name)) || ALIAS_DOC.test(name) || ALIAS_ABBR.test(name);
+/** Номер у скороченні «Закон № 9009-VIII» і номер акта: «9009» — той самий, що «9009-VIII». */
+const sameNo = (a, b) => {
+  const [x, y] = [a, b].map((n) => String(n).toUpperCase().split(/[-/]/u));
+  return x[0] === y[0] && (x.length === 1 || y.length === 1 || x[1] === y[1]);
+};
+
 function aliasDefAfter(text, at) {
   let pos = at;
   for (let n = 0; n < 4; n++) {
@@ -1605,7 +1623,7 @@ function aliasDefAfter(text, at) {
     const m = text.slice(pos, pos + 1500).match(PAREN_GROUP);
     if (!m || !ABOUT_ACT.test(m[1])) return null;
     const inside = m[0].match(ALIAS_AT_END);
-    if (inside) return { name: inside[1], start: pos + inside.index, end: pos + m[0].length };
+    if (inside) return { name: inside[1], start: pos + inside.index, end: pos + m[0].length, inside: true };
     pos += m[0].length;
   }
   return null;
@@ -1878,12 +1896,18 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
    * (далі – Порядок)» самого проєкту — ні: чужого акта там немає. Слова з номером («Закон № 771») — згадка й без скорочення.
    */
   const unclearAlias = (a) => {
-    const kind = ALIAS_KIND_OF.find(([re]) => ALIAS_KIND.test(a.name) && re.test(a.name))?.[1];
+    const [kindRe, kind] = ALIAS_KIND_OF.find(([re]) => ALIAS_KIND.test(a.name) && re.test(a.name)) || [];
     if (!a.stems.length || (kind ? /\d/u.test(a.name) : !ALIAS_DOC.test(a.name))) return null;
     const above = aliases.some((x) => !x.rejected && x.name === a.name && x.defEnd <= a.defStart);
     const near = () => mentions.some((m) => m.end <= a.defStart && (!kind || kind.includes(m.kind)) && (kind || /^(?:\s*\((?:[^()]|\([^()]*\))*\))*\s*$/u.test(text.slice(m.end, a.defStart)))
       && !/\n|[.;]\s+(?=\p{Lu})/u.test(text.slice(m.end, a.defStart)));
-    if (!above && !near()) return null;
+    // «Закон України про вигадані пасіки (далі – Закон)»: акт у реченні названо, а розпізнати його сервер не зміг. «Проєкт Закону … (далі – Закон)» — ні.
+    const unknown = () => {
+      const s = text.slice(Math.max(0, a.defStart - 400), a.defStart).split(/\n|[.;]\s+(?=\p{Lu})/u).pop();
+      const act = [...s.matchAll(/(?<!\p{L})\p{Lu}\p{L}+/gu)].filter((x) => kindRe.test(x[0])).pop();
+      return act && !DRAFT_WORDS.test(s.slice(0, act.index).trim().split(/\s+/u).pop());
+    };
+    if (!above && !near() && !(kind && unknown())) return null;
     return {
       type: kind ? 'kind' : 'doc', single: a.stems.length === 1, words: a.name.match(WORD_RE) || [], target: { kind: kind?.[0] || 'resolution' },
       unsure: `не вдалося визначити, який акт скорочено названо «${a.name}» (скорочення — у рядку ${lineOf(text, a.defStart + 1)})`,
@@ -1896,6 +1920,18 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
     const st = stems(name);
     if (!st.length) continue;
     const single = st.length === 1;
+    // Акти, названі в дужці перед «далі»: «(в редакції Закону … № 9009-VIII) (далі – Закон № 9009-VIII)» — скорочено саме той закон.
+    const inner = mentions.filter((x) => x.start >= m.end && x.end <= d.start);
+    const no = name.match(/(?:№|N|\s)\s*(\d[\p{L}\d/-]*)/u)?.[1];
+    let target = m;
+    if (no && d.start !== m.end && !(m.num && sameNo(m.num, no))) {
+      const own = inner.find((x) => x.num && sameNo(x.num, no));
+      if (own && ALIAS_DOC.test(name)) continue;
+      if (own) target = own;
+      else if (m.num && !ALIAS_DOC.test(name)) continue;
+    }
+    // «(в редакції Закону … № 9009-VIII, далі – Закон)»: котрий із двох законів, не видно (unclearAlias).
+    if (!no && d.inside && inner.some((x) => kindFits(name, x.kind) && /^[\s,;]*$/u.test(text.slice(x.end, d.start)))) continue;
     let type = null;
     if (ALIAS_ABBR.test(name)) {
       // Абревіатура — лише кодексу чи Конституції («Податкового кодексу України (далі – ПКУ)»): «(далі – МБРР)» після
@@ -1904,11 +1940,11 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
     } else if (ALIAS_DOC.test(name)) type = 'doc';
     else if (ALIAS_KIND.test(name)) {
       // «(далі – Закон)», «(далі – Закон № 771)» — лише якщо вид збігається з видом згадки.
-      if (kindFits(name, m.kind)) type = 'kind';
-    } else if (ALIAS_KIND_LOW.test(name) && /\d/u.test(name) && kindFits(name, m.kind)) type = 'kind'; // «(далі – постанова № 376)»
+      if (kindFits(name, target.kind)) type = 'kind';
+    } else if (ALIAS_KIND_LOW.test(name) && /\d/u.test(name) && kindFits(name, target.kind)) type = 'kind'; // «(далі – постанова № 376)»
     if (!type) continue;
     const { start: defStart, end: defEnd } = d;
-    const alias = { name, stems: st, words: name.match(WORD_RE) || [], type, single, target: m, defStart, defEnd };
+    const alias = { name, stems: st, words: name.match(WORD_RE) || [], type, single, target, defStart, defEnd };
     const isLaw = (x) => ['law', 'code', 'constitution'].includes(x.kind);
     if (type === 'doc' && !m.elementsDoc && !APPROVED_AT_END.test(text.slice(Math.max(0, m.start - 60), m.start))) {
       // «Порядку … вимог Закону … (далі – Порядок 9427), затвердженого постановою … № 9427»: закон — у назві Порядку, а затверджено його
@@ -1934,6 +1970,7 @@ export function findReferences(input, { codes = [], elementLimit, annexes = fals
   for (const d of text.matchAll(ALIAS_DEF_ANY)) {
     if (aliases.some((a) => d.index >= a.defStart && d.index < a.defEnd)) continue;
     const name = aliasName(d[1]);
+    if (!d[0].startsWith('(') && !(isAliasName(name) && insideParen(text, d.index))) continue;
     aliases.push({ name, stems: stems(name), rejected: true, defStart: d.index, defEnd: d.index + d[0].length });
   }
   aliases.sort((a, b) => a.defStart - b.defStart);
