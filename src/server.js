@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, PREVIOUS_MISSED, PREVIOUS_MORE, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, staleNote, statusByCard, takeText } from './saved-copy.js';
+import { Copies, PREVIOUS_MISSED, PREVIOUS_MORE, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousStatus, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -1425,7 +1425,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
               url: siteLink(was.nreg, was.edition),
               metadata: {
                 nreg: was.nreg,
-                status: `не чинна редакція; поточна — від ${fmtDate(was.current.edition)}, її тексту не отримано`,
+                status: previousStatus(was),
                 saved_copy: 'збережена попередня редакція: відтоді акт змінено',
                 edition: was.edition,
                 current_edition: was.current.edition,

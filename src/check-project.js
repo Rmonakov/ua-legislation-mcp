@@ -114,8 +114,8 @@ const unknownNote = (kind, x) => {
  */
 function meter(client) {
   // stop — більше в порталу нічого не просимо; paused — портал не віддає лише текстів, а картки ще можна просити.
-  const m = { fetched: 0, stop: null, paused: null, errors: new Map() };
-  const guard = async (cached, call) => {
+  const m = { fetched: 0, stop: null, paused: null, errors: new Map(), failed: new Map() };
+  const guard = async (what, cached, call) => {
     if (!cached) {
       if (m.stop) throw m.stop;
       m.fetched++;
@@ -129,6 +129,7 @@ function meter(client) {
       if (stop) m.stop = stop;
       else if (err?.kind === 'rate_limited') m.paused = err;
       m.errors.set(String(err?.message || err), err);
+      m.failed.set(what, err);
       throw err;
     }
   };
@@ -137,9 +138,16 @@ function meter(client) {
     peekCard: (nreg, copies) => client.peekCard(nreg, copies),
     hasText: (nreg, edition) => client.hasText(nreg, edition),
     estimateWaitMs: (requests) => client.estimateWaitMs?.(requests) ?? 0,
-    getCard: (nreg, opts) => guard(Boolean(peek(nreg, opts)), () => client.getCard(nreg, opts)),
-    getText: (nreg, edition, opts) => guard(Boolean(peek(nreg, opts)) && (client.hasText(nreg, edition) || Boolean(peek(nreg, opts).savedCopy)), () => client.getText(nreg, edition, opts)),
+    getCard: (nreg, opts) => guard(nreg, Boolean(peek(nreg, opts)), () => client.getCard(nreg, opts)),
+    getText: (nreg, edition, opts) => guard(`${nreg}@${edition}`, Boolean(peek(nreg, opts)) && (client.hasText(nreg, edition) || Boolean(peek(nreg, opts).savedCopy)), () => client.getText(nreg, edition, opts)),
   };
+  /** Те саме, але лише з диска: чого там немає, на те — помилка, яку портал уже дав у цьому виклику, а не новий запит. */
+  const onDisk = (what, cached, call, refusal) => (cached ? call() : Promise.reject(m.failed.get(what) ?? refusal));
+  m.offline = (refusal) => ({
+    ...m.client,
+    getCard: (nreg, opts) => onDisk(nreg, Boolean(peek(nreg, opts)), () => client.getCard(nreg, opts), refusal),
+    getText: (nreg, edition, opts) => onDisk(`${nreg}@${edition}`, client.hasText(nreg, edition), () => client.getText(nreg, edition, opts), refusal),
+  });
   return m;
 }
 
@@ -158,10 +166,18 @@ export async function checkProject({
   };
   const portal = meter(client);
   const stage = (k) => (done, total, message) => onProgress(k * 100 + Math.round((100 * done) / (total || 1)), 300, message);
-  const common = { date, client: portal.client, index, dicts, copies: new Copies({ listed: !date }), now };
-  const rep = await checkAmendments({ ...common, text, table, budgetMs, onProgress: stage(0) });
-  common.copies.resume(); // портал не віддає лише текстів — стан і назви згаданих актів звіряємо за свіжими картками, як і без змін
+  const copies = new Copies({ listed: !date });
+  const common = { date, client: portal.client, index, dicts, copies, now };
+  let rep = await checkAmendments({ ...common, text, table, budgetMs, onProgress: stage(0) });
+  const { textsRefused } = copies;
+  copies.resume(); // портал не віддає лише текстів — стан і назви згаданих актів звіряємо за свіжими картками, як і без змін
   const refs = await checkReferences({ ...common, text, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(1) });
+  const refusal = copies.refused ?? textsRefused;
+  copies.noTexts(refusal); // наслідки змін — знову зі збереженого: текстів портал не віддає
+  // Зміни до акта перевірено за збереженою карткою, а свіжа вже є: у ній може бути новіша редакція чи інший статус. Перевіряємо зміни ще раз — лише з диска.
+  if (refusal && [...rep.acts.values()].some((a) => cardCopy(a.summary?.copy) && client.peekCard(a.nreg))) {
+    rep = await checkAmendments({ ...common, client: portal.offline(refusal), text, table, budgetMs: Infinity });
+  }
   const eff = await checkAmendmentEffects({ ...common, text, rep, links, linksState, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(2) });
   onProgress(300, 300, 'Готово');
   return { text, table, date, rep, refs, eff, stop: portal.stop ?? portal.paused, errors: portal.errors, index, dicts };

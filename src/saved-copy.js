@@ -468,6 +468,29 @@ export function outageText(err) {
 
 // ─── Попередня редакція замість чинної (задача 266) ────────────────────────
 
+/**
+ * Статус акта для шапки попередньої редакції. said — що кажуть джерела: { status, at, source }. Усі кажуть «Чинний» — null; хоч одне каже інше — найновіше з
+ * таких, differs: решта каже не те саме (одні ще не знають про зміну, інші — вже). Жодне статусу не називає — label: null.
+ */
+export function lostForce(said) {
+  const inForce = (x) => x.status.toLowerCase() === statusLabel(5).toLowerCase();
+  const all = said.filter((x) => x.status);
+  if (!all.length) return { label: null, source: null, differs: false };
+  const [other] = all.filter((x) => !inForce(x)).sort((a, b) => b.at - a.at);
+  return other ? { label: other.status, source: other.source, differs: all.some((x) => x.status.toLowerCase() !== other.status.toLowerCase()) } : null;
+}
+
+const statusLine = ({ label, source, differs }) =>
+  !label
+    ? 'Статус акта серверу не відомий: подивіться його за посиланням на поточну редакцію.'
+    : differs
+      ? `Статус акта розходиться: ${source} — «${label}», за іншими даними сервера — інший. Звірте за посиланням на поточну редакцію.`
+      : `Статус акта: ${label}${source ? ` (${source})` : ''}`;
+
+/** Те саме для fetch (metadata.status). */
+export const previousStatus = (p) =>
+  `не чинна редакція; поточна — від ${fmtDate(p.current.edition)}, її тексту не отримано${p.status?.label ? `; статус акта — «${p.status.label}»` : ''}`;
+
 /** Чому чинної редакції не отримано — після двокрапки, без крапки в кінці. */
 function whyNoCurrent(err) {
   const e = err.portal ?? err;
@@ -483,7 +506,7 @@ const PREVIOUS_ASSISTANT =
  * лише коли він інший. err — чому чинної не отримано.
  */
 export function previousHead(p, err) {
-  const gone = p.status.code !== 5;
+  const gone = Boolean(p.status); // акт уже не чинний або це не певно: «чинної редакції» не обіцяємо
   const { count, exact } = p.between;
   const between = count ? ` Між ними були ще редакції${exact ? '' : ' — щонайменше'}: ${count}.` : exact ? '' : ' Чи були між ними ще редакції, сервер не знає.';
   return [
@@ -491,7 +514,7 @@ export function previousHead(p, err) {
     `Нижче — збережена попередня редакція від ${fmtDate(p.edition)}. Це не чинна редакція: відтоді акт змінено.${between}`,
     `${gone ? 'Поточна' : 'Чинна'} редакція — відкрийте її самі: ${siteLink(p.nreg, p.current.edition)}`,
     `Збережена попередня редакція: ${siteLink(p.nreg, p.edition)}`,
-    ...(gone ? [`Статус акта: ${statusLabel(p.status.code)}${p.status.source ? ` (${p.status.source})` : ''}`] : []),
+    ...(gone ? [statusLine(p.status)] : []),
     ...(p.stale ? [textLine(p.stale, p.nreg, p.edition)] : []),
     PREVIOUS_ASSISTANT,
     p.title,

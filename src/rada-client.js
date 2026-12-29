@@ -5,11 +5,11 @@ import path from 'node:path';
 import { USER_AGENT } from './config.js';
 import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
-import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, todayYmd } from './format.js';
+import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, statusLabel, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
 import { PORTAL_LOG_FILE, PORTAL_PAUSE_FILE, PortalLog, PortalPause, nextText, refusalMessage } from './portal-pause.js';
 import { currentKey, currentPortalErrors, runInBackground } from './request-context.js';
-import { NO_COPY, conflictMessage, copyAllowed, copyConflict, dayOf, downReason, firstSentence, isOutage, outdatedMessage, refusalOf, uncheckedMessage } from './saved-copy.js';
+import { NO_COPY, conflictMessage, copyAllowed, copyConflict, dayOf, downReason, firstSentence, isOutage, lostForce, outdatedMessage, refusalOf, uncheckedMessage } from './saved-copy.js';
 import { BUSY_CODES, SharedFile, removeStalePaceTmp, writeFileAtomic } from './shared-file.js';
 
 export class RadaError extends Error {
@@ -808,7 +808,8 @@ export class RadaClient {
    * диска, без запитів. Показати її можна тільки під шапкою previousHead: для перевірок і висновків вона не годиться, тож ніхто, крім get_act_text і
    * fetch, її не бере. null — показати нічого: невідомо, яка редакція чинна, її текст є, але чинним його не визнано (інший статус, старий перелік),
    * або раніших немає.
-   * current.source — звідки відомо про чинну редакцію (свіжа картка — null); between.exact — чи відомо всі редакції між ними.
+   * current.source — звідки відомо про чинну редакцію (свіжа картка — null); between.exact — чи відомо всі редакції між ними; status — null, якщо акт
+   * чинний за всіма джерелами, інакше { label, source, differs } (lostForce).
    */
   previousText(nreg, err) {
     if (!(err?.outdated ? err.outdated.lost : copyAllowed(err)) || err.conflict?.status) return null;
@@ -819,15 +820,16 @@ export class RadaClient {
     const fresh = Boolean(this.peekCard(nreg));
     const inCard = card ? [card.poddat, ...(Array.isArray(card.eds) ? card.eds.map((e) => e?.datred) : [])].map((x) => String(x ?? '')).filter(isPast) : [];
     const index = fresh ? null : this._catalog?.known(nreg);
+    const doc = index?.doc ?? null;
     const feed = fresh ? null : this._savedFeed();
-    const byIndex = index?.doc && `за переліком документів від ${dayOf(index.asOf)}`;
-    const known = fresh
-      ? [{ edition: String(card.poddat ?? ''), source: null }]
-      : [
-          ...(index?.doc ? [{ edition: String(index.doc.edition), source: byIndex }] : []),
-          ...(feed?.rows || []).filter((r) => r.nreg === nreg).map((r) => ({ edition: String(r.edition), source: `за стрічкою оновлень від ${dayOf(feed.asOf)}` })),
-          ...inCard.map((edition) => ({ edition, source: `за збереженою карткою від ${dayOf(saved.savedAt)}` })),
-        ];
+    const rows = (feed?.rows || []).filter((r) => r.nreg === nreg);
+    // Що кожне джерело каже про акт: редакція, статус і станом на коли. Свіжа картка — єдине джерело.
+    const said = [
+      ...(doc ? [{ edition: String(doc.edition), status: statusLabel(doc.status), at: new Date(index.asOf).getTime(), source: `за переліком документів від ${dayOf(index.asOf)}` }] : []),
+      ...rows.map((r) => ({ edition: String(r.edition), status: String(r.status ?? '').trim(), at: feed.asOf, source: `за стрічкою оновлень від ${dayOf(feed.asOf)}` })),
+      ...(card ? [{ edition: String(card.poddat ?? ''), status: statusLabel(card.status), at: saved.savedAt, source: fresh ? null : `за збереженою карткою від ${dayOf(saved.savedAt)}` }] : []),
+    ];
+    const known = fresh ? said : [...said, ...inCard.map((edition) => ({ edition, source: said.at(-1).source }))];
     const current = known.filter((x) => isPast(x.edition)).sort((a, b) => b.edition.localeCompare(a.edition))[0]; // сортування стале: за рівних дат — перелік
     if (!current) return null;
     const texts = this._savedEditions(nreg).filter((ed) => ed <= today);
@@ -841,11 +843,10 @@ export class RadaClient {
       if (old?.changed || (!mine && (exact || old))) continue;
       const text = this._readCached(file, Infinity)?.toString('utf8');
       if (text === undefined) continue;
-      const doc = fresh ? null : index?.doc;
       return {
         nreg: card?.nreg ?? doc?.nreg ?? nreg,
-        title: String(doc?.title ?? card?.nazva ?? '').trim(),
-        status: doc ? { code: Number(doc.status), source: byIndex } : { code: Number(card.status ?? 0), source: fresh ? null : `за збереженою карткою від ${dayOf(saved.savedAt)}` },
+        title: String(doc?.title ?? card?.nazva ?? rows[0]?.title ?? '').trim(),
+        status: lostForce(said),
         text,
         edition,
         current,

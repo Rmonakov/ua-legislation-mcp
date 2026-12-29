@@ -12,9 +12,10 @@ import { safeName } from '../src/format.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
 import { RadaClient } from '../src/rada-client.js';
-import { dayOf } from '../src/saved-copy.js';
+import { runWithKey } from '../src/request-context.js';
+import { dayOf, lostForce } from '../src/saved-copy.js';
 import { createMcpServer } from '../src/server.js';
-import { DOC_TXT, R_TSV, startFakeRada } from './fake-rada.js';
+import { DOC_TXT, LINKS_CSV, R_TSV, startFakeRada } from './fake-rada.js';
 
 const DAY = 864e5;
 const LAW = '1315-18'; // редакції 19.04.2020 … 28.08.2025 і майбутня
@@ -302,6 +303,21 @@ test('попередню редакцію показано частинами: �
   await s.close();
 });
 
+test('квота ключа: попередньої редакції замість чинної немає', async () => {
+  addAct();
+  const s = await worked({ [ACT]: ['20220101'] });
+  let used = 0;
+  s.client.quotaFor = () => 1;
+  await runWithKey('k1', async () => {
+    const r = await s.call('get_act_text', { nreg: ACT }); // квоти вистачить лише на картку
+    used = paths().length;
+    assert.equal(r.isError, true);
+    assert.doesNotMatch(textOf(r), /попередн|Норма першої статті|HTTP 429/);
+  });
+  assert.equal(used, 1);
+  await s.close();
+});
+
 test('людина назвала редакцію: іншої не підставляємо', async () => {
   for (const args of [{ nreg: ACT, edition: '01.01.2025' }, { nreg: `${ACT}@20250101` }, { nreg: site(ACT, '20250101') }]) {
     addAct();
@@ -339,6 +355,60 @@ test('акт утратив чинність: статус названо, «ч�
   assert.match(t, /^Поточної редакції від 01\.01\.2025 не отримано: /);
   assert.match(t, /^Статус акта: Втратив чинність$/m);
   await s.close();
+});
+
+test('сервер уже знає, що акт утратив чинність, хоч би й не з усіх джерел: «чинної» не пишемо, статус названо', async () => {
+  const cases = {
+    // Перелік і картка — ще «Чинний», а рядок стрічки з новішою редакцією — вже ні.
+    стрічка: [{ rTsv: R_TSV.replace(`${LAW}/ed20250828`, `${LAW}/ed20261220`).replace('Про стандартизацію\tЧинний', 'Про стандартизацію\tВтратив чинність') }, null, `за стрічкою оновлень від ${TODAY}`],
+    // Картку збережено пізніше за перелік, і вона про втрату чинності вже знає.
+    картка: [{}, (s) => {
+      const file = cardFile(s.dir, LAW);
+      const card = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify({ ...card, status: 1, poddat: 20261220, eds: [...card.eds, { datred: 20261220 }] }));
+      s.index.loadedFrom = new Date(Date.now() - 5 * DAY);
+      age(s.dir);
+    }, `за збереженою карткою від ${SAVED}`],
+  };
+  for (const [name, [state, setup, source]] of Object.entries(cases)) {
+    Object.assign(fake.state, { fail: {}, rTsv: R_TSV }, state);
+    const s = await worked({ [LAW]: ['20250828'], [REG]: [] }, { opts: { compat: true }, feed: !setup }); // свіжіша стрічка картці суперечила б — тоді відмова
+    setup?.(s);
+    fake.state.fail = { [textPath(REG, '20251011')]: [refuse()] };
+    await s.call('get_act_text', { nreg: REG });
+    const t = await s.text('get_act_text', { nreg: LAW, element: 'стаття 23' });
+    assert.ok(t.startsWith(`Поточної редакції від 20.12.2026 (${source}) не отримано: `), `${name}\n${t}`);
+    assert.ok(t.includes(`Поточна редакція — відкрийте її самі: ${site(LAW, '20261220')}`), t);
+    assert.ok(t.includes(`Статус акта розходиться: ${source} — «Втратив чинність», за іншими даними сервера — інший. Звірте за посиланням на поточну редакцію.`), t);
+    assert.doesNotMatch(t, /[Чч]инної редакції від|Чинна редакція|Чинний/, name);
+    const doc = JSON.parse((await s.call('fetch', { id: LAW })).content[0].text);
+    assert.equal(doc.metadata.status, 'не чинна редакція; поточна — від 20.12.2026, її тексту не отримано; статус акта — «Втратив чинність»', name);
+    await s.close();
+  }
+});
+
+test('статус акта для попередньої редакції: «чинний» — лише коли так кажуть усі джерела', () => {
+  const x = (status, at) => ({ status, at, source: `джерело ${at}` });
+  assert.equal(lostForce([x('Чинний', 1), x('чинний', 2), x('', 3)]), null);
+  assert.deepEqual(lostForce([x('Втратив чинність', 1), x('Втратив чинність', 2)]), { label: 'Втратив чинність', source: 'джерело 2', differs: false });
+  assert.deepEqual(lostForce([x('Не набрав чинності', 1), x('Втратив чинність', 2), x('Чинний', 3)]), { label: 'Втратив чинність', source: 'джерело 2', differs: true });
+  assert.deepEqual(lostForce([x('', 1)]), { label: null, source: null, differs: false });
+});
+
+test('ні картки, ні запису в переліку, а стрічка знає новішу редакцію: попередня — з назвою й статусом зі стрічки, а не збій програми', async () => {
+  for (const fail of [429, 500]) {
+    Object.assign(fake.state, { fail: {}, down: 0, rTsv: R_TSV.replace('2939-17/ed20240601', '2939-17/ed20261220') });
+    const s = await worked({ [INFO]: ['20250808'] });
+    fs.rmSync(cardFile(s.dir, INFO));
+    fs.rmSync(path.join(s.dir, 'index'), { recursive: true, force: true });
+    Object.assign(s.index, { docs: null, loadedFrom: null });
+    fake.state.down = fail;
+    const t = await s.text('get_act_text', { nreg: INFO, element: 'стаття 2' });
+    assert.ok(t.startsWith(`Чинної редакції від 20.12.2026 (за стрічкою оновлень від ${TODAY}) не отримано: `), t);
+    assert.match(t, /^Про доступ до публічної інформації$/m);
+    assert.doesNotMatch(t, /Помилка:|undefined|null|Чинний/);
+    await s.close();
+  }
 });
 
 test('збережений текст чинної редакції застарів за карткою, свіжого не отримано через 429: попередня — із застереженням', async () => {
@@ -524,6 +594,74 @@ test('хвилина після відмови на текст минула: che
   } finally {
     Date.now = now;
   }
+});
+
+test('check_project: свіжа картка, отримана посеред перевірки, знає новішу редакцію — змін за старою не перевірено', async () => {
+  const now = Date.now;
+  const card = JSON.parse(fs.readFileSync(cardFile((await worked({ [INFO]: [] })).dir, INFO), 'utf8'));
+  try {
+    for (const [name, extra] of [['та сама', {}], ['новіша', { poddat: 20261220, eds: [...card.eds, { datred: 20261220 }] }], ['статус', { status: 1 }]]) {
+      Object.assign(fake.state, { fail: {}, acts: {} });
+      const s = await worked({ [LAW]: [], [INFO]: ['20250808'] });
+      await refusedOn(s, '1800');
+      fake.state.acts = { [INFO]: { card: { ...card, ...extra }, texts: {} } };
+      fake.requests.length = 0;
+      Date.now = () => now() + 2 * 60_000;
+      const t = await s.text('check_project', { text: `${REFS}\n${CHANGES}` });
+      Date.now = now;
+      assert.deepEqual(paths(), [cardOf(INFO)], name);
+      if (name === 'та сама') assert.ok(!t.includes(MARK), `картка свіжа — позначки вже не треба\n${t}`);
+      if (name === 'новіша') {
+        assert.doesNotMatch(t, /### Без зауважень|слова є в чинному тексті|від 08\.08\.2025|ed20250808/, t);
+        assert.ok(t.includes('/2939-17/ed20261220'), t);
+      }
+      if (name === 'статус') assert.match(t, /Втратив чинність|втратив чинність/, t);
+      assert.doesNotMatch(t, /сервер має до цього застереження/);
+      await s.close();
+    }
+  } finally {
+    Date.now = now;
+  }
+});
+
+test('check_project: пов’язаний акт, який збережено, переглянуто й під час паузи лише на тексти — з позначкою, без запиту', async () => {
+  const now = Date.now;
+  fake.state.linksCsv = `${LINKS_CSV}\n9,6,p,6`; // 376-2001-п посилається на 2939-17
+  const s = await worked({ [LAW]: [], [INFO]: ['20250808'], [REG]: ['20251011'] });
+  await refusedOn(s, '1800');
+  fake.requests.length = 0;
+  Date.now = () => now() + 2 * 60_000;
+  try {
+    const t = await s.text('check_project', { text: CHANGES });
+    assert.deepEqual(paths(), [cardOf(INFO)]);
+    assert.ok(t.startsWith(`${REFUSED}. За збереженою копією перевірено актів: 1 з 3 — `) && t.split('\n')[0].includes(`(${REG}; редакція від 11.10.2025, отримано ${SAVED})`), t);
+    assert.match(t, /переглянуто 1 з 1 акта; за збереженими копіями — 1, їхніх новіших редакцій сервер не бачив/);
+    assert.ok(!t.includes(MARK), 'зміни — за свіжою карткою, без позначки');
+  } finally {
+    Date.now = now;
+    fake.state.linksCsv = LINKS_CSV;
+  }
+  await s.close();
+});
+
+test('пауза минула посеред виклику: після відмови портал у цьому виклику більше не питаємо', async () => {
+  const now = Date.now;
+  const s = await worked({ [LAW]: ['20250828'], [INFO]: ['20250808'] });
+  fake.state.fail = { [cardOf(LAW)]: [refuse()] };
+  const get = s.client.getCard.bind(s.client);
+  s.client.getCard = async (...a) => {
+    const card = await get(...a);
+    Date.now = () => now() + 10 * 60_000;
+    return card;
+  };
+  try {
+    const t = await s.text('check_references', { text: REFS });
+    assert.deepEqual(paths(), [cardOf(LAW)]);
+    assert.ok(t.startsWith(`${REFUSED.replace('текстів актів', 'даних')}. За збереженою копією перевірено актів: 2 з 2`), t);
+  } finally {
+    Date.now = now;
+  }
+  await s.close();
 });
 
 test('портал не віддав лише тексту майбутньої редакції: картки решти актів просимо, як і раніше, зайвої позначки немає', async () => {
