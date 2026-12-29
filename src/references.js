@@ -4,7 +4,7 @@
 
 import { DOC_WORD_CAP, ordinalValue } from './structure.js';
 import { sameWord } from './stem.js';
-import { romanValue } from './text.js';
+import { LIST_LETTERS, romanValue } from './text.js';
 
 // ─── Дати ──────────────────────────────────────────────────────────────────
 
@@ -202,6 +202,8 @@ const ABBR_ROMAN = /(?<![\p{L}\d])(?:ст|ч|п|пп|підп|абз|розд|п
 const ABBR_CAPITAL = /(?<![\p{L}\d])(?:п|пп|підп)\.\s+\p{Lu}\s+(?:пп?|ч|ст|абз|пункт|част|стат)/u; // «пп. А п. 2» — теж не кінець речення
 const CONNECT = new Set(['і', 'та', 'й', ',', 'або', 'чи']);
 const RANGE_DASH = /^[–—-]$/;
+const DASHES = '[-‐‑‒–—−]';
+const ANY_DASH = new RegExp(`^${DASHES}$`, 'u'); // для check_references: і рідші тире
 
 // Слова перед назвою акта. PDF відриває від номера крапку чи тире: «14 .1.56», «14.1 .56», «42.2- 42.4», «42.2 -42.4» — одне слово.
 const NUM_CHARS = '\\d¹²³⁴⁵⁶⁷⁸⁹⁰⁻-';
@@ -236,16 +238,41 @@ const GLUED_LETTER = new RegExp(`^[(\\[]*(?:${GLUED_ABBR}(?=[а-щьюяєіїґ
 // «2023 р., № 41, ст.2204», «2004, N 40-41, 42, ст.492» — стаття видання, де акт опубліковано, а не акта. «Наказу … 2023 р. № 41, ст.42 Кодексу» — ні.
 const PUBLISHED_BEFORE = /(?:19|20)\d{2}(?:\s*(?:р\.|року))?\s*,\s*(?:№|N)\s*\d(?:[\s\d,№N–—-]|\([^()]*\))*,\s*$/u;
 
+// Проміжок без пробілів (#271): «першої–третьої», ««а»–«в»», «а-в», «1)-3)», «II–IV» — і з пробілом лише з одного боку: «5 –7». «5-7» тут не ділимо:
+// це може бути й номер із маленькою цифрою (розбирає elementsBefore).
+const GLUED_ABBR_AT = new RegExp(`^[(\\[]*${GLUED_ABBR}(?=.*${DASHES})`, 'u');
+const RANGE_EDGE = /^(?:[«"„“]\p{Ll}(?:-\d+)?[»"”“]|\p{Ll}\)?|\d{1,3}\)|[IVXLІХ]+)$/u;
+const isRangeEdge = (w) => RANGE_EDGE.test(w) || Boolean(ordinalValue(w));
+/** Де в слові риска проміжку: [початок, кінець]; її немає — null. */
+function rangeDash(word) {
+  const body = word.replace(/[,;:\]]+$/u, '');
+  for (const m of body.matchAll(new RegExp(DASHES, 'gu'))) {
+    const [a, b] = [body.slice(0, m.index), body.slice(m.index + 1)];
+    if (a && b ? isRangeEdge(a) && (isRangeEdge(b) || (/\d\)$/u.test(a) && /^\d{1,3}$/u.test(b))) : (a || b) && (isRangeEdge(a || b) || /^\d+(?:-\d+|[¹²³⁴⁵⁶⁷⁸⁹⁰]+)?$/u.test(a || b))) return [m.index, m.index + 1];
+  }
+  return null;
+}
+
 /** Рядок перед назвою акта з пробілами там, де їх бракує, → {spaced, back}: back(i) — позиція i в рядку s, як його написано. */
 function spaceGlued(s) {
   const gaps = [];
   let list = false; // щойно були назва елемента й номери
-  for (const m of s.matchAll(/\S+/gu)) {
+  let numbers = false; // те саме, але й для номерів словами чи літерами
+  const words = [...s.matchAll(/\S+/gu)];
+  for (const [k, m] of words.entries()) {
     const core = stripEdge(m[0]);
     const lead = GLUED_LEAD.test(core);
     const run = GLUED_RUN.test(core);
     const letter = m[0].match(GLUED_LETTER);
     if (letter) gaps.push(m.index + letter[0].length);
+    const head = letter ? null : m[0].match(GLUED_ABBR_AT); // «пп.а-в»
+    const from = head && rangeDash(m[0].slice(head[0].length)) ? head[0].length : 0;
+    const dash = from || numbers || elemName(words[k + 1]?.[0] || '') ? rangeDash(m[0].slice(from)) : null;
+    if (dash) {
+      if (from) gaps.push(m.index + from);
+      gaps.push(...dash.filter((x) => x && x < m[0].length - from).map((x) => m.index + from + x));
+    }
+    numbers = lead || Boolean(from) || Boolean(elemName(m[0])) || (numbers && (Boolean(dash) || run || ANY_DASH.test(m[0]) || CONNECT.has(m[0].toLowerCase()) || LETTER_TOKEN.test(m[0]) || Boolean(numToken(m[0], true))));
     if (run && (lead || list)) {
       const from = m.index + m[0].indexOf(core);
       for (const x of core.matchAll(GLUED_PART)) if (x.index) gaps.push(from + x.index);
@@ -333,6 +360,24 @@ const isElemAt = (tokens, k) => Boolean(elemName(tokens[k].t)) && !/^т\.$/iu.te
 const GENITIVE_ELEM = /^(?:(?:(?:під)?(?:пункт|розділ)|абзац|параграф)(?:у|а|ів)|частини?|глави?|статей|статті)$/u;
 const LETTER_ORDER = 'абвгдеєжзиіїйклмнопрстуфхцчшщюя';
 /**
+ * Чи є tokens[i] краєм проміжку «а – в» (#271): «letter» — так («підпунктів а – в пункту 2», «пп. а-в п. 2»), «maybe» — не видно («підпункту а – в
+ * пункту 2», «підпунктів а – в пункті 2», «підпунктів в – а»), null — риски поруч немає.
+ */
+function letterRange(tokens, i) {
+  const dashAt = ANY_DASH.test(tokens[i + 1]?.t || '') ? i + 1 : i > 1 && ANY_DASH.test(tokens[i - 1].t) ? i - 1 : -1;
+  if (dashAt < 0) return null;
+  const [a, b] = [tokens[dashAt - 1]?.t || '', tokens[dashAt + 1]?.t || ''];
+  if (!/^\p{L}$/u.test(a)) return null;
+  if (!LETTER_TOKEN.test(b) || LIST_LETTERS.indexOf(b[0]) <= LIST_LETTERS.indexOf(a)) return 'maybe';
+  let k = dashAt - 2;
+  while (k >= 0 && !isElemAt(tokens, k) && (LETTER_TOKEN.test(tokens[k].t) || CONNECT.has(tokens[k].t.toLowerCase()) || ANY_DASH.test(tokens[k].t) || /^«/u.test(tokens[k].num?.num || ''))) k--;
+  if (k < 0 || !isElemAt(tokens, k)) return 'maybe';
+  const many = Boolean(abbrElem(tokens[k].t, true)) || PLURAL_ELEM.test(stripEdge(tokens[k].t)) || /^(?:під)?пункти$/iu.test(stripEdge(tokens[k].t));
+  const next = tokens[dashAt + 2]?.t || '';
+  const goesOn = !next || /,$/u.test(b) || CONNECT.has(next.toLowerCase()) || Boolean(abbrElem(next, true)) || GENITIVE_ELEM.test(next) || !elemName(next);
+  return many && goesOn ? 'letter' : 'maybe';
+}
+/**
  * Чим є tokens[i] — одна літера без лапок (#252): «letter» — точно літера підпункту («пп. а п. 2», «підпунктів а, б»), «maybe» — не видно («пункту в
  * частини другої», «пп. б, у п. 2»): не читаємо, а кажемо, що не прочитано; null — слово: прийменник («пункт у статті 5», «пункти з розділу II»),
  * дієслово («спірним пунктом є стаття 5»), сполучник («підпункт «б», а частиною другою статті 5»).
@@ -340,6 +385,8 @@ const LETTER_ORDER = 'абвгдеєжзиіїйклмнопрстуфхцчшщ
 function letterRole(tokens, i) {
   const { t } = tokens[i];
   const w = stripEdge(t);
+  const range = letterRange(tokens, i);
+  if (range) return range;
   const comma = /[,;]$/u.test(t);
   const word = /^[вузє]$/u.test(w); // «а» — словом буває лише не першою
   const next = tokens[i + 1]?.t || '';
@@ -370,7 +417,7 @@ function letterRole(tokens, i) {
   if (w === 'а') return null;
   const joined = tokens[i - 1].t === ';' || CONNECT.has(tokens[i - 1].t.toLowerCase());
   const prev = tokens[joined ? i - 2 : i - 1]?.t || '';
-  if (RANGE_DASH.test(prev)) return word && !genitive && !comma && !more ? null : 'maybe'; // «пп. а – в п. 2», «пп. а – в, д п. 2»
+  if (ANY_DASH.test(prev)) return word && !genitive && !comma && !more ? null : 'maybe'; // «пп. 2а – в п. 2»: проміжок літер — у letterRange
   if (/^[«„“"]\p{L}[»“”"][,;]?$/u.test(prev)) return word ? null : 'maybe'; // «а», б
   const linked = joined || /[,;]$/u.test(prev);
   // «П. 2а і б», «пп. а) і б», «пп. а-в, д», «п. 2, б» — не читаємо; «та ж стаття» — слово.
@@ -400,12 +447,12 @@ function letterRole(tokens, i) {
  * вищий елемент, ще одна літера або сам акт. Якщо хоч одна літера переліку сумнівна, не читаємо жодної (про них скаже unreadFrom).
  */
 function isBareLetter(tokens, i, next) {
-  if (!LETTER_TOKEN.test(tokens[i].t) || (next && !next.elem && !next.conn && !/^«/u.test(next.num || ''))) return false;
+  if (!LETTER_TOKEN.test(tokens[i].t) || (next && !next.elem && !next.conn && !next.dash && !/^«/u.test(next.num || ''))) return false;
   let k = i;
   for (; k >= 0; k--) {
     if (LETTER_TOKEN.test(tokens[k].t)) {
       if (letterRole(tokens, k) !== 'letter') return false;
-    } else if (!CONNECT.has(tokens[k].t.toLowerCase()) && !/^«/u.test(tokens[k].num?.num || '')) break;
+    } else if (!CONNECT.has(tokens[k].t.toLowerCase()) && !ANY_DASH.test(tokens[k].t) && !/^«/u.test(tokens[k].num?.num || '')) break;
   }
   if (k < 0 || /[,;:)]$/u.test(tokens[k].t) || !isElemAt(tokens, k)) return false;
   const elem = elemName(tokens[k].t);
@@ -429,7 +476,7 @@ function numbersBefore(tokens, end) {
     else if (/^\p{L}$/u.test(w) && k > 0 && isElemAt(tokens, k - 1)) {
       if (!letterRole(tokens, k)) return null;
       odd = true;
-    } else if (CONNECT.has(t.toLowerCase()) || RANGE_DASH.test(t) || t === ';') continue;
+    } else if (CONNECT.has(t.toLowerCase()) || ANY_DASH.test(t) || t === ';') continue;
     else if (/^\p{L}$/u.test(w) && ((tokens[k - 1]?.num && !/^«/u.test(tokens[k - 1].num.num) && !NOT_LETTER_AFTER_NUM.test(w) && !/[,;)]$/u.test(prev)) || letterRole(tokens, k))) odd = true;
     else return null;
   }
@@ -492,6 +539,65 @@ function unreadFrom(tokens, end, before, act) {
 }
 
 const isRoman = (num) => /^[IVXL]+$/.test(num ?? '');
+
+const SUP_NUM = /^(\d+)(?:[-‐](\d+)|([¹²³⁴⁵⁶⁷⁸⁹⁰]+))?$/u;
+/** «41» → [41, 0], «41-2», «41²» → [41, 2]; інше — null. */
+const supPair = (num) => {
+  const m = String(num).match(SUP_NUM);
+  return m && [Number(m[1]), Number(m[2] ?? [...(m[3] || '0')].map((c) => SUPERSCRIPT[c] ?? c).join(''))];
+};
+/** Номер числом чи словом: «5», «п'ятої», «двадцять першої» → число; інше — null. */
+function wordNumber(num) {
+  if (/^\d+$/.test(num)) return Number(num);
+  const [tens, unit] = String(num).split(' ');
+  return unit ? (/^двадцять$/iu.test(tens) ? 20 : 30) + ordinalValue(unit) : ordinalValue(num);
+}
+
+/**
+ * Проміжок елементів a – b назви elem (#271): {list} — усі номери, які назвати можна вже з тексту («першої – третьої» → першої, 2, третьої), або один
+ * запис «a – b», коли проміжні знає лише сам акт («а» – «в», 41-1 – 41-3, II – IV): його розгорне rangeRefs у structure.js. Не за зростанням чи різного
+ * виду — {span}: «не перевірено». null — проміжок чисел чи номерів із крапкою, його розгортає elementsBefore.
+ */
+function rangeOf(elem, a, b) {
+  const span = { span: `${a} – ${b}` };
+  if (isDotted(a) || isDotted(b)) return null;
+  const byAct = { list: [`${a} – ${b}`], dashed: true };
+  if (/^«/u.test(a) && /^«/u.test(b)) return LIST_LETTERS.indexOf(b[1]) > LIST_LETTERS.indexOf(a[1]) ? byAct : span;
+  if (isRoman(a) && isRoman(b)) {
+    const [x, y] = [romanValue(a), romanValue(b)];
+    if (!x || !(y > x)) return span;
+    if (CONTAINER_ELEM.test(elem)) return byAct;
+    return /^частин/iu.test(elem) ? { list: Array.from({ length: y - x + 1 }, (_, n) => String(x + n)) } : null;
+  }
+  const [x, y] = [wordNumber(a), wordNumber(b)];
+  if (x && y) {
+    if (y <= x) return span;
+    if (/^\d/u.test(a) && /^\d/u.test(b)) return null;
+    return { list: [a, ...Array.from({ length: Math.min(y - x - 1, MAX_EXPAND) }, (_, n) => String(x + n + 1)), b] };
+  }
+  const [p, q] = [supPair(a), supPair(b)];
+  return p && q && (q[0] > p[0] || (q[0] === p[0] && q[1] > p[1])) ? byAct : span;
+}
+
+/** Ланцюжок перед назвою акта: «двадцять» і «першої» → один номер, проміжки — rangeOf. Лише для check_references. */
+function joinRanges(chain) {
+  for (let k = 0; k < chain.length - 1; k++) {
+    const unit = chain[k].tens && chain[k + 1].num && ordinalValue(chain[k + 1].num);
+    if (unit && unit < 10) chain.splice(k, 2, { num: `${chain[k].tens === 20 ? 'двадцять' : 'тридцять'} ${chain[k + 1].num}`, idx: chain[k].idx });
+  }
+  let elem = '';
+  for (let k = 0; k < chain.length; k++) {
+    const t = chain[k];
+    if (t.elem) elem = t.elem;
+    if (t.range && t.range[0] > t.range[1]) chain[k] = { span: t.range.join(' – '), idx: t.idx };
+    if (!t.num || !chain[k + 1]?.dash) continue;
+    // «Частини першої – частини третьої»: риска між однаковими елементами — теж проміжок, але чи цілий, не видно.
+    const again = chain[k + 2]?.elem && elemRank(chain[k + 2].elem) === elemRank(elem) && chain[k + 3]?.num;
+    const next = again || chain[k + 2]?.num;
+    const r = again ? { span: `${t.num} – ${again}` } : next && rangeOf(elem, t.num, next);
+    if (r) chain.splice(k, again ? 4 : 3, { ...r, idx: t.idx });
+  }
+}
 
 // Номер із крапкою: «42.2», «14.1.56», «42¹.2», «108-1.2.2». Дата («05.06.2014», «5.6.2014») і «01.02» — не номер елемента.
 const SUP_PART = '(?:[-‐]\\d+|⁻?[¹²³⁴⁵⁶⁷⁸⁹⁰])*';
@@ -934,7 +1040,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
       chain.unshift({ ...num, idx: i });
     }
     else if (CONNECT.has(low.replace(/,$/, '')) || tok === ',') chain.unshift({ conn: true, idx: i });
-    else if (RANGE_DASH.test(tok)) chain.unshift({ dash: true, idx: i });
+    else if ((unsure ? ANY_DASH : RANGE_DASH).test(tok)) chain.unshift({ dash: true, idx: i });
     else if (/^[«„“"].{2,}[»“”"],?$/u.test(tok) && i > 0 && tokens[i - 1].num) continue;
     else if (unsure && isBareLetter(tokens, i, chain[0])) {
       if (/,$/u.test(tok)) chain.unshift({ conn: true, idx: i });
@@ -943,6 +1049,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     else break;
   }
   while (chain.length && !chain[0].elem) chain.shift();
+  if (unsure) joinRanges(chain);
   const annexOnly = annex ? { refs: [], raw: annex.raw, start: annex.at, annex: annex.raw } : { ...none, ...unreadOf(chain.length ? chain[0].idx : last + 1) };
   if (!chain.length) return annexOnly;
   // Групи: назва елемента + номери (перелік, діапазон). Сполучник перед назвою елемента («§ 33, § 37», «пункту 3 та пункту 5»,
@@ -993,6 +1100,7 @@ export function elementsBefore(text, pos, { limit = MAX_REFS, annexes = false, a
     }
     if (t.list) {
       g.nums.push(...t.list);
+      g.dash ||= t.dashed;
       continue;
     }
     if (t.span) {
@@ -1200,7 +1308,7 @@ function doubtOf(g) {
   return roman ? `номер «${roman}» римськими цифрами, а так зазвичай нумерують розділи` : null;
 }
 
-const MAX_REFS = 20; // елементів однієї згадки, які перевіряємо (check_references показує кожен)
+export const MAX_REFS = 20; // елементів однієї згадки, які перевіряємо (check_references показує кожен)
 const MAX_EXPAND = 200; // запобіжник для діапазонів і переліків
 
 // Рівень елемента (більше — вищий): «пункт» усередині «частини», «параграфа», «статті»; невідоме — 0.

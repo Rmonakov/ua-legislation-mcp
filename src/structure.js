@@ -2766,6 +2766,55 @@ function locateIn(scopeNode, steps) {
   return { found: true, node: cur, note, countNote, count, cutTail };
 }
 
+// Проміжок, який знає лише сам акт (#271): «підпунктів «а» – «в» пункту 2», «статті 41-1 – 41-3», «розділів II – IV».
+const RANGE_IN_REF = /^(.*?)(\S+) (\S+) – (\S+)(?=\s|$)(?!.* – )/u;
+/** Елементи переліку акта від вузла a до вузла b разом; не в одному переліку чи не за порядком — null. */
+function siblingsBetween(a, b) {
+  const up = (node) => {
+    const out = [node.parent];
+    while (isContainer(out.at(-1)?.type) && out.at(-1).parent) out.push(out.at(-1).parent);
+    return out;
+  };
+  const above = up(b);
+  const top = a.type === b.type && up(a).find((x) => above.includes(x));
+  if (!top) return null;
+  const all = descendantsOfType(top, a.type).filter((x) => x.rawNum != null && Boolean(x.dotted) === Boolean(a.dotted) && isLetterNum(x.num) === isLetterNum(a.num));
+  const [from, to] = [all.indexOf(a), all.indexOf(b)];
+  return from >= 0 && to > from ? all.slice(from, to + 1) : null;
+}
+
+/**
+ * Посилання з проміжком → окремі: «підпунктів «а» – «в» пункту 2» → «а», «б», «в» — рівно ті, що стоять у переліку самого акта («а-1» теж). Літери, які в
+ * переліках часто пропускають («ґ», «є», «і», «ї», «й», «ь», «щ»), якщо їх немає, не згадуємо; іншої немає — error: могли виключити, тож не «немає».
+ * Перелік не видно (краю немає, неоднозначно) — самі краї, а решта — error. Посилання без проміжку — саме воно.
+ * @returns {Array<{ref: string, error?: string}>}
+ */
+export function rangeRefs(doc, ref, { title = null } = {}) {
+  const m = ref.match(RANGE_IN_REF);
+  if (!m) return [{ ref }];
+  const [all, lower, elem, a, b] = m;
+  const tail = ref.slice(all.length);
+  const one = (num) => `${lower}${elem} ${num}${tail}`;
+  const [x, y] = [a, b].map((num) => locate(doc, `${elem} ${num}${tail}`, { title }));
+  const nodes = x.found && y.found ? siblingsBetween(x.node, y.node) : null;
+  const out = [{ num: a }];
+  if (nodes) {
+    const letters = /^«/u.test(a); // римський номер розділу — теж літери
+    const named = (num) => (letters ? `«${num}»` : num);
+    for (const [k, node] of nodes.entries()) {
+      if (!k) continue;
+      const [from, to] = [nodes[k - 1].num, node.num];
+      for (const c of letters ? skippedLetters(from, to) : []) out.push({ num: `«${c}»`, error: `у переліку акта між «${from}» і «${to}» літери «${c}» немає — можливо, її виключено. Звірте з офіційним текстом.` });
+      out.push({ num: k === nodes.length - 1 ? b : named(node.num) });
+    }
+  } else {
+    const gone = [[x, a], [y, b]].filter(([r]) => !r.found).map(([, num]) => num).join(' і ');
+    out.push({ num: b }, { num: `${a} – ${b}`, error: `Елементів між ${a} і ${b} не звірено: ${gone ? `${gone} у переліку акта сервер не знайшов` : 'в акті вони стоять не в одному переліку'}. Звірте з офіційним текстом.` });
+  }
+  const seen = new Set();
+  return out.filter(({ num }) => !seen.has(num) && seen.add(num)).flatMap(({ num, error }) => (error ? [{ ref: one(num), error }] : rangeRefs(doc, one(num), { title })));
+}
+
 /** Текст елемента (без приміток про зміни) і примітки окремо. */
 export function renderNode(node) {
   const text = [];
