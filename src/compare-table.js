@@ -523,13 +523,17 @@ function sameNotes(block, marks, B, A, unapplied) {
   const extended = (p) => {
     const at = A.lines.findIndex((l) => bare(l) === bare(p.text));
     const next = at < 0 ? null : A.lines[at + 1];
-    if (!next || beforeBare.has(bare(next)) || (PARA_START.test(next) && !/^(?:\d+|\p{L})\)/u.test(next))) return false;
+    if (!next || beforeBare.has(bare(next)) || (PARA_START.test(next) && !/^(?:\d+(?:[.-]\d+)*[⁻¹²³⁰⁴-⁹]*|\p{L})\)/u.test(next))) return false;
     // Не нова редакція абзацу, який стояв тут раніше, і в таблиці нового тексту, схожого на нього, немає.
-    return !closest(next, lost, 0.5) && !closest(next, paras.filter((x) => isNew(x) || !inB(x)).map((x) => x.text), 0.5);
+    if (closest(next, lost, 0.5)) return false;
+    const n = bare(next);
+    // PDF розриває абзац на частини — і в таблиці, і в тексті проєкту.
+    const partOf = (x, y) => x.length >= 20 && y.includes(x);
+    return !paras.some((x) => (isNew(x) || !inB(x)) && (similarity(next, x.text) >= 0.5 || partOf(bare(x.text), n) || partOf(n, bare(x.text))));
   };
   const quote = (p) => {
     const t = (block.pdf && afterMark(p.text)[0]) || p.text; // без напису з сусідньої клітинки
-    return t.length > 120 ? `${t.slice(0, 119)}…` : t;
+    return t.length > 80 ? `${t.slice(0, 79)}…` : t; // check_project показує до 260 знаків застереження
   };
   const notes = new Map(); // напис → положення навпроти, зміни яких таблиця не показує
   const note = (m, p) => notes.set(m, [...(notes.get(m) || []), p]);
