@@ -268,26 +268,30 @@ const elemName = (tok) => abbrElem(tok, true) || (ELEM_RE.test(stripEdge(tok)) ?
 
 const SUPERSCRIPT = { '¹': 1, '²': 2, '³': 3, '⁴': 4, '⁵': 5, '⁶': 6, '⁷': 7, '⁸': 8, '⁹': 9, '⁰': 0 };
 /** Номер для порівняння: «5²» → «5.2», «1–3» → 3 (last) чи 1. */
-const numKey = (t, last) => stripEdge(t).replace(/[«»„“”"]|\.$/gu, '').split(/[–—]/u).at(last ? -1 : 0).replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]+/gu, (x) => `.${[...x].map((c) => SUPERSCRIPT[c]).join('')}`).toLowerCase();
-/** «2 закони України», «7 постанов» — кількість актів, а не номер у переліку. */
-const COUNTED_ACTS = /^(?:(?:закон|кодекс|указ|наказ|декрет|порядк)(?:и|ів|ам|ами|ах)|постанов(?:ам|ами|ах)?|(?:розпоряджен|рішен|положен)(?:ь|нями|нях))$/u;
+const numKey = (t, last) => String(ordinalValue(stripEdge(t)) ?? stripEdge(t)).replace(/[«»„“”"]|\.$/gu, '').split(/[–—]/u).at(last ? -1 : 0).replace(/[¹²³⁴⁵⁶⁷⁸⁹⁰]+/gu, (x) => `.${[...x].map((c) => SUPERSCRIPT[c]).join('')}`).toLowerCase();
+/** «Статтю 5; 2 закони України» — кількість актів, «1 …; 2 Закон України» — нумерація: після переліку номерів акт стоїть у родовому відмінку. */
+const NOT_OF_ACT = /^(?:закон|кодекс|указ|наказ|декрет|порядок|(?:закон|кодекс|указ|наказ|декрет|порядк)(?:и|ам|ами|ах)|постанов(?:ам|ами|ах))$/iu;
+/** «Статей 5; 7 законів» — і перелік, і кількість. */
+const OF_ACTS = /^(?:(?:закон|кодекс|указ|наказ|декрет|порядк)ів|постанов|(?:розпоряджен|рішен|положен)ь)$/iu;
 /**
  * Чи продовжує номер first після крапки з комою перелік, що закінчився номером last (#252): «list» — так («пунктів 42.1; 42.2»), «maybe» — не видно
- * («пункту 1; 2», «пунктів 5; 3»), null — ні: нумерація самого тексту («1.1. … пункту 5; 1.2. …») чи кількість («статтю 5; 2 закони»). elem — слово
- * перед переліком, act — перше слово акта, якщо він стоїть одразу після номерів.
+ * («пункту 1; 2», «пунктів 5; 3»), null — ні: нумерація самого тексту («1.1. … пункту 5; 1.2. …», «2.1. … пункти 1.3, 1.4; 2.2. …») чи кількість
+ * («статтю 5; 2 закони»). elem — слово перед переліком, act — перше слово акта, якщо він стоїть одразу після номерів.
  */
 function listGoesOn(elem, last, first, act) {
   const bare = stripEdge(elem);
   const many = Boolean(abbrElem(elem, true)) || /^§/u.test(bare) || PLURAL_ELEM.test(bare) || /^(?:\p{L}+и|статті)$/iu.test(bare); // «статті 5; 7» — і однина, і множина
-  if (act && (!many || COUNTED_ACTS.test(act))) return null;
+  if (act && NOT_OF_ACT.test(act)) return null;
   const [a, b] = [stripEdge(last), stripEdge(first)];
-  const inner = [a, b].map((x) => /\d\.\d/u.test(x));
   const [x, y] = [numKey(a, true), numKey(b, false)];
-  const alike = inner[0] === inner[1] && /^\d/u.test(x) === /^\d/u.test(y);
-  const grows = /^\d/u.test(x) === /^\d/u.test(y) && y.localeCompare(x, 'uk', { numeric: true }) > 0;
+  if (/^\d/u.test(x) !== /^\d/u.test(y)) return null;
+  const level = (t) => t.match(/^(?:\d+\.)+(?=\d)/u)?.[0] || ''; // «42.» у «42.1»
+  const [from, to] = [level(a.split(/[–—]/u).at(-1)), level(b)];
+  const grows = y.localeCompare(x, 'uk', { numeric: true }) > 0;
   const numbered = /\.$/u.test(b) && !/\.$/u.test(a); // «… пунктом 3; 2. …»
-  if (alike && grows && (!numbered || inner[0])) return many ? 'list' : 'maybe';
-  return many && !numbered && (alike || grows) ? 'maybe' : null;
+  if (from === to && grows && (!numbered || from)) return many && !numbered && !(act && OF_ACTS.test(act)) ? 'list' : 'maybe';
+  if (!many || numbered) return null;
+  return Boolean(from) === Boolean(to) || (grows && (!to || y.startsWith(`${x}.`))) ? 'maybe' : null; // «5; 3», «14.2; 42.1», «5.1; 6», «5; 5.1»
 }
 
 /**
