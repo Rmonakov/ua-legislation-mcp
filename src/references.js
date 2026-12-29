@@ -323,9 +323,9 @@ function joinLists(pre, head) {
 }
 
 const NOT_LETTER_AFTER_NUM = /^[вузоіїйєяж]$/iu; // «пункту 2 у статті 5», «пункту 2 і статті 5» — не номер
-/** Номер, якого сервер не читає: «2а», «2/1», «1-ої», «першої-третьої», «а-в». Дата, рік («2020р.») — не номер. */
+/** Номер, якого сервер не читає: «2а», «2/1», «1-ої», «першої-третьої», «а-в», «–«в»» у «а»–«в». Дата, рік («2020р.») — не номер. */
 const oddNumber = (w) => (/^\d/u.test(w) ? /^[\d.¹²³⁴⁵⁶⁷⁸⁹⁰–—/-]*[\p{L}/][\p{L}\d./-]{0,4}$/u.test(w) && !DATE_NUM.test(w) && !/^\d{4}р/u.test(w)
-  : /^\p{L}[-–—]\p{L}$/u.test(w) || (/^\p{L}+[-–—]\p{L}+$/u.test(w) && w.split(/[-–—]/u).every((x) => ordinalValue(x))));
+  : /^(?:\p{L}[-–—]\p{L}|[-–—][«„“"]\p{L}[»“”"])$/u.test(w) || (/^\p{L}+[-–—]\p{L}+$/u.test(w) && w.split(/[-–—]/u).every((x) => ordinalValue(x))));
 /** «Т. ч. в ст. 5», «і т. п. в ст. 5» — не частина і не пункт. */
 const isElemAt = (tokens, k) => Boolean(elemName(tokens[k].t)) && !/^т\.$/iu.test(tokens[k - 1]?.t || '');
 
@@ -340,7 +340,7 @@ const LETTER_ORDER = 'абвгдеєжзиіїйклмнопрстуфхцчшщ
 function letterRole(tokens, i) {
   const { t } = tokens[i];
   const w = stripEdge(t);
-  const comma = /,$/u.test(t);
+  const comma = /[,;]$/u.test(t);
   const word = /^[вузє]$/u.test(w); // «а» — словом буває лише не першою
   const next = tokens[i + 1]?.t || '';
   const short = Boolean(abbrElem(next, true));
@@ -362,7 +362,7 @@ function letterRole(tokens, i) {
     // «Є статті 5 і 6», «є п. 2», «в статті 5», «в частини» — і не родовий.
     if (w === 'є') return genitive && (one || !(short || next === 'статті')) ? 'maybe' : null;
     if (w === 'з') return genitive && one ? 'maybe' : null;
-    if (/^(?:частини|глави)$/u.test(next)) return 'maybe';
+    if (/^(?:частини|глави)$/u.test(next) || (one && (short || next === 'статті'))) return 'maybe'; // «пункту в статті 5»
     return genitive && !short && next !== 'статті' ? 'letter' : null;
   }
   // Після крапки з комою — початок уривка: «пп. а; б п. 2»; «…; у статті 7», «…; в пункті 7», «…; а п. 2» — слово.
@@ -370,10 +370,12 @@ function letterRole(tokens, i) {
   if (w === 'а') return null;
   const joined = tokens[i - 1].t === ';' || CONNECT.has(tokens[i - 1].t.toLowerCase());
   const prev = tokens[joined ? i - 2 : i - 1]?.t || '';
-  if (RANGE_DASH.test(prev)) return word && !genitive ? null : 'maybe'; // «пп. а – в п. 2»
+  if (RANGE_DASH.test(prev)) return word && !genitive && !comma && !more ? null : 'maybe'; // «пп. а – в п. 2», «пп. а – в, д п. 2»
   if (/^[«„“"]\p{L}[»“”"][,;]?$/u.test(prev)) return word ? null : 'maybe'; // «а», б
-  if (!/^\p{L}[,;]?$/u.test(prev)) return null;
   const linked = joined || /[,;]$/u.test(prev);
+  // «П. 2а і б», «пп. а) і б», «пп. а-в, д», «п. 2, б» — не читаємо; «та ж стаття» — слово.
+  if (/^(?:\d\S*|\p{L}\)|\p{L}[-–—]\p{L})[,;]?$/u.test(prev)) return linked && !word && !(w === 'ж' && joined) && !(NOT_LETTER_AFTER_NUM.test(w) && /^\d+[,;]?$/u.test(prev)) ? 'maybe' : null;
+  if (!/^\p{L}[,;]?$/u.test(prev)) return null;
   if (!word) return linked && (!wrongForm || comma) ? 'letter' : 'maybe';
   if (!linked || wrongForm) return null; // «підпункти а і б є частиною …», «пп. а і б, у частині 2»
   const step = LETTER_ORDER.indexOf(w) - LETTER_ORDER.indexOf(prev[0]);
@@ -472,6 +474,7 @@ function unreadFrom(tokens, end, before, act) {
     const text = before.slice(Math.max(0, cut.index - 300), cut.index);
     const { spaced, back } = spaceGlued(text);
     const above = [...spaced.matchAll(TOKEN_DOTTED)].map((m) => new Token(m[0], m.index, true));
+    if (LETTER_TOKEN.test(above.at(-1)?.t || '')) above.at(-1).t += cut[0][0]; // «підпунктів в;» — літера, а не прийменник
     const list = above.length ? numbersBefore(above, above.length) : null;
     // «Пп. 1); 2) п. 3», «підпунктів 1);» — новий рядок — «2) пункту 3» — перелік; «1) … пунктом 3; 2) …», «1.2. …» — нумерація самого тексту.
     const elem = list && list.k >= 0 && list.k < above.length - 1 && !/[,;:)]$/u.test(above[list.k].t) && elemName(above[list.k].t);
