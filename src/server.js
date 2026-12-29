@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyWords, dayOf, isOutage, outageText, outdatedText, portalStateLine, staleNote, statusByCard, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -146,7 +146,8 @@ function portalErrorText(err) {
 }
 
 function fail(err) {
-  const msg = err?.outdated ? outdatedText(err, saysRefused(err.message) ? REFUSAL_ASSISTANT_ACT : undefined) : isOutage(err) ? outageText(err) : portalRefused(err) ? portalErrorText(err) : err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
+  const saved = err?.conflict || err?.noCopy === 'unchecked'; // копія є, але показати її не можна — і після 429 теж
+  const msg = err?.outdated ? outdatedText(err, saysRefused(err.message) ? REFUSAL_ASSISTANT_ACT : undefined) : isOutage(err) || saved ? outageText(err) : portalRefused(err) ? portalErrorText(err) : err instanceof RadaError ? err.message : `Помилка: ${err?.message || String(err)}`;
   return { content: [{ type: 'text', text: msg }], isError: true };
 }
 
@@ -233,12 +234,12 @@ function textHeader(summary, edition) {
 }
 
 /** Відповідь для параметра element: шлях, ідентифікатор, текст елемента, примітки про зміни — або чітка відмова. */
-async function elementText(head, text, element, offset, maxChars, future = null) {
+async function elementText(head, text, element, offset, maxChars, future = null, missed = '') {
   const doc = parseStructure(text);
   const r = locateFused(doc, element);
   if (!r.found) {
     const summary = topLevelSummary(doc);
-    return `${head}\n---\nЕлемент «${element}» не знайдено. ${r.error}${summary ? `\nУ тексті: ${summary}.` : ''}\nПерш ніж стверджувати, що такого елемента немає, перегляньте цілком статтю (article) чи вищий елемент у цій самій редакції; знайти потрібне допоможуть також outline і find.`;
+    return `${head}\n---\nЕлемент «${element}» не знайдено. ${r.error}${summary ? `\nУ тексті: ${summary}.` : ''}\nПерш ніж стверджувати, що такого елемента немає, перегляньте цілком статтю (article) чи вищий елемент у цій самій редакції; знайти потрібне допоможуть також outline і find.${missed}`;
   }
   const p = page(r.text, offset, maxChars);
   const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}]` : '';
@@ -246,6 +247,50 @@ async function elementText(head, text, element, offset, maxChars, future = null)
   const scope = r.scopeNote ? `\n${r.scopeNote}` : '';
   const futureText = future ? await futureEditionsCheck(future, r, doc) : '';
   return `${head}\nЕлемент: ${r.path}\nІдентифікатор: ${r.eId}${scope}\n---\n${p.chunk}${tail}${notes}${futureText}`;
+}
+
+/**
+ * Відповідь get_act_text: head — шапка, далі — зміст, елемент, стаття, збіги або текст частинами, за параметрами інструмента. missed — що додати,
+ * коли шуканого немає (попередня редакція: про чинну це нічого не каже).
+ */
+async function actBody(head, text, { article, element, find, outline: wantOutline, offset, max_chars, context_lines }, future, missed = '') {
+  const maxChars = max_chars ?? 30000;
+  if (wantOutline) {
+    const o = outline(text);
+    if (!o.total) return `${head}\n---\nУ тексті не знайдено заголовків розділів чи статей. Скористайтеся find або читайте текст частинами.`;
+    const body = o.items.map((i) => `${i.kind === 'section' ? '' : '  '}${i.text}`).join('\n');
+    return `${head}\n---\nЗміст (${o.total}${o.total > o.items.length ? `, показано ${o.items.length}` : ''}):\n${body}`;
+  }
+  if (element) return elementText(head, text, element, offset ?? 0, maxChars, future, missed);
+  if (article) {
+    const a = extractArticle(text, article);
+    if (!a.found) {
+      // Номери з надрядковими цифрами портал пише злито («Стаття 141» = 14¹) — їх розпізнає розбір структури.
+      const doc = parseStructure(text);
+      const viaStructure = locate(doc, `стаття ${article}`);
+      if (viaStructure.found) return elementText(head, text, `стаття ${article}`, offset ?? 0, maxChars, future, missed);
+      const points = ![doc.root, ...doc.attachments].some((s) => descendantsOfType(s, 'article').length) && !viaStructure.at?.children.some((c) => c.bare);
+      const hint = viaStructure.noArticles ? viaStructure.error : a.suggestions.length ? `Схожі статті:\n${a.suggestions.join('\n')}`
+        : points ? `В акті немає рядків «Стаття N»: можливо, це пункт — спробуйте element «пункт ${article}» або «пункт ${article} Порядку».` : 'Перевірте номер або скористайтеся outline.';
+      return `${head}\n---\nСтаттю «${article}» не знайдено. ${hint}${missed}`;
+    }
+    const p = page(a.text, offset ?? 0, maxChars);
+    const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}]` : '';
+    return `${head}${a.section ? `\nРозташування: ${a.section}` : ''}\n---\n${p.chunk}${tail}`;
+  }
+  if (find) {
+    // Безіменна частина тексту — «невизначений фрагмент, рядки …», а не «Додаток N» (N — лише порядковий номер частини).
+    const scopes = findScopes(parseStructure(text));
+    const r = findInText(text, find, { context: context_lines ?? 1, scopes });
+    if (!r.total) return `${head}\n---\nФрагмент «${find}» у тексті не знайдено.${missed}`;
+    const body = r.matches
+      .map((m) => `• ${m.article ? `[${m.article}] ` : ''}(рядок ${m.line})\n${m.snippet}`)
+      .join('\n\n');
+    return `${head}\n---\nЗбігів: ${r.total}${r.total > r.matches.length ? ` (показано ${r.matches.length})` : ''}\n\n${body}`;
+  }
+  const p = page(text, offset ?? 0, maxChars);
+  const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}. Для довгих актів краще article/find/outline]` : '';
+  return `${head}\n---\n${p.chunk}${tail}`;
 }
 
 const FUTURE_MAX_EDITIONS = 5;
@@ -705,60 +750,33 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       },
       annotations: { title: 'Текст акта', ...READ_ONLY },
     },
-    async ({ nreg, edition, article, element, future_editions, find, outline: wantOutline, offset, max_chars, context_lines }) => {
+    async (args) => {
+      const { nreg, edition, future_editions } = args;
       try {
         const started = Date.now();
         const ref = parseDocRef(nreg);
         const ed = normalizeEdition(edition) || ref.edition;
-        const copies = new Copies();
-        const got = await client.getText(ref.nreg, ed, { copies });
+        const copies = new Copies({ listed: true });
+        let got;
+        try {
+          got = await client.getText(ref.nreg, ed, { copies });
+        } catch (err) {
+          // Чинної редакції портал не віддав: є збережена раніша — показуємо її, прямо сказавши, що вона не чинна. Просили певну редакцію — іншої не даємо.
+          const was = ed ? null : client.previousText(ref.nreg, err);
+          if (!was) throw err;
+          const shown = await actBody(previousHead(was, err), was.text, args, null, `\n${previousMissed(was)}`);
+          return ok(/Продовження: offset=\d+/.test(shown) ? `${shown}\n${previousMore(was)}` : shown);
+        }
         const { edition: usedEd } = got;
         const summary = summarizeCard(got.card);
         const text = takeText(summary, got);
         const head = textHeader(summary, usedEd);
-        const maxChars = max_chars ?? 30000;
-
-        if (wantOutline) {
-          const o = outline(text);
-          if (!o.total) return ok(`${head}\n---\nУ тексті не знайдено заголовків розділів чи статей. Скористайтеся find або читайте текст частинами.`);
-          const body = o.items.map((i) => `${i.kind === 'section' ? '' : '  '}${i.text}`).join('\n');
-          return ok(`${head}\n---\nЗміст (${o.total}${o.total > o.items.length ? `, показано ${o.items.length}` : ''}):\n${body}`);
-        }
         // Для поточної редакції елемент порівнюється з майбутніми — модель не мусить вгадувати, чи зміниться норма.
         const future =
           future_editions !== false && usedEd === summary.currentEdition && summary.futureEditions.length
             ? { client, nreg: ref.nreg, editions: summary.futureEditions, mayRetry: retryInBudget({ client, started, budgetMs: checkBudget(client) }), copy: cardCopy(summary.copy), copies }
             : null;
-        if (element) return ok(await elementText(head, text, element, offset ?? 0, maxChars, future));
-        if (article) {
-          const a = extractArticle(text, article);
-          if (!a.found) {
-            // Номери з надрядковими цифрами портал пише злито («Стаття 141» = 14¹) — їх розпізнає розбір структури.
-            const doc = parseStructure(text);
-            const viaStructure = locate(doc, `стаття ${article}`);
-            if (viaStructure.found) return ok(await elementText(head, text, `стаття ${article}`, offset ?? 0, maxChars, future));
-            const points = ![doc.root, ...doc.attachments].some((s) => descendantsOfType(s, 'article').length) && !viaStructure.at?.children.some((c) => c.bare);
-            const hint = viaStructure.noArticles ? viaStructure.error : a.suggestions.length ? `Схожі статті:\n${a.suggestions.join('\n')}`
-              : points ? `В акті немає рядків «Стаття N»: можливо, це пункт — спробуйте element «пункт ${article}» або «пункт ${article} Порядку».` : 'Перевірте номер або скористайтеся outline.';
-            return ok(`${head}\n---\nСтаттю «${article}» не знайдено. ${hint}`);
-          }
-          const p = page(a.text, offset ?? 0, maxChars);
-          const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}]` : '';
-          return ok(`${head}${a.section ? `\nРозташування: ${a.section}` : ''}\n---\n${p.chunk}${tail}`);
-        }
-        if (find) {
-          // Безіменна частина тексту — «невизначений фрагмент, рядки …», а не «Додаток N» (N — лише порядковий номер частини).
-          const scopes = findScopes(parseStructure(text));
-          const r = findInText(text, find, { context: context_lines ?? 1, scopes });
-          if (!r.total) return ok(`${head}\n---\nФрагмент «${find}» у тексті не знайдено.`);
-          const body = r.matches
-            .map((m) => `• ${m.article ? `[${m.article}] ` : ''}(рядок ${m.line})\n${m.snippet}`)
-            .join('\n\n');
-          return ok(`${head}\n---\nЗбігів: ${r.total}${r.total > r.matches.length ? ` (показано ${r.matches.length})` : ''}\n\n${body}`);
-        }
-        const p = page(text, offset ?? 0, maxChars);
-        const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}. Для довгих актів краще article/find/outline]` : '';
-        return ok(`${head}\n---\n${p.chunk}${tail}`);
+        return ok(await actBody(head, text, args, future));
       } catch (err) {
         return fail(err);
       }
@@ -1392,22 +1410,43 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       async ({ id }) => {
         try {
           const ref = parseDocRef(id);
-          const got = await client.getText(ref.nreg, ref.edition, { copies: new Copies() });
+          const LIMIT = 400000;
+          const cut = (text) => (text.length > LIMIT ? `${text.slice(0, LIMIT)}\n[Текст обрізано: ${text.length} символів. Для окремих статей використовуйте get_act_text.]` : text);
+          let got;
+          try {
+            got = await client.getText(ref.nreg, ref.edition, { copies: new Copies({ listed: true }) });
+          } catch (err) {
+            const was = ref.edition ? null : client.previousText(ref.nreg, err); // як у get_act_text
+            if (!was) throw err;
+            return json({
+              id: `${was.nreg}@${was.edition}`,
+              title: `${was.title} (попередня редакція від ${fmtDate(was.edition)} — НЕ ЧИННА)`,
+              text: `${previousHead(was, err)}\n---\n${cut(was.text)}`,
+              url: siteLink(was.nreg, was.edition),
+              metadata: {
+                nreg: was.nreg,
+                status: previousStatus(was),
+                saved_copy: 'збережена попередня редакція: відтоді акт змінено',
+                edition: was.edition,
+                current_edition: was.current.edition,
+                current_url: siteLink(was.nreg, was.current.edition),
+                source: 'Законодавство України (data.rada.gov.ua)',
+              },
+            });
+          }
           const { edition } = got;
           const s = summarizeCard(got.card);
           const text = takeText(s, got);
-          const LIMIT = 400000;
           const lead = s.copy ? `${copyHead(s, edition).join('\n')}\n---\n` : '';
-          const body = text.length > LIMIT ? `${text.slice(0, LIMIT)}\n[Текст обрізано: ${text.length} символів. Для окремих статей використовуйте get_act_text.]` : text;
           return json({
             id: edition ? `${s.nreg}@${edition}` : s.nreg,
             title: `${s.title} (редакція від ${fmtDate(edition)})`,
-            text: `${lead}${body}`,
+            text: `${lead}${cut(text)}`,
             url: siteLink(s.nreg, edition),
             metadata: {
               nreg: s.nreg,
               status: statusByCard(s),
-              ...(s.copy && { saved_copy: cardCopy(s.copy) ? `портал не відповідає; збережена копія, отримано ${dayOf(s.copy.savedAt)}` : `свіжого тексту не отримано; ${copyWords(s.copy)}` }),
+              ...(s.copy && { saved_copy: copyNote(s.copy) }),
               edition: edition || '',
               future_editions: s.futureEditions.map((e) => e.date).join(','),
               future_editions_text: futureEditionsText(s.futureEditions),

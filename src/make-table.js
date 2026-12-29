@@ -680,7 +680,7 @@ export function tableReportText(v) {
   if (futErr.length || v.acts.some((a) => a.moreFuture)) {
     out.push('', `Майбутні редакції, які не перевірено: ${[...futErr, ...v.acts.filter((a) => a.moreFuture).map((a) => `${a.nreg}: є ще пізніші редакції — дивіться get_act_card`)].join('; ')}.`);
   }
-  if (v.acts.some((a) => a.skipped)) out.push(...unreadTail(v.acts, { done: 'опрацьовано', tool: 'make_comparison_table', said: out.join('\n') }));
+  if (v.acts.some((a) => a.skipped)) out.push(...unreadTail(v.acts, { done: 'опрацьовано', tool: 'make_comparison_table', said: out.slice(v.copies ? 1 : 0).join('\n') }));
   out.push(
     '',
     `Ліва колонка — офіційний текст зазначеної редакції; права — той самий текст після змін, які сервер застосував. Змінені слова виділено жирним, незмінені абзаци замінено «…»; «${NOT_PRESENT}» — нове положення, «${EXCLUDED}» — виключене. Зміст і формулювання змін сервер не оцінює.`,

@@ -246,7 +246,15 @@ test('перелік або стрічка знають новішу редак�
     Object.assign(fake.state, { down: 0, docTxt: DOC_TXT, rTsv: R_TSV }, state);
     const s = await worked([['get_act_card', { nreg: LAW }], ELEMENT]);
     fake.state.down = 500;
-    for (const call of [['get_act_card', { nreg: LAW }], ELEMENT]) {
+    // Текст редакції, яка вже не чинна, get_act_text показує лише як попередню (задача 266); картку й текст за іншого статусу — ні.
+    if (ed) {
+      const old = (await s.text(...ELEMENT)).split('\n');
+      assert.ok(old[0].startsWith('Чинної редакції від 20.12.2026 (за '), old[0]);
+      assert.match(old[0], /не отримано: портал повернув помилку HTTP 500, повторний запит теж не вдався\.$/);
+      assert.ok(old[1].startsWith('Нижче — збережена попередня редакція від 28.08.2025. Це не чинна редакція: відтоді акт змінено.'), old[1]);
+      assert.doesNotMatch(old.join('\n'), /Чинний|Статус/);
+    }
+    for (const call of ed ? [['get_act_card', { nreg: LAW }]] : [['get_act_card', { nreg: LAW }], ELEMENT]) {
       const r = await s.call(...call);
       const t = textOf(r);
       assert.equal(r.isError, true, name);
@@ -349,9 +357,9 @@ test('новіша редакція без визначеної дати: не �
   for (const ed of ['30000101', '20270301']) assert.doesNotMatch(m(ed), /від 01\.01\.3000|застаріла/);
 });
 
-// ─── 403, 429, ліміт, квота: як і раніше, відмова без копії ────────────────
+// ─── 403, ліміт, квота: як і раніше, відмова без копії (429 — test/saved-429.test.js) ───
 
-test('403, 429, добовий ліміт і квота ключа: копії замість відмови немає, текст — як без копії, зайвих запитів немає', async () => {
+test('403, добовий ліміт і квота ключа: копії замість відмови немає, текст — як без копії, зайвих запитів немає', async () => {
   const run = async (s, setup, key = null) => {
     await setup(s);
     fake.requests.length = 0;
@@ -360,7 +368,6 @@ test('403, 429, добовий ліміт і квота ключа: копії �
   };
   const cases = [
     ['403', () => (fake.state.down = 403)],
-    ['429', () => (fake.state.down = 429)],
     ['ліміт', (s) => (s.client.cfg.dailyRequestLimit = s.client.usageInfo().requests)],
     ['500, а на повтор ліміту вже немає', (s) => {
       fake.state.down = 500;
@@ -730,4 +737,10 @@ test('інструкції сервера, повідомлення про зб�
   const [, a, b] = skill.match(/### А\.([\s\S]*?)### Б\.([\s\S]*?)### В\./);
   assert.match(a, /«за збереженою копією від …»/);
   assert.match(b, /«сервером не перевірено»/);
+  // Після 429 — далі через сервер; режим Б — лише для актів, яких він не дав (задача 266).
+  assert.match(a, /після відмови 429 працюємо через сервер далі/);
+  assert.match(a, /«за збереженим текстом від …», «за збереженим текстом без картки акта …»/);
+  assert.match(a, /Це не чинна редакція[^\n]*Як чинну норму його не цитуємо[^\n]*передаємо посилання на чинну редакцію/);
+  assert.match(a, /переходимо в режим Б — лише для цього акта, решту й далі беремо з сервера/);
+  assert.match(b, /^[^\n]*\n[^\n]*Лише для актів, яких сервер не дав зовсім/);
 });

@@ -489,7 +489,7 @@ function groupText(name, items) {
 export async function draftAmendments({ nreg, changes, date = null, client, index = null, dicts = null, budgetMs = 40000, now = () => Date.now() }) {
   const started = now();
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — у межах бюджету
-  const copies = new Copies(); // портал не відповідає — картка й текст зі збереженої копії
+  const copies = new Copies({ listed: !date }); // портал не відповідає чи відмовив — картка й текст зі збереженої копії
   const card = await client.getCard(nreg, { mayRetry: mayRetry(1), copies });
   const s = summarizeCard(card, { dicts });
   const edition = date ? editionAt(s.editions, date) : s.currentEdition;

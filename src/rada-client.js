@@ -5,11 +5,11 @@ import path from 'node:path';
 import { USER_AGENT } from './config.js';
 import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
-import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, todayYmd } from './format.js';
+import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, statusLabel, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
 import { PORTAL_LOG_FILE, PORTAL_PAUSE_FILE, PortalLog, PortalPause, nextText, refusalMessage } from './portal-pause.js';
 import { currentKey, currentPortalErrors, runInBackground } from './request-context.js';
-import { NO_COPY, conflictMessage, copyConflict, firstSentence, isOutage, outdatedMessage, uncheckedMessage } from './saved-copy.js';
+import { NO_COPY, conflictMessage, copyAllowed, copyConflict, dayOf, downReason, firstSentence, isOutage, lostForce, outdatedMessage, refusalOf, uncheckedMessage } from './saved-copy.js';
 import { BUSY_CODES, SharedFile, removeStalePaceTmp, writeFileAtomic } from './shared-file.js';
 
 export class RadaError extends Error {
@@ -22,7 +22,7 @@ export class RadaError extends Error {
     this.retried = false;
     /** Якого акта стосувався запит: { nreg, edition, … } (див. withDoc) — для офіційного посилання в поясненні людині. */
     this.doc = null;
-    /** Портал не відповідає, а збережена копія застаріла: що саме новіше (див. copyConflict у saved-copy.js). */
+    /** Портал не відповідає або відмовив «429», а збережена копія застаріла: що саме новіше (див. copyConflict у saved-copy.js). */
     this.conflict = null;
     /**
      * Портал не відповідає, і копії показати не можна: 'card' — картки акта на сервері немає, 'text' — немає тексту цієї редакції,
@@ -33,8 +33,13 @@ export class RadaError extends Error {
     this.pause = null;
     /** Запиту не надіслано: ще діє пауза після попередньої відмови 429. */
     this.held = false;
-    /** Збережений текст редакції застарів за карткою, а свіжого не отримано: { stop } — відмова порталу, після якої решти не просять (див. stopOf). */
+    /**
+     * Збережений текст редакції застарів за карткою, а свіжого не отримано: { stop, lost } — відмова порталу, після якої решти не просять (див.
+     * stopOf), і чи причина — збій або 429 (copyAllowed).
+     */
     this.outdated = null;
+    /** Первинна помилка порталу, якщо ця — про конкретний акт: копії немає, вона застаріла чи звірити її нема з чим (див. _outageError). */
+    this.portal = null;
   }
 }
 
@@ -45,8 +50,15 @@ export class RadaError extends Error {
 const stopsPortal = (err) =>
   err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || (err.kind === 'rate_limited' && !err.pause?.textsOnly) || err.status === 403);
 
-/** Відмова порталу, через яку перевірка в цьому виклику решти не просить, або null. Текст застарів — відмова на запит свіжого, а не сама ця помилка. */
-export const stopOf = (err) => (err?.outdated ? err.outdated.stop : stopsPortal(err) ? err : null);
+/**
+ * Відмова порталу, через яку перевірка в цьому виклику решти не просить, або null. Текст застарів — відмова на запит свіжого, а не сама ця помилка;
+ * копія одного акта застаріла (429) — первинна відмова: причиною для решти актів чужа копія бути не може.
+ */
+export const stopOf = (err) => {
+  if (err?.outdated) return err.outdated.stop;
+  const e = err?.portal ?? err;
+  return stopsPortal(e) ? e : null;
+};
 
 /** Тимчасові збої порталу: після них сервер один раз повторює запит. Решту кодів (403, 404, 429 …) не повторює ніколи. */
 const RETRY_STATUS = new Set([500, 502, 503, 504]);
@@ -563,7 +575,7 @@ export class RadaClient {
         throw this._refusal(kind);
       }
       if (res.status === 403) {
-        this._refreshFailed.set('', { at: Date.now(), reason: 'Портал повернув 403 (доступ заборонено)' }); // збережені тексти теж не оновлюємо
+        this._refreshFailed.set('', { at: Date.now(), reason: 'Портал повернув 403 (доступ заборонено)', lost: false }); // збережені тексти теж не оновлюємо
         throw new RadaError(
           'forbidden',
           'Портал повернув 403 (доступ заборонено). Можливі причини: тимчасове блокування IP захистом від DDoS або змінені вимоги порталу. Зачекайте кілька хвилин; якщо не минає — напишіть адміністратору lawup@rada.gov.ua (вкажіть IP і адресу запиту).',
@@ -700,7 +712,7 @@ export class RadaClient {
     return { body: res.body, contentType, fromCache: false, notModified: false };
   }
 
-  // ---------- збережена копія під час збою (задача 220) ----------
+  // ---------- збережена копія під час збою (задача 220) і після відмови 429 (задача 266) ----------
 
   /** Картка з кешу будь-якого віку: { card, savedAt } або null. */
   _readCard(nreg) {
@@ -731,24 +743,118 @@ export class RadaClient {
    * карткою, бо в HTTP-режимі водночас працюють різні люди. Звіряємо з переліком документів і стрічкою оновлень, які вже є на диску, —
    * нових запитів це не додає. Копії немає, звірити нема з чим або відома новіша редакція чи інший статус — помилка (правило 8).
    */
-  _savedCard(nreg, err) {
+  _savedCard(nreg, err, copies = null) {
     const saved = this._readCard(nreg);
-    if (!saved) throw this._outageError(err, nreg, null, { noCopy: 'card' });
+    if (!saved) {
+      const listed = copies?.listed ? this._listedCard(nreg, err) : null;
+      if (listed) return listed;
+      throw this._outageError(err, nreg, null, { noCopy: 'card' });
+    }
     const index = this._catalog?.known(nreg) ?? null;
     const feed = this._savedFeed();
     const rows = (feed?.rows || []).filter((r) => r.nreg === nreg);
-    if (!index?.doc && !rows.length) throw this._outageError(err, nreg, null, { noCopy: 'unchecked', noIndex: !index, message: uncheckedMessage(nreg, saved.card, saved.savedAt, { index, feed }) });
+    const { reason } = refusalOf(err);
+    if (!index?.doc && !rows.length) throw this._outageError(err, nreg, null, { noCopy: 'unchecked', noIndex: !index, message: uncheckedMessage(nreg, saved.card, saved.savedAt, { index, feed }, reason) });
     const conflict = copyConflict(saved.card, { index, feed: feed && { asOf: feed.asOf, rows }, savedAt: saved.savedAt });
-    if (conflict) throw this._outageError(err, nreg, conflict.edition, { conflict, message: conflictMessage(nreg, saved.card, saved.savedAt, conflict) });
-    const savedCopy = { savedAt: saved.savedAt, indexDate: index?.doc ? new Date(index.asOf).getTime() : null, feedDate: feed?.asOf ?? null, noIndex: !index };
+    if (conflict) throw this._outageError(err, nreg, conflict.edition, { conflict, message: conflictMessage(nreg, saved.card, saved.savedAt, conflict, reason) });
+    const savedCopy = { savedAt: saved.savedAt, indexDate: index?.doc ? new Date(index.asOf).getTime() : null, feedDate: feed?.asOf ?? null, noIndex: !index, ...refusalOf(err) };
     return { ...saved.card, savedCopy };
   }
 
-  /** Та сама помилка порталу, але про конкретний акт і з поясненням, чому копії не показано. */
+  /**
+   * Картки акта на сервері немає зовсім, а текст є (задача 266): замість картки — запис переліку документів, лише для copies.listed. Перелік має бути не
+   * старший за cfg.indexMaxAgeMs і називати чинною саме ту редакцію, текст якої збережено; стрічка оновлень не каже іншого, а новішого тексту, що вже
+   * набрав чинності, у кеші немає. Інакше null — відмова: чи текст ще чинний, не доведено (правило 8). Інших редакцій — ні минулих, ні майбутніх — з
+   * переліку не видно, тож eds містить лише цю.
+   */
+  _listedCard(nreg, err) {
+    const index = this._catalog?.known(nreg);
+    const doc = index?.doc;
+    const today = todayYmd();
+    const edition = String(doc?.edition ?? '');
+    const asOf = index ? new Date(index.asOf).getTime() : NaN;
+    if (!/^\d{8}$/.test(edition) || edition > today || !(Date.now() - asOf <= this.cfg.indexMaxAgeMs)) return null;
+    const saved = this._savedEditions(nreg);
+    if (!saved.includes(edition) || saved.some((ed) => ed > edition && ed <= today)) return null;
+    const [org] = doc.organs;
+    const card = { nreg: doc.nreg, nazva: doc.title, status: doc.status, poddat: edition, eds: [{ datred: edition }], types: doc.types.join('|'), org: org?.org, orgdat: org?.date, orgnum: org?.num };
+    const feed = this._savedFeed();
+    if (copyConflict(card, { feed: feed && { asOf: feed.asOf, rows: feed.rows.filter((r) => r.nreg === nreg) }, savedAt: asOf })) return null;
+    return { ...card, savedCopy: { savedAt: null, listed: true, indexDate: asOf, feedDate: feed?.asOf ?? null, noIndex: false, ...refusalOf(err) } };
+  }
+
+  /** Дати редакцій акта, тексти яких є в кеші, — новіші першими. */
+  _savedEditions(nreg) {
+    const head = `${safeName(nreg)}@`;
+    try {
+      return fs.readdirSync(this._cachePath('texts')).filter((f) => f.startsWith(head) && /^\d{8}\.txt$/.test(f.slice(head.length))).map((f) => f.slice(head.length, -4)).sort().reverse();
+    } catch {
+      return []; // теки ще немає
+    }
+  }
+
+  /**
+   * Та сама помилка порталу, але про конкретний акт і з поясненням, чому копії не показано. Після 429 речення «збереженої копії немає» не додаємо:
+   * відмова звучить так само, як завжди.
+   */
   _outageError(err, nreg, edition, { message = null, conflict = null, noCopy = null, noIndex = false, ...extra } = {}) {
     const reason = err.reason ?? err.message;
-    const e = new RadaError(err.kind, message ?? [reason, NO_COPY[noCopy]].filter(Boolean).join(' '), err.status);
-    return withDoc(Object.assign(e, { reason: message ?? reason, retried: err.retried, conflict, noCopy, noIndex }), nreg, edition, extra);
+    const e = new RadaError(err.kind, message ?? [reason, isOutage(err) && NO_COPY[noCopy]].filter(Boolean).join(' '), err.status);
+    return withDoc(Object.assign(e, { reason: message ?? reason, retried: err.retried, pause: err.pause, held: err.held, portal: err.portal ?? err, conflict, noCopy, noIndex }), nreg, edition, extra);
+  }
+
+  /**
+   * Збережена попередня редакція, коли тексту чинної не отримано через збій порталу або 429 (err — помилка getText, якому редакції не називали). Лише з
+   * диска, без запитів. Показати її можна тільки під шапкою previousHead: для перевірок і висновків вона не годиться, тож ніхто, крім get_act_text і
+   * fetch, її не бере. null — показати нічого: невідомо, яка редакція чинна, її текст є, але чинним його не визнано (інший статус, старий перелік),
+   * або раніших немає.
+   * current.source — звідки відомо про чинну редакцію (свіжа картка — null); between.exact — чи відомо всі редакції між ними; status — null, якщо акт
+   * чинний за всіма джерелами, інакше { label, source, differs } (lostForce).
+   */
+  previousText(nreg, err) {
+    if (!(err?.outdated ? err.outdated.lost : copyAllowed(err)) || err.conflict?.status) return null;
+    const today = todayYmd();
+    const isPast = (ed) => /^\d{8}$/.test(ed) && ed <= today;
+    const saved = this._readCard(nreg);
+    const card = saved?.card ?? null;
+    const fresh = Boolean(this.peekCard(nreg));
+    const inCard = card ? [card.poddat, ...(Array.isArray(card.eds) ? card.eds.map((e) => e?.datred) : [])].map((x) => String(x ?? '')).filter(isPast) : [];
+    const index = fresh ? null : this._catalog?.known(nreg);
+    const doc = index?.doc ?? null;
+    const feed = fresh ? null : this._savedFeed();
+    const rows = (feed?.rows || []).filter((r) => r.nreg === nreg);
+    // Що кожне джерело каже про акт: редакція, статус і станом на коли. Свіжа картка — єдине джерело.
+    const said = [
+      ...(doc ? [{ edition: String(doc.edition), status: statusLabel(doc.status), at: new Date(index.asOf).getTime(), source: `за переліком документів від ${dayOf(index.asOf)}` }] : []),
+      ...rows.map((r) => ({ edition: String(r.edition), status: String(r.status ?? '').trim(), at: feed.asOf, source: `за стрічкою оновлень від ${dayOf(feed.asOf)}` })),
+      ...(card ? [{ edition: String(card.poddat ?? ''), status: statusLabel(card.status), at: saved.savedAt, source: fresh ? null : `за збереженою карткою від ${dayOf(saved.savedAt)}` }] : []),
+    ];
+    const known = fresh ? said : [...said, ...inCard.map((edition) => ({ edition, source: said.at(-1).source }))];
+    const current = known.filter((x) => isPast(x.edition)).sort((a, b) => b.edition.localeCompare(a.edition))[0]; // сортування стале: за рівних дат — перелік
+    if (!current) return null;
+    const texts = this._savedEditions(nreg).filter((ed) => ed <= today);
+    if (!err.outdated && texts.some((ed) => (fresh ? ed === current.edition : ed >= current.edition))) return null;
+    const exact = inCard.includes(current.edition);
+    for (const edition of texts.filter((ed) => ed < current.edition)) {
+      const mine = inCard.includes(edition);
+      const file = this._textFile(nreg, edition);
+      const old = this._textAge(file, edition, () => card);
+      // Текст редакції, яка так і не набрала чинності (дату перенесли), лишається в кеші: беремо лише ту, що є в картці, або збережену вже чинною.
+      if (old?.changed || (!mine && (exact || old))) continue;
+      const text = this._readCached(file, Infinity)?.toString('utf8');
+      if (text === undefined) continue;
+      return {
+        nreg: card?.nreg ?? doc?.nreg ?? nreg,
+        title: String(doc?.title ?? card?.nazva ?? rows[0]?.title ?? '').trim(),
+        status: lostForce(said),
+        text,
+        edition,
+        current,
+        between: { count: new Set(inCard.filter((ed) => ed > edition && ed < current.edition)).size, exact },
+        ...(old && { stale: { savedAt: old.savedAt, reason: firstSentence((err.portal ?? err).message) } }),
+      };
+    }
+    return null;
   }
 
   // ---------- кінцеві точки ----------
@@ -756,8 +862,8 @@ export class RadaClient {
   /**
    * Картка документа з переліком редакцій: /laws/card/{nreg}.json. mayRetry — див. _get.
    * copies (new Copies() із saved-copy.js, один на виклик інструмента) передає той, хто вміє показати позначку «збережена копія»: під час збою
-   * порталу (isOutage) замість помилки — картка з кешу будь-якого віку з полем savedCopy. Без copies — помилка, як завжди: копія без
-   * позначки гірша за відмову.
+   * порталу або після відмови 429 (copyAllowed) замість помилки — картка з кешу будь-якого віку з полем savedCopy. Без copies — помилка, як завжди:
+   * копія без позначки гірша за відмову. Після 429 у тому самому виклику портал більше не питаємо, навіть якщо пауза тим часом минула.
    */
   async getCard(nreg, { fresh = false, mayRetry, copies = null } = {}) {
     const file = this._cachePath('cards', `${safeName(nreg)}.json`);
@@ -769,17 +875,17 @@ export class RadaClient {
       }
     }
     const failed = copies?.failure(nreg); // у цьому ж виклику портал уже не відповів — ще раз не питаємо
-    if (failed && (copies.has(nreg) || this._readCard(nreg))) {
+    if (failed && (copies.refused || copies.has(nreg) || this._readCard(nreg) || (copies.listed && this._listedCard(nreg, failed)))) {
       copies.add(nreg, failed);
-      return this._savedCard(nreg, failed);
+      return this._savedCard(nreg, failed, copies);
     }
     let res;
     try {
       res = await this._get(`/laws/card/${encodeNregPath(nreg)}.json`, { mayRetry });
     } catch (err) {
-      if (copies && isOutage(err)) {
+      if (copies && copyAllowed(err)) {
         copies.add(nreg, err, { asked: true });
-        return this._savedCard(nreg, err);
+        return this._savedCard(nreg, err, copies);
       }
       if (err instanceof RadaError && err.kind === 'not_found') {
         throw new RadaError('not_found', `Документ з кодом «${nreg}» не знайдено в базі. Перевірте nreg (див. інструмент search_acts).`, 404);
@@ -809,8 +915,10 @@ export class RadaClient {
   peekCard(nreg, copies = null) {
     const cached = this._readCached(this._cachePath('cards', `${safeName(nreg)}.json`), this.cfg.cardTtlMs);
     if (!cached) {
-      const saved = copies?.failure(nreg) ? this._readCard(nreg) : null;
-      return saved ? { ...saved.card, savedCopy: { savedAt: saved.savedAt, indexDate: null, feedDate: null } } : null;
+      const failed = copies?.failure(nreg);
+      const saved = failed ? this._readCard(nreg) : null;
+      if (saved) return { ...saved.card, savedCopy: { savedAt: saved.savedAt, indexDate: null, feedDate: null } };
+      return failed && copies.listed ? this._listedCard(nreg, failed) : null;
     }
     try {
       const j = JSON.parse(cached.toString('utf8'));
@@ -863,21 +971,22 @@ export class RadaClient {
 
   /**
    * Чому свіжого тексту замість збереженого зараз не просимо: пауза після 429, ліміт, квота або нещодавня невдача — { reason, when }, де when —
-   * коли сервер спробує знову; null — можна просити.
+   * коли сервер спробує знову; null — можна просити. refused — відмова 429 у цьому самому виклику (Copies): діє, навіть якщо пауза вже минула.
+   * lost — причина в самому порталі: збій або 429 (copyAllowed).
    */
-  _refreshHeld(file) {
+  _refreshHeld(file, refused = null) {
     const failed = [file, ''].map((k) => this._refreshFailed.get(k)).find((f) => f && Math.abs(Date.now() - f.at) < REFRESH_PAUSE_MS);
-    const refusal = this._refusal('text');
+    const refusal = this._refusal('text') ?? refused;
     const limit = this._limitError(currentKey());
     if (!failed && !refusal && !limit) return null;
     const until = Math.max(failed ? failed.at + REFRESH_PAUSE_MS : 0, refusal?.pause.until ?? 0);
-    return { reason: failed?.reason ?? firstSentence((refusal || limit).message), when: nextText(limit ? null : until) };
+    return { reason: failed?.reason ?? firstSentence((refusal || limit).message), when: nextText(limit ? null : until), lost: failed ? failed.lost : Boolean(refusal) };
   }
 
   /** Старий текст: { stale } — показати з позначкою; картка вже показує, що редакцію змінено, — помилка: за таким текстом висновків не роблять (правило 8). */
-  _stale(nreg, edition, { savedAt, changed }, { reason, when = null, stop = null }) {
+  _stale(nreg, edition, { savedAt, changed }, { reason, when = null, stop = null, lost = false }) {
     if (!changed) return { savedAt, reason, ...(stop && { stop }) };
-    throw withDoc(Object.assign(new RadaError('outdated_text', outdatedMessage(nreg, edition, { savedAt, reason, when })), { outdated: { stop } }), nreg, edition);
+    throw withDoc(Object.assign(new RadaError('outdated_text', outdatedMessage(nreg, edition, { savedAt, reason, when })), { outdated: { stop, lost } }), nreg, edition);
   }
 
   /** Зберігає текст; для редакції від дня першої версії сервера й пізнішої — з датою й тим, що про неї каже картка. */
@@ -920,16 +1029,18 @@ export class RadaClient {
     const cached = file && this._readCached(file, Infinity);
     if (cached) {
       const saved = { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
-      const old = this._textAge(file, ed, () => card);
+      const old = this._textAge(file, ed, () => (card.savedCopy?.listed ? null : card)); // у записі переліку історії редакції немає
       if (!old) return saved;
-      const held = card.savedCopy ? { reason: 'Портал Ради зараз не відповідає' } : this._refreshHeld(file);
+      const held = card.savedCopy ? { reason: downReason(card.savedCopy), lost: true } : this._refreshHeld(file, copies?.refused);
       if (held) return { ...saved, stale: this._stale(nreg, ed, old, held) };
-      const { text, reason, stop } = await this._sharedRefresh(file, nreg, ed, card, listed);
+      const { text, reason, stop, lost } = await this._sharedRefresh(file, nreg, ed, card, listed);
       if (text !== undefined) return { text, edition: ed, card, fromCache: false };
-      return { ...saved, stale: this._stale(nreg, ed, old, { reason, stop, when: this._refreshHeld(file)?.when }) };
+      copies?.refuse(stop);
+      return { ...saved, stale: this._stale(nreg, ed, old, { reason, stop, lost, when: this._refreshHeld(file)?.when }) };
     }
     // Редакції не просили — у поясненні посилання на поточну сторінку: дата з копії могла застаріти.
     if (card.savedCopy) throw this._outageError(copies.failure(nreg), nreg, edition, { noCopy: 'text' });
+    if (copies?.refused) throw this._outageError(copies.refused, nreg, ed, { noCopy: 'text' }); // у цьому виклику портал уже відмовив
     // Текст завжди запитуємо за датою редакції, щоб дата в відповіді точно відповідала тексту.
     let usedEd = ed;
     let text;
@@ -937,6 +1048,7 @@ export class RadaClient {
       if (!ed) throw new RadaError('not_found', 'no edition');
       text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry });
     } catch (err) {
+      copies?.refuse(err);
       if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw this._textError(err, nreg, ed, listed);
       // Резерв: поточний текст без дати — тоді беремо свіжу картку, щоб правильно підписати редакцію (копія тут не годиться: без copies).
       card = await this.getCard(nreg, { fresh: true, mayRetry });
@@ -944,6 +1056,7 @@ export class RadaClient {
       try {
         text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}.txt`, { mayRetry });
       } catch (e) {
+        copies?.refuse(e);
         throw this._textError(e, nreg, usedEd, listed);
       }
     }
@@ -964,7 +1077,7 @@ export class RadaClient {
     return own;
   }
 
-  /** Свіжий текст замість збереженого: { text } або { reason, stop }. Рівно один запит, без повтору: показати однаково є що. */
+  /** Свіжий текст замість збереженого: { text } або { reason, stop, lost }. Рівно один запит, без повтору: показати однаково є що. */
   async _refreshText(file, nreg, ed, card, listed) {
     try {
       const text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry: () => false });
@@ -974,8 +1087,8 @@ export class RadaClient {
       if (!(err instanceof RadaError)) throw err;
       const e = this._textError(err, nreg, ed, listed);
       const reason = firstSentence(e.reason ?? e.message);
-      if (['not_found', 'parse'].includes(e.kind)) this._refreshFailed.set(file, { at: Date.now(), reason }); // вада цієї редакції, а не порталу
-      return { reason, stop: stopsPortal(e) ? e : null };
+      if (['not_found', 'parse'].includes(e.kind)) this._refreshFailed.set(file, { at: Date.now(), reason, lost: false }); // вада цієї редакції, а не порталу
+      return { reason, stop: stopsPortal(e) ? e : null, lost: copyAllowed(e) };
     }
   }
 
@@ -1001,7 +1114,7 @@ export class RadaClient {
     if (isOutage(e)) Object.assign(e, { noCopy: 'text', reason: e.message, message: `${e.message} ${NO_COPY.text}` });
     // Портал відмовив: пів години свіжих текстів замість збережених не просимо. Ліміт, квота й чинна пауза минають самі — їх видно й без запису.
     if (e instanceof RadaError && !e.held && !['not_found', 'parse', 'daily_limit', 'key_quota'].includes(e.kind)) {
-      this._refreshFailed.set('', { at: Date.now(), reason: firstSentence(e.reason ?? e.message) });
+      this._refreshFailed.set('', { at: Date.now(), reason: firstSentence(e.reason ?? e.message), lost: copyAllowed(e) });
     }
     return e;
   }
