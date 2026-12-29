@@ -204,14 +204,14 @@ const debug = process.env.RADA_DEBUG === '1';
 const log = (msg) => {
   if (debug) process.stderr.write(`[ua-legislation-mcp] ${msg}\n`);
 };
-// Збої обробки запиту пишуться завжди (не лише з RADA_DEBUG): без них причину помилки клієнта не знайти.
+// Збої обробки запиту і спільної паузи до порталу пишуться завжди (не лише з RADA_DEBUG): без них причину помилки клієнта не знайти.
 // Ключ доступу з шляху чи заголовка, якщо він потрапив у текст помилки, маскується.
 const maskSecrets = (s) =>
   String(s)
     .replace(/\/mcp\/[^\s/"'?#]+/g, '/mcp/***')
     .replace(/(Bearer\s+)[^\s"']+/gi, '$1***');
 const logError = (msg) => process.stderr.write(`[ua-legislation-mcp] ${maskSecrets(msg)}\n`);
-const client = new RadaClient(cfg, { log });
+const client = new RadaClient(cfg, { log, warn: logError });
 const index = new IndexStore(client, cfg, { log });
 const links = new LinksStore(client, cfg, { log });
 const compatFor = (mode) => (cfg.compatTools === 'on' ? true : cfg.compatTools === 'off' ? false : mode === 'http');

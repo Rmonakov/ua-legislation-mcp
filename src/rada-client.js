@@ -10,6 +10,7 @@ import { parseVidnosh } from './links.js';
 import { PORTAL_LOG_FILE, PORTAL_PAUSE_FILE, PortalLog, PortalPause, nextText, refusalMessage } from './portal-pause.js';
 import { currentKey, currentPortalErrors, runInBackground } from './request-context.js';
 import { NO_COPY, conflictMessage, copyConflict, firstSentence, isOutage, outdatedMessage, uncheckedMessage } from './saved-copy.js';
+import { BUSY_CODES, SharedFile, removeStalePaceTmp, writeFileAtomic } from './shared-file.js';
 
 export class RadaError extends Error {
   constructor(kind, message, status = 0) {
@@ -94,7 +95,9 @@ const PACE_LOCK_STALE_MS = 5_000;
 const PACE_LOCK_RETRY_MS = 10;
 /** Windows відповідає «зайнято», поки файл замка видаляється; стільки чекаємо, перш ніж обійтися без замка. */
 const PACE_LOCK_BUSY_MS = 1_000;
-const BUSY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+/** pace.json зайнятий: пробуємо знову, відпустивши замок, — до секунди, а тоді пишемо в запасний файл (зайнятий і він — ще до секунди). */
+const PACE_FILE_RETRY_MS = 50;
+const PACE_WRITE_TRIES = 20;
 
 function readJson(file) {
   try {
@@ -104,11 +107,14 @@ function readJson(file) {
   }
 }
 
-function writeFileAtomic(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+/** Час початку останнього запиту з вмісту pace.json; 0 — невідомий. */
+function paceTime(raw) {
+  try {
+    const t = JSON.parse(raw)?.lastStart;
+    return Number.isFinite(t) ? t : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function isWritableDir(dir) {
@@ -164,7 +170,8 @@ function stripBom(s) {
  * з добовими лімітами й кешем на диску.
  */
 export class RadaClient {
-  constructor(cfg, { log = () => {} } = {}) {
+  /** log — докладний журнал; warn — те, що має бути видно завжди: спільну паузу не вдалося записати. */
+  constructor(cfg, { log = () => {}, warn = log } = {}) {
     this.cfg = cfg;
     this.log = log;
     this.cacheWarning = null;
@@ -184,13 +191,15 @@ export class RadaClient {
     this._lanes = new Map();
     this._pumping = false;
     this._lastStart = 0;
-    this._paceFile = path.join(this.dir, 'pace.json');
+    this._pace = new SharedFile(path.join(this.dir, 'pace.json'), { tries: PACE_WRITE_TRIES, warn });
+    if (!this._noDisk) removeStalePaceTmp(this.dir);
     this._paceLock = path.join(this.dir, 'pace.lock');
     // Пауза після 429 — теж спільна, але в окремому файлі: pace.json кожен запит перезаписує цілком.
-    this.pause = new PortalPause(path.join(this.dir, PORTAL_PAUSE_FILE), { locked: (fn) => this._withPaceLock(fn), write: writeFileAtomic });
+    this.pause = new PortalPause(path.join(this.dir, PORTAL_PAUSE_FILE), { locked: (fn) => this._withPaceLock(fn), warn });
     this.portalLog = new PortalLog(path.join(this.dir, PORTAL_LOG_FILE), { log });
     this._usageFile = path.join(this.dir, 'usage.json');
-    this.usage = { day: todayYmd(), requests: 0, bytes: 0 };
+    this._usageSeen = null; // найбільше з того, що цей процес бачив у файлі чи записав туди
+    this._usageUnsaved = null; // свої запити, яких записати не вдалося
     this._syncUsage();
     // Добова квота на ключ HTTP-режиму: quotaFor(key) → ліміт запитів до порталу (0 — без квоти).
     // Типово квоти немає; bin/cli.js підставляє ліміти з файлу ключів і RADA_KEY_DAILY_LIMIT.
@@ -255,17 +264,17 @@ export class RadaClient {
    * Добовий лічильник спільний для всіх процесів з тією самою текою кешу
    * (сервер у Claude Desktop, другий сервер, скрипт): перед кожною перевіркою ліміту
    * перечитуємо usage.json. За той самий день беремо більше з двох значень (файл і пам'ять),
-   * щоб чужий запис зі старішим числом не зменшив лічильник; новий день — з нуля.
+   * щоб чужий запис зі старішим числом не зменшив лічильник, і додаємо свої запити, яких
+   * записати не вдалося: інакше вони зникли б, щойно інший процес запише свої. Новий день — з нуля.
    */
   _syncUsage() {
     const day = todayYmd();
     const disk = readJson(this._usageFile);
     const count = (u, key) => (u && u.day === day && Number.isFinite(u[key]) && u[key] > 0 ? u[key] : 0);
-    this.usage = {
-      day,
-      requests: Math.max(count(disk, 'requests'), count(this.usage, 'requests')),
-      bytes: Math.max(count(disk, 'bytes'), count(this.usage, 'bytes')),
-    };
+    const total = (fn) => ({ day, requests: fn('requests'), bytes: fn('bytes') });
+    this._usageSeen = total((key) => Math.max(count(disk, key), count(this._usageSeen, key)));
+    this._usageUnsaved = total((key) => count(this._usageUnsaved, key));
+    this.usage = total((key) => this._usageSeen[key] + this._usageUnsaved[key]);
   }
 
   /** Додає свої запити й байти до спільного лічильника (а не перезаписує його своїм числом). */
@@ -275,8 +284,12 @@ export class RadaClient {
     this.usage.bytes += bytes;
     try {
       writeFileAtomic(this._usageFile, JSON.stringify(this.usage));
+      this._usageSeen = this.usage;
+      this._usageUnsaved = null;
     } catch {
-      /* кеш недоступний — не критично */
+      // Файл зайнятий чи недоступний: не чекаємо, запишеться разом із наступним запитом.
+      this._usageUnsaved.requests += requests;
+      this._usageUnsaved.bytes += bytes;
     }
   }
 
@@ -317,8 +330,7 @@ export class RadaClient {
    */
   estimateWaitMs(requests = 1) {
     if (requests <= 0) return 0;
-    const disk = readJson(this._paceFile);
-    const last = Math.max(this._lastStart, disk && Number.isFinite(disk.lastStart) ? disk.lastStart : 0);
+    const last = Math.max(this._lastStart, ...this._pace.read().raws.map(paceTime));
     const first = Math.max(0, Math.min(last + this.cfg.paceMs - Date.now(), this.cfg.paceMs));
     return first + (this.queueLength() + requests - 1) * this.cfg.paceMs;
   }
@@ -386,10 +398,10 @@ export class RadaClient {
    * Виконує fn (коротку і синхронну) під замком, спільним для всіх процесів з цією текою кешу.
    * Замок — файл pace.lock, створений з прапорцем «лише якщо його ще немає» ('wx'):
    * це атомарно і у Windows, і в macOS/Linux, тож fn у двох процесах не виконується водночас.
-   * Якщо замок неможливий (тека недоступна для запису), fn виконується без нього.
+   * Якщо замок неможливий (тека недоступна для запису), fn виконується без нього: fn(false) замість fn(true).
    */
   async _withPaceLock(fn) {
-    if (this._noDisk) return fn();
+    if (this._noDisk) return fn(false);
     const started = Date.now();
     for (;;) {
       let fd;
@@ -400,13 +412,13 @@ export class RadaClient {
           if (this._breakStalePaceLock()) continue;
         } else if (!BUSY_CODES.has(err.code) || Date.now() - started > PACE_LOCK_BUSY_MS) {
           this.log(`pace.lock: ${err.code || err.message}; пауза без замка`);
-          return fn();
+          return fn(false);
         }
         await sleep(PACE_LOCK_RETRY_MS);
         continue;
       }
       try {
-        return fn();
+        return fn(true);
       } finally {
         try {
           fs.closeSync(fd);
@@ -439,34 +451,32 @@ export class RadaClient {
   /**
    * Чекає своєї черги до порталу. Пауза спільна для всіх процесів з тією самою текою кешу
    * (сервер у Claude Desktop, сервер у Claude Code, скрипт): час початку останнього запиту
-   * лежить у pace.json. Під замком беремо пізніший з двох часів (файл і пам'ять). Якщо пауза
+   * лежить у pace.json. Під замком беремо пізніший з часів (файли й пам'ять). Якщо пауза
    * ще не минула — відпускаємо замок, чекаємо і перевіряємо знову (поки ми чекали, інший процес
-   * міг почати свій запит). Якщо минула — записуємо свій час і лише тоді йдемо на портал.
+   * міг почати свій запит). Якщо минула — записуємо свій час і лише тоді йдемо на портал:
+   * не записалося — пробуємо ще, а потім пишемо в запасний файл (SharedFile), який читають усі копії.
+   * Замок тримаємо лише на одну спробу: довше за PACE_LOCK_STALE_MS його вважали б покинутим.
    */
   async _waitTurn() {
-    const claim = (t) => {
-      this._lastStart = t;
-      try {
-        writeFileAtomic(this._paceFile, JSON.stringify({ lastStart: t }));
-      } catch {
-        /* тека недоступна — пауза лише в межах цього процесу */
-      }
-    };
+    let unknownSince = null;
+    let tries = 0;
     for (;;) {
-      const wait = await this._withPaceLock(() => {
+      const wait = await this._withPaceLock((locked) => {
         const now = Date.now();
-        const disk = readJson(this._paceFile);
-        const onDisk = disk && Number.isFinite(disk.lastStart) ? disk.lastStart : 0;
-        const last = Math.max(this._lastStart, onDisk);
-        if (last > now) {
-          // Час «з майбутнього» буває лише після переведення годинника назад.
-          // Вважаємо, що запит почався щойно: чекаємо повну паузу, а не години.
-          claim(now);
-          return this.cfg.paceMs;
+        const { raws, busy } = this._pace.read();
+        const unreadable = busy && locked; // без замка тека недоступна зовсім: пауза — лише в межах цього процесу, чекати нема на що
+        const times = [this._lastStart, ...raws.map(paceTime)];
+        // Файл не читається або час у ньому «з майбутнього» (годинник перевели назад): коли був останній запит, невідомо.
+        // Вважаємо, що щойно: чекаємо повну паузу від цієї миті, а не години й не нуль.
+        unknownSince = unreadable || times.some((t) => t > now) ? Math.min(unknownSince ?? now, now) : null;
+        const left = Math.max(unknownSince ?? 0, ...times.filter((t) => t <= now)) + this.cfg.paceMs - now;
+        if (left > 0) {
+          tries = 0;
+          return unreadable ? Math.min(left, PACE_FILE_RETRY_MS) : left;
         }
-        const left = last + this.cfg.paceMs - now;
-        if (left <= 0) claim(now);
-        return left;
+        if (!this._pace.save(JSON.stringify({ lastStart: now }), locked ? ++tries : Infinity)) return PACE_FILE_RETRY_MS;
+        this._lastStart = now;
+        return 0;
       });
       if (wait <= 0) return;
       await sleep(wait);
