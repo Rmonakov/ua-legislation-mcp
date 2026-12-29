@@ -51,6 +51,8 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
   const clock = path.join(dir, 'clock');
   fs.mkdirSync(cache);
   fs.mkdirSync(guides);
+  // Опівдні за Києвом: «того самого дня» не залежить від того, коли запущено тести.
+  fs.writeFileSync(clock, String(new Date().setUTCHours(10, 0, 0, 0) - Date.now()));
   const { RADA_MCP_SECRET: _s, RADA_REQUIRE_SECRET: _r, RADA_KEYS_FILE: _k, RADA_ACCESS_LOG: _l, RADA_ACCESS_LOG_SAVE: _a, RADA_FEEDBACK_FILE: _f, ...rest } = process.env;
   const env = {
     ...rest,
@@ -71,7 +73,7 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
     stateFile: path.join(cache, TOOL_LIST_FILE),
     state: () => JSON.parse(fs.readFileSync(path.join(cache, TOOL_LIST_FILE), 'utf8')),
     start: () => startHttp({ env }),
-    later: (ms) => fs.writeFileSync(clock, String((Number(fs.existsSync(clock) && fs.readFileSync(clock, 'utf8')) || 0) + ms)),
+    later: (ms) => fs.writeFileSync(clock, String(Number(fs.readFileSync(clock, 'utf8')) + ms)),
     /** Змінює перелік: нова тема в get_guide і рядок в інструкції. */
     addGuide: (topic, description = 'Вигадана методика') => {
       fs.mkdirSync(path.join(guides, topic), { recursive: true });
@@ -178,6 +180,14 @@ test('чий запит: останній initialize цього ключа; да
   assert.deepEqual(n.families('k1'), ['chatgpt', 'claude'], 'обидві щойно — невідомо, чий запит');
   clock.t += 60_000;
   assert.deepEqual(n.families('k1'), ['chatgpt', 'claude'], 'обидві за останні хвилини');
+  // ChatGPT під'єднується перед кожним викликом: розмова, відкрита тим часом у Claude, не має зарахувати новий перелік і йому.
+  n.connected('k1', CHATGPT);
+  clock.t += 5_000;
+  n.connected('k1', CLAUDE);
+  clock.t += 1_500;
+  assert.deepEqual(n.families('k1'), ['claude'], 'запит іде одразу за своїм initialize');
+  clock.t += 4_000;
+  assert.deepEqual(n.families('k1'), ['claude'], 'зв’язок повільний');
   clock.t += 5 * MIN;
   assert.deepEqual(n.families('k1'), [], 'давно');
 });
@@ -254,7 +264,8 @@ test('файл стану не читається — мовчання, файл
   fs.rmdirSync(file);
   fs.writeFileSync(file, JSON.stringify({ version: 1, keys: { k1: { first: 'A', seen: {} } } }));
   clock.t += 2 * MIN;
-  assert.equal(n.claim('k1', 'chatgpt', 'B'), null, 'цей асистент перелік уже взяв');
+  n.connected('k1', CHATGPT);
+  assert.equal(open().claim('k1', 'chatgpt', 'B'), null, 'цей асистент перелік уже взяв — і це вже у файлі');
   assert.ok(n.claim('k1', 'claude', 'B'), 'точка відліку — з файла');
 });
 
@@ -284,15 +295,20 @@ test('тексти: простою мовою, з кроками; неперев
     assert.doesNotMatch(t, /tools\/list|MCP|initialize/);
   }
   const [chatgpt, claude, other] = all;
+  // Адреса сервера містить ключ, а ключ показують один раз: хто з досади видалить підключення, може вже не під'єднатися.
+  for (const t of all) assert.match(t, /запитайте того, хто дав вам адресу сервера.*[Пп]ідключення не видаляйте.*особистий ключ/);
   assert.match(chatgpt, /ваш ChatGPT ще не взяв/);
+  assert.match(chatgpt, /відкрийте сторінку плагінів https:\/\/chatgpt\.com\/settings\/plugins-settings — виберіть там цей сервер/);
   assert.match(chatgpt, /Refresh; у вас вона може називатися інакше/);
+  assert.match(chatgpt, /Сторінка не відкрилася — знайдіть сервер у налаштуваннях ChatGPT/, 'адреса може змінитися');
   assert.doesNotMatch(chatgpt, /Claude/);
   assert.match(claude, /ваш Claude ще не взяв/);
   assert.match(claude, /якщо там є така кнопка/);
   assert.match(claude, /Підключення не видаляйте, якщо не маєте збереженої адреси/);
   assert.doesNotMatch(claude, /ChatGPT|Refresh/);
   assert.match(other, /ваш асистент ще не взяв/);
-  assert.match(other, /у ChatGPT — серед застосунків чи плагінів, у Claude — серед конекторів/);
+  assert.match(other, /У ChatGPT він зазвичай на сторінці плагінів https:\/\/chatgpt\.com\/settings\/plugins-settings \(кнопка/);
+  assert.match(other, /у Claude — серед конекторів/);
 });
 
 // ─── HTTP-режим з особистими ключами ───────────────────────────────────────
@@ -340,7 +356,8 @@ test('HTTP: у пам’яті сервера — саме той перелік
       };
       await t.start();
     } }));
-    await until(() => s.state().keys.k1.seen.chatgpt, 'запис «узяв перелік»');
+    // Чекаємо на журнал, а не на сам файл: Windows не дає серверові замінити файл, поки його читають.
+    await until(() => r.out.stdout.includes('"method":"tools/list"'), 'tools/list у журналі');
     assert.equal(s.state().keys.k1.seen.chatgpt.list, same);
   } finally {
     await r.stop();
@@ -427,11 +444,13 @@ test('HTTP: один ключ у двох асистентах — Claude взя
     s.later(10 * MIN);
     s.addGuide('forma');
     await refresh(url, CLAUDE);
-    assert.equal(await ask(url, CHATGPT), null, 'обидва асистенти щойно під’єдналися — чий це виклик, невідомо');
-    s.later(10 * MIN);
+    s.later(MIN);
     const c = await connect(url, CHATGPT);
+    const status = async () => noticesOf(await c.callTool({ name: 'service_status', arguments: {} }));
+    s.later(MIN);
+    assert.deepEqual(await status(), [], 'за останні хвилини під’єдналися обидва — чий це виклик, невідомо');
     s.later(10 * MIN);
-    assert.deepEqual(noticesOf(await c.callTool({ name: 'service_status', arguments: {} })), [], 'initialize був давно');
+    assert.deepEqual(await status(), [], 'initialize був давно');
     await c.close();
     s.later(10 * MIN);
     assert.equal(await ask(url, CLAUDE), null, 'Claude перелік уже взяв');
