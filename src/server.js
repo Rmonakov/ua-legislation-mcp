@@ -169,12 +169,36 @@ function json(obj) {
 // Запит, що починається видом затвердженого документа: «Положення про Міністерство …», «Порядок ведення …».
 const APPROVED_DOC_QUERY = /^(положення|порядок|правила|статут|інструкція|регламент|методика|методичні\s+рекомендації)\s+(?:про\s+)?(.+)$/iu;
 
-/** Як зрозуміли скорочення запиту («ПКУ» — «Податковий кодекс України»): людина має бачити, що саме шукали. */
-function abbreviationNote({ expanded, asIsOnly }) {
-  if (!expanded?.length) return [];
-  const list = expanded.map((e) => `«${e.from}» — «${e.to}»`).join('; ');
-  const asIs = asIsOnly ? ', але за повною назвою нічого не знайдено; нижче — назви, де скорочення стоїть як є' : '';
-  return [`Скорочення розкрито: ${list}${asIs}. Якщо йдеться про інше, напишіть повну назву.`];
+/** Як прочитано запит — скорочення («ПКУ» — «Податковий кодекс України»), вид документа, номер без дати: людина має бачити, що саме шукали. */
+function readingNote({ expanded, asIsOnly, ambiguous, approved, sameNumber, partial, missing, docs = [] }) {
+  const lines = [];
+  if (expanded?.length) {
+    const list = expanded.map((e) => `«${e.from}» — «${e.to}»`).join('; ');
+    const asIs = asIsOnly ? ', але за повною назвою нічого не знайдено; нижче — назви, де скорочення стоїть як є' : '';
+    lines.push(`Скорочення розкрито: ${list}${asIs}. Якщо йдеться про інше, напишіть повну назву.`);
+  }
+  for (const { from, options } of ambiguous ?? []) {
+    lines.push(`«${from}» має кілька значень (${options.map((o) => `«${o}»`).join(', ')}), тому шукали саме ці літери. Напишіть повну назву.`);
+  }
+  if (!partial && missing?.size) {
+    const names = [...new Set([...missing.values()].flat())].map((w) => `«${w}»`).join(', ');
+    lines.push(`${names} — не в кожній назві (позначено): хто видав акт, видно з його реквізитів, а не з назви.`);
+  }
+  const unnamed = docs.filter((d) => approved?.has(d.nreg));
+  if (unnamed.length) {
+    const word = approved.get(unnamed[0].nreg);
+    lines.push(`Слова «${word}» в назві ${unnamed.map((d) => d.nreg).join(', ')} немає, але, за переліком бази, там є або був документ такого виду. Про що саме він і чи досі чинний, перелік не каже — перевірте get_act_text.`);
+  }
+  if (sameNumber) {
+    lines.push(`Номер названо без дати, його мають кілька актів (${sameNumber}${docs.length < sameNumber ? `, показано ${docs.length}` : ''}): потрібний оберіть за датою й видавцем або додайте рік.`);
+  }
+  return lines;
+}
+
+/** Рядок акта, а під ним — яких слів запиту немає в його назві. */
+function foundLine(d, r, dicts) {
+  const missing = r.missing?.get(d.nreg);
+  return `${docLine(d, dicts)}${missing?.length ? `\n  немає в назві: ${missing.map((w) => `«${w}»`).join(', ')}` : ''}`;
 }
 
 /** Порожній результат search_acts: що саме перевірено і чому це ще не означає, що акта немає. */
@@ -187,7 +211,7 @@ function notFoundText(query, r, inForceOnly) {
   const note = [asOf, 'без архівних копій давніх редакцій'].filter(Boolean).join('; ');
   const lines = [
     `За запитом «${query}» у назвах актів нічого не знайдено.`,
-    ...abbreviationNote(r),
+    ...readingNote(r),
     `Що перевірено: ${what} ${count} ${inForceOnly ? 'чинних ' : ''}документів бази «Законодавство України» (${note}).`,
   ];
   if (r.words?.length) {
@@ -479,9 +503,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       return { mode: 'index', ...index.searchEx(query, { limit, inForceOnly, partial }), asOf: index.loadedFrom };
     }
     // Індекс ще завантажується — офіційний пошук порталу за назвою.
-    const { query: full, expanded } = expandAbbreviations(query);
+    const { query: full, expanded, ambiguous } = expandAbbreviations(query);
     const r = await client.findByName(full);
-    return { mode: 'find', state, found: r, expanded };
+    return { mode: 'find', state, found: r, expanded, ambiguous };
   }
 
   /**
@@ -540,23 +564,23 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const r = await searchActs(query, { limit: limit ?? 10, inForceOnly: !!in_force_only, partial: true });
         if (r.mode === 'index') {
           const dicts = await client.getDicts();
-          const extra = await approvingActs(query, r.docs, dicts);
+          const extra = await approvingActs(r.exact ? query : r.query ?? query, r.docs, dicts);
           if (!r.docs.length) return ok([notFoundText(query, r, !!in_force_only), ...extra].join('\n'));
           if (r.partial) {
             return ok([
               `Акта, у назві якого є всі слова запиту «${query}» (як є чи в іншій формі${r.formWords.length < r.words.length ? `; в інших формах — лише перші ${r.formWords.length} слів` : ''}), не знайдено.`,
-              ...abbreviationNote(r),
+              ...readingNote(r),
               `Найближчі за частиною слів (${r.docs.length}) — перевірте, чи це потрібний акт:`,
-              ...r.docs.map((d) => `${docLine(d, dicts)}\n  немає в назві: ${r.missing.get(d.nreg).map((w) => `«${w}»`).join(', ')}`),
+              ...r.docs.map((d) => foundLine(d, r, dicts)),
               '',
               'Порожній чи неповний результат пошуку не означає, що акта немає: пошук іде лише за назвою. Спробуйте номер або дату акта, інші слова з назви.',
               ...extra,
             ].join('\n'));
           }
-          return ok([`Знайдено (${r.docs.length}):`, ...abbreviationNote(r), ...r.docs.map((d) => docLine(d, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.', ...extra].join('\n'));
+          return ok([`Знайдено (${r.docs.length}):`, ...readingNote(r), ...r.docs.map((d) => foundLine(d, r, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.', ...extra].join('\n'));
         }
         const why = r.state === 'building' ? 'Локальний перелік документів ще завантажується; результат з офіційного пошуку порталу.' : 'Локальний перелік документів недоступний; результат з офіційного пошуку порталу.';
-        const note = [why, ...abbreviationNote(r)].join('\n');
+        const note = [why, ...readingNote(r)].join('\n');
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
         if (r.found.candidates.length) return ok([note, 'Можливі збіги:', ...r.found.candidates.map((c) => `${c.nreg} — ${c.title}`)].join('\n'));
         // «За хвилину» — лише поки перелік справді завантажується: після невдачі сервер не проситиме його ще пів години.

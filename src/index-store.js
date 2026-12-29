@@ -4,17 +4,12 @@ import { decodeCp1251 } from './cp1251.js';
 import { runInBackground } from './request-context.js';
 import { splitWords, stemCandidates } from './stem.js';
 import { foldSigns } from './text.js';
+import { aboutName, expandAbbreviations, findAbbreviations, mayNameMinistry, normalizeForSearch } from './abbreviations.js';
+
+export { expandAbbreviations, normalizeForSearch };
 
 // Локальний індекс назв усіх документів бази — з офіційного дампу doc.txt порталу відкритих даних.
 // Колонки: dokid, nreg, nazva (може містити табуляції), status, types, organs, minjust, npix, poddat.
-
-export function normalizeForSearch(s) {
-  return foldSigns(s)
-    .toLowerCase()
-    .replace(/["№]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 /**
  * Поле видавців: «коди:дати:номери», де кожна частина — перелік через «|».
@@ -76,78 +71,16 @@ export function isArchiveTitle(title) {
   return /\(редакц[іїя][^)]*до\s/i.test(String(title ?? ''));
 }
 
-// Звичні скорочення у запиті — лише однозначні. Не розкриваємо: МКУ, ВКУ, ЖКУ, КВК, «ЦК» і «КК» без «України» (багатозначні);
-// «КМУ» поза «Регламент КМУ» (у назвах стоїть як є); ГКУ (кодекс втратив чинність, і навіть за повною назвою вище чинні акти).
-// Межі слова — через \p{L}\p{N}: \b з кирилицею не працює. «5-КПК» і «закупку» — не скорочення.
-const WORD_EDGE = "[\\p{L}\\p{N}'’ʼ`´‘/‐-―−-]";
-const ABBREVIATIONS = [
-  ['ПКУ|ПК\\s+України', 'Податковий кодекс України'],
-  ['ЦКУ|ЦК\\s+України', 'Цивільний кодекс України'],
-  ['ККУ|КК\\s+України', 'Кримінальний кодекс України'],
-  ['СКУ|СК\\s+України', 'Сімейний кодекс України'],
-  ['ЗКУ|ЗК\\s+України', 'Земельний кодекс України'],
-  ['БКУ|БК\\s+України', 'Бюджетний кодекс України'],
-  ['КУпАП(?:\\s+України)?', 'Кодекс України про адміністративні правопорушення'],
-  ['КЗпП(?:\\s+України)?', 'Кодекс законів про працю України'],
-  ['КПК(?:\\s+України)?', 'Кримінальний процесуальний кодекс України'],
-  ['ЦПК(?:\\s+України)?', 'Цивільний процесуальний кодекс України'],
-  ['ГПК(?:\\s+України)?', 'Господарський процесуальний кодекс України'],
-  // Лише великими літерами: «кас», «касу» — форми слова «каса».
-  ['КАСУ?(?:\\s+України)?', 'Кодекс адміністративного судочинства України', { upperOnly: true }],
-  ['КУзПБ(?:\\s+України)?', 'Кодекс України з процедур банкрутства'],
-  ['ЗУ', 'Закон України'],
-  ['Регламент(?:у|ом|і)?\\s+КМУ', 'Регламент Кабінету Міністрів України'],
-].map(([form, to, { upperOnly = false } = {}]) => ({
-  re: new RegExp(`(?<!${WORD_EDGE})(?:${form})(?!${WORD_EDGE})`, upperOnly ? 'gu' : 'giu'),
-  to,
-  upperOnly,
-  name: nameStems(to),
-}));
+/** Види актів, які називають першим словом запиту («постанова 1178», «наказ про …»): у назві акта цього слова зазвичай немає. */
+const ACT_KINDS = new Map([['закон', 1], ['постанова', 2], ['указ', 3], ['розпорядження', 6], ['декрет', 8], ['наказ', 9]]);
+/** Затверджені документи: «Положення про Міністерство …» затверджує й «Питання Міністерства …» — перелік позначає такий акт і видом «Положення». */
+const APPROVED_KINDS = new Map([['інструкція', 10], ['положення', 11], ['правила', 13], ['порядок', 25], ['регламент', 32]]);
+const CABINET = 2; // Кабінет Міністрів України в довіднику видавців
 
-/** Основи слів назви без слова «України»: «Кодекс про адміністративні правопорушення» — та сама назва, що й повна. */
-function nameStems(text) {
-  return splitWords(normalizeForSearch(text)).filter((w) => w !== 'україни').map(stemCandidates);
-}
-
-/** Скорочення в тексті (запиті чи назві акта) за порядком: де стоїть, як написано, що означає. */
-function findAbbreviations(text) {
-  // Кілька слів і всі великими — за регістром «КАС» від «каса» вже не відрізнити.
-  const allCaps = text === text.toUpperCase() && splitWords(text).filter((w) => !/\d/.test(w)).length > 1;
-  const hits = [];
-  for (const { re, to, upperOnly, name } of ABBREVIATIONS) {
-    if (upperOnly && allCaps) continue;
-    for (const m of text.matchAll(re)) hits.push({ at: m.index, end: m.index + m[0].length, from: m[0].replace(/\s+/g, ' '), to, name });
-  }
-  return hits.sort((a, b) => a.at - b.at);
-}
-
-/**
- * Запит, де звичні скорочення замінено повними назвами, і перелік замін: { query, expanded: [{ from, to }] }.
- * Бере вихідний запит (до normalizeForSearch: потрібен регістр). Якщо повна назва в запиті вже є («Податковий кодекс
- * України (ПКУ)»), скорочення прибирається: повтор назви ламав би збіг фрази. Немає скорочень — запит повертається як є.
- */
-export function expandAbbreviations(query) {
-  const s = String(query ?? '');
-  const hits = findAbbreviations(s);
-  if (!hits.length) return { query, expanded: [] };
-  const words = nameStems(s);
-  const same = (a, b) => !!a && a.some((x) => b.includes(x));
-  const named = new Map(); // повна назва → чи вже є в запиті
-  for (const { to, name } of hits) {
-    if (!named.has(to)) named.set(to, words.some((_, i) => name.every((w, j) => same(words[i + j], w))));
-  }
-  const expanded = [];
-  let out = '';
-  let at = 0;
-  for (const { at: start, end, from, to } of hits) {
-    out += s.slice(at, start) + (named.get(to) ? '' : to);
-    at = end;
-    named.set(to, true);
-    if (!expanded.some((e) => e.from === from && e.to === to)) expanded.push({ from, to });
-  }
-  out = (out + s.slice(at)).replace(/\(\s*\)|«\s*»/g, ' ').replace(/\s+/g, ' ').trim();
-  return { query: out, expanded };
-}
+/** Акт про зміни до іншого акта, про втрату чинності чи про проєкт закону (назва після normalizeForSearch). */
+const ABOUT_CHANGES = /^(?:про )?(?:внесення .{0,40}(?:змін|доповнен)|(?:часткову )?зміну |зміни |доповнення |затвердження змін|визнання так(?:им|ими|ою),? що втрат|втрату чинності|скасування |(?:(?:прийняття|направлення|повернення|зняття|відхилення|доопрацювання|погодження|висновки) .{0,60}?)?проект\p{L}* (?:закон|постанов|кодекс)|прийняття (?:за основу|в цілому|у першому|у другому) )/u;
+/** Запит саме про зміни чи втрату чинності — такі акти не опускаємо. */
+const ASKS_CHANGES = /(?:^| )(?:змін(?:а|и|у|і|ою|ам|ами|ах)?|внесення|доповнен\p{L}*|втрат\p{L}*|чинн\p{L}*|скасуван\p{L}*|визнання|за основу|проект\p{L}* (?:закон|постанов|кодекс)\p{L}*)(?= |$)/u;
 
 /** Скільки слів запиту шукати й в інших формах (довгий вставлений текст не займе сервер надовго). */
 export const MAX_FORM_WORDS = 12;
@@ -296,6 +229,12 @@ export class IndexStore {
     return this._wi;
   }
 
+  /** Номери слів назви за порядком. */
+  _titleTokens(k) {
+    const { starts, toks } = this._words();
+    return toks.subarray(starts[k], starts[k + 1]);
+  }
+
   /** Які слова назв — форми цього слова запиту (позначка для кожного номера слова). */
   _formsOf(word) {
     const { cands } = this._words();
@@ -313,40 +252,87 @@ export class IndexStore {
     return mark;
   }
 
+  /** Слова, що йдуть у назвах актів одразу після «Міністерство» (оборони, культури …) — щоб упізнати «Міноборони» без списку міністерств. */
+  _ministries() {
+    if (this._mw && this._mw.docs === this.docs) return this._mw.words;
+    const words = new Set();
+    for (const d of this.docs || []) {
+      if (!d.norm.includes('міністерств')) continue;
+      for (const m of d.norm.matchAll(/міністерств\p{L}{1,2} (\p{L}{5,})/gu)) words.add(m[1]);
+    }
+    this._mw = { docs: this.docs, words };
+    return words;
+  }
+
   /**
    * Пошук з подробицями. Слово запиту збігається, якщо воно є в назві як є (частина слова теж) або в іншій
    * формі («стратегія» — «Про Стратегію …»). docs — назви з усіма словами запиту.
-   * partial: true — якщо таких немає, docs — найближчі за частиною слів (щонайменше половина),
-   * а missing (nreg → слова) каже, яких слів у назві немає. words — слова запиту, за якими шукали (formWords —
+   * partial: true — якщо таких немає, docs — найближчі за частиною слів (щонайменше половина; збігся номер акта — досить і його),
+   * а missing (nreg → слова) каже, яких слів у назві немає. Запит — орган і тема («бухгалтерський облік Мінфін»): серед docs є й акти про цю тему,
+   * у назві яких немає лише органу (він теж у missing). words — слова запиту, за якими шукали (formWords —
    * ті з них, що шукали й в інших формах), requisites — номери, роки й дати з запиту, searched — скільки документів
    * переглянуто.
+   * Порядок: акт, чия назва — увесь запит; далі чинні вище за нечинні, а сам акт — вище за акти про зміни до нього (якщо питають не про
+   * зміни). Чинного акта з такою назвою немає — першим той, що втратив чинність.
    * Звичні скорочення розкриваються (expandAbbreviations): спершу — знайдене за повною назвою, далі, до limit, — назви, де
    * скорочення стоїть як є; неповні збіги — лише коли немає ні тих, ні тих. Тоді в результаті є ще expanded — що і як
-   * розкрито — і asIsOnly: true, якщо за повною назвою не знайдено нічого.
+   * розкрито, query — запит із повними назвами — і asIsOnly: true, якщо за повною назвою не знайдено нічого. ambiguous — скорочення з кількома значеннями: шукали, як написано.
+   * approved (nreg → слово) — акти, у назві яких немає слова «Положення» («Порядок» тощо), але в переліку вони мають цей вид: такий документ
+   * в акті є або був. Чи він досі чинний, перелік не каже: вид лишається й тоді, коли положення скасували, а постанова діє.
+   * Рік у запиті — рік прийняття або рік, якого стосується акт («на 2026 рік»).
+   * sameNumber — скільки актів мають номер, названий без дати й слів назви (0 — один чи жодного).
    */
   searchEx(query, opts = {}) {
-    const { query: full, expanded } = expandAbbreviations(query);
-    if (!expanded.length) return this._search(query, opts);
+    const { query: full, expanded, ambiguous } = expandAbbreviations(query, this.docs && mayNameMinistry(query) ? this._ministries() : null);
+    const r = expanded.length ? this._searchExpanded(query, full, expanded, opts) : this._search(query, opts);
+    return { ...this._exactFirst(query, r, opts), ...(ambiguous ? { ambiguous } : {}) };
+  }
+
+  _searchExpanded(query, full, expanded, opts) {
     const { limit = 10, partial = false } = opts;
-    const byName = this._search(full, { ...opts, partial: false });
+    const byName = this._search(full, { ...opts, partial: false, names: expanded, byTopic: partial });
     const seen = new Set(byName.docs.map((d) => d.nreg));
     const asWritten = (d) => {
-      const inTitle = findAbbreviations(d.title).map((h) => h.to);
+      const inTitle = findAbbreviations(d.title, this._mw?.words).map((h) => h.to);
       return expanded.every((e) => inTitle.includes(e.to));
     };
     const rest = limit - byName.docs.length;
     const asIs = rest > 0 ? this._search(query, { ...opts, limit: rest, partial: false, only: (d) => !seen.has(d.nreg) && asWritten(d) }).docs : [];
-    const r = partial && !byName.docs.length && !asIs.length ? this._search(full, opts) : byName;
-    return { ...r, docs: [...r.docs, ...asIs], expanded, asIsOnly: !byName.docs.length && asIs.length > 0 };
+    const r = partial && !byName.docs.length && !asIs.length ? this._search(full, { ...opts, names: expanded, byTopic: true }) : byName;
+    return { ...r, query: full, docs: [...r.docs, ...asIs], expanded, asIsOnly: !byName.docs.length && asIs.length > 0 };
   }
 
-  /** Пошук за словами запиту, як вони є (без розкриття скорочень); only — додаткова умова на документ. */
-  _search(query, { limit = 10, inForceOnly = false, includeArchive = false, partial = false, only = null } = {}) {
+  /**
+   * Акт, чия назва дослівно збігається із запитом, — завжди перший: і коли в назві є чужі номери й дати («Про внесення змін до постанови … № 301»),
+   * і коли скорочення в ній стоїть як є.
+   */
+  _exactFirst(query, r, { limit = 10, inForceOnly = false, includeArchive = false } = {}) {
+    const q = normalizeForSearch(query);
+    if (!this.docs || !q) return r;
+    // «Положення про …» і «Про Положення про …» — різні акти: другий міг давно замінити «Про затвердження Положення про …».
+    const names = APPROVED_KINDS.has(q.split(' ')[0]) ? [q] : [q, `про ${q}`];
+    const same = this.docs.filter((d) => names.includes(d.norm) && (includeArchive || !isArchiveTitle(d.title)));
+    const inForce = same.filter((d) => d.status === 5);
+    const byEdition = (a, b) => b.edition.localeCompare(a.edition);
+    const top = inForce.length || inForceOnly ? inForce.sort(byEdition) : r.exact ? [] : same.sort(byEdition).slice(0, 1);
+    if (!top.length) return r;
+    const rest = r.partial ? [] : r.docs.filter((d) => !top.includes(d));
+    const missing = new Map(rest.filter((d) => r.missing.has(d.nreg)).map((d) => [d.nreg, r.missing.get(d.nreg)]));
+    return { ...r, docs: [...top, ...rest].slice(0, limit), partial: false, missing, sameNumber: 0 };
+  }
+
+  /**
+   * Пошук за словами запиту, як вони є (без розкриття скорочень); only — додаткова умова на документ. names — розкриті скорочення
+   * [{ from, to }]: повна назва в запиті рахується за одне слово, інакше «медичні огляди МОЗ» перетягували б акти, де є лише назва міністерства.
+   * byTopic — до актів з усіма словами додати й ті, у назві яких немає лише органу.
+   */
+  _search(query, { limit = 10, inForceOnly = false, includeArchive = false, partial = false, only = null, names = [], byTopic = false } = {}) {
     const none = { docs: [], partial: false, missing: new Map(), words: [] };
     if (!this.docs) return none;
     const q = normalizeForSearch(query);
     if (!q) return none;
-    const rawTokens = q.split(/[\s,;:()]+/).map((t) => t.replace(/^[.]+|[.]+$/g, '')).filter(Boolean);
+    const tokensOf = (s) => s.split(/[\s,;:()]+/).map((t) => t.replace(/^[.]+|[.]+$/g, '')).filter(Boolean);
+    const rawTokens = tokensOf(q);
     const yearTokens = rawTokens.filter((t) => /^(19|20)\d{2}$/.test(t));
     const dateTokens = rawTokens
       .map((t) => t.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})$/))
@@ -357,18 +343,29 @@ export class IndexStore {
       (t) => /\d/.test(t) && !yearTokens.includes(t) && !isDate(t) && /^[\p{L}\d][\p{L}\d\-/]*$/u.test(t),
     );
     const STOP = ['від', 'про', 'та', 'і', 'й', 'на', 'закон', 'україни'];
-    const wordTokens = rawTokens.filter(
-      (t) => !/\d/.test(t) && t.length >= 2 && !STOP.includes(t),
-    );
-    const phrase = rawTokens.filter((t) => !/\d/.test(t) && !['закон', 'україни'].includes(t)).join(' ');
+    const isWord = (t) => !/\d/.test(t) && t.length >= 2 && !STOP.includes(t);
+    // «2026 року», «на 2026 рік» — це рік, а не ще одне слово назви («у 2014 році» — лишається: так і пишуть у назвах).
+    const ofYear = (t, i) => /^р(?:ік|оку)$/u.test(t) && yearTokens.includes(rawTokens[i - 1]);
+    const wordTokens = rawTokens.filter((t, i) => isWord(t) && !ofYear(t, i));
     const numMatch = (d, t) =>
       d.numsNorm.some((n) => n === t || n.startsWith(`${t}-`) || n.startsWith(`${t}/`)) ||
       d.nreg.toLowerCase() === t ||
       d.nreg.toLowerCase().startsWith(`${t}-`);
 
+    // Перше слово — вид акта («постанова КМУ 1178», «наказ про …»): його й видавця беремо з полів переліку, а не лише з назви.
+    const kind = ACT_KINDS.get(rawTokens[0]) ?? 0;
+    const named = kind > 1 ? 1 : 0; // скільки слів на початку — вид акта й видавець, а не слова назви
+    const byCabinet = named && /^кабінет/u.test(rawTokens[1] ?? '') && rawTokens[2] === 'міністрів' ? 2 : 0;
+    const phraseWith = (more) => rawTokens.slice(named + byCabinet).filter((t) => (!/\d/.test(t) || more.includes(t)) && !['закон', 'україни'].includes(t));
+    const phraseTokens = phraseWith([]);
+    const phrase = phraseTokens.join(' ');
+    const approvedKind = APPROVED_KINDS.get(rawTokens[0]) ?? 0;
+
     const wi = wordTokens.length ? this._words() : null;
-    // Форми — для перших MAX_FORM_WORDS слів (кожне — прохід словником); решта слів довгого запиту — лише як є.
-    const forms = wordTokens.slice(0, MAX_FORM_WORDS).map((t) => this._formsOf(t.replace(/[^\p{L}\p{N}'-]/gu, '')));
+    // Форми — для перших MAX_FORM_WORDS слів (кожне — прохід словником, тож раз на слово); решта слів довгого запиту — лише як є.
+    const known = new Map();
+    const formsOf = (w) => known.get(w) ?? known.set(w, this._formsOf(w)).get(w);
+    const forms = wordTokens.slice(0, MAX_FORM_WORDS).map((t) => formsOf(t.replace(/[^\p{L}\p{N}'-]/gu, '')));
     const exact = (d, i) => d.norm.includes(wordTokens[i]);
     const inForm = (k, i) => {
       if (!forms[i]) return false;
@@ -376,24 +373,120 @@ export class IndexStore {
       return false;
     };
     // Запит як фраза (послідовні слова назви, кожне — як є чи в іншій формі); рахується лише для знайдених.
-    let phraseForms = null;
-    const phraseAt = (k) => {
-      if (phraseForms === null) {
-        const pw = splitWords(phrase);
-        phraseForms = pw.length <= MAX_FORM_WORDS ? pw.map((w) => this._formsOf(w)) : [];
-      }
-      const m = phraseForms.length;
-      if (!m) return { any: false, whole: false };
-      const from = wi.starts[k];
-      const len = wi.starts[k + 1] - from;
-      const at = (p) => phraseForms.every((f, j) => f[wi.toks[from + p + j]]);
-      let any = false;
-      for (let p = 0; p + m <= len && !any; p++) any = at(p);
-      const whole = any && (len === m ? at(0) : len === m + 1 && wi.cands[wi.toks[from]][0] === 'про' && at(1));
-      return { any, whole };
+    const formsOfPhrase = (tokens) => {
+      const words = splitWords(tokens.join(' '));
+      return words.length <= MAX_FORM_WORDS ? words.map(formsOf) : [];
     };
+    const withUkraine = rawTokens.includes('україни');
+    let phraseForms = null;
+    let restForms = null; // без першого слова: «Положення про Міністерство …» — «Міністерство …»
+    const id = (w) => wi.ids.get(w) ?? -1;
+    /** Слова назви без «закон» і «україни»: у фразі запиту їх теж немає. */
+    const [LAW_WORD, UKRAINE] = wi ? [id('закон'), id('україни')] : [];
+    const titleWords = (k) => this._titleTokens(k).filter((w) => w !== LAW_WORD && w !== UKRAINE);
+    const fits = (title, from, fs) => from + fs.length <= title.length && fs.every((f, j) => f[title[from + j]]);
+    const inside = (title, fs) => fs.length > 0 && title.some((_, p) => fits(title, p, fs));
+    /** Наскільки близько стоять слова фрази в назві в тому самому порядку: 1 — підряд, 0 — не всі або не в тому порядку. */
+    const closeness = (title, fs) => {
+      let best = 0;
+      for (let p = 0; p < title.length; p++) {
+        if (!fs[0]?.[title[p]]) continue;
+        let j = 1;
+        let q = p + 1;
+        for (; j < fs.length && q < title.length; q++) if (fs[j][title[q]]) j++;
+        if (j < fs.length) break;
+        best = Math.max(best, fs.length / (q - p));
+      }
+      return best;
+    };
+    const skip = (title, intro) => {
+      let p = 0;
+      for (const w of intro) if (title[p] === id(w)) p++;
+      return p;
+    };
+    /** Чи складається назва з самої фрази після службових слів на початку («Про затвердження …», «Деякі питання діяльності …»). */
+    const onlyAfter = (title, fs, intro) => {
+      const p = skip(title, intro);
+      return fs.length > 0 && title.length - p === fs.length && fits(title, p, fs);
+    };
+    /**
+     * «(Деякі) питання (діяльності) …» — про те саме, що й запит. Для міністерства досить, щоб назва починалася з міністерства: після перейменування
+     * чи об'єднання вона довша за запит («… економіки та довкілля і Міністерства …»), а чинне положення — саме в новішій постанові.
+     */
+    const isIssuesOf = (title, fs) => {
+      const intro = ['про', 'деякі', 'питання', 'діяльності'];
+      return onlyAfter(title, fs, intro) || (/^міністерств/.test(phraseTokens[2] ?? '') && !!fs[0]?.[title[skip(title, intro)]] && inside(title, fs));
+    };
+    /** Слова «Положення» в назві немає, але в переліку акт має цей вид, а назва — «Питання …» про те саме. */
+    const isApproved = (d, k) => {
+      if (!approvedKind || !d.types.includes(approvedKind)) return false;
+      if (restForms === null) restForms = formsOfPhrase(phraseTokens.slice(phraseTokens[1] === 'про' ? 2 : 1));
+      return isIssuesOf(titleWords(k), restForms);
+    };
+    /** Слово збігається з реквізитом, а не з назвою. */
+    const byRequisite = (d, k, i) => {
+      if (i === 0 && named) return d.types.includes(kind);
+      if (byCabinet && i <= byCabinet) return d.organs.some((o) => o.org === CABINET);
+      return i === 0 && isApproved(d, k);
+    };
+    const wordFits = (d, k, i) => exact(d, i) || inForm(k, i) || byRequisite(d, k, i);
+    // Частини запиту: слово або розкрите скорочення (at — перше слово, n — скільки їх, gap — скільки чужих слів може стояти між ними).
+    const parts = [];
+    const nameWords = names.map((e) => ({ ...e, words: tokensOf(normalizeForSearch(e.to)).filter(isWord) }));
+    for (let i = 0; i < wordTokens.length; ) {
+      const at = i;
+      const name = nameWords.find(({ words }) => words.length > 1 && words.every((w, j) => wordTokens[at + j] === w));
+      const n = name?.words.length ?? 1;
+      const about = name && !(at === 1 && byCabinet) ? aboutName(name.to) : { organ: false, gap: Infinity };
+      parts.push({ at, n, to: name?.to ?? wordTokens[at], from: name?.from, ...about });
+      i += n;
+    }
+    // Орган і тема («бухгалтерський облік Мінфін»): орган зазвичай видавець, у назві акта його немає. Тож за неповного пошуку акт про цю тему — теж
+    // відповідь (у missing — орган), лише нижче; інакше лишилися б самі «зміни до наказу Міністерства фінансів …», а сам акт зник би.
+    const isTopic = (part) => !part.organ && !(part.at === 0 && (kind || approvedKind));
+    const organs = parts.filter((part) => part.organ);
+    const withTopic = byTopic && organs.length > 0 && !ASKS_CHANGES.test(q) && parts.filter(isTopic).length > 1;
+    const topic = withTopic ? organs.reduce((text, { to }) => text.replace(normalizeForSearch(to), ' '), q) : '';
+    const topicTokens = tokensOf(topic).slice(named).filter((t) => !/\d/.test(t) && !['закон', 'україни'].includes(t));
+    let topicForms = null;
+    /** Слова назви за порядком, між ними — не більше gap чужих. */
+    const together = (title, fs, gap) => title.some((_, p) => {
+      if (!fs[0]?.[title[p]]) return false;
+      let j = 1;
+      for (let q = p + 1; j < fs.length && q < Math.min(title.length, p + fs.length + gap); q++) if (fs[j][title[q]]) j++;
+      return j === fs.length;
+    });
+    const partFits = (d, k, part, near) => {
+      let all = true;
+      for (let i = part.at; i < part.at + part.n && all; i++) all = wordFits(d, k, i);
+      if (all && part.gap < Infinity) {
+        part.forms ??= formsOfPhrase(tokensOf(normalizeForSearch(part.to)).filter((w) => !['закон', 'україни'].includes(w)));
+        all = !part.forms.length || together(titleWords(k), part.forms, part.gap);
+      }
+      return all || (near && !!part.from && this._titleTokens(k).includes(id(normalizeForSearch(part.from))));
+    };
+    // Рік — дата прийняття або сам предмет: «Про Державний бюджет України на 2026 рік» прийнято 2025 року.
+    const yearInTitle = yearTokens.map((y) => new RegExp(`(?:^| )(?:на|за|до|у|в) (?:\\d{4} ?- ?)?${y}(?: ?- ?\\d{4})? р`, 'u'));
+    const adopted = (d, y) => d.organs.some((o) => o.date.startsWith(y));
+    const yearFits = (d, i) => adopted(d, yearTokens[i]) || (!numberTokens.length && wordTokens.length > 0 && yearInTitle[i].test(d.norm));
+    // «Держбюджет 2026» — «Про Державний бюджет України на 2026 рік», а не закон про бюджет на 2027 рік, прийнятий 2026 року.
+    const otherYear = (d) => {
+      const m = d.norm.match(/ на (\d{4}) рік$/);
+      return !!m && yearTokens.length > 0 && !yearTokens.includes(m[1]);
+    };
+    const YEAR_WORDS = ['на', 'у', 'в', 'за', 'до', 'рік', 'році', 'року', 'роки', 'років'];
+    const yearWords = wi ? YEAR_WORDS.map(id) : [];
+    let yearForms = null; // фраза запиту разом із роком, без «на … рік»
+
+    // Лише номер (без дати й слів назви) — новіші вище. Названо номер і дату без слів назви — акти про зміни не опускаємо: акт уже визначено.
+    const onlyNumber = numberTokens.length > 0 && !dateTokens.length && wordTokens.length === named + byCabinet;
+    const lowerChanges = !ASKS_CHANGES.test(q) && (onlyNumber || wordTokens.length > 0);
+    const approved = new Map();
+    const verbatim = (name) => [phrase, `про ${phrase}`].includes(name.split(' ').filter((w) => w !== 'україни').join(' '));
 
     let searched = 0; // скільки документів переглянуто (без архівних копій і, за потреби, нечинних)
+    let isExact = false;
+    let total = 0;
     const scan = (near) => {
       const out = [];
       searched = 0;
@@ -407,19 +500,20 @@ export class IndexStore {
           numHit = numberTokens.every((t) => numMatch(d, t));
           if (!numHit) continue;
         }
-        if (yearTokens.length && !yearTokens.every((y) => d.organs.some((o) => o.date.startsWith(y)))) continue;
+        if (yearTokens.length && !yearTokens.every((_, i) => yearFits(d, i))) continue;
         if (dateTokens.length && !dateTokens.every((dt) => d.organs.some((o) => o.date === dt))) continue;
         if (!numberTokens.length && !wordTokens.length && !dateTokens.length) continue;
         let missing = null;
-        let exactHits = 0;
         if (near) {
-          missing = wordTokens.filter((_, i) => !exact(d, i) && !inForm(k, i));
-          if (!missing.length || (wordTokens.length - missing.length) * 2 < wordTokens.length) continue;
+          missing = parts.filter((part) => !partFits(d, k, part, true));
+          if (!missing.length || (!numHit && (parts.length - missing.length) * 2 < parts.length)) continue;
         } else {
           let all = true;
-          for (let i = 0; i < wordTokens.length && all; i++) {
-            if (exact(d, i)) exactHits++;
-            else all = inForm(k, i);
+          // Перше слово — останнім: його перевірка за видом документа найдовша.
+          for (let i = parts.length - 1; i >= 0 && all; i--) {
+            if (partFits(d, k, parts[i], withTopic)) continue;
+            if (withTopic && parts[i].organ) (missing ??= []).push(parts[i]);
+            else all = false;
           }
           if (!all) continue;
         }
@@ -428,36 +522,88 @@ export class IndexStore {
         if (d.status === 5) score += 100;
         else if (d.status === 1) score -= 30;
         if (numHit) score += 200;
-        if (missing) score += 50 * (wordTokens.length - missing.length);
-        score += 3 * exactHits; // точна форма слова — трохи вище
-        if (phrase) {
-          const inText = d.norm.includes(phrase);
-          const same = d.norm === phrase || d.norm === `про ${phrase}`;
-          const forms = wi && !same ? phraseAt(k) : { any: false, whole: false };
-          if (inText || forms.any) score += 60;
-          if (same || forms.whole) score += 80;
+        // Рік лише в назві — нижче, якщо назва не весь запит (whole); у назві названо інший рік — теж.
+        if (!yearTokens.every((y) => adopted(d, y)) || otherYear(d)) score -= 100;
+        if (missing) {
+          score += 100 * (parts.length - missing.length);
+          if (withTopic) score += 50 * missing.filter((part) => part.organ).length; // органу в назві немає — менша втрата, ніж слова теми
+        } else {
+          if (withTopic) score += 100 * parts.length;
+          for (let i = 0; i < wordTokens.length; i++) if (exact(d, i)) score += 3; // точна форма слова — трохи вище
         }
-        score -= Math.min(40, d.norm.length / 25);
-        out.push({ d, score, missing });
+        const changes = ABOUT_CHANGES.test(d.norm);
+        if (kind && d.types.includes(kind)) score += named ? 200 : 60; // «постанова …» — передусім постанови, а не акти, де це слово лише згадано в назві
+        if (lowerChanges && changes) score -= 150;
+        if (numberTokens.includes(d.nreg.toLowerCase())) score += 50; // названо код акта: «134/2016», а не «134/2016-рп»
+        let whole = false;
+        if (phrase) {
+          let sameName = d.norm === phrase || d.norm === `про ${phrase}`;
+          let close = d.norm.includes(phrase) ? 1 : 0;
+          let core = false;
+          if (wi) {
+            if (phraseForms === null) phraseForms = formsOfPhrase(phraseTokens[0] === 'про' ? phraseTokens.slice(1) : phraseTokens);
+            const title = titleWords(k);
+            sameName = sameName || onlyAfter(title, phraseForms, ['про']);
+            core = approvedKind > 0 && onlyAfter(title, phraseForms, ['про', 'затвердження']);
+            if (yearTokens.length) {
+              yearForms ??= formsOfPhrase(phraseWith(yearTokens).filter((t, i) => (i || t !== 'про') && !YEAR_WORDS.includes(t)));
+              sameName = sameName || onlyAfter(title.filter((w) => !yearWords.includes(w)), yearForms, ['про']);
+            }
+            // Слова підряд («України» в запиті є — у назві теж не рахуємо) — вище, ніж з іншими словами між ними.
+            close = close || (inside(withUkraine ? title : this._titleTokens(k), phraseForms) ? 1 : 0.6 * closeness(title, phraseForms));
+            if (withTopic) {
+              topicForms ??= formsOfPhrase(topicTokens.filter((t, i) => i || t !== 'про'));
+              close = Math.max(close, inside(title, topicForms) ? 1 : 0.6 * closeness(title, topicForms));
+              if (fits(title, skip(title, ['про']), topicForms)) score += 40; // назва починається з теми — акт саме про неї
+              if (missing && onlyAfter(title, topicForms, ['про'])) score += 80;
+            }
+            // Закон чи кодекс — ймовірніше те, що шукають. Між словами запиту в назві є інші («оренда державного та комунального майна») —
+            // тим імовірніше, що більшу частку назви вони займають.
+            if (!kind && !changes && d.types.includes(1)) score += close === 1 ? 25 : 10 + (70 * Math.min(phraseForms.length, title.length)) / title.length;
+            if (!missing && !exact(d, 0) && !inForm(k, 0) && isApproved(d, k)) {
+              close = 0.3; // нижче за акти, де це слово в самій назві
+              core = true;
+              approved.set(d.nreg, rawTokens[0]);
+            }
+          }
+          whole = !missing && (sameName || core);
+          score += 60 * close;
+          if (whole) score += 80;
+        }
+        if (!onlyNumber) score -= Math.min(40, d.norm.length / 25);
+        out.push({ d, score, missing, whole, verbatim: whole && verbatim(d.norm) });
       }
-      out.sort((a, b) => b.score - a.score || b.d.edition.localeCompare(a.d.edition));
-      return out.slice(0, limit);
+      const date = (d) => d.organs[0]?.date ?? '';
+      out.sort((a, b) => b.score - a.score || (onlyNumber ? date(b.d).localeCompare(date(a.d)) : 0) || b.d.edition.localeCompare(a.d.edition));
+      total = out.length;
+      if (!near && out.every((r) => r.missing)) return []; // органу немає в жодній назві — це неповний збіг
+      // Назва — увесь запит: такий акт перший; з кількох — новіший. Чинного немає — перший той, що втратив чинність, але не для «Положення …»:
+      // його заступає новий акт, часто з іншою назвою.
+      const asked = (d) => Number(d.types.includes(kind));
+      const inForce = out.filter((r) => r.whole && r.d.status === 5).sort((a, b) => asked(b.d) - asked(a.d) || date(b.d).localeCompare(date(a.d)));
+      const past = !inForce.length && !approvedKind ? out.filter((r) => r.verbatim).slice(0, 1) : [];
+      const top = new Set(inForce.length ? inForce : past);
+      isExact = top.size > 0;
+      return [...top, ...out.filter((r) => !top.has(r))].slice(0, limit);
     };
 
     let found = scan(false);
     let isPartial = false;
-    if (!found.length && partial && wordTokens.length >= 2) {
+    if (!found.length && partial && (parts.length >= 2 || (numberTokens.length && wordTokens.length))) {
       found = scan(true);
       isPartial = found.length > 0;
     }
     return {
       docs: found.map((r) => r.d),
       partial: isPartial,
-      missing: new Map(isPartial ? found.map((r) => [r.d.nreg, r.missing]) : []),
+      missing: new Map(found.filter((r) => r.missing).map((r) => [r.d.nreg, r.missing.map((part) => part.to)])),
       words: wordTokens,
       formWords: wordTokens.slice(0, MAX_FORM_WORDS),
       requisites: [...numberTokens, ...yearTokens, ...rawTokens.filter(isDate)],
       searched,
+      approved,
+      exact: isExact,
+      sameNumber: onlyNumber && !yearTokens.length && total > 1 ? total : 0,
     };
   }
 
