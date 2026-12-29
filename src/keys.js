@@ -210,6 +210,11 @@ export class KeyStore {
     return this._active.length;
   }
 
+  /** Номери активних ключів. */
+  get activeIds() {
+    return this._active.map((k) => k.id);
+  }
+
   /** Власна квота ключа з файлу (0 — не задано). */
   limitOf(id) {
     this.refresh();

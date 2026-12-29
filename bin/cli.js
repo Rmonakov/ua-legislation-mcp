@@ -15,6 +15,7 @@ import { addKey, listKeys, disableKey, parseLimit, setKeyLimit, setKeyReport } f
 import { runWithKey } from '../src/request-context.js';
 import { loadExtraGuides } from '../src/guides.js';
 import { readFeedback } from '../src/feedback.js';
+import { TOOL_LIST_FILE, ToolListNotice, listFingerprint } from '../src/tool-list-notice.js';
 import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, parseLostAt, parsePortalLog, usageText } from '../src/usage-report.js';
 
 const HELP = `ua-legislation-mcp ${VERSION}
@@ -297,8 +298,8 @@ async function runHttp() {
   // Журнал звернень: один рядок JSON на запит у stdout — номер ключа (не сам ключ), метод, інструмент,
   // тривалість, код відповіді, результат, назва клієнта (initialize) і лічильники відповіді (stats: розмір тексту,
   // скільки знайдено помилок, не розпізнано тощо — src/usage-stats.js), а якщо портал Ради відмовляв — коди HTTP його
-  // відповідей (portalErrors: код → скільки разів). Шляху запиту (у ньому ключ), аргументів, адрес порталу (у них номер акта)
-  // і текстів у журналі немає. Зведення за тиждень — команда report.
+  // відповідей (portalErrors: код → скільки разів). reminded: true — у відповіді був рядок «оновіть перелік інструментів».
+  // Шляху запиту (у ньому ключ), аргументів, адрес порталу (у них номер акта) і текстів у журналі немає. Зведення за тиждень — команда report.
   // Той самий рядок — і у файл поруч із кешем, якщо ввімкнено RADA_ACCESS_LOG_SAVE; туди ж — чи відповідав портал (зведення usage_report).
   const usageLog =
     cfg.accessLogSave || cfg.portalProbe ? new UsageLog(path.join(client.dir, USAGE_LOG_FILE), { log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) }) : null;
@@ -318,6 +319,29 @@ async function runHttp() {
     setInterval(tick, 60_000).unref();
   }
   const usageReport = ({ days, tools }) => usageText({ log: usageLog, saved: cfg.accessLogSave, probe: cfg.portalProbe, feedbackFile: cfg.feedbackFile, days, tools });
+
+  // Зведення роботи сервера — лише ключу з позначкою; перевіряється на кожне звернення.
+  const serverFor = (key, hooks = {}) =>
+    createMcpServer({ client, index, links, compat, usageReport: access.mayReport(key) ? usageReport : null, ...hooks });
+  // Нагадування оновити перелік інструментів в асистенті — лише для особистих ключів. Перелік рахуємо для самого ключа: usage_report бачать не всі.
+  const toolList = access.keys ? new ToolListNotice(path.join(client.dir, TOOL_LIST_FILE), { log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) }) : null;
+  const listFor = async (key) => {
+    try {
+      return await listFingerprint(() => serverFor(key));
+    } catch (err) {
+      logError(`tool list fingerprint failed: ${err.stack || err.message}`);
+      return null;
+    }
+  };
+  if (toolList) {
+    // Точка відліку — одразу для всіх ключів, а не з першого звернення: інакше хто повернувся б уже після зміни переліку, вважався б оновленим.
+    const lists = {};
+    for (const key of access.keys.activeIds) {
+      const list = await listFor(key);
+      if (list) lists[key] = list;
+    }
+    toolList.seed(lists);
+  }
 
   // Службові проби клієнтів, яких сервер не підтримує: ChatGPT перед кожним підключенням надсилає server/discover,
   // отримує 400 і переходить до звичайного initialize. Це не збій — у журналі «unsupported», а не «error».
@@ -357,17 +381,25 @@ async function runHttp() {
     let toolResult = null;
     let toolStats = null;
     const portalErrors = {}; // заповнює RadaClient під час звернення
+    let closed = false;
+    let reminder = null; // рядок «оновіть перелік», доданий до цієї відповіді
+    let listTaken = null; // tools/list: який перелік віддаємо і чий це запит
     res.once('close', () => {
+      closed = true;
       entry.ms = Date.now() - started;
       if (!res.writableFinished) {
         // З'єднання закрилося, а відповідь не дописано (клієнт чи проксі не дочекалися, обрив) — це не «ok».
         entry.status = res.headersSent ? res.statusCode : 0;
         entry.result = 'aborted';
         logError(`response not finished: ${entry.method}${entry.tool ? ` ${entry.tool}` : ''}, ${entry.ms} ms, headers ${res.headersSent ? 'sent' : 'not sent'}`);
+        reminder?.undo();
+        reminder = null;
       } else {
         entry.status = res.statusCode;
         entry.result = toolResult || (res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
       }
+      if (listTaken?.list && entry.result === 'ok') toolList.taken(verdict.key, listTaken.families, listTaken.list);
+      if (reminder) entry.reminded = true;
       if (toolStats) entry.stats = toolStats;
       if (Object.keys(portalErrors).length) entry.portalErrors = portalErrors;
       writeAccess(entry);
@@ -407,17 +439,26 @@ async function runHttp() {
     // Який помічник підключається (Claude, ChatGPT …) — лише назва клієнта з initialize.
     if (first?.method === 'initialize' && typeof first.params?.clientInfo?.name === 'string') entry.client = plain(first.params.clientInfo.name);
     try {
-      const server = createMcpServer({
-        client,
-        index,
-        links,
-        compat,
+      const personal = toolList && access.isPersonal(verdict.key);
+      if (personal && first?.method === 'initialize') toolList.connected(verdict.key, entry.client);
+      const families = personal ? toolList.families(verdict.key) : [];
+      if (personal && (Array.isArray(body) ? body : [body]).some((m) => m?.method === 'tools/list')) listTaken = { families, list: await listFor(verdict.key) };
+      const server = serverFor(verdict.key, {
         onToolResult: ({ result, stats }) => {
           toolResult = result;
           toolStats = stats || null;
         },
-        // Зведення роботи сервера — лише ключу з позначкою; перевіряється на кожне звернення.
-        usageReport: access.mayReport(verdict.key) ? usageReport : null,
+        // Лише коли певні, який це асистент; поки рахували, з'єднання могло закритися — тоді рядка ніхто не побачить.
+        notice:
+          families.length === 1
+            ? async () => {
+                const list = await listFor(verdict.key);
+                if (!list || closed) return null;
+                const claimed = toolList.claim(verdict.key, families[0], list);
+                reminder ??= claimed;
+                return claimed?.text ?? null;
+              }
+            : null,
       });
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       res.on('close', () => {

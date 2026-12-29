@@ -18,6 +18,8 @@ import { KeyStore } from './keys.js';
  *
  * mayReport(key) — чи показувати зведення роботи сервера (usage_report): лише особистому ключу з позначкою у файлі ключів;
  * спільному секрету й відкритій адресі — ніколи.
+ *
+ * isPersonal(key) — чи це особистий ключ: за спільним секретом і відкритою адресою окремої людини не видно.
  */
 export function createAccess({ secret = '', keysFile = '', keyDailyLimit = 0, log = () => {} } = {}) {
   const secretHash = secret ? crypto.createHash('sha256').update(secret, 'utf8').digest() : null;
@@ -58,13 +60,15 @@ export function createAccess({ secret = '', keysFile = '', keyDailyLimit = 0, lo
     return key ? { ok: true, key } : { ok: false };
   }
 
+  const isPersonal = (key) => Boolean(keys && key && key !== 'secret');
+
   function quotaFor(key) {
-    if (!keys || !key || key === 'secret') return 0;
+    if (!isPersonal(key)) return 0;
     return keys.limitOf(key) || keyDailyLimit || 0;
   }
 
   function mayReport(key) {
-    return Boolean(keys && key && key !== 'secret' && keys.canReport(key));
+    return isPersonal(key) && keys.canReport(key);
   }
 
   return {
@@ -72,6 +76,7 @@ export function createAccess({ secret = '', keysFile = '', keyDailyLimit = 0, lo
     hasSecret: !!secretHash,
     keys,
     check,
+    isPersonal,
     quotaFor,
     mayReport,
   };
