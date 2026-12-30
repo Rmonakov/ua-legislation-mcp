@@ -948,6 +948,31 @@ function sameAttachment(head, attachment) {
   return rest.every((w) => name.includes(w.replace(/[,.;:]+$/u, '')));
 }
 
+/**
+ * «пункт 5 додатка 2 [до Порядку]», «пункт 9 Порядку», «пункт 2 постанови», «розпорядження Кабінету Міністрів України» — без реквізитів:
+ * елемент того самого акта act чи документа attachment, який змінюють (#272). Інший вид акта чи інша назва документа — null, не вгадуємо.
+ * @returns {{elements: string, attachment: object|null}|null}
+ */
+function splitOwn(text, act, attachment) {
+  if (!act) return null;
+  const words = text.replace(/[\s:;,.]+$/u, '').trim().split(/\s+/u);
+  const at = words.findIndex((w) => /^додат(?:ка|ку)$/iu.test(w) || ATTACH_WORD.test(w) || /^(?:постанов|розпорядженн|закон|указ|наказ)\p{L}*$/iu.test(w) || /^(?:цього|цієї)$/iu.test(w));
+  if (at < 0) return null;
+  const elements = words.slice(0, at).join(' ').replace(/^(?:у|в)$/iu, '');
+  const main = attachment?.annex != null ? { name: attachment.of, word: (attachment.of.split(/\s+/)[0] || '').toLowerCase() } : attachment;
+  const docOf = (name) => {
+    const s = name.replace(/^(?:цього|цієї|зазначено\p{L}+|вказано\p{L}+)\s+/iu, '');
+    const kind = s.match(/^(постанов|розпорядженн|закон|указ|наказ)\p{L}*(?:\s+(?:Кабінету\s+Міністрів\s+)?України)?$/iu);
+    if (kind) return KIND_OF[kind[1].toLowerCase()] === act.kind ? { attachment: null } : null;
+    return main && ATTACH_WORD.test(main.name.split(/\s+/)[0] || '') && sameAttachment(`у ${s}`, main) ? { attachment: main } : null;
+  };
+  const doc = words.slice(at).join(' ');
+  const annex = doc.match(/^додат(?:ка|ку)\s*(?:№\s*)?(\d+(?:-\d+)?)?(?:\s+до\s+(.+))?$/iu);
+  const host = annex && !annex[2] ? { attachment: main } : docOf(annex ? annex[2] : doc);
+  if (!host) return null;
+  return { elements, attachment: annex ? annexOf(annex[1], host.attachment?.name || act.raw) : host.attachment };
+}
+
 // Римський номер розділу перед назвою документа («до розділу II Порядку …») — не частина назви, хоч і з великої літери (#171).
 const ROMAN_NUM = /^[IVXLCDMІХ]+[-\d¹²³⁴⁵⁶⁷⁸⁹⁰]*$/u;
 
@@ -1331,29 +1356,57 @@ function gerundLines(line) {
   return [{ t: `${pre}${head} такі зміни:`, at: 0 }, ...changes, ...(rest.trim() ? (gerundLines(rest) || [{ t: rest, at: 0 }]).map((x) => ({ t: x.t, at: cut + x.at })) : [])];
 }
 
+// «Доповнити постанову … № 376 (…) пунктом 4 …», «Доповнити пункт 3 Порядку …, затвердженого постановою …, підпунктом 3 …»,
+// «Викласти пункт 2 постанови … № … в такій редакції:» — дієслово перед актом (#272).
+const VERB_BEFORE_ACT = /(?:^|[.:])\s*(?:(?:\d+|[IVXІХ]+)\s*\.\s*)?(?=(Доповнити|Викласти)\s)/gu;
+const ADDED_WHAT = {
+  Доповнити: /[\s,]+(?=після(?!\p{L})|(?:нов(?:им|ими|ою)\s+)?(?:(?:під)?пунктом|(?:під)?пунктами|статтею|статтями|абзацом|абзацами|частиною|частинами|(?:під)?розділом|реченням|реченнями|словом|словами|цифрами|приміткою)(?!\p{L}))/iu,
+  Викласти: /[\s,]+(?=(?:[ув]\s+)?(?:(?:такій|новій|наступній)\s+)?редакції(?!\p{L}))/iu,
+};
+/**
+ * Те саме звичайним записом: «Внести до постанови … такі зміни:» і «доповнити пунктом 4 …». Лише коли між дієсловом і новим змістом названо
+ * один акт із реквізитами чи назвою; інакше null — рядок читає звичайний розбір.
+ */
+function verbBeforeAct(line, codes) {
+  const plain = withoutQuoted(line);
+  for (const m of plain.matchAll(VERB_BEFORE_ACT)) {
+    const start = m.index + m[0].length;
+    const from = start + m[1].length + 1;
+    const bare = withoutParens(plain.slice(from));
+    const said = bare.match(ADDED_WHAT[m[1]]);
+    if (!said) continue;
+    const to = said.index + said[0].length;
+    const target = line.slice(from, from + to).replace(/[\s,]+$/u, '');
+    const refs = findReferences(target, { codes }).mentions.filter((x) => !x.anaphor && (x.num || x.date || x.title));
+    if (refs.length !== 1) continue;
+    return [{ t: `${line.slice(0, start)}Внести до ${target} такі зміни:`, at: 0 }, { t: `${m[1].toLowerCase()} ${line.slice(from + to)}`, at: from + to }];
+  }
+  return null;
+}
+
 // «… виклавши її в редакції, що додається», «додаток 1 викласти в новій редакції (додається)», «… в редакції згідно з додатком»:
 // нова редакція — окремим документом.
 const ANNEXED_EDITION = /(?:в|у)\s+(?:(?:такій|новій)\s+)?редакції,?\s*(?:\(?\s*що\s+додається|\(\s*додається|згідно\s+з\s+додатком|наведеній\s+(?:в|у)\s+додатку)/iu;
 // «Внести до Порядку … зміни, що додаються», «Затвердити зміни, що вносяться до …, що додаються» — зміни окремим документом.
-const ANNEXED_CHANGES = /(?:зміни|зміну),?\s+(?:що\s+вно(?:ся|си)ться\s+(?:до|у|в)\s.+?,?\s+)?що\s+дода(?:ю|є)ться/iu;
+const ANNEXED_CHANGES = /(?:зміни|зміну)\s*,?\s+(?:що\s+вно(?:ся|си)ться\s+(?:до|у|в)\s.+?\s*,?\s+)?що\s+дода(?:ю|є)ться/iu;
 const ANNEXED_EDITION_REASON = 'нову редакцію викладено окремим документом, що додається: сервер не порівнює її з чинним текстом автоматично — звірте вручну (get_act_text з element і текст документа, що додається)';
 const ANNEXED_CHANGES_REASON = 'зміни викладено окремим документом, що додається («Зміни, що вносяться до …»), а його тексту тут немає — передайте в check_amendments і текст цього документа';
 const ANNEXED_CHANGES_UNREAD = 'зміни викладено окремим документом, що додається («Зміни, що вносяться до …»); документ у тексті є, але жодної інструкції змін у ньому сервер не розпізнав — перевірте вручну';
 const ANNEXED_CHANGES_NO_HEAD = 'зміни викладено окремим документом, що додається («Зміни, що вносяться до …»); заголовка такого документа в тексті не знайдено — якщо його передано, його інструкції перевірено окремо, якщо ні — передайте в check_amendments і його текст';
 // Заголовок документа змін: «ЗМІНИ, що вносяться до …», «ЗМІНА, що вноситься …», «ЗМІНИ» окремим рядком, «Зміни, що вносяться …»,
 // «Зміни до Порядку …» (#131).
-const CHANGES_DOC_HEAD = /^\s*(?:ЗМІН[ИА](?![\p{L}])|Змін[иа],?\s+що\s+внос|Змін[иа]\s+до\s+(?:[Пп]оряд|[Пп]оложенн|[Пп]равил|[Іі]нструкці|[Пп]ерелік|[Сс]татут|[Рр]егламент|[Мм]етодик|[Вв]имог|[Пп]лан|[Пп]рограм|постанов|розпорядженн|наказ|указ|[Зз]акон))/u;
+const CHANGES_DOC_HEAD = /^\s*(?:ЗМІН[ИА](?![\p{L}])|Змін[иа]\s*,?\s+що\s+внос|Змін[иа]\s+до\s+(?:[Пп]оряд|[Пп]оложенн|[Пп]равил|[Іі]нструкці|[Пп]ерелік|[Сс]татут|[Рр]егламент|[Мм]етодик|[Вв]имог|[Пп]лан|[Пп]рограм|постанов|розпорядженн|наказ|указ|[Зз]акон))/u;
 
 // ─── Заголовок документа змін (#131) ───────────────────────────────────────
 // Рядки заголовка, розбиті в PDF чи Word («ЗМІНИ,» / «що вносяться до …», «Зміни» / «до Порядку …»), зшиває ще підготовка тексту
 // (prepareText): рядок без розділового знака в кінці продовжується наступним. Тут лише позначаємо рядки, що є заголовком документа
 // змін (head): лише вони скидають блок попереднього тексту (пояснювальної записки) і беруть акт із постанови; «Зміни, що вносяться
 // …» посеред речення — ні.
-const HEAD_LINE = /^\s*(?:ЗМІН[ИА]|Змін[иа])\s*,?\s+(?:що\s+вно(?:ся|си)ться\s+)?до\s/u;
+const HEAD_LINE = /^\s*(?:ЗМІН[ИА]|Змін[иа])\s*,?\s+(?:що\s+вно(?:ся|си)ться\s+(?:до|[ув])|до)\s/u;
 // Заголовок документа змін у рядку (і після «ЗАТВЕРДЖЕНО …», яке PDF зшиває з ним).
-const CHANGES_HEAD_IN = /(?:ЗМІН[ИА]|Змін[иа])\s*,?\s+що\s+вно(?:ся|си)ться\s+до\s/u;
+const CHANGES_HEAD_IN = /(?:ЗМІН[ИА]|Змін[иа])\s*,?\s+що\s+вно(?:ся|си)ться\s+(?:до|[ув])\s/u;
 // Без «що вносяться» («Зміни до Порядку …») — лише в рядках, які markChangesHeads позначив заголовком.
-const CHANGES_HEAD_SHORT = /(?:ЗМІН[ИА]|Змін[иа])\s*,?\s+(?:що\s+вно(?:ся|си)ться\s+)?до\s/u;
+const CHANGES_HEAD_SHORT = /(?:ЗМІН[ИА]|Змін[иа])\s*,?\s+(?:що\s+вно(?:ся|си)ться\s+(?:до|[ув])|до)\s/u;
 // Кінець заголовка в тому самому рядку: PDF зшиває його з «Внести …», «1. …» чи заголовком блоку «У постанові …:».
 const CHANGES_HEAD_END = /\s(?=Внести\s|\d+\.\s|[УВ]\s+\p{L}|(?:Пункт|Підпункт|Абзац|Розділ|Підрозділ|Стаття|Статтю|Частин|Додаток|Назв)\p{L}*\s|(?:Після|Доповнити|Викласти|Виключити|Замінити)\s)/u;
 // «Зміни до …» без «що вносяться»: далі назва документа чи акта («до Порядку …», «до постанови …»), а не «до персонального складу …».
@@ -1490,7 +1543,11 @@ function headNameCut(name, h) {
 // кілька актів.
 const HEAD_KIND = { постанови: 'resolution', розпорядження: 'kmu_order', наказу: 'order', указу: 'decree', закону: 'law' };
 const HEAD_ELEMENTS = /^((?:(?:абзацу|пункту|підпункту|розділу|підрозділу|глави|статті|частини)\s+\S+\s+)+)/iu;
-const HEAD_ANNEX = /^(?:додатка|додатку)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s+/iu;
+const HEAD_ANNEX = /^(?:додатка|додатку|додаток)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s+/iu;
+// «ЗМІНИ, що вносяться у додатки 1 і 2 до постанови …», «… у додаток 2 і додаток 3 до …»: у якому з додатків зміна, каже вона сама (#272).
+const HEAD_ANNEXES = /^(?:додатк(?:и|ів|ах)(?:\s+[\d\s,іта№-]*\d)?|додат(?:ок|ка|ку)\s+\d[-\d]*(?:\s*,\s*|\s+(?:і|та|й)\s+)(?:до\s+)?додат(?:ок|ка|ку)\s+\d[-\d]*)\s+до\s+/iu;
+const annexesNamed = (name) => String(name).trim().match(HEAD_ANNEXES)?.[0].replace(/\s+до\s+$/iu, '') || null;
+const annexesScope = (name) => [{ type: 'unread', num: '', unread: annexesNamed(name), annexes: true }];
 const HEAD_ACT_LEAD = /^(?:(?:деяких|окремих|таких)\s+)?(?:постанов|розпорядженн|наказ|указ|закон|кодекс)\p{L}*(?:\s|$)/iu;
 
 /**
@@ -1513,6 +1570,9 @@ function headTarget(name, targets) {
     if (!p.ok || p.list.length !== 1) return null;
     scope = p.list[0];
     rest = rest.slice(el[0].length);
+  } else if (annexesNamed(rest)) {
+    const own = headTarget(rest.replace(HEAD_ANNEXES, ''), targets);
+    return own?.act ? { ...own, scope: annexesScope(rest) } : own;
   }
   const an = rest.match(HEAD_ANNEX);
   const annex = an ? an[1] || '' : null;
@@ -1609,6 +1669,28 @@ function annexedNotes(out, srcLines, { codes, docAct }) {
   for (const x of out) if (x.renumber?.after != null) x.renumber.after = renum.get(x.renumber.after) ?? null;
 }
 
+/**
+ * «Внести до Порядку …, затвердженого постановою … (Офіційний вісник України, 2001 р., № 10, ст.» / «409) зміни, що додаються.» — рядок
+ * розірвано в реквізитах (#272): крапка чи кома в кінці там не кінець речення. Замінюємо розрив пробілом (довжина тексту та сама), доки дужку
+ * не закрито — не далі кількох рядків, — і між «… 2001 р.» та «№ 376».
+ */
+function joinRequisites(text) {
+  return text.replace(/(?<![\p{L}«„“"])Внести\s+(?:(?:до|у|в)|змін[иу]\s+(?:до|у|в))\s[^\n]*(?:\n[^\n]*){1,9}/gu, (chunk) => {
+    const rows = chunk.split('\n');
+    let said = rows[0];
+    let k = 1;
+    for (; k < rows.length; k++) {
+      const next = rows[k];
+      const deep = said.split('(').length > said.split(')').length;
+      // «…, ст.» / «409) зміни, що додаються» — «409)» тут не номер підпункту.
+      const cont = `${/(?:ст\.|№)\s*$/u.test(said) ? '' : '\n'}${rows.slice(k).join('\n')}`.split(/\n\s*(?=(?:\d+[.)]\s|ЗМІН|Змін|Внести\s))/u)[0];
+      if (deep ? !cont.includes(')') : !(/\d\s*р\.\s*$/u.test(said) && /^\s*№\s*\d/u.test(next))) break;
+      said += ` ${next}`;
+    }
+    return [said, ...rows.slice(k)].join('\n');
+  });
+}
+
 const MISSED_REASON = 'сервер таких змін не розбирає («вилучити», «скасувати», «визнати таким, що втратив чинність» тощо), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено';
 const MISSED_BLOCK_REASON = 'схоже на зміну, але сервер її не розібрав, тож чи можна її внести і чи посилаються на цей елемент інші норми, не перевірено';
 
@@ -1644,7 +1726,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   const src = String(input ?? '');
   const srcLines = src.split('\n');
   const { text: ready, map } = prepareText(src);
-  const text = ready.replace(/ˮ/gu, '”'); // «“…ˮ»: закривна лапка знаком-двійником (#272)
+  const text = joinRequisites(ready.replace(/ˮ/gu, '”')); // «“…ˮ»: закривна лапка знаком-двійником (#272)
   const starts = [0];
   for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
   const lineOf = (pos) => {
@@ -1736,7 +1818,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   }
   // «Внести зміну до пункту 18 Порядку …, доповнивши його після абзацу четвертого …» — звичайним записом (gerundLines).
   for (let li = lines.length - 1; li >= 0; li--) {
-    const said = gerundLines(lines[li].t);
+    const said = gerundLines(lines[li].t) || verbBeforeAct(lines[li].t, codes);
     if (said) lines.splice(li, 1, ...said.map((x) => ({ t: x.t, at: lines[li].at + x.at })));
   }
   markChangesHeads(lines);
@@ -1768,9 +1850,24 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   };
 
   let wholeText = false; // останній заголовок — «у тексті Порядку:»
-  const pushSub = (scope, blockMark, mark, digits, pages) => {
+  const pushSub = (scope, blockMark, mark, digits, pages, attachment = null) => {
     const inner = blockMark ? null : sub;
-    sub = { scope: inner ? nest(inner.scope, scope) : scope, level: blockMark ? 0 : mark ? level : level + 0.5, parent: inner, digits: [...(inner?.digits || []), ...digits], pages: [...(inner?.pages || []), ...pages.map((d) => ({ d, scope }))] };
+    // attachment — заголовок назвав інший документ («2) у додатку 5:»): елементи вище його не стосуються.
+    const doc = attachment || inner?.attachment;
+    sub = { ...(doc ? { attachment: doc } : {}), scope: inner && !attachment ? nest(inner.scope, scope) : scope, level: blockMark ? 0 : mark ? level : level + 0.5, parent: inner, digits: [...(inner?.digits || []), ...digits], pages: [...(inner?.pages || []), ...pages.map((d) => ({ d, scope }))] };
+  };
+
+  /**
+   * Заголовок без реквізитів («1. У додатку 2:», «у пункті 9 Порядку:», «1. У пункті 2 постанови:») — у акті з заголовка документа змін чи,
+   * без номера блоку, з блоку вище (inBlock). Елемент перед назвою має прочитатися однозначно, інакше null (splitOwn).
+   */
+  const shortHead = (c, blockMark) => {
+    const inBlock = Boolean(block && !block.unknown && block.act && !blockMark);
+    const near = splitOwn(c.replace(/^\s*(?:у|в)\s+/iu, ''), inBlock ? block.act : docAct, inBlock ? sub?.attachment || (block.own ? block.attachment : block.attachment || (block.act === docAct ? docAttachment : null)) : docAttachment);
+    if (!near || (inBlock && near.attachment?.annex == null)) return null;
+    const p = near.elements ? parseTargets(`у ${near.elements}`) : null;
+    if (p && (!p.ok || p.list.length !== 1)) return null;
+    return { inBlock, attachment: near.attachment, scope: p ? p.list[0] : [] };
   };
 
   for (let li = 0; li < lines.length; li++) {
@@ -1832,13 +1929,14 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     // («Зміни, що вносяться до Порядку …» часто без реквізитів): акт і затверджений документ — звідси.
     // Так само «Внести зміни до Порядку …, що додаються», «Затвердити Зміни до Порядку …, затвердженого наказом …, що додаються»
     // (але не «… виклавши його в редакції, що додається» — це нова редакція окремим документом).
-    const dd2 = t.match(/(?:Внести|Затвердити)\s+(?:зміни|зміну)(?:,?\s+що\s+вно(?:ся|си)ться)?\s+(?:до|у|в)\s+(.+?),?\s+що\s+дода(?:ю|є)ться/iu);
-    const dd = t.match(/Внести\s+(?:до|у|в)\s+(.+?),?\s+(?:(?:такі\s+)?зміни,?\s+що\s+додаються|зміну,?\s+що\s+додається)/iu)
+    const dd2 = t.match(/(?:Внести|Затвердити)\s+(?:зміни|зміну)(?:\s*,?\s+що\s+вно(?:ся|си)ться)?\s+(?:до|у|в)\s+(.+?)\s*,?\s+що\s+дода(?:ю|є)ться/iu);
+    const dd = t.match(/Внести\s+(?:до|у|в)\s+(.+?)\s*,?\s+(?:такі\s+)?змін[иу]\s*,?\s+що\s+дода(?:ю|є)ться/iu)
       || (dd2 && !/редакц/iu.test(dd2[1]) ? dd2 : null);
     if (dd) {
       // «…, утворених зазначеною постановою, зміни, що додаються» — постанова, названа раніше («Внести до постанови … такі зміни:»).
-      const h = parseHeader(dd[1], [], codes, lastAct || docAct);
+      const h = parseHeader(dd[1].trim().replace(HEAD_ANNEXES, ''), [], codes, lastAct || docAct);
       if (h?.act) {
+        if (annexesNamed(dd[1])) h.scope = annexesScope(dd[1]);
         docAct = h.act;
         docUnsure = null;
         docNameCheck = null;
@@ -1852,13 +1950,16 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     // «І. Внести до Закону України «…» (…) такі зміни: 1. … 2. …» — акт для всіх пунктів нижче, навіть якщо пункт «1.» сам
     // починається з дієслова; «Внести зміни до таких законодавчих актів:» — далі кожен блок називає свій акт.
     const vn = t.match(/(?:^|[\s:.])Внести\s+(?:(?:до|у|в)\s+(.+?)\s+(?:такі\s+)?зміни\s*:|зміни\s+до\s+(?:таких|деяких|наступних)\s[^:]*:)/u);
-    if (vn && !dd) {
-      const h = vn[1] ? parseHeader(vn[1].replace(/,\s*$/u, ''), [], codes) : null;
+    // «1. Внести зміни до Закону України «…» (…):» — без «такі зміни»; лише коли названо один акт (#272).
+    const vz = vn || dd ? null : t.match(/(?:^|[\s:.])Внести\s+зміни\s+(?:до|у|в)\s+(.+?)(?:,?\s+такі\s+зміни)?\s*:\s*$/u);
+    const vh = vz ? parseHeader(vz[1].replace(HEAD_ANNEXES, ''), [], codes) : null;
+    if ((vn && !dd) || (vh?.act && !vh.others)) {
+      const h = vh || (vn[1] ? parseHeader(vn[1].replace(/,\s*$/u, '').replace(HEAD_ANNEXES, ''), [], codes) : null);
       docAct = h?.act || null;
       docUnsure = null;
       docNameCheck = null;
       docAttachment = h?.act ? h.attachment : null;
-      docScope = [];
+      docScope = h?.act && annexesNamed((vz || vn)[1]) ? annexesScope((vz || vn)[1]) : [];
       docConflict = null;
     }
     const head = Boolean(lines[li].head);
@@ -1875,16 +1976,16 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       // «ЗМІНИ, що вносяться до Порядку …, вилученими відповідно до Закону України «…»» без «затвердженого …»: закон —
       // частина назви документа, а не акт, до якого вносяться зміни (акт — з постанови, якщо його там названо).
       // «затвердження» (іменник у назві: «Порядку погодження та затвердження вигаданих планів …») — не «затвердженого».
-      const name = title.replace(/^[\s\S]*?(?:вно(?:ся|си)ться|(?:ЗМІН[ИА]|Змін[иа])\s*,?)\s+до\s+/u, '').replace(/\s+/gu, ' ');
+      const name = title.replace(/^[\s\S]*?(?:вно(?:ся|си)ться\s+(?:до|[ув])|(?:ЗМІН[ИА]|Змін[иа])\s*,?\s+до)\s+/u, '').replace(/\s+/gu, ' ');
       const nameWord = (name.split(/\s+/)[0] || '').replace(/[^\p{L}]/gu, '');
       const inName = ATTACH_WORD.test(nameWord) && !/затверджен(?!н)/iu.test(title);
       if (isHead) docConflict = null;
       if (!inName && refs.length === 1) {
         docAct = fuller(refs[0], docAct, lastAct);
         docUnsure = null;
-        const th = parseHeader(name, [], codes);
+        const th = parseHeader(name.replace(HEAD_ANNEXES, ''), [], codes);
         docAttachment = th?.attachment || null;
-        docScope = th?.scope || [];
+        docScope = annexesNamed(name) ? annexesScope(name) : th?.scope || [];
         // Заголовок з реквізитами називає документ (не додаток): його шукають в акті, а назву ні з чим не звірено (#172). Назву, яку
         // розбір прочитав не всю, сервер так і називає.
         docNameCheck = isHead && th?.attachment && th.attachment.annex == null ? { attachment: th.attachment, truncated: headNameCut(name, th) } : null;
@@ -2007,6 +2108,15 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           // уточнює заданий вище («10. У частині першій статті 255:» → «1) у пункті 1:» → пункт 1 частини 1 статті 255),
           // а наступний маркер того самого рівня повертає до нього («2) в абзаці другому пункту 9 …» — теж у статті 255).
           pushSub(h.scope, blockMark, mark, tornDigits(srcLines, line), pages);
+        } else if (shortHead(c, blockMark)) {
+          // «1. У додатку 2:», «1. У пункті 5 додатка 2:», «1. У пункті 9 Порядку:», «1. У пункті 2 постанови:» — у тому самому акті (#272).
+          const own = shortHead(c, blockMark);
+          if (own.inBlock) pushSub(own.scope, blockMark, mark, tornDigits(srcLines, line), pages, own.attachment);
+          else {
+            block = { act: docAct, attachment: own.attachment, own: true, scope: own.scope, digits: tornDigits(srcLines, line), pages: own.scope.length ? pages.map((d) => ({ d, scope: own.scope })) : [] };
+            lastAct = docAct;
+            sub = null;
+          }
         } else if (docAct && docAttachment && sameAttachment(c.replace(/:\s*$/, ''), docAttachment)) {
           // «1. У Порядку:» у «ЗМІНАХ, що вносяться до Порядку …» — документ, названий у постанові («Внести до Порядку …,
           // затвердженого постановою …, зміни, що додаються»).
@@ -2068,7 +2178,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         line,
         raw: (ownScope?.length ? `${toRef(ownScope)}: ` : '') + c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`) + (open ? ` «${open.slice(0, 60)}…` : ''),
         act: actView(act),
-        attachment: block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null),
+        attachment: sub?.attachment || (block?.own ? block.attachment : block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null)),
         ...(column ? { column } : {}),
         // Маленькі цифри, які PDF відірвав від номерів у заголовках вище («12» / «3. У статті 166:»); цифри самої інструкції — наприкінці.
         ...(block?.digits?.length || sub?.digits.length ? { supDigitsAbove: [...(block?.digits || []), ...(sub?.digits || [])] } : {}),
@@ -2083,7 +2193,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         // змін, а сумнів стосується всіх його змін (і до додатків).
         ...(docNameCheck && !docUnsure && act && act === docAct ? { docNameCheck } : {}),
       };
-      const scope = ownScope || compose(block ? block.scope : act === docAct ? docScope : [], sub?.scope) || [];
+      let scope = ownScope || (sub?.attachment ? sub.scope : compose(block ? block.scope : act === docAct ? docScope : [], sub?.scope)) || [];
       const fail = (status, reason) => {
         // Текст нового змісту нижче («… такого змісту:» у кінці) не повинен стати інструкціями, навіть якщо саму інструкцію
         // не розібрано: його забирає порожній приймач.
@@ -2241,6 +2351,14 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       if (inAnnex && ATTACH_WORD.test(inAnnex[3].split(/\s+/)[0])) {
         targetText = inAnnex[1];
         base.attachment = annexOf(inAnnex[2], inAnnex[3]);
+      } else if (/(?<!\p{L})додат(?:ка|ку)(?!\p{L})/iu.test(targetText) && (!scope.length || scope[0].annexes)) {
+        // «пункт 2 додатка 1», «абзац дев'ятий додатка до цього Порядку» — додаток до того самого документа чи акта (#272).
+        const near = splitOwn(targetText, act, base.attachment);
+        if (near?.elements && near.attachment?.annex != null) {
+          targetText = near.elements;
+          base.attachment = near.attachment;
+          scope = [];
+        }
       }
       // «пункт 2 після підпункту 3 доповнити підпунктом такого змісту» → «доповнити після підпункту 3 підпунктом …».
       const afterEl = rest.match(/^після\s+((?:(?!слів|слова|цифр)\p{L}+\s+)[^⟦]*?)\s+доповнити\s+(.*)$/iu);
@@ -3747,6 +3865,8 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
       return result(ins, 'unrecognized', { ...base, problems: [`у словах «${look}» порожні дужки — імовірно, виключаються лише дужки без їхнього вмісту; сервер так не перевіряє — перевірте вручну`] });
     }
     if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
+    const cell = isSpecial || loc.sentence ? null : cellAfter(doc, loc.node, look);
+    if (cell) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але вони є в рядку «${cell.slice(0, 80)}» одразу після нього — схоже на комірку таблиці; перевірте вручну`] });
     const hint = isSpecial ? null : wordsHint(draft, loc.node, look);
     return result(ins, 'no_words', { ...base, problems: [`в елементі немає слів «${look}»`, ...(hint ? [hint] : [])] });
   }
@@ -3847,6 +3967,16 @@ function wordsHint(draft, node, look) {
     if (where.length) return `ці слова є в: ${where.map((n) => nodePath(n)).join('; ')} — можливо, номер елемента в проєкті інший`;
   }
   return null;
+}
+
+/** Рядок таблиці (саме число), якого розмітка не віднесла до жодного елемента, хоч він стоїть у цьому елементі чи одразу після нього (#272). */
+function cellAfter(doc, node, look) {
+  const mine = nodeLines(node);
+  if (!mine.length) return null;
+  const owned = new Set([doc.root, ...doc.attachments].filter(Boolean).flatMap((x) => nodeLines(x)));
+  const last = Math.max(...mine);
+  const next = Math.min(...[...owned].filter((n) => n > last), Infinity);
+  return (doc.lines || []).find((l) => l.n > mine[0] && l.n < next && !owned.has(l.n) && /^[\d\s.,]+$/u.test(l.text) && findWords(l.text, look).length)?.text.trim() || null;
 }
 
 /** Єдиний рядок норми в елементі (без заголовка статті), як він зараз у чернетці: {n, text} або null. */
