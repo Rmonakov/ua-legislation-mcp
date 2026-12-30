@@ -225,6 +225,8 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     await c1.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
     const card = await c1.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } });
     assert.ok(!card.isError);
+    // Невідомий параметр: сервер відмовив, інструмента не викликано — у журналі це помилка, а не «ok».
+    assert.equal((await c1.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', date: '20250828' } })).isError, true);
     await c1.close();
 
     // Ключ у заголовку.
@@ -259,6 +261,9 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     assert.equal(call.result, 'ok');
     assert.equal(call.status, 200);
     assert.equal(typeof call.ms, 'number');
+    const refused = lines.find((l) => l.tool === 'get_act_text');
+    assert.equal(refused.result, 'error');
+    assert.ok(refused.stats.out > 0, 'розмір відповіді — як у решти викликів');
     assert.ok(lines.some((l) => l.key === 'k2' && l.method === 'tools/list'));
     assert.ok(lines.some((l) => l.key === 'k3' && l.method === 'initialize'));
     assert.ok(lines.some((l) => l.key === null && l.status === 404 && l.result === 'denied'));

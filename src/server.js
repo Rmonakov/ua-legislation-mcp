@@ -446,29 +446,6 @@ export function createMcpServer({ client, index, links = null, compat = false, o
   const { text: instructions, hasDescriptions } = composeInstructions(extraGuides, { feedback: Boolean(feedbackFile) });
   const server = new McpServer({ name: 'ua-legislation', version: VERSION, ...(SERVER_ICON ? { icons: [SERVER_ICON] } : {}) }, { instructions });
   const toolNames = [];
-  // Невідомий параметр («date» замість «edition») SDK мовчки відкидає — і відповідь була б не про те, про що просили
-  // (поточна редакція замість редакції на дату). Приймаємо зайві ключі в схему й відмовляємо з поясненням.
-  {
-    const register = server.registerTool.bind(server);
-    server.registerTool = (name, config, handler) => {
-      toolNames.push(name);
-      const shape = config.inputSchema;
-      if (!shape || shape instanceof z.ZodType) return register(name, config, handler);
-      const known = Object.keys(shape);
-      return register(name, { ...config, inputSchema: z.looseObject(shape) }, async (args, ...rest) => {
-        const extra = Object.keys(args || {}).filter((k) => !known.includes(k));
-        if (!extra.length) return handler(args, ...rest);
-        const list = extra.map((k) => `«${k}»`).join(', ');
-        const hint = known.includes('edition') && extra.some((k) => /date|дат|as_?of|on_?date|redak|ed$/iu.test(k))
-          ? ' Редакцію задає edition — дата самої редакції (РРРРММДД); якщо такої редакції немає, сервер назве наявні.'
-          : '';
-        return {
-          content: [{ type: 'text', text: `${name} не має параметра ${list} — виклик не виконано, щоб не повернути інше, ніж просили. Параметри: ${known.join(', ') || 'немає'}.${hint} Повторіть виклик з цими параметрами.` }],
-          isError: true,
-        };
-      });
-    };
-  }
   // Перед лічильниками журналу: у них — розмір самої відповіді, без цього рядка.
   if (notice) {
     const register = server.registerTool.bind(server);
@@ -498,6 +475,30 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           throw err;
         }
       });
+  }
+  // Невідомий параметр («date» замість «edition») SDK мовчки відкидає — і відповідь була б не про те, про що просили
+  // (поточна редакція замість редакції на дату). Приймаємо зайві ключі в схему й відмовляємо з поясненням. Після лічильників журналу:
+  // обгортка, додана останньою, — найглибша, тож відмову видно і їм («error», а не «ok»).
+  {
+    const register = server.registerTool.bind(server);
+    server.registerTool = (name, config, handler) => {
+      toolNames.push(name);
+      const shape = config.inputSchema;
+      if (!shape || shape instanceof z.ZodType) return register(name, config, handler);
+      const known = Object.keys(shape);
+      return register(name, { ...config, inputSchema: z.looseObject(shape) }, async (args, ...rest) => {
+        const extra = Object.keys(args || {}).filter((k) => !known.includes(k));
+        if (!extra.length) return handler(args, ...rest);
+        const list = extra.map((k) => `«${k}»`).join(', ');
+        const hint = known.includes('edition') && extra.some((k) => /date|дат|as_?of|on_?date|redak|ed$/iu.test(k))
+          ? ' Редакцію задає edition — дата самої редакції (РРРРММДД); якщо такої редакції немає, сервер назве наявні.'
+          : '';
+        return {
+          content: [{ type: 'text', text: `${name} не має параметра ${list} — виклик не виконано, щоб не повернути інше, ніж просили. Параметри: ${known.join(', ') || 'немає'}.${hint} Повторіть виклик з цими параметрами.` }],
+          isError: true,
+        };
+      });
+    };
   }
 
   // partial — повертати «найближчі за частиною слів», коли повного збігу немає (лише там, де їх позначено як неповні).
