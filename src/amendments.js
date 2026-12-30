@@ -645,9 +645,10 @@ function nextChangeAt(lines, j, text, depth = 0, own = {}) {
   if (!end) return {};
   const [, num, kind] = t.match(/^(?:\d{1,2}\s+){0,3}(\d+)([.)])/u) || [];
   const listed = [...text.matchAll(/(?<![^\s:;«„“"])(\d+)([.)])\s/gu)].filter((m) => m[2] === kind).at(-1)?.[1];
-  if (num && Number(num) === own[kind] + 1 && Number(num) !== Number(listed) + 1) return {};
-  // Кілька змін із власним новим текстом підряд, а сам текст змін не вносить, — лапку просто загублено, а закривна далі зайва.
-  if (end.fresh > 1 && !text.split('\n').some((l) => saysChange(l.trim(), ''))) return {};
+  const lists = COMMAND.test(text); // «4. Договір змінюють так: пункт 1 викласти …» — перелік змін у самому тексті
+  if (!lists && num && Number(num) === own[kind] + 1 && Number(num) !== Number(listed) + 1) return {};
+  // Кілька змін із власним новим текстом підряд — лапку просто загублено, а закривна далі зайва.
+  if (!lists && end.fresh > 1) return {};
   return end.plain && !renumber && !NEXT_MARK.test(t) ? null : { until: end.at };
 }
 
@@ -2065,22 +2066,24 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     if (pending && OPEN_RE.test(trimmed[0])) {
       let body = trimmed;
       let j = li;
+      let seen = { depth: 1, to: 1 }; // лапки в body, полічені досі
+      // Заголовок нового блоку («2. У Порядку …, затвердженому зазначеною постановою:») — лапку загублено, далі не ковтаємо.
+      const stops = (k) => {
+        if (sinkStops(pending, lines[k].t) || BLOCK_HEAD.test(lines[k].t.trim())) return true;
+        if (seen.depth > 0) seen = { depth: quoteBalance(body, seen.depth, seen.to).depth, to: body.length };
+        const next = nextChangeAt(lines, k, body, seen.depth, marks);
+        if (next?.until != null) {
+          pending.endUnsure = true;
+          doubtTo = next.until;
+        }
+        return Boolean(next);
+      };
       if (!CLOSES_LINE.test(trimmed) || (trimmed.length === 1)) {
-        let seen = { depth: 1, to: 1 }; // лапки в body, полічені досі
-        // Заголовок нового блоку («2. У Порядку …, затвердженому зазначеною постановою:») — лапку загублено, далі не ковтаємо.
-        const stops = (k) => {
-          if (sinkStops(pending, lines[k].t) || BLOCK_HEAD.test(lines[k].t.trim())) return true;
-          if (seen.depth > 0) seen = { depth: quoteBalance(body, seen.depth, seen.to).depth, to: body.length };
-          const next = nextChangeAt(lines, k, body, seen.depth, marks);
-          if (next?.until != null) {
-            pending.endUnsure = true;
-            doubtTo = next.until;
-          }
-          return Boolean(next);
-        };
         while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
         if (j + 1 < lines.length && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
       }
+      // Рядок скінчився лапкою, але не тією, що закриває текст («… пункт 1 викласти в такій редакції: «1. …»;»): чи не його частина й далі.
+      if (!pending.endUnsure && j + 1 < lines.length && quoteBalance(body, 1, 1).depth > 0) stops(j + 1);
       pending.contentRaw.push(cutText(body.slice(1)));
       li = j;
       continue;
