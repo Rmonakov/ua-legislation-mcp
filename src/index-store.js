@@ -443,12 +443,16 @@ export class IndexStore {
     }
     // Орган і тема («бухгалтерський облік Мінфін»): орган зазвичай видавець, у назві акта його немає. Тож за неповного пошуку акт про цю тему — теж
     // відповідь (у missing — орган), лише нижче; інакше лишилися б самі «зміни до наказу Міністерства фінансів …», а сам акт зник би.
-    const isTopic = (part) => !part.organ && !(part.at === 0 && (kind || approvedKind));
+    // Тема з одного слова («нотаріат Мін'юст») — лише закони й акти, чия назва з неї починається: «Комісія МОЗ» не тягне всіх актів, де є слово «комісія».
+    const topics = parts.filter((part) => !part.organ && part.to !== 'питання' && !(part.at === 0 && (kind || approvedKind)));
     const organs = parts.filter((part) => part.organ);
-    const withTopic = byTopic && organs.length > 0 && !ASKS_CHANGES.test(q) && parts.filter(isTopic).length > 1;
+    const withTopic = byTopic && organs.length > 0 && !ASKS_CHANGES.test(q) && topics.length > 0;
     const topic = withTopic ? organs.reduce((text, { to }) => text.replace(normalizeForSearch(to), ' '), q) : '';
     const topicTokens = tokensOf(topic).slice(named).filter((t) => !/\d/.test(t) && !['закон', 'україни'].includes(t));
-    let topicForms = null;
+    const topicForms = withTopic ? formsOfPhrase(topicTokens.filter((t, i) => i || t !== 'про')) : [];
+    const startsWithTopic = (title) => topicForms.length > 0 && fits(title, skip(title, ['про']), topicForms); // акт саме про неї
+    /** Закон із цим словом (цілим: «ліки» — не «Республіки») або акт, чия назва з нього починається. */
+    const aboutOneTopic = (d, title) => startsWithTopic(title) || (d.types.includes(1) && !ABOUT_CHANGES.test(d.norm) && topicForms.length > 0 && inside(title, topicForms));
     /** Слова назви за порядком, між ними — не більше gap чужих. */
     const together = (title, fs, gap) => title.some((_, p) => {
       if (!fs[0]?.[title[p]]) return false;
@@ -516,6 +520,7 @@ export class IndexStore {
             else all = false;
           }
           if (!all) continue;
+          if (missing && topics.length === 1 && !aboutOneTopic(d, titleWords(k))) continue;
         }
         if (only && !only(d)) continue;
         let score = 0;
@@ -529,6 +534,7 @@ export class IndexStore {
           if (withTopic) score += 50 * missing.filter((part) => part.organ).length; // органу в назві немає — менша втрата, ніж слова теми
         } else {
           if (withTopic) score += 100 * parts.length;
+          if (withTopic && topics.some((part) => part.n === 1 && !inForm(k, part.at))) score -= 200; // тема — лише частина іншого слова
           for (let i = 0; i < wordTokens.length; i++) if (exact(d, i)) score += 3; // точна форма слова — трохи вище
         }
         const changes = ABOUT_CHANGES.test(d.norm);
@@ -552,9 +558,10 @@ export class IndexStore {
             // Слова підряд («України» в запиті є — у назві теж не рахуємо) — вище, ніж з іншими словами між ними.
             close = close || (inside(withUkraine ? title : this._titleTokens(k), phraseForms) ? 1 : 0.6 * closeness(title, phraseForms));
             if (withTopic) {
-              topicForms ??= formsOfPhrase(topicTokens.filter((t, i) => i || t !== 'про'));
+              score += 40 * close; // тема й орган поруч: «Комісія Міністерства …»
               close = Math.max(close, inside(title, topicForms) ? 1 : 0.6 * closeness(title, topicForms));
-              if (fits(title, skip(title, ['про']), topicForms)) score += 40; // назва починається з теми — акт саме про неї
+              if (!changes && d.types.includes(1)) score += 20; // закон про цю тему — вище за рішення про окремий випадок
+              if (startsWithTopic(title)) score += 40;
               if (missing && onlyAfter(title, topicForms, ['про'])) score += 80;
             }
             // Закон чи кодекс — ймовірніше те, що шукають. Між словами запиту в назві є інші («оренда державного та комунального майна») —
