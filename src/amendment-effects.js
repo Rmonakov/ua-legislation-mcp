@@ -60,7 +60,7 @@ export async function checkAmendmentEffects({
     // Посилання в самому акті: текст уже є, запитів до порталу немає.
     for (const h of internalHits(a.structure, e.targets)) h.target.hits.push(h);
     // Відносні («пункті 3 цього розділу») — окремо від доведених: лише привід перевірити.
-    e.relative = relativeHits(a.structure, e.targets);
+    e.relative = relativeHits(a.structure, e.targets).filter((h) => !h.target.hits.some((x) => x.where === h.where && x.snippet === h.snippet));
   }
 
   // Пов'язані акти за links.csv: спершу з кешу, далі чинні (новіші першими), ще не чинні; нечинні лише рахуємо.
@@ -433,10 +433,34 @@ export function internalHits(doc, targets) {
 
 const TYPE_BY_STEM = { підпункт: 'subpoint', пункт: 'point', абзац: 'subpara', стат: 'article', частин: 'para', підрозділ: 'subsection', розділ: 'section', глав: 'chapter', параграф: 'paragraph' };
 const NUMBERED = new Set(['point', 'subpoint', 'item']);
-const CONTAINER_SCAN = /(?<![\p{L}'’])(?:цього|цієї|цим|цією|цьому|цій|даного|даної|даним|даною)\s+(підпункт|пункт|стат|частин|підрозділ|розділ|глав|параграф)\p{L}*/giu;
-const NEIGHBOUR_SCAN = /(?<![\p{L}'’])(попередн|наступн)(\p{L}*)\s+(підпункт|пункт|абзац|стат|частин)\p{L}*/giu;
+const CONTAINER_SCAN = /(?<![\p{L}'’])(?:цього|цієї|цим|цією|цьому|цій|даного|даної|даним|даною)\s+(підпункт|пункт|стат(?=т|ей)|частин|підрозділ|розділ|глав|параграф)\p{L}*/giu;
+const NEIGHBOUR_SCAN = /(?<![\p{L}'’])(попередн|наступн)(\p{L}*)\s+(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*/giu;
+/** Решта переліку чи проміжку після першого номера: «абзацах другому - шостому підпункту 1», «пунктів 1, 2 та 3 частини першої». */
+const LIST_SEP = "\\s*(?:,|[-–—]|(?:та\\s*/\\s*або|і|й|та|або|чи)(?!\\p{L}))\\s*";
+const LIST_NUM = "(?:\\d+(?:[.-]\\d+)*(?!\\p{L})|(?:(?:двадцять|тридцять|сорок|п['’]ятдесят)\\s+)?(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|одинадцят|сороков|[\\p{L}'’]+(?:надцят|дцят|сят))(?:ому|ьому|ого|ього|ій|ої|ьої|им|ім|ою|ьою|ий|а|я|у|ю|і|их|іх|ими|іми)(?!\\p{L}))";
+const LIST_TAIL = new RegExp(`^(?:${LIST_SEP}${LIST_NUM})+`, 'iu');
+const LIST_WHOLE = new RegExp(`^(\\p{L}+)\\s+(${LIST_NUM}(?:${LIST_SEP}${LIST_NUM})*)$`, 'iu');
+const LIST_ITEM = new RegExp(`(${LIST_SEP})?(${LIST_NUM})`, 'giu');
 /** Перед «цього пункту» є назва елемента, але розібрати її не вдалося: «підпунктами, зазначеними вище, цього пункту». */
-const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
+const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
+
+/**
+ * Чи названо номер num у переліку «підпунктів 1 та/або 5», «абзацами десятим -дванадцятим», якого elementsBefore не розбирає.
+ * Поруч не самі номери («підпунктів, зазначених вище,») — не видно, про котрі елементи мова: null.
+ */
+function namedNumbers(near) {
+  const [, word, rest] = flatRef(near).match(LIST_WHOLE) || [];
+  if (!rest) return null;
+  const spans = [];
+  for (const [, sep, raw] of rest.matchAll(LIST_ITEM)) {
+    const num = normalizeNum(parseReference(`${word} ${raw}`).steps?.at(-1)?.num);
+    if (!num || /-/.test(num)) return null; // «1-3» чи «1³» — не вгадуємо
+    if (/[-–—]/.test(sep || '')) spans.at(-1)[1] = num;
+    else spans.push([num, num]);
+  }
+  const int = (s) => (/^\d+$/.test(s) ? Number(s) : NaN);
+  return (num) => spans.some(([a, b]) => num === a || num === b || (int(num) > int(a) && int(num) < int(b)));
+}
 
 /**
  * Відносні посилання в самому акті, яких internalHits не розбирає: «абзацом другим цього пункту», «частиною третьою цієї
@@ -465,24 +489,34 @@ export function relativeHits(doc, targets) {
   const put = (x, owner, start, end, ref) => {
     // Рядок самого виключеного чи викладеного наново елемента зникає разом із ним.
     if (x.t.kind !== 'renumber' && x.lines.has(lineAt(start))) return;
-    const key = `${x.t.eId}|${start}`;
+    // Той самий уривок двічі («пункту 3 цього розділу … пункту 3 цього розділу») — одне місце для людини.
+    const hit = { target: x.t, self: true, where: nodePathOf(owner), ref, snippet: snippet(text, start, end) };
+    const key = `${x.t.eId}|${hit.where}|${hit.snippet}`;
     if (seen.has(key)) return;
     seen.add(key);
-    hits.push({ target: x.t, self: true, where: nodePathOf(owner), ref, snippet: snippet(text, start, end) });
+    hits.push(hit);
   };
   const inside = (node) => list.filter((x) => x.t.eId !== node.eId && within(x.t.eId, node.eId));
   const at = (m) => {
     const line = lineAt(m.index);
     return meta.has(line) ? null : owners.get(line) || null;
   };
+  /** Ціль стоїть просто в одному з елементів, у яких стоїть і рядок. */
+  const beside = (owner) => {
+    const around = new Set(up(owner).map((y) => y.eId));
+    return (x) => around.has(x.parent);
+  };
+  /** Поруч із рядком є інший елемент із таким номером — «підпункт «а» цього пункту» про нього, а не про однойменний деінде. */
+  const closer = (owner, num) => up(owner).some((y) => y.children?.some((c) => NUMBERED.has(c.type) && normalizeNum(c.num) === num));
   const resolve = (refs, box, owner, start, end) => {
+    const near = beside(owner);
     for (const ref of refs) {
       const loc = locateScoped(doc, box, ref);
       // «підпунктом 1 цієї частини», а в розборі це пункт 1: вид названо інакше — збіг номера теж привід перевірити.
       const last = loc.found ? null : parseReference(ref).steps?.at(-1);
       const loose = last && NUMBERED.has(last.type);
       for (const x of inside(box)) {
-        if (loc.found ? loc.eId && within(loc.eId, x.t.eId) : loose && NUMBERED.has(x.node.type) && normalizeNum(last.num) === x.num) put(x, owner, start, end, ref);
+        if (loc.found ? loc.eId && within(loc.eId, x.t.eId) : loose && NUMBERED.has(x.node.type) && normalizeNum(last.num) === x.num && (near(x) || !closer(owner, x.num))) put(x, owner, start, end, ref);
       }
     }
   };
@@ -498,8 +532,10 @@ export function relativeHits(doc, targets) {
       if (inAmendment(text, el.start, end)) continue;
       if (box) resolve(el.refs, box, owner, el.start, end);
       else {
-        // Розбір не виділив цього пункту чи статті: збіг виду й номера — уже привід перевірити.
-        for (const x of list) {
+        // Розбір не виділив цього пункту чи статті: збіг виду й номера поруч (у тому самому елементі) — уже привід перевірити. Деінде — ні:
+        // «частиною першою цієї статті» в прикінцевих положеннях — здебільшого слова іншого закону, до якого вносять зміни; рядок у лапках — завжди.
+        if (/^\s*["“„«]/u.test(text.slice(text.lastIndexOf('\n', m.index) + 1, m.index))) continue;
+        for (const x of list.filter(beside(owner))) {
           const hit = el.refs.find((ref) => parseReference(ref).steps?.some((s) => named(x.node, s.type) && normalizeNum(s.num) === x.num));
           if (hit) put(x, owner, el.start, end, hit);
         }
@@ -510,15 +546,16 @@ export function relativeHits(doc, targets) {
     const near = text.slice(Math.max(from, m.index - 90), m.index).match(ELEMENT_NEAR);
     if (!near || !box || inAmendment(text, m.index, end)) continue;
     const want = TYPE_BY_STEM[near[1].toLowerCase()];
-    for (const x of inside(box)) if (named(x.node, want)) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
+    const said = namedNumbers(near[0]);
+    for (const x of inside(box)) if (named(x.node, want) && (!said || said(x.num))) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
   }
   // «відповідно до підпункту 2» усередині пункту, «частиною першою» усередині статті: у межах усього документа таких кілька.
   for (const m of text.matchAll(CHAIN_SCAN)) {
     const owner = at(m);
     if (!owner) continue;
     const end = m.index + m[0].length;
-    const rest = text.slice(end, end + 60);
-    if (NEXT_ELEM.test(rest) || NEXT_OTHER.test(rest)) continue;
+    const rest = text.slice(end, end + 160);
+    if ([rest, rest.replace(LIST_TAIL, '')].some((x) => NEXT_ELEM.test(x) || NEXT_OTHER.test(x))) continue;
     const boxes = up(owner);
     if (!boxes.some((x) => inside(x).length)) continue;
     const el = elementsBefore(text, end, { limit: Infinity });
