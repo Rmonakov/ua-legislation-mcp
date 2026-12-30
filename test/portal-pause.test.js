@@ -344,7 +344,7 @@ test('портал відмовив у самому переліку докум�
       assert.equal(links.isError, true);
       return [allText(links), allText(await s.call('check_references', { text: 'Закон № 1315-VII.' }))];
     };
-    const next = /Сервер знову проситиме цей перелік не раніше 12:30 \(за Києвом\)\./; // ~50 МБ після відмови — не частіше ніж раз на пів години
+    const next = /Сервер знову проситиме цей перелік не раніше 12:30 \(за Києвом\)\)\./; // ~50 МБ після відмови — не частіше ніж раз на пів години
     for (const t of await seen()) {
       assert.match(t, said);
       assert.match(t, next);
@@ -373,7 +373,16 @@ test('портал відмовив у самому переліку докум�
   const s = await connect(mk());
   fake.state.fail = { [LINKS]: [refuse('7200')] };
   const t = allText(await s.call('get_act_links', { nreg: '1315-18' }));
-  assert.match(t, /links\.csv \(Портал Ради тимчасово не віддає даних \(HTTP 429\)\. Портал просить зачекати щонайменше до 14:00 \(за Києвом\)\.\)/);
+  assert.match(t, /links\.csv \(Портал Ради тимчасово не віддає даних \(HTTP 429\)\. Портал просить зачекати щонайменше до 14:00 \(за Києвом\)\)\. Зв'язків не показано/);
+  await s.close();
+});
+
+test('get_act_links: картки портал не віддав — причина в дужках, без зайвої крапки', async () => {
+  setTime(kyiv('12:00'));
+  const s = await connect(mk());
+  fake.state.fail = { [CARD]: [refuse('1800')] };
+  const t = allText(await s.call('get_act_links', { nreg: '1315-18' }));
+  assert.ok(t.includes("Увага: кількість зв'язків з карткою акта не звірено (Портал Ради тимчасово не віддає даних (HTTP 429). Портал просить зачекати щонайменше до 12:30 (за Києвом)) — перелік може бути неповним."), t);
   await s.close();
 });
 
@@ -427,7 +436,7 @@ test('get_act_text: елемент є, а майбутньої редакції 
   fake.state.fail = { '/laws/show/1315-18/ed30000101.txt': [refuse()] };
   const r = await s.call('get_act_text', { nreg: '1315-18', element: 'стаття 1' });
   assert.notEqual(r.isError, true);
-  assert.match(r.content[0].text, /не вдалося перевірити \(Портал Ради тимчасово не віддає текстів актів \(HTTP 429\)/);
+  assert.match(r.content[0].text, /не вдалося перевірити \(Портал Ради тимчасово не віддає текстів актів \(HTTP 429\)\. [^\n]*понад пів години\)\. Не робіть висновку/);
   assert.equal(r.content.length, 2);
   assert.match(r.content[1].text, /^Асистентові: .*не повторюйте виклик раз за разом і не чекайте в циклі/);
   assert.doesNotMatch(allText(r), PROMISE);

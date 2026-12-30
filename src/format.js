@@ -20,6 +20,9 @@ export function statusLabel(code) {
   return STATUS_LABELS[n] ?? `Невідомий стан (${code})`;
 }
 
+/** Повідомлення (одне чи кілька речень) у дужках посеред іншого речення: без крапки в кінці — її ставлять після дужки. */
+export const inBrackets = (message) => `(${String(message).replace(/\.$/, '')})`;
+
 /** 20250828 → 28.08.2025 */
 export function fmtDate(ymd) {
   const s = String(ymd ?? '').trim();

@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { SITE_BASE, VERSION } from './config.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, nextTry, refusalsLine, saysRefused } from './portal-pause.js';
-import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
+import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, inBrackets, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
@@ -93,6 +93,9 @@ function loadError({ lastError: err, retryAt }) {
   if (err?.pause) return earlierRefusal(err.pause, retryAt);
   return err && err.kind !== 'daily_limit' && retryAt > Date.now() ? `${err.message} ${nextTry(retryAt)}` : err?.message;
 }
+
+/** Те саме в дужках після слів «перелік недоступний»; '' — помилки не було. */
+const loadNote = (store) => (store.lastError ? ` ${inBrackets(loadError(store))}` : '');
 
 /** Нагадування асистентові, коли у відповіді чогось бракує через відмову порталу (429), — окремим блоком: сам звіт людина отримує без нього. */
 const refusedNote = (text) => (saysRefused(text) ? [{ type: 'text', text: REFUSAL_ASSISTANT }] : []);
@@ -393,7 +396,7 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
       out.push(`  Повністю: get_act_text з edition=${e.date} і element=${r.eId}; офіційний текст: ${siteLink(nreg, String(e.date))}`);
     } catch (err) {
       stop ||= stopOf(err);
-      out.push(`• ${label}: не вдалося перевірити (${err?.message || err}). Не робіть висновку щодо цієї редакції без перевірки.`);
+      out.push(`• ${label}: не вдалося перевірити ${inBrackets(err?.message || err)}. Не робіть висновку щодо цієї редакції без перевірки.`);
     }
   }
   if (editions.length > list.length) out.push(`Ще майбутніх редакцій: ${editions.length - list.length} — не перевірено; дивіться get_act_card.`);
@@ -585,7 +588,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
         if (r.found.candidates.length) return ok([note, 'Можливі збіги:', ...r.found.candidates.map((c) => `${c.nreg} — ${c.title}`)].join('\n'));
         // «За хвилину» — лише поки перелік справді завантажується: після невдачі сервер не проситиме його ще пів години.
-        if (r.state !== 'building') return ok(`${note}\nНічого не знайдено, але це не означає, що акта немає: повного пошуку зараз немає${index.lastError ? ` (${loadError(index)})` : ''}.`);
+        if (r.state !== 'building') return ok(`${note}\nНічого не знайдено, але це не означає, що акта немає: повного пошуку зараз немає${loadNote(index)}.`);
         return ok(`${note}\nНічого не знайдено. Спробуйте ще раз за хвилину — тоді спрацює повний пошук.`);
       } catch (err) {
         return fail(err);
@@ -657,11 +660,10 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const [idxState, linkState] = await Promise.all([index.ensure(), linkStore.ensure()]);
         if (linkState !== 'ready') {
           if (linkState === 'building') return ok("Набір зв'язків links.csv ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.");
-          const why = linkStore.lastError ? ` (${loadError(linkStore)})` : '';
-          return { ...ok(`Не вдалося отримати офіційний набір зв'язків links.csv${why}. Зв'язків не показано — не робіть висновків про зміни акта без них; перевірте картку (get_act_card).${linkStore.lastError?.pause ? ` Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}` : ''}`), isError: true };
+          return { ...ok(`Не вдалося отримати офіційний набір зв'язків links.csv${loadNote(linkStore)}. Зв'язків не показано — не робіть висновків про зміни акта без них; перевірте картку (get_act_card).${linkStore.lastError?.pause ? ` Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}` : ''}`), isError: true };
         }
         if (idxState === 'unavailable') {
-          return { ...ok(`Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Зв'язків не показано — не робіть висновків про зміни акта без них. Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}`), isError: true };
+          return { ...ok(`Перелік документів бази недоступний${loadNote(index)}. Зв'язків не показано — не робіть висновків про зміни акта без них. Сторінка акта на офіційному сайті: ${siteLink(ref.nreg)}`), isError: true };
         }
         if (idxState !== 'ready') return ok('Локальний перелік документів ще завантажується з порталу. Повторіть цей виклик за хвилину з тими самими параметрами.');
 
@@ -702,7 +704,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           `Джерело зв'язків: офіційний набір links.csv порталу відкритих даних ВРУ${dataDate ? ` (оновлено ${dataDate.toISOString().slice(0, 10)})` : ''}; назви відношень — довідник vidnosh.`,
         ];
         if (!vidnosh) out.push('Увага: довідник видів відношень (vidnosh) недоступний — замість назв показано коди.');
-        if (cardError) out.push(`Увага: кількість зв'язків з карткою акта не звірено (${cardError.message}) — перелік може бути неповним.`);
+        if (cardError) out.push(`Увага: кількість зв'язків з карткою акта не звірено ${inBrackets(cardError.message)} — перелік може бути неповним.`);
         else if (card && !counts) out.push("Увага: у картці акта немає лічильників зв'язків — кількість не звірено, перелік може бути неповним.");
         out.push('---');
         if (!groups.length) {
@@ -933,7 +935,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього проєкт перевірити не можна.`,
+              : `Перелік документів бази недоступний${loadNote(index)}. Без нього проєкт перевірити не можна.`,
           );
         }
         const dicts = await client.getDicts();
@@ -990,7 +992,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього посилання перевірити не можна.`,
+              : `Перелік документів бази недоступний${loadNote(index)}. Без нього посилання перевірити не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
@@ -1047,7 +1049,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього зміни перевірити не можна.`,
+              : `Перелік документів бази недоступний${loadNote(index)}. Без нього зміни перевірити не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
@@ -1100,7 +1102,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього наслідки змін перевірити не можна.`,
+              : `Перелік документів бази недоступний${loadNote(index)}. Без нього наслідки змін перевірити не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
@@ -1153,7 +1155,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           return ok(
             state === 'building'
               ? 'Перелік документів бази ще завантажується (~50 МБ, до кількох хвилин). Без нього змінювані акти не можна визначити однозначно — повторіть виклик трохи згодом.'
-              : `Перелік документів бази недоступний${index.lastError ? ` (${loadError(index)})` : ''}. Без нього таблицю скласти не можна.`,
+              : `Перелік документів бази недоступний${loadNote(index)}. Без нього таблицю скласти не можна.`,
           );
         }
         const { dicts, budgetMs } = await dictsInBudget(client);
