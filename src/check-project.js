@@ -4,7 +4,7 @@
 // Правило 8: те, що прочитають у «Без зауважень», удруге не перевіряють, тож кожен сумнів — у «Перевірити самостійно».
 
 import { findWords } from './amendments.js';
-import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, relativeHits, twinNote } from './amendment-effects.js';
+import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, twinNote } from './amendment-effects.js';
 import { checkAmendments, reportView as amendmentsView } from './check-amendments.js';
 import { checkReferences, coverageOf, resolveMention, reportView as referencesView } from './check-references.js';
 import { fmtDate, siteLink } from './format.js';
@@ -84,7 +84,7 @@ export const REPORT_FIELDS = {
   tableView: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»' },
   effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', stopKind: '«ліміт порталу»', limits: '—' },
   effectsView: {
-    date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', limits: '—', copies: 'перший рядок і позначки «за збереженою копією»',
+    date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', relativeHits: '«схоже, посилається»', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', limits: '—', copies: 'перший рядок і позначки «за збереженою копією»',
   },
   effectAct: {
     nreg: '—', title: '—', status: '—', edition: '«За якими текстами перевірено»', link: '—', notChecked: '«Не перевірено»', targets: 'посилання на елементи', linked: '«Посилання з інших актів»', complete: '«без зауважень» лише коли так', copy: 'позначки «за збереженою копією»',
@@ -1105,11 +1105,10 @@ export function projectView(res) {
   }
 
   // ── Відносні посилання («абзацом другим цього пункту») ──
-  // check_amendment_effects їх не розбирає. Знайдене — привід перевірити, а не доведена помилка.
+  // Знайдене (relativeHits) — привід перевірити, а не доведена помилка.
   const relative = new Map(); // n → [{t, h}]
   for (const e of eff.acts) {
-    if (!e.targets?.length || !e.a?.structure) continue;
-    for (const h of relativeHits(e.a.structure, e.targets)) {
+    for (const h of e.relative || []) {
       const t = targetOf(e.nreg, h.target.eId);
       if (!t || !byN.has(t.instruction)) continue;
       if (!relative.has(t.instruction)) relative.set(t.instruction, []);

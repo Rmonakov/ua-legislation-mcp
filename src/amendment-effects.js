@@ -59,6 +59,8 @@ export async function checkAmendmentEffects({
     if (!e.targets.length) continue;
     // Посилання в самому акті: текст уже є, запитів до порталу немає.
     for (const h of internalHits(a.structure, e.targets)) h.target.hits.push(h);
+    // Відносні («пункті 3 цього розділу») — окремо від доведених: лише привід перевірити.
+    e.relative = relativeHits(a.structure, e.targets);
   }
 
   // Пов'язані акти за links.csv: спершу з кешу, далі чинні (новіші першими), ще не чинні; нечинні лише рахуємо.
@@ -381,7 +383,7 @@ const NEXT_OTHER = /^\s*(?:цього|цієї|цим|цією|цьому|цій
 /**
  * Посилання в самому змінюваному акті: «пунктом 5 цього Порядку», «пункту 5 Порядку, затвердженого цією постановою» і
  * «відповідно до пункту 5» без назви документа (тоді — у межах того самого затвердженого документа). Відносні посилання
- * («абзацом другим цього пункту», «частиною першою цієї статті») не розбираються.
+ * («абзацом другим цього пункту», «частиною першою цієї статті») шукає relativeHits.
  */
 export function internalHits(doc, targets) {
   const text = doc.lines.map((l) => l.text).join('\n');
@@ -438,8 +440,9 @@ const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|с
 
 /**
  * Відносні посилання в самому акті, яких internalHits не розбирає: «абзацом другим цього пункту», «частиною третьою цієї
- * статті», «підпункту 2» без назви пункту, «попереднього абзацу». Лише для check_project: такий збіг — привід перевірити, а не
- * доведена помилка. Посилання, що зникає чи переміщується разом зі змінюваним елементом («цього пункту» в самому пункті), не рахуємо.
+ * статті», «підпункту 2» без назви пункту, «попереднього абзацу». Такий збіг — привід перевірити, а не доведена помилка, тож у відповіді
+ * він окремо від hits (e.relative; його ж бере check_project). Посилання, що зникає чи переміщується разом зі змінюваним елементом
+ * («цього пункту» в самому пункті), не рахуємо.
  */
 export function relativeHits(doc, targets) {
   const list = targets.filter((t) => t.eId).map((t) => {
@@ -632,6 +635,8 @@ export function effectsView(res) {
         snippet: h.snippet,
         ...(h.twin && { twin: true }),
       })),
+      // Можливі відносні посилання в самому акті — привід перевірити, а не доведені: до hits не входять.
+      relative: (e.relative || []).filter((h) => h.target === t).map((h) => ({ nreg: e.nreg, edition: e.edition, link: siteLink(e.nreg, e.edition), where: h.where || null, snippet: h.snippet })),
     }));
     const linked = l
       ? {
@@ -686,6 +691,7 @@ export function effectsView(res) {
     targets: all.length,
     hits: hits.length,
     selfHits: hits.filter((h) => h.self).length,
+    relativeHits: all.reduce((n, t) => n + t.relative.length, 0),
     acts,
     instructions: res.rep.results.length,
     notChecked: res.rep.results.filter((x) => x.r.status === 'not_checked').length,
@@ -720,6 +726,8 @@ function unverifiedNote(v) {
 /** Посилання лише за назвою, а законів із нею кілька (#229): чи на змінюваний воно, з тексту не видно. */
 export const twinNote = (h) => (h.twin ? ' (законів із такою назвою кілька — перевірте, чи про цей закон мова)' : '');
 const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»${twinNote(h)}`;
+/** «пункт 5 ВИКЛЮЧАЄТЬСЯ (зміна № 1, рядок 2)». */
+const changeHead = (t) => `${t.element} ${t.kind === 'renumber' ? `СТАЄ: ${t.newLabel}` : KIND_TEXT[t.kind].head} (зміна № ${t.instruction}, рядок ${t.line})`;
 
 /** stopKind — вид зупинки з checkAmendmentEffects (у effectsView його немає): від нього залежить порада в рядку «після зупинки». */
 export function effectsText(v, { stopKind = null } = {}) {
@@ -746,7 +754,7 @@ export function effectsText(v, { stopKind = null } = {}) {
   const counts = v.acts.flatMap((a) => a.targets).reduce((s, t) => ({ ...s, [t.kind]: (s[t.kind] || 0) + 1 }), {});
   const sev = (counts.delete || 0) + (counts.renumber || 0);
   out.push('', `Підсумок: виключаються чи перенумеровуються елементів — ${sev}; викладаються в новій редакції — ${counts.restate || 0}.`);
-  out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).`);
+  out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).${v.relativeHits ? ` Крім того, можливих відносних посилань у самому акті — ${v.relativeHits}: перевірте їх (нижче).` : ''}`);
   for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a, v.copies)}`);
   out.push(...annexedNote, ...unverifiedNote(v));
 
@@ -757,9 +765,7 @@ export function effectsText(v, { stopKind = null } = {}) {
     for (const t of a.targets) {
       if (!t.hits.length) continue;
       k++;
-      const kt = KIND_TEXT[t.kind];
-      const what = t.kind === 'renumber' ? `${t.element} СТАЄ: ${t.newLabel}` : `${t.element} ${kt.head}`;
-      out.push(`${k}. ${what} (зміна № ${t.instruction}, рядок ${t.line}) — ${kt.tail}:`);
+      out.push(`${k}. ${changeHead(t)} — ${KIND_TEXT[t.kind].tail}:`);
       const byAct = new Map();
       for (const h of t.hits) {
         const key = h.self ? '' : h.nreg;
@@ -776,7 +782,12 @@ export function effectsText(v, { stopKind = null } = {}) {
         for (const h of hs) out.push(`     ${hitLine(h)}${t.kind === 'renumber' ? ` → після змін: ${t.newLabel}` : ''}`);
       }
     }
-    const none = a.targets.filter((t) => !t.hits.length);
+    const related = a.targets.filter((t) => t.relative.length);
+    if (related.length) {
+      out.push('Можливі відносні посилання в самому акті, як-от «у пункті 3 цього розділу» чи «попередній пункт» (не доведено, що вони саме про ці елементи — перевірте):');
+      for (const t of related) out.push(`• ${changeHead(t)}:`, ...t.relative.map((h) => `   • ${hitLine(h)}`));
+    }
+    const none = a.targets.filter((t) => !t.hits.length && !t.relative.length);
     if (none.length) {
       const list = shortList(none);
       const n = a.linked?.reviewed.length ?? 0;
@@ -795,7 +806,8 @@ export function effectsText(v, { stopKind = null } = {}) {
   out.push(
     '',
     'Сервер шукає згадки з назвою чи реквізитами змінюваного акта, а в самому акті — «цього Порядку (Закону …)» і посилання без назви документа.',
-    'Згадки, записані інакше (наприклад, «зазначеного Порядку» далеко від назви, «цього пункту», «цієї статті»), можуть лишитися непоміченими. Посилання в інструкціях змін («… виключити», «… викласти») не враховуються.',
+    'Відносні посилання в самому акті («пункті 3 цього розділу», «попередній пункт») сервер показує окремо, як привід перевірити, і може помітити не всі.',
+    'Згадки, записані інакше (наприклад, «зазначеного Порядку» далеко від назви), можуть лишитися непоміченими. Посилання в інструкціях змін («… виключити», «… викласти») не враховуються.',
     'Враховано лише зміни, які сервер зміг застосувати; виклад усього акта чи документа в новій редакції тут не аналізується — перевірте вручну.',
   );
   return out.join('\n');
