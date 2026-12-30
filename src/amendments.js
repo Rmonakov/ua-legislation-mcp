@@ -2023,6 +2023,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
 
   // Номери останньої зміни («2)») і останнього блоку («3.») — щоб упізнати наступну (nextChangeAt).
   const marks = {};
+  let itemFrom = 0; // номер першої зміни під останнім «1)» чи «а)», якщо це зміна, а не заголовок
   // Доки (місце в text) рядки можуть бути частиною нового тексту вище: лапку закрито аж там. spot — де зараз розбір.
   let doubtTo = -1;
   let spot = 0;
@@ -2300,6 +2301,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       const mark = itemMark || letterMark;
       spot = clauseAt;
       for (const m of [blockMark, itemMark]) if (m) marks[m === blockMark ? '.' : ')'] = Number.parseInt(m[0], 10);
+      if (blockMark || mark) itemFrom = isHeader(c) ? 0 : out.length + 1;
       if (blockMark) {
         level = 0;
         column = null;
@@ -2682,6 +2684,18 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       // Для «доповнити … такого змісту» — нижче, коли видно, який елемент доповнюють.
       const inserting = /^доповнити\s/iu.test(rest) && /такого\s+змісту/iu.test(rest);
       if (!inserting && underUnread(targets)) continue;
+      // «3) пункт 3 викласти …: «…»; / слова … замінити …» під «У розділі III:»: під тим самим «3)» уже названо пункт. Чи зміна в ньому, чи в
+      // усьому розділі, не видно — не вгадуємо.
+      const above = scope.length && !mark && !blockMark && itemFrom && (!targetText || onlyPara) ? out.findLast((x) => x.n >= itemFrom && x.target?.length) : null;
+      const step = above && !['delete_element', 'renumber'].includes(above.op) && above.target?.length > scope.length
+        && pathKey(above.target.slice(0, scope.length)) === pathKey(scope) ? above.target[scope.length] : null;
+      // type — який елемент вставляють: новий пункт стоїть поруч із названим, а підпункт, абзац чи речення можуть бути в ньому.
+      const placeHidden = (type) => {
+        if (!step || !(RANK[step.type] >= RANK.paragraph && RANK[step.type] < RANK.subpara) || (type && type !== 'sentence' && !(RANK[type] > RANK[step.type]))) return false;
+        fail('unrecognized', `не видно, де ця зміна: під тим самим номером вище названо ${toRef(above.target)}, а в самій зміні елемента не названо — допишіть його чи перевірте вручну`);
+        return true;
+      };
+      if (!inserting && placeHidden(null)) continue;
       if (onlyPara && withoutHost(onlyPara[0].num)) continue;
       // Елемент переліку з цифрою, яку PDF переніс із надрядкового номера («пункті 7 частини 1 другої статті 40»):
       // лише він — «не розпізнано», решта переліку перевіряється.
@@ -2730,6 +2744,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
             continue;
           }
         }
+        if (!targetText && !r.parent.length && !r.parentBare && !r.wholeAct && !(r.after?.length > 1) && placeHidden(r.type)) continue;
         const rank = RANK[r.type];
         const newStep = { type: r.type, num: r.nums[0] };
         if (r.type === 'sentence') {
