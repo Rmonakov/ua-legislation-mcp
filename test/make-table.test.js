@@ -675,7 +675,7 @@ test('добовий ліміт, квота ключа, 403: причина є, 
   }
 });
 
-test('на один акт не вистачило часу, на іншому портал відмовив (403): порада викликати ще раз — лише про перший', async () => {
+test('на один акт не вистачило часу, а на наступному портал відмовив (403): викликати ще раз не радимо, причина в обох — відмова', async () => {
   const REG = '376-2001-п';
   const text = `${TWO_LAWS}\n3. У Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженому постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376:\n1) пункт 10 виключити.`;
   // Перший акт беремо завжди; на картку й текст другого часу вже немає, а на один лише текст третього — ще є.
@@ -687,10 +687,11 @@ test('на один акт не вистачило часу, на іншому �
     return check(o);
   };
   const table = await run(async (o) => tableReportText(tableReportView(await makeComparisonTable(o))));
-  assert.ok(table.includes(`\nЧастину актів (2939-17) не опрацьовано ${TIME} make_comparison_table ${CACHED}\n`), table);
   assert.deepEqual(under(table, MADE), [FIRST_LINE]);
-  assert.equal(under(table, UNREAD).length, 1, table);
+  assert.ok(table.includes('\n• 2939-17 — Про доступ до публічної інформації; не перевірено: Портал повернув 403 (доступ заборонено)\n'), table);
+  assert.equal(under(table, UNREAD).length, 3, table);
+  assert.doesNotMatch(table, /ще раз|в цьому виклику/);
   const amendments = await run(async (o) => amendmentsText(reportView(await checkAmendments(o))));
-  assert.ok(amendments.includes(`\nЧастину актів (2939-17) не перевірено ${TIME} check_amendments ${CACHED}\n`), amendments);
-  assert.match(amendments, /; не перевірено в цьому виклику: 2\.\n/);
+  assert.doesNotMatch(amendments, /ще раз|в цьому виклику/);
+  assert.match(amendments, /; не перевірено: 2\.\n/);
 });
