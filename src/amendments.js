@@ -2313,8 +2313,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       }
       let body = c.replace(/[\s.;,]+$/u, '');
       // «у графі «…»:», і з номером блоку: «1. У графі «Строк виконання»:» (#131) — як «1. У пункті 3:»: акт блоку той самий.
+      // «у графі «…» цифри «…» замінити словами:» — уже зміна, а не заголовок: інакше вона зникла б зі звіту (#272).
       const colHead = blockMark ? c.slice(blockMark[0].length) : c;
-      if (/:\s*$/.test(c) && !open && /^(?:у|в)\s+граф(?:і|ах)\s/iu.test(colHead)) {
+      if (isHeader(c) && /^(?:у|в)\s+граф(?:і|ах)\s/iu.test(colHead)) {
         column = colHead.replace(/:\s*$/, '').replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`);
         if (blockMark) sub = null;
         pending = null;
