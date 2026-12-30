@@ -279,7 +279,8 @@ test('check_amendments: заголовок документа змін досл�
 // ─── Задача 130: рядки змін, яких розбір не показав, — «не розібрано», а не мовчки ─────────────────────────────
 
 const REGISTER_ACT = 'Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженого постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376';
-// Рядки 6 і 8 — зміни без номера після нової редакції в лапках; 9 і 11 — «визнати таким, що втратив чинність»; 10 — «вилучити».
+// Рядки 6 і 8 — зміни без номера після нової редакції в лапках: з #272 їх розібрано (раніше — «не розібрано»); 9 і 11 — «визнати таким,
+// що втратив чинність»; 10 — «вилучити».
 const UNPARSED = [
   `1. Внести до ${REGISTER_ACT}, такі зміни:`,
   '1) у пункті 6 слова «закони Республіки» виключити;',
@@ -293,9 +294,9 @@ const UNPARSED = [
   '4) вилучити пункт 11.',
   `2. Визнати таким, що втратив чинність, пункт 12 ${REGISTER_ACT}.`,
 ];
-const UNPARSED_LINES = [6, 8, 9, 10, 11];
+const UNPARSED_LINES = [9, 10, 11];
 
-test('check_amendments: «визнати таким, що втратив чинність», «вилучити», зміна без номера після нової редакції — «не розібрано» з номером рядка', async () => {
+test('check_amendments: «визнати таким, що втратив чинність», «вилучити» — «не розібрано» з номером рядка; зміну без номера після нової редакції розібрано', async () => {
   const v = reportView(await checkAmendments({ text: UNPARSED.join('\n'), client: stubClient(), index: makeIndex(), dicts: DICTS }));
   const said = v.unrecognized.filter((x) => UNPARSED_LINES.includes(x.line));
   assert.deepEqual(said.map((x) => x.line), UNPARSED_LINES);
@@ -305,13 +306,13 @@ test('check_amendments: «визнати таким, що втратив чин�
     assert.equal(x.nreg, null);
   }
   assert.match(said.find((x) => x.line === 9).problems[0], /визнати таким, що втратив чинність/u);
-  assert.match(said.find((x) => x.line === 6).instruction, /^пункт 5 викласти в такій редакції/u);
-  // Розібрані зміни — як і були; нерозібрані рахуються в підсумку.
-  assert.deepEqual(v.items.map((x) => x.line), [2, 3]);
-  assert.equal(v.total, 2 + UNPARSED_LINES.length);
+  // Зміни без номера після нової редакції в лапках — кожна до свого пункту; нерозібрані рахуються в підсумку.
+  assert.deepEqual(v.items.map((x) => [x.line, x.eId]), [[2, 'att_1__point_6'], [3, 'att_1__point_4'], [6, 'att_1__point_5'], [8, 'att_1__point_9']]);
+  assert.match(v.items[2].instruction, /^пункт 5 викласти в такій редакції/u);
+  assert.equal(v.total, 4 + UNPARSED_LINES.length);
   assert.equal(v.unrecognizedCount, UNPARSED_LINES.length);
   const t = reportText(v);
-  assert.match(t, /не розпізнано або не перевіряється автоматично: 5\./u);
+  assert.match(t, /не розпізнано або не перевіряється автоматично: 3\./u);
   const manual = t.split('Не розпізнано або не перевіряється автоматично (перевірте вручну):')[1] || '';
   for (const line of UNPARSED_LINES) assert.match(manual, new RegExp(`• рядок ${line} — \\S`, 'u'), `рядок ${line}\n${t}`);
   assert.doesNotMatch(t, /У тексті не знайдено інструкцій змін/u);
@@ -509,4 +510,42 @@ test('check_amendments: без перенумерації задовгий ел�
   assert.ok(first.element.length > 90);
   const el = lineOf(reportText(v), '| 1 | 2 |').split(' | ')[3].replace(/ \(att_1__point_17\)$/u, '');
   assert.equal(el, `${first.element.slice(0, 89)}…`);
+});
+
+// ─── «Не перевірено: немає тексту акта» — окремо від «не розпізнано» (#272) ───
+
+test('тексту акта не отримано — «не перевірено: немає тексту акта», а не «не розпізнано»', async () => {
+  const PLAN = '1. У Плані вигаданих заходів, затвердженому постановою Кабінету Міністрів України від 1 березня 2001 р. № 376:';
+  const text = [PLAN, '1) пункт 2 виключити;', '2) пункт 3 виключити;', '3) пункт 4 переставити.',
+    '2. У Порядку вигаданого обліку, затвердженому постановою Кабінету Міністрів України від 7 липня 2003 р. № 90909:', '1) пункт 5 виключити.'].join('\n');
+  const v = reportView(await checkAmendments({ text, client: stubClient(), index: makeIndex(), dicts: DICTS, date: '20020101' }));
+  assert.deepEqual([v.total, v.ok, v.unrecognizedCount, v.notChecked], [4, 0, 2, 2], JSON.stringify(v.unrecognized));
+  // У переліку для програм — усі, яких не звірено; ті, яким бракує тексту, позначено.
+  assert.deepEqual(v.unrecognized.map((x) => [x.line, Boolean(x.noText), x.label]), [
+    [2, true, 'не перевірено: немає тексту акта'], [3, true, 'не перевірено: немає тексту акта'], [4, false, 'не розпізнано'], [6, false, 'не розпізнано'],
+  ]);
+  const t = reportText(v);
+  assert.match(t, /не розпізнано або не перевіряється автоматично: 2; не перевірено, бо немає тексту акта: 2\.\n/);
+  const block = (head) => t.split(`${head}\n`)[1]?.split('\n\n')[0].split('\n') ?? [];
+  const noText = block('Не перевірено, бо немає тексту акта (зміни прочитано, а звірити їх немає з чим — перевірте вручну):');
+  assert.deepEqual(noText.map((x) => x.replace(/@\d+/, '')), [
+    '• рядок 2 — пункт 2 виключити: не вдалося перевірити: немає тексту 376-2001-п', '• рядок 3 — пункт 3 виключити: не вдалося перевірити: немає тексту 376-2001-п',
+  ], t);
+  // Зміна, якої не прочитано, лишається «не розпізнано» — зі своєю причиною; акт не визначено — теж.
+  const manual = block('Не розпізнано або не перевіряється автоматично (перевірте вручну):');
+  assert.match(manual[0], /^• рядок 4 — пункт 4 переставити: вид зміни не розпізнано/, t);
+  assert.match(manual[1], /^• рядок 6 — пункт 5 виключити: акт не визначено: /, t);
+});
+
+test('текст затвердженого документа в базі Ради не наведено (подано окремим файлом) — теж «немає тексту», а не «не розпізнано»', async () => {
+  const client = stubClient();
+  const getText = client.getText;
+  const act = ['КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'від 23 квітня 2001 р. № 376', 'Київ', 'Про вигаданий облік', 'Кабінет Міністрів України постановляє:', '1. Затвердити Типовий договір вигаданого обліку, що додається.',
+    'ЗАТВЕРДЖЕНО', 'постановою Кабінету Міністрів України', 'від 23 квітня 2001 р. № 376', 'ТИПОВИЙ ДОГОВІР', 'вигаданого обліку'].join('\n');
+  client.getText = async (n, ed) => (n === '376-2001-п' ? { text: act, edition: ed } : getText(n, ed));
+  const text = ['1. У Типовому договорі вигаданого обліку, затвердженому постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376:', '1) пункт 5 виключити.'].join('\n');
+  const v = reportView(await checkAmendments({ text, client, index: makeIndex(), dicts: DICTS }));
+  assert.deepEqual([v.total, v.unrecognizedCount, v.notChecked], [1, 0, 1], JSON.stringify(v.unrecognized));
+  assert.match(v.unrecognized[0].problems[0], /у базі Ради не наведено/);
+  assert.match(reportText(v), /не розпізнано або не перевіряється автоматично: 0; не перевірено, бо немає тексту акта: 1\./);
 });
