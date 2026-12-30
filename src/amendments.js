@@ -1728,6 +1728,36 @@ function joinRequisites(text) {
   });
 }
 
+// Слово, без якого зміни не буває: дієслово зміни в будь-якій формі, інфінітив узагалі («подати», «об'єднати»), «позицію», «після слів».
+const CHANGE_SAID = /(?<!\p{L})(?:доповн|викла[сд]|виключ|замін|вилуч|скас|визна(?:ти|н|ч)|перестав|перенес|перемі(?:ст|щ)|перенум|нумер|[ув]важ|дода(?:ти|но|є|ю)|змін(?:ити|ено|ю)|внес|внос|викресл|об.?єдн|поділ|відмін|чита(?:ти|є)|виправ|уточн|зазнач(?:ити|ено)|пода(?:ти|но)|позиці|після\s+(?:сл|цифр|знак)|\p{L}{2,}(?:ити|іти|їти|яти|ути|сти)(?:ся|сь)?(?!\p{L}))/iu;
+// «Слова «…» словами «…»» без дієслова; «у пункті 5 …» — місце зміни, хоч самої зміни не прочитано.
+const WORDS_SAID = /(?<!\p{L})(?:слов|цифр|знак|символ|літер|числ)\p{L}*\s*[:,]?\s*[«“„"”]/iu;
+const PLACE_SAID = /^(?:у|в|до|після|перед|з|із|по)\s/iu;
+
+/**
+ * Рядок, який розбір узяв за ознакою «починається з назви елемента» чи «є слово «слова»», а зміною він не є (#272): «Розділ 5. …»,
+ * рядок таблиці «пункт 3 Порядку … / Високий», «абзацу другого пункту 2 змін, …, який набирає чинності …». Слова зміни немає ні в ньому,
+ * ні на початку наступного рядка (розрив із PDF), і місця зміни він не називає. Сумнів — рядок лишається «не розпізнано» (правило 8).
+ */
+function notChange(x, srcLines) {
+  if (x.status !== 'unrecognized' || x.op || x.annexed || x.renumberUnread) return false;
+  const src = String(srcLines[x.line - 1] ?? '');
+  const next = srcLines.slice(x.line, x.line + 3).find((l) => String(l).trim()) ?? '';
+  const said = `${x.raw}\n${src}`;
+  return !CHANGE_SAID.test(said) && !WORDS_SAID.test(said) && !PLACE_SAID.test(x.raw) && !/:\s*$/u.test(x.raw)
+    && !(/^\s*\p{Ll}/u.test(next) && CHANGE_SAID.test(next));
+}
+
+/** Прибирає такі рядки й нумерує решту наново; рядок, який змінив би щось із погляду missedChanges, той назве сам (missedNotes — після цього). */
+function dropNotChanges(out, srcLines) {
+  const left = out.filter((x) => !notChange(x, srcLines));
+  if (left.length === out.length) return;
+  const renum = new Map(left.map((x, i) => [x.n, i + 1]));
+  left.forEach((x, i) => (x.n = i + 1));
+  for (const r of left.flatMap((x) => [x.renumber, x.renumberUnread])) if (r?.after != null) r.after = renum.get(r.after) ?? null;
+  out.splice(0, out.length, ...left);
+}
+
 const MISSED_REASON = 'сервер таких змін не розбирає («вилучити», «скасувати», «визнати таким, що втратив чинність» тощо), тож чи є цей елемент або акт і чи посилаються на нього інші норми, не перевірено';
 const MISSED_BLOCK_REASON = 'схоже на зміну, але сервер її не розібрав, тож чи можна її внести і чи посилаються на цей елемент інші норми, не перевірено';
 
@@ -2803,6 +2833,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     if (digits.length) ins.supDigits = digits;
   }
   annexedNotes(out, srcLines, { codes, docAct });
+  dropNotChanges(out, srcLines);
   if (missed) missedNotes(out, src);
   return { instructions: out, docAct: actView(docAct) };
 }
