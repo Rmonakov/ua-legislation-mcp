@@ -1,7 +1,7 @@
 // #272: найчастіші формулювання змін, яких сервер раніше не читав. Без мережі. Усі акти й тексти вигадані.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyAll, parseInstructions } from '../src/amendments.js';
+import { applyAll, parseInstructions, sentenceSpans } from '../src/amendments.js';
 import { parseStructure } from '../src/structure.js';
 
 const parsed = (text) => parseInstructions(text, { missed: true }).instructions;
@@ -1008,4 +1008,14 @@ test('«… замінивши у графі «Строк» цифри «40» с
   // Справжній заголовок графи — як раніше: зміни під ним у звіті, сам він — ні.
   const rs = parsed([`Внести до ${OF_ACT} такі зміни:`, 'у графі «Строк»:', '1) у пункті 3 цифри «40» замінити цифрами «50»;', '2) у пункті 4 цифри «40» замінити цифрами «60».'].join('\n'));
   assert.deepEqual(rs.map((x) => [x.line, x.status, x.column]), [[3, 'parsed', 'у графі «Строк»'], [4, 'parsed', 'у графі «Строк»']], JSON.stringify(rs));
+});
+
+test('«у мм. Києві та Севастополі»: крапка після скорочення не закінчує речення, тож «друге речення» — справді друге', () => {
+  const text = 'Облік ведуть районні у мм. Києві та Севастополі ради. Пасіка надсилає дані щороку.';
+  assert.deepEqual(sentenceSpans(text).map((s) => text.slice(s.start, s.end)), ['Облік ведуть районні у мм. Києві та Севастополі ради.', 'Пасіка надсилає дані щороку.']);
+  assert.equal(sentenceSpans('Стінка вулика завтовшки 25 мм. Решта розмірів довільна.').length, 2);
+  // Скорочення з'являється в тексті від попередньої зміни того самого проєкту.
+  const rs = hives(IN_DOC, 'у пункті 1:', '1) доповнити реченням такого змісту: «Дані подають щороку.»;', '2) перше речення після слова «Пасічник» доповнити словами «у мм. Києві та Севастополі»;', '3) у другому реченні слово «Дані» замінити словом «Звіт».');
+  assert.deepEqual(statuses(rs), ['ok', 'ok', 'ok'], show(rs));
+  assert.equal(rs[2].newText, '1. Пасічник у мм. Києві та Севастополі веде облік вуликів щороку. Звіт подають щороку.');
 });
