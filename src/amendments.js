@@ -430,6 +430,32 @@ function opensAt(s, k) {
  * Рядок → речення-інструкції: межі — «;» поза лапками. Лапки замінюються на ⟦k⟧, їхній текст — у quotes.
  * Якщо лапка після «такого змісту:» / «в такій редакції:» не закривається в рядку — текст продовжується в наступних рядках.
  */
+// Після цих слів у лапках — слова з тексту акта, а не новий зміст: «слова «…», «після слова «…», «знаками та цифрами «…».
+const WORDS_BEFORE = /(?<!\p{L})(?:слов(?:о|а|ом|ами|у)?|слів|цифр(?:а|и|у|ою|ами)?|знак(?:и|ів|ом|ами)?|символ(?:и|ів|ом|ами)?|літер(?:а|и|у|ою|ами)?|назв(?:а|у|ою))\s*$/iu;
+// Після закривної лапки цих слів: далі — дія, наступні слова чи кінець зміни.
+const WORDS_AFTER = /^\s*(?:$|[;.](?:\s|$)|(?:,\s*)?(?:(?:а|та|і|й)\s+)?(?:відповідно\s+)?(?:замінити|виключити|доповнити|додати|після\s+сл|слов[оа]\s|слов(?:ом|ами)\s|цифр))/iu;
+/**
+ * «слова «компанію «Вулик» замінити …» — дві однакові закривні лапки поспіль пишуть як одну (правопис), тож пари відкривній немає (#272).
+ * Кінець шукаємо за граматикою: перша закривна лапка, до якої не вистачає рівно однієї закривної, а далі — дія чи кінець зміни.
+ * @returns {number} позиція цієї лапки або -1
+ */
+function sharedClose(line, k) {
+  let depth = 1;
+  for (let j = k + 1; j < line.length && j - k < 3000; j++) {
+    const c = line[j];
+    if (!/[«„“"»”]/u.test(c)) continue;
+    if (c === '«' || c === '„' || (/[“"]/u.test(c) && opensAt(line, j))) {
+      depth++;
+      if (depth > 2) return -1;
+    } else {
+      depth--;
+      if (depth === 1 && WORDS_AFTER.test(line.slice(j + 1, j + 60))) return j;
+      if (depth < 1) return -1;
+    }
+  }
+  return -1;
+}
+
 function splitLine(line, quotes) {
   const clauses = [];
   let cur = '';
@@ -471,6 +497,15 @@ function splitLine(line, quotes) {
         // Текст нового змісту без закривної лапки в цьому рядку.
         clauses.push({ text: cur, start: curStart, open: line.slice(k + 1) });
         return clauses;
+      }
+      const shared = WORDS_BEFORE.test(line.slice(Math.max(curStart, k - 24), k)) ? sharedClose(line, k) : -1;
+      if (shared > 0) {
+        quotes.push(line.slice(k + 1, shared + 1));
+        (quotes.shared ??= new Set()).add(quotes.length - 1);
+        cur += `⟦${quotes.length - 1}⟧`;
+        end.add(`⟦${quotes.length - 1}⟧`);
+        k = shared + 1;
+        continue;
       }
     }
     // Дужки з джерелами опублікування («(Офіційний вісник України, 2012 р., № 23, ст. 881; 2015 р., …)») не ріжемо.
@@ -530,6 +565,8 @@ const BLOCK_HEAD = { test: (s) => BLOCK_HEAD_RE.test(s) && ACT_REQUISITES.test(s
 // Лапку нового тексту не закрито або вкладену закрито не там (#130, #272): наступна зміна починається з нового рядка — з елемента чи дієслова —
 // і в тому самому реченні каже, що зробити. Слів «такі зміни:» перед нею в новому тексті немає: інакше це текст, який сам вносить зміни.
 const NEXT_CHANGE = /^(?:\d{1,2}\s+){0,3}(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*|[а-щьюяєіїґ]\)\s+)?(?:(?:[ув]|після)\s+)?(?:\p{L}+\s+речення|(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|додат|назв|слов[ао]|цифр|доповнити|викласти|виключити|замінити)\p{L}*)\s/iu;
+// «У зв'язку з цим пункти 2–4 вважати відповідно …» — теж наступна зміна, а не продовження нового тексту.
+const NEXT_RENUMBER = new RegExp(`^${RENUMBER_LEAD}[^;]{1,600}?(?<!\\p{L})[ув]важати(?!\\p{L})`, 'iu');
 const OWN_CHANGES = /(?:внести|вносяться|внесення)\s[\s\S]{0,600}?змін|такі\s+зміни\s*:/iu;
 const NOT_COMMAND = /(?<!\p{L})(?:мож(?:е|уть|на|ливо)|повин\p{L}+|має|мають|право|прав[аі]|необхідно|забороня\p{L}+|пропону\p{L}+|якщо|щоб)(?!\p{L})/iu;
 /**
@@ -543,7 +580,7 @@ const endsBefore = (s, next) => /[;.][»”"“]?\s*$/u.test(s.slice(-8)) || (/[
  * («…”;»), незакрита вкладена лапка в самій зміні її не ховає: «слова “через систему “Вулик” замінити словами …».
  */
 function saysChange(s, before) {
-  if (!NEXT_CHANGE.test(s)) return false;
+  if (!NEXT_CHANGE.test(s)) return NEXT_RENUMBER.test(s);
   const line = s.slice(0, 3000);
   const open = /[»”"“]\s*;\s*$/u.test(before.slice(-8)) ? line.replace(/[«“„][^«»“”„]*[»”]/gu, (q) => ' '.repeat(q.length)).replace(/[«»“”„]/gu, ' ') : withoutQuoted(line);
   const said = open.replace(/^(?:\d{1,2}\s+)*\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*/u, '').split(/;|\.\s+(?=\p{Lu})/u)[0];
@@ -566,7 +603,7 @@ function withNext(lines, j, t) {
 /** Рядок j — уже наступна зміна, а не продовження нового тексту text. Заголовок «у пункті 9:» — якщо зміна одразу під ним. */
 function nextChangeAt(lines, j, text) {
   const t = lines[j].t.trim();
-  if (!NEXT_CHANGE.test(t) || !endsBefore(text, t)) return false;
+  if ((!NEXT_CHANGE.test(t) && !NEXT_RENUMBER.test(withNext(lines, j, t))) || !endsBefore(text, t)) return false;
   const head = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu.test(t) ? lines.slice(j + 1, j + 4).find((l) => l.t.trim()) : null;
   return (saysChange(withNext(lines, j, t), text) || Boolean(head && saysChange(head.t.trim(), t))) && !OWN_CHANGES.test(text);
 }
@@ -2180,6 +2217,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         act: actView(act),
         attachment: sub?.attachment || (block?.own ? block.attachment : block?.attachment || (!block || (block.act === docAct && !block.unknown) ? docAttachment : null)),
         ...(column ? { column } : {}),
+        ...([...c.matchAll(/⟦(\d+)⟧/g)].some((m) => quotes.shared?.has(Number(m[1]))) ? { sharedQuote: true } : {}),
         // Маленькі цифри, які PDF відірвав від номерів у заголовках вище («12» / «3. У статті 166:»); цифри самої інструкції — наприкінці.
         ...(block?.digits?.length || sub?.digits.length ? { supDigitsAbove: [...(block?.digits || []), ...(sub?.digits || [])] } : {}),
         // Числа, які прочитано як номери сторінок, — біля самої зміни й заголовків над нею (pageNumberNote); scope — елемент, названий у заголовку.
@@ -3839,7 +3877,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     const s = spans[loc.sentence - 1];
     if (!s) return noSentence(ins, loc, base, spans.length, loc.sentence);
     hits = hits.filter((h) => h.start >= s.start && h.end <= s.end);
-    if (!hits.length) return result(ins, 'no_words', { ...base, problems: [`у реченні ${loc.sentence} немає слів «${look}»`] });
+    if (!hits.length) return result(ins, ins.sharedQuote ? 'unrecognized' : 'no_words', { ...base, problems: [`у реченні ${loc.sentence} немає слів «${look}»`] });
   }
   if (!hits.length) {
     // Абзац частини з пунктами: проєкт часто рахує абзаци разом із рядками пунктів «1)», «2)» … Якщо за такого рахунку
@@ -3865,6 +3903,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
       return result(ins, 'unrecognized', { ...base, problems: [`у словах «${look}» порожні дужки — імовірно, виключаються лише дужки без їхнього вмісту; сервер так не перевіряє — перевірте вручну`] });
     }
     if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
+    if (ins.sharedQuote) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}»; у тексті змін лапок відкрито більше, ніж закрито, тож де ці слова закінчуються, не видно — перевірте вручну`] });
     const cell = isSpecial || loc.sentence ? null : cellAfter(doc, loc.node, look);
     if (cell) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але вони є в рядку «${cell.slice(0, 80)}» одразу після нього — схоже на комірку таблиці; перевірте вручну`] });
     const hint = isSpecial ? null : wordsHint(draft, loc.node, look);
@@ -4091,6 +4130,23 @@ const keyLess = (a, b) => {
   }
   return false;
 };
+
+/**
+ * «16.», «161.», «18.»: 161 між 16 і 18 — це 16¹, у якого в тексті бази немає піднятої цифри (17 виключено, тож розбір структури цього не довів, #272).
+ * Для лічби «який номер останній» такі не беремо. Доказ — і початок номера, і менший номер далі; без нього номер лишається, яким є.
+ */
+function fusedNums(list) {
+  const out = new Set();
+  const vals = list.map((c) => plainInt(c.num));
+  let prev = null;
+  vals.forEach((v, i) => {
+    if (v == null) return;
+    const small = prev != null && v > prev && /^[1-9]$/.test(String(v).slice(String(prev).length)) && String(v).startsWith(String(prev));
+    if (small && vals.slice(i + 1).some((x) => x != null && x > prev && x < v)) out.add(list[i]);
+    else prev = v;
+  });
+  return out;
+}
 
 /**
  * Новий елемент із крапковим номером («доповнити підпунктом 14.1.290», «пункт 141.6 доповнити підпунктом 141.6.3»):
@@ -4402,7 +4458,8 @@ function applyInsert(doc, ins, draft, renumber = null) {
         notes.push(`${nameOf(type, num)} у «${p.path}» раніше виключено; новий займає його номер`);
         continue;
       }
-      const ints = sibs.map((c) => plainInt(c.num)).filter((x) => x != null);
+      const fused = fusedNums(own);
+      const ints = sibs.filter((c) => !fused.has(c)).map((c) => plainInt(c.num)).filter((x) => x != null);
       const earlier = nums.map(plainInt).filter((x) => x != null && x < Number(num));
       // Новий пункт 2 перед чинним 2 («пункти 2–4 вважати 3–5»): останній — уже 5.
       const moved = added.filter((a) => own.some((c) => same(c, a.num))).length;
@@ -4422,6 +4479,11 @@ function applyInsert(doc, ins, draft, renumber = null) {
     const fits = doubt && nums.every((num) => has(after(num)) || wasExcluded(after(num)) || nums.includes(after(num)) || doubts.some((x) => x.num === after(num)));
     // Номер хибний за будь-якої лічби — помилка, але котрий правильний, не видно.
     return result(ins, fits ? 'unrecognized' : 'numbering', { ...base, problems: [...problems, unsureText(doubt || doubts[0])] });
+  }
+  // «Доповнити пунктом 2», а поруч у тексті — відірвана в PDF цифра «1»: мабуть, це пункт 2¹ (#272). Цифру перед самою зміною вже враховано (supNums).
+  const torn = nums.length === 1 && !ins.insert.supNums && !ins.pageNumbers?.length && plainInt(nums[0]) != null && has(nums[0]) ? (ins.supDigits || []).find((d) => /^\d$/.test(d) && !has(`${nums[0]}-${d}`)) : null;
+  if (torn) {
+    return result(ins, 'unrecognized', { ...base, problems: [...problems, `але поруч у тексті змін є окрема цифра «${torn}» — можливо, це ${nameOf(type, `${nums[0]}-${torn}`)}, маленьку цифру якого відірвано під час копіювання з PDF; перевірте за текстом проєкту`] });
   }
   if (problems.length && !ins.target?.length) {
     // Елемента не названо зовсім («після підпункту 3 доповнити підпунктом 3¹»): у документі загалом такого немає, але це загублений пункт чи стаття,
