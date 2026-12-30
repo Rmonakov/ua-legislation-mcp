@@ -180,7 +180,12 @@ export async function checkProject({
   // Зміни до акта перевірено за збереженою карткою, а свіжа вже є: у ній може бути новіша редакція чи інший статус. Або на зміни до акта не вистачило часу,
   // а тепер портал відмовив: чекати його марно. Перевіряємо зміни ще раз — лише з диска.
   if (refusal && [...rep.acts.values()].some((a) => a.skipped === 'time' || (cardCopy(a.summary?.copy) && client.peekCard(a.nreg)))) {
+    const first = rep;
     rep = await checkAmendments({ ...common, client: portal.offline(refusal), text, table, budgetMs: Infinity });
+    // Чого немає на диску, на те вдруге відповідь одна — відмова. Причину, відому з першого разу (404, на дату акта ще не було), лишаємо.
+    const known = (nreg) => rep.acts.get(nreg)?.skipped && (first.acts.get(nreg)?.error || first.acts.get(nreg)?.noEdition);
+    rep.results = rep.results.map((x) => (known(x.nreg) && first.results.find((y) => y.ins.n === x.ins.n)) || x);
+    for (const [nreg, a] of first.acts) if (known(nreg)) rep.acts.set(nreg, a);
   }
   const eff = await checkAmendmentEffects({ ...common, text, rep, links, linksState, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(2) });
   onProgress(300, 300, 'Готово');

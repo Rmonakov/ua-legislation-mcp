@@ -447,6 +447,26 @@ each('check_project: на зміни до акта не вистачило ча�
   }
 });
 
+each('check_project: зміни перевірено вдруге з диска — причину, відому з першого разу (404, на дату акта ще не було), відмова не підміняє', async (c) => {
+  const text = `${CHANGES.split('\n')[0]}\n2. У ${INFO_NAME.replace('Закону', 'Законі')}:\n1) статтю 5 виключити.`;
+  for (const [name, date, before, own] of [
+    ['404', null, [cardOf(LAW), LAW_TEXT, LAW_TEXT], /на порталі Ради немає картки або тексту цієї редакції/],
+    ['дата', '20120101', [cardOf(LAW)], /на 01\.01\.2012[^\n]*ще не було/],
+  ]) {
+    reset();
+    const s = await timed({ [INFO]: ['20250808'] }, [], text);
+    fs.copyFileSync(savedText(s.dir, INFO, '20250808'), savedText(s.dir, INFO, '20110113')); // імітація порталу цієї редакції не має
+    c.stop(s, before.length, cardOf(INFO));
+    if (!date) Object.assign(fake.state.fail, { [LAW_TEXT]: [404, 404] });
+    const t = await s.run((p) => PROJECT({ ...p, date }));
+    assert.deepEqual(paths(), asked(c, before, cardOf(INFO)), name);
+    const law = t.split('\n').filter((l) => /Не перевірено\*\*|ще не було/.test(l) && l.includes('Про стандартизацію'));
+    assert.ok(law.length && law.every((l) => own.test(l) && !l.includes(c.reason)), `${name}\n${t}`);
+    assert.doesNotMatch(t, AGAIN, t);
+    await s.close();
+  }
+});
+
 each('check_amendment_effects: на один пов’язаний акт не вистачило часу, відмову на картку іншого покрила копія — «викличте ще раз» немає', async (c) => {
   const PROC = '1178-2022-п';
   for (const saved of [true, false]) {
