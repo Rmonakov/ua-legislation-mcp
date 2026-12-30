@@ -444,12 +444,17 @@ export class IndexStore {
     // Орган і тема («бухгалтерський облік Мінфін»): орган зазвичай видавець, у назві акта його немає. Тож за неповного пошуку акт про цю тему — теж
     // відповідь (у missing — орган), лише нижче; інакше лишилися б самі «зміни до наказу Міністерства фінансів …», а сам акт зник би.
     // Тема з одного слова («нотаріат Мін'юст») — лише закони й акти, чия назва з неї починається: «Комісія МОЗ» не тягне всіх актів, де є слово «комісія».
-    const topics = parts.filter((part) => !part.organ && part.to !== 'питання' && !(part.at === 0 && (kind || approvedKind)));
+    // Вид акта, видавець («постанова Кабінету Міністрів …») і службові слова — не тема; «Порядок …» — її частина, але не вся.
+    const NOT_TOPIC = ['деякі', 'питання', 'про', 'щодо', 'для', 'від', 'на', 'у', 'в', 'з', 'із', 'зі', 'за', 'до', 'при', 'по', 'та', 'і', 'й'];
+    const topics = parts.filter((part) => !part.organ && !NOT_TOPIC.includes(part.to) && part.at >= named + byCabinet && !(part.at === 0 && approvedKind));
+    const oneTopic = topics.length === 1 && !approvedKind;
     const organs = parts.filter((part) => part.organ);
     const withTopic = byTopic && organs.length > 0 && !ASKS_CHANGES.test(q) && topics.length > 0;
     const topic = withTopic ? organs.reduce((text, { to }) => text.replace(normalizeForSearch(to), ' '), q) : '';
-    const topicTokens = tokensOf(topic).slice(named).filter((t) => !/\d/.test(t) && !['закон', 'україни'].includes(t));
-    const topicForms = withTopic ? formsOfPhrase(topicTokens.filter((t, i) => i || t !== 'про')) : [];
+    const topicTokens = tokensOf(topic).slice(named + byCabinet).filter((t) => !/\d/.test(t) && !['закон', 'україни'].includes(t));
+    while (NOT_TOPIC.includes(topicTokens[0])) topicTokens.shift();
+    while (NOT_TOPIC.includes(topicTokens.at(-1))) topicTokens.pop();
+    const topicForms = withTopic ? formsOfPhrase(topicTokens) : [];
     const startsWithTopic = (title) => topicForms.length > 0 && fits(title, skip(title, ['про']), topicForms); // акт саме про неї
     /** Закон із цим словом (цілим: «ліки» — не «Республіки») або акт, чия назва з нього починається. */
     const aboutOneTopic = (d, title) => startsWithTopic(title) || (d.types.includes(1) && !ABOUT_CHANGES.test(d.norm) && topicForms.length > 0 && inside(title, topicForms));
@@ -520,7 +525,7 @@ export class IndexStore {
             else all = false;
           }
           if (!all) continue;
-          if (missing && topics.length === 1 && !aboutOneTopic(d, titleWords(k))) continue;
+          if (missing && oneTopic && !aboutOneTopic(d, titleWords(k))) continue;
         }
         if (only && !only(d)) continue;
         let score = 0;
