@@ -2203,7 +2203,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       // якщо нижче його таки закрито.
       while (!pending.endUnsure && j + 1 < lines.length && quoteBalance(body, 1, 1).depth > 0 && !stops(j + 1)) {
         const end = closesAt(lines, j + 1, seen.depth);
-        if (!end) break;
+        if (!end) {
+          // «… компанія «Медова компанія «Вулик», … постачальника «Рій».» і ще рядок без номера: лапки тексту не закрито ніде, а
+          // рядок нижче — не зміна й не підпис. Чи скінчився текст, не видно (#272).
+          const next = lines.slice(j + 1).find((l) => l.t.trim() && !/^[\d\s_–—-]+$/u.test(l.t))?.t.trim();
+          if (next && !NEXT_MARK.test(next) && !/^(?:\d{1,2}\s+)*[«“„"]/u.test(next) && !DRAFT_END.test(next)) pending.endUnsure = 'open';
+          break;
+        }
         // Нижче лапка є, але чи вона закриває саме цей текст, не видно.
         if (!end.plain) {
           pending.endUnsure = true;
@@ -3129,7 +3135,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     }
     if (ins.status === 'parsed' && ins.endUnsure) {
       ins.status = 'unrecognized';
-      ins.reason = 'не видно, де закінчується новий текст: рядок у ньому схожий на наступну зміну — перевірте вручну';
+      ins.reason = ins.endUnsure === 'open'
+        ? 'не видно, де закінчується новий текст: лапок у ньому відкрито більше, ніж закрито, а нижче є ще рядок — перевірте вручну, чи він належить до цього тексту'
+        : 'не видно, де закінчується новий текст: рядок у ньому схожий на наступну зміну — перевірте вручну';
     }
   }
   // PDF ставить надрядковий номер окремим рядком над інструкцією: «1» / «8. В абзаці шостому … пункту 48 …» (пункт 48¹).
