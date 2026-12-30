@@ -2766,6 +2766,109 @@ function locateIn(scopeNode, steps) {
   return { found: true, node: cur, note, countNote, count, cutTail };
 }
 
+// Проміжок, який знає лише сам акт (#271): «підпунктів «а» – «в» пункту 2», «статті 41-1 – 41-3», «розділів II – IV».
+const RANGE_IN_REF = /^(.*?)(\S+) (\S+) – (\S+)(?=\s|$)(?!.* – )/u;
+/** Елементи переліку акта від вузла a до вузла b разом; не в одному переліку чи не за порядком — null. */
+function siblingsBetween(a, b) {
+  const up = (node) => {
+    const out = [node.parent];
+    while (isContainer(out.at(-1)?.type) && out.at(-1).parent) out.push(out.at(-1).parent);
+    return out;
+  };
+  const above = up(b);
+  const top = a.type === b.type && up(a).find((x) => above.includes(x));
+  if (!top) return null;
+  const all = descendantsOfType(top, a.type).filter((x) => x.rawNum != null && Boolean(x.dotted) === Boolean(a.dotted) && isLetterNum(x.num) === isLetterNum(a.num));
+  const [from, to] = [all.indexOf(a), all.indexOf(b)];
+  return from >= 0 && to > from ? all.slice(from, to + 1) : null;
+}
+
+/** «41», «41-2», «172-1-1», «IV» → [41, 0, 0], [41, 2, 0], [172, 1, 1], [4, 0, 0]; інше («13-а», «4.2») — null. */
+function numberParts(num) {
+  const [n, ...sup] = normalizeNum(num).split('-');
+  const parts = [containerValue(n), ...sup.map(Number)];
+  return parts[0] && parts.length < 4 && parts.every(Number.isInteger) ? [...parts, 0, 0].slice(0, 3) : null;
+}
+/** Номери, яких бракує між p і q (numberParts), проміжками [від, до]: 41-2, 41-4 → 41-3; 41-1, 43 → 42; II, IV → III. Чи було 41-1 між 41 і 42, не видно. */
+function skippedNumbers(p, q) {
+  const runs = [];
+  const main = q[0] - (q[1] ? 0 : 1);
+  if (main > p[0]) runs.push([[p[0] + 1, 0], [main, 0]]);
+  const sup = p[0] === q[0] ? p[1] + 1 : 1;
+  if (q[1] - (q[2] ? 0 : 1) >= sup) runs.push([[q[0], sup], [q[0], q[1] - (q[2] ? 0 : 1)]]);
+  return runs;
+}
+/**
+ * Номери елементів проміжку a – b частинами (numberParts). База пише 41¹ як «411», і без статті 42 далі структура його не відновлює: такий номер читаємо
+ * за попереднім і межами проміжку. Можна прочитати двояко чи не за зростанням — null.
+ */
+function rangeNumbers(nodes, a, b) {
+  const below = (p, q) => {
+    const k = p.findIndex((v, n) => v !== q[n]);
+    return k >= 0 && p[k] < q[k];
+  };
+  const [lo, hi] = [numberParts(a), numberParts(b)];
+  if (!lo || !hi || !below(lo, hi)) return null;
+  const out = [lo];
+  for (const { num } of nodes.slice(1, -1)) {
+    const prev = out.at(-1);
+    const glued = String(num).match(/^\d+$/) && String(num).startsWith(String(prev[0])) ? [prev[0], Number(String(num).slice(String(prev[0]).length)), 0] : null;
+    const fits = [numberParts(num), glued].filter((p) => p && below(prev, p) && below(p, hi));
+    const next = fits.find((p) => !skippedNumbers(prev, p).length) || (fits.length === 1 && fits[0]);
+    if (!next) return null;
+    out.push(next);
+  }
+  return [...out, hi];
+}
+const toRoman = (n) => ['', 'X', 'XX', 'XXX', 'XL', 'L', 'LX', 'LXX', 'LXXX', 'XC'][Math.floor(n / 10) % 10] + ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX'][n % 10];
+
+/**
+ * Посилання з проміжком → окремі: «підпунктів «а» – «в» пункту 2» → «а», «б», «в» — рівно ті, що стоять у переліку самого акта («а-1» теж). Літери, які в
+ * переліках часто пропускають («ґ», «є», «і», «ї», «й», «ь», «щ»), якщо їх немає, не згадуємо; іншої літери чи номера немає — error: могли виключити, тож не «немає».
+ * Перелік не видно (краю немає, неоднозначно) — самі краї, а решта — error. Посилання без проміжку — саме воно.
+ * @returns {Array<{ref: string, error?: string}>}
+ */
+export function rangeRefs(doc, ref, { title = null } = {}) {
+  const m = ref.match(RANGE_IN_REF);
+  if (!m) return [{ ref }];
+  const [all, lower, elem, a, b] = m;
+  const tail = ref.slice(all.length);
+  const one = (num) => `${lower}${elem} ${num}${tail}`;
+  const [x, y] = [a, b].map((num) => locate(doc, `${elem} ${num}${tail}`, { title }));
+  const nodes = x.found && y.found ? siblingsBetween(x.node, y.node) : null;
+  const out = [{ num: a }];
+  const letters = /^«/u.test(a); // римський номер розділу — теж літери
+  const numbers = nodes && !letters ? rangeNumbers(nodes, a, b) : null;
+  const say = (error) => `${error}. Звірте з офіційним текстом.`;
+  if (nodes && letters) {
+    for (const [k, node] of nodes.entries()) {
+      if (!k) continue;
+      const [from, to] = [nodes[k - 1].num, node.num];
+      for (const c of skippedLetters(from, to)) out.push({ num: `«${c}»`, error: say(`у переліку акта між «${from}» і «${to}» літери «${c}» немає — можливо, її виключено`) });
+      out.push({ num: k === nodes.length - 1 ? b : `«${node.num}»` });
+    }
+  } else if (numbers) {
+    const roman = /^\p{L}/u.test(a);
+    const named = ([n, ...sup]) => [roman ? toRoman(n) : n, ...sup.filter(Boolean)].join('-');
+    for (const [k, num] of numbers.entries()) {
+      if (!k) continue;
+      const between = `в акті між ${k > 1 ? named(numbers[k - 1]) : a} і ${k === numbers.length - 1 ? b : named(num)}`;
+      for (const run of skippedNumbers(numbers[k - 1], num)) {
+        const [from, to] = run.map(named);
+        const c = from === to ? from : `${from} – ${to}`;
+        out.push({ num: c, error: say(`${between} ${from === to ? 'номера' : 'номерів'} ${c} немає — можливо, виключено`) });
+      }
+      out.push({ num: k === numbers.length - 1 ? b : named(num) });
+    }
+  } else {
+    const gone = [[x, a], [y, b]].filter(([r]) => !r.found).map(([, num]) => num).join(' і ');
+    const why = gone ? `${gone} у переліку акта сервер не знайшов` : nodes ? 'їхню нумерацію в акті сервер не розібрав' : 'в акті вони стоять не в одному переліку';
+    out.push({ num: b }, { num: `${a} – ${b}`, error: `Елементів між ${a} і ${b} не звірено: ${why}. Звірте з офіційним текстом.` });
+  }
+  const seen = new Set();
+  return out.filter(({ num }) => !seen.has(num) && seen.add(num)).flatMap(({ num, error }) => (error ? [{ ref: one(num), error }] : rangeRefs(doc, one(num), { title })));
+}
+
 /** Текст елемента (без приміток про зміни) і примітки окремо. */
 export function renderNode(node) {
   const text = [];

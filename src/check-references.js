@@ -6,10 +6,10 @@ import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, st
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { saysRefused } from './portal-pause.js';
-import { KIND_LABEL, findReferences, stems } from './references.js';
+import { KIND_LABEL, MAX_REFS, findReferences, stems } from './references.js';
 import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle, rangeRefs } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -516,7 +516,12 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
             continue;
           }
-          row.elements = row.m.elements.map((ref) => {
+          // «Підпунктів «а» – «в»»: які літери між ними, знає лише перелік самого акта (#271).
+          const asked = row.m.elements.flatMap((ref) => rangeRefs(doc, ref, { title }));
+          if (asked.length > MAX_REFS) row.m.elementsMore = (row.m.elementsMore || 0) + asked.splice(MAX_REFS).length;
+          row.m.elements = asked.map((x) => x.ref);
+          row.elements = asked.map(({ ref, error: gap }) => {
+            if (gap) return { ref, found: false, error: gap, unverifiable: true };
             const loc = locate(doc, ref, { title });
             // «14.1.167. виключено;» — рядок лишився, а підпункту немає; немає і його «абзацу першого».
             const stub = loc.found && (loc.node.type === 'subpara' ? loc.node.parent : loc.node);
