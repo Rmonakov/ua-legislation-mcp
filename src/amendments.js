@@ -644,7 +644,9 @@ function findCloses(lines, j, start) {
   return shared;
 }
 // «2. Внести зміну до пункту 1 Порядку …, виключивши …» — наступна зміна одним реченням (gerundLines).
-const NEXT_ENACTS = /^(?:\d{1,2}\s+){0,3}(?:\d+\.\s*)?Внести\s+(?:такі\s+)?змін[уи]\s+(?:до|[ув])\s/u;
+// «2. Внести до Порядку … такі зміни:», «2. Доповнити пункт 3 Порядку …, затвердженого …, підпунктом 3 …» — теж.
+const NEXT_ENACTS_RE = /^(?:\d{1,2}\s+){0,3}(?:\d+\.\s*)?(?:Внести\s+(?:(?:такі\s+)?змін[уи]\s+)?(?:до|[ув])\s|(?:Доповнити|Викласти)\s)/u;
+const NEXT_ENACTS = { test: (t) => NEXT_ENACTS_RE.test(t) && (/^[\d\s.]*Внести\s+(?:такі\s+)?змін/u.test(t) || ACT_REQUISITES.test(t)) };
 
 /**
  * Рядок j — уже наступна зміна, а не продовження нового тексту text: null — ні; {} — так; {until} — схоже, але лапку далі (until) закрито, тож це може
@@ -1271,7 +1273,7 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
   const place = (m) => JSON.stringify([m.num, m.date, m.elements || []]);
   const named = attachment?.name || '';
   const twoDocs = secondDoc(named) || SECOND_PLACE.test(named) || (nameEnd != null && secondDoc(withoutQuoted(text.slice(nameEnd, amendedAt < 0 ? undefined : amendedAt))))
-    || (appr >= 0 && /^,?\s*(?:затверджених|схвалених)\s/iu.test(text.slice(appr)) && !PLURAL_DOC.test(attachment?.word || '') && !/^\S+\s+(?:та|і|й)\s+\p{Ll}/u.test(named))
+    || (appr >= 0 && /^,?\s*(?:затверджен|схвален)(?:их|і)\s/iu.test(text.slice(appr)) && !PLURAL_DOC.test(attachment?.word || '') && !/^\S+\s+(?:та|і|й)\s+\p{Ll}/u.test(named))
     || /(?:\s(?:та|і|й)|,)$/u.test(scopeText) || later.some((m) => !m.num || place(m) !== place(refs[0]) || !/(?<!\p{L})Внести\s/u.test(text.slice(nameEnd, m.start)));
   // Перед назвою акта названо елемент, якого не прочитано («У розділі «Ведення» Порядку …», «У преамбулі Закону …»): елемент після назви сам не каже, де зміна.
   let lead = scopeText;
@@ -1290,7 +1292,12 @@ const ELEMENT_NAMED = /(?<![\p{L}\d'-])(?:(?:у|в|до)\s+)?(?:(?:під)?(?:п
 const LOST_PLACE = /(?<!\p{L})(?:(?:під)?(?:пункт|розділ)|абзац|статт|стате|частин|глав|параграф|приміт|речен|назв|преамбул|позиці|граф|ряд(?:ок|к)|колон|стовпц|таблиц|заголов|додат)/iu;
 const LEAD_PLAIN = /^\s*(?:(?:\d+|[IVXІХ]+)\.\s*)?(?:(?:[ву]нести|зміни|зміну|змін|доповнення|такі|та|і|до|у|в|тексті?)(?!\p{L})[\s,]*)*$/iu;
 /** «Порядку … та Положенні …, затверджених …» — чи названо в s ще один документ чи акт (з великої літери). */
-const secondDoc = (s) => [...s.matchAll(/(?:[\s,](?:та|і|й)|,)\s+(?:(?:у|в|до)\s+)?(\p{Lu}\p{Ll}+)/gu)].some((m) => ATTACH_WORD.test(m[1]) || /^(?:Закон|Кодекс|Постанов|Розпорядж|Наказ|Указ)/u.test(m[1]));
+const secondDoc = (s) => [...s.matchAll(/(?:[\s,](?:та|і|й)|,)\s+(?:(?:у|в|до)\s+)?(\p{Lu}\p{Ll}+)((?:\s+\p{L}+){0,3})/gu)]
+  .some((m) => ATTACH_WORD.test(m[1]) || /^(?:Закон|Кодекс|Постанов|Розпорядж|Наказ|Указ)/u.test(m[1]) || (/(?:ого|ої|их|ий|а|е|і|у|ому|ій)$/u.test(m[1]) && m[2].trim().split(/\s+/).some((w) => ATTACH_WORD.test(w) || MORE_DOCS.test(w))));
+// «Типової форми …», «Єдиного реєстру …», «Державної програми …» — документи, яких немає в ATTACH_WORD.
+const MORE_DOCS = /^(?:форм|реєстр|програм|план|стратегі|концепці|склад|зраз|кодекс|закон)\p{L}*$/iu;
+// Кому доручають внести зміни: «На виконання … Міністерству … внести зміну до …».
+const AUTHORITY = /(?<!\p{L})(?:міністерств|служб|агентств|адміністраці|комісі|інспекці|комітет|фонд|орган|рад(?:і|ам)(?!\p{L})|керівник|виконавц)\p{L}*/iu;
 // «Порядку … та Програми …», «Порядку … та пункту 3 Положення …» — друге місце в тому самому реченні.
 const SECOND_PLACE = /(?:\s(?:та|і|й)|,)\s+(?:(?:[ув]|до)\s+)?(?:(?:Програм|План|Стратегі|Концепці)\p{L}*\s|(?:(?:під)?(?:пункт|розділ)|абзац|частин|статт|додат)\p{L}*\s[^,]{0,60}?\p{Lu}\p{Ll})/u;
 // Назви у множині: «Правил …, затверджених» — один документ; «Порядку …, затверджених» — отже, названо ще один.
@@ -1454,9 +1461,11 @@ function gerundLines(line) {
   // «Пасічник має право внести зміни до журналу, доповнивши …» — не зміна акта; «Міністерству … внести зміну до Порядку …, доповнивши …» —
   // доручення: зміну лишаємо у звіті непрочитаною (order).
   if (line[start] === 'в' && (RETOLD.test(pre) || NOT_COMMAND.test(pre))) return null;
+  // «пункт 3 виключити та внести зміну до пункту 4, виклавши …» — дві дії: рядок лишаємо цілим.
+  if (VERB_RE.test(withoutQuoted(pre))) return null;
   // «1. З метою удосконалення обліку внести зміну …» — вступ до самої зміни.
   const intro = pre.match(/^(\s*(?:\d+[.)]\s*)?)(?:з\s+метою|відповідно|на\s+виконання|[ув]\s+зв.язку|згідно|керуючись)(?!\p{L})[^:;]*$/iu);
-  const order = line[start] === 'в' && !intro && !/(?:^|[:;.–—-]|постановля\p{L}*|[\dа-щьюяєіїґ]\))\s*$/iu.test(pre);
+  const order = line[start] === 'в' && (intro ? AUTHORITY.test(withoutQuoted(pre)) : !/(?:^\s*[–—-]?|[:;.]|постановля\p{L}*|[\dа-щьюяєіїґ]\))\s*$/iu.test(pre));
   const said = line.slice(start, verbs[0].index);
   const m = said.match(/^[Вв]нести\s+(?:такі\s+)?змін[уи]\s+(до|[ув])\s+(.+?)[\s,]*$/su) || said.match(/^[Вв]нести\s+(до|[ув])\s+(.+?),?\s+(?:такі\s+)?змін[уи][\s,]*$/su);
   if (!m) return null;
@@ -1837,6 +1846,8 @@ const WORDS_SAID = /(?<!\p{L})(?:слов|цифр|знак|символ|літ�
 // Інші інфінітиви на «-ати», «-гти», «-зти» («прибрати», «скоригувати», «зберегти»); «плати», «результати» — іменники.
 const DONE_SAID = /(?<!\p{L})(?!(?:дати|(?:о|ви|до|з|зар|над|перед|від)?плати|(?:ви|в|за)трати|палати|депутати|делегати|кандидати|адвокати|результати|сертифікати|мандати|формати|автомати|агрегати|апарати|препарати)(?!\p{L}))\p{L}{2,}(?:ати|гти|зти)(?:ся|сь)?(?!\p{L})/iu;
 const PLACE_SAID = /^(?:у|в|до|після|перед|з|із|по)\s/iu;
+// «Пункт 4 прибрано», «пункт 4 прибирається», «пункт 4 не застосовується» — одразу після номера сказано, що з елементом стало.
+const STATE_SAID = /^(?:\d+[.)]\s*)?(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|додат|речен|позиці)\p{L}*\s+(?:\d[^\s.]*|\p{L}+(?:ий|ій|а|я|е|є))(?:\s+(?:(?:під)?пункту|частини|статті|розділу)\s+\S+)*\s+(?:не\s+)?(?!(?:діє|діють|набира|вводиться|вводяться)(?!\p{L})|набира)\p{L}{2,}(?:но|то|ться|ний|ені|ані|ена|ана|ене|ане)(?!\p{L})/iu;
 // «Пункт 4 у новій редакції …», «пункт 4 втратив чинність», «пункт 4: «4. …»» — зміна без дієслова; «1) …» під заголовком змін — теж мабуть зміна.
 const CHANGE_HINT = /редакц|втра(?:тив|тила|тило|тили|чає|чають)(?!\p{L})|[:–—-]\s*[«“„"]|[«“„"]\s*\d+\s*[.)]/iu;
 const ITEM_MARK = /^\s*(?:\d+[-¹²³⁴⁵⁶⁷⁸⁹]*|[а-щьюяєіїґ])\)\s/u;
@@ -1852,7 +1863,7 @@ function notChange(x, srcLines) {
   const src = String(srcLines[x.line - 1] ?? '');
   const next = srcLines.slice(x.line, x.line + 3).find((l) => String(l).trim()) ?? '';
   const said = `${x.raw}\n${src}`;
-  return !CHANGE_SAID.test(said) && !DONE_SAID.test(said) && !WORDS_SAID.test(said) && !CHANGE_HINT.test(said) && !(ITEM_MARK.test(src) && !ENTERS_FORCE.test(said)) && !PLACE_SAID.test(x.raw) && !/:\s*$/u.test(x.raw)
+  return !CHANGE_SAID.test(said) && !DONE_SAID.test(said) && !STATE_SAID.test(x.raw) && !WORDS_SAID.test(said) && !CHANGE_HINT.test(said) && !(ITEM_MARK.test(src) && !ENTERS_FORCE.test(said)) && !PLACE_SAID.test(x.raw) && !/:\s*$/u.test(x.raw)
     && !(/^\s*\p{Ll}/u.test(next) && CHANGE_SAID.test(next));
 }
 
@@ -2115,7 +2126,12 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       // якщо нижче його таки закрито.
       while (!pending.endUnsure && j + 1 < lines.length && quoteBalance(body, 1, 1).depth > 0 && !stops(j + 1)) {
         const end = closesAt(lines, j + 1, seen.depth);
-        if (!end?.plain || end.at - lines[j + 1].at > 3000) break;
+        if (!end) break;
+        // Нижче лапка є, але чи вона закриває саме цей текст, не видно.
+        if (!end.plain) {
+          pending.endUnsure = true;
+          break;
+        }
         const line = lines[j + 1];
         // У рядку з останньою лапкою далі може йти наступна зміна («…»; 2) пункт 5 виключити;»).
         const { at: shut } = quoteBalance(line.t, seen.depth);
@@ -2341,8 +2357,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           block = { act: docAct, attachment: docAttachment, scope: docScope };
           lastAct = docAct;
           sub = null;
-        } else if (blockMark || /^(?:у|в)\s+\p{Lu}/u.test(c)) {
-          // Новий блок, акт якого не визначено: не успадковуємо акт попереднього блоку.
+        } else if (blockMark || (lines[li].joined && (block || !docAct?.num || !c.includes(`№ ${docAct.num}`))) || /^(?:у|в)\s+\p{Lu}/u.test(c)) {
+          // Новий блок, акт якого не визначено: не успадковуємо акт попереднього блоку. Так само зміна одним реченням («Внести зміни до журналу …»).
           block = { act: null, attachment: null, scope: [], unknown: true };
           sub = null;
         } else {
@@ -2998,6 +3014,14 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     const above = String(srcLines[ins.line - 2] ?? '').trim();
     const digits = [...new Set([...tornDigits(srcLines, ins.line), ...(/^[1-9]\d?$/.test(above) ? [above] : [])])];
     if (digits.length) ins.supDigits = digits;
+    // «1» / «7. У статті 7 :» — на місці маленької цифри лишився проміжок перед двокрапкою (стаття 7¹): bareSupNote.
+    const nums = new Set((ins.target || []).map((s) => String(s.num)));
+    for (let k = ins.line - 1; ins.supDigitsAbove?.length && k > 0 && k > ins.line - 400; k--) {
+      const gap = String(srcLines[k - 1]).match(/^\s*(?:\d+[.)]\s*)?[УуВв]\s[^«»"“”]{0,80}?\p{L}\s+(\d+)\s+:\s*$/u);
+      if (!gap) continue;
+      ins.supGap = nums.has(gap[1]) && tornDigits(srcLines, k).some((d) => ins.supDigitsAbove.includes(d));
+      break;
+    }
   }
   annexedNotes(out, srcLines, { codes, docAct });
   dropNotChanges(out, srcLines);
@@ -3395,7 +3419,8 @@ function supNote(doc, ins, { digitsOnly = false } = {}) {
 
 /**
  * Статтю, записану без слова «Стаття», знайдено, але поруч з інструкцією чи над її заголовком («У статті 2:») стоїть відірвана цифра, і стаття з нею теж є
- * («1», нижче «статтю 2 викласти», а в законі — «2.» і «21.», тобто 2¹): яку з них змінюють, не видно. Що перевірити, або null.
+ * («1», нижче «статтю 2 викласти», а в законі — «2.» і «21.», тобто 2¹): яку з них змінюють, не видно. Так само, коли в заголовку на місці цифри лишився
+ * проміжок («У статті 7 :», supGap). Що перевірити, або null.
  */
 function bareSupNote(doc, ins) {
   const sets = digitSets(ins);
@@ -3403,7 +3428,7 @@ function bareSupNote(doc, ins) {
   let lost = null;
   for (const target of [ins.target, ...(ins.targets || [])]) {
     const steps = (target || []).filter((s) => !['heading', 'sentence'].includes(s.type));
-    if (!steps.length || SPECIAL.has(steps[0].type) || !find(doc, ins, steps).bare) continue;
+    if (!steps.length || SPECIAL.has(steps[0].type) || !(find(doc, ins, steps).bare || (ins.supGap && target === ins.target))) continue;
     const { ref } = refFor(doc, ins, steps);
     lost ||= sets.map((digits) => lostSup(doc, ref, { digits })).find((x) => x?.byDigits.length);
   }
