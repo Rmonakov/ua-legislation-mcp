@@ -66,6 +66,7 @@ export async function checkAmendmentEffects({
   let stopReason = rep.stopReason || null;
   // Вид зупинки (з err.kind / err.status, не з тексту) — для поради в рядку «після зупинки»; null — порада загальна.
   let stopKind = null;
+  const kindOf = (err) => (err.status === 403 ? 'forbidden' : err.kind);
   let fetched = 0;
   let total = 0;
   const overBudget = () => now() - started > budgetMs;
@@ -106,7 +107,7 @@ export async function checkAmendmentEffects({
       total++;
       const need = (client.peekCard(d.nreg) ? 0 : 1) + (ready ? 0 : 1);
       const inCache = ready || (stopReason && cached(d)) || fromSaved(client, d.nreg, copies, (card) => currentEdition(card, d), () => wouldOverrun(need)); // портал не відповідає чи відмовив — копія запиту не потребує
-      if (copies.refused && !stopReason) [stopReason, stopKind] = [copies.refused.message, 'rate_limited'];
+      if (copies.refused && !stopReason) [stopReason, stopKind] = [copies.refused.message, kindOf(copies.refused)];
       if (!inCache && stopReason) {
         l.stopped++;
         continue;
@@ -124,7 +125,7 @@ export async function checkAmendmentEffects({
         if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
         const t = takeText(s, await client.getText(d.nreg, ed, { mayRetry: mayRetry(), copies }));
         const stop = s.copy?.text?.stop;
-        if (stop) [stopReason, stopKind] = [stop.message, stop.status === 403 ? 'forbidden' : stop.kind];
+        if (stop) [stopReason, stopKind] = [stop.message, kindOf(stop)];
         const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed, ...(s.copy && { copy: s.copy }) };
         l.reviewed.push(r);
         for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
@@ -135,11 +136,11 @@ export async function checkAmendmentEffects({
         l.errors.push({ nreg: d.nreg, title: d.title, message: msg });
         if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) {
           stopReason = refusalMessage(err);
-          stopKind = err.status === 403 ? 'forbidden' : err.kind;
+          stopKind = kindOf(err);
           copies.noTexts(err);
         }
         const stop = err?.outdated?.stop;
-        if (stop) [stopReason, stopKind] = [stop.message, stop.status === 403 ? 'forbidden' : stop.kind];
+        if (stop) [stopReason, stopKind] = [stop.message, kindOf(stop)];
       }
     }
   }

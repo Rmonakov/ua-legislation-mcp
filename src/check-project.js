@@ -5,7 +5,7 @@
 
 import { findWords } from './amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, relativeHits, twinNote } from './amendment-effects.js';
-import { checkAmendments, reportView as amendmentsView } from './check-amendments.js';
+import { checkAmendments, reportView as amendmentsView, stopLate } from './check-amendments.js';
 import { checkReferences, coverageOf, resolveMention, reportView as referencesView } from './check-references.js';
 import { fmtDate, siteLink } from './format.js';
 import { titleKey } from './index-store.js';
@@ -13,7 +13,7 @@ import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { stopOf } from './rada-client.js';
 import { refusalReason } from './portal-pause.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, savedWord, staleMark } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, refusalShort, savedWord, staleMark } from './saved-copy.js';
 import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
@@ -180,7 +180,17 @@ export async function checkProject({
   }
   const eff = await checkAmendmentEffects({ ...common, text, rep, links, linksState, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(2) });
   onProgress(300, 300, 'Готово');
-  return { text, table, date, rep, refs, eff, stop: portal.stop ?? portal.paused, errors: portal.errors, index, dicts };
+  // Картки взято зі збереженого, тож помилки порталу перевірки не дістали, а чогось через цю відмову все-таки бракує — причину називаємо й тоді.
+  const no = copies.refused?.message;
+  const missed = no && ([...rep.acts.values(), ...refs.acts.values()].some((a) => a.skipped === no) || refs.quotes.some((q) => q.result.oldError === no) || eff.acts.some((e) => e.linked?.stopped));
+  const stop = portal.stop ?? (missed ? copies.refused : portal.paused);
+  // На акт не вистачило часу, а наступній перевірці портал відмовив: «повторіть перевірку» вже не радимо ніде.
+  const halt = stopOf(stop)?.message;
+  if (halt) {
+    stopLate(rep, halt);
+    for (const a of refs.acts.values()) if (a.skipped === 'time') a.skipped = halt;
+  }
+  return { text, table, date, rep, refs, eff, stop, errors: portal.errors, index, dicts };
 }
 
 // ─── Слова: відмінки елементів і документів ────────────────────────────────
@@ -669,6 +679,8 @@ export function projectView(res) {
   };
   /** Збережений текст застарів за карткою: причину, годину й посилання вже названо в самому повідомленні. */
   const outdated = (message) => Boolean(res.errors.get(String(message))?.outdated);
+  /** Порада повторити зараз — лише поки портал не відмовив: після ліміту, квоти, 403 чи 429 причину й «завтра» чи «пізніше» сказано в portalReason. */
+  const again = (advice) => (stopOf(res.stop) ? '' : advice);
   /** Причина помилки порталу — словами для людини. */
   const portalReason = (message) => {
     const err = res.errors.get(String(message)) || (res.stop && res.stop.message === message ? res.stop : null);
@@ -1071,7 +1083,7 @@ export function projectView(res) {
         if (f.stale) {
           put(mine.filter((c) => f.unparsed.includes(c.r.eId) || !c.r.eId), 'не вдалося порівняти');
           put(mine.filter((c) => !hit.has(c.n)), 'у збереженому тексті така сама, а свіжого сервер не отримав');
-        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && /\(час\)/u.test(f.error) ? 'не встигли порівняти (повторіть перевірку)' : 'не вдалося порівняти');
+        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && /\(час\)/u.test(f.error) ? `не встигли порівняти${again(' (повторіть перевірку)')}` : 'не вдалося порівняти');
         put(rest, 'не порівняно, бо сервер не розібрав зміни або не знайшов елемента');
       }
       const unknown = unknownNote('future', f);
@@ -1129,9 +1141,9 @@ export function projectView(res) {
       if (old) details.push(`за збереженими копіями — ${old}, їхніх новіших редакцій сервер не бачив`);
       const oldTexts = l.reviewed.filter((r) => r.copy && !cardCopy(r.copy)).length;
       if (oldTexts) details.push(`за збереженим раніше текстом — ${oldTexts}, свіжого сервер не отримав`);
-      if (l.notReviewedTime) details.push(`не встигли — ${l.notReviewedTime}, повторіть перевірку`);
+      if (l.notReviewedTime) details.push(`не встигли — ${l.notReviewedTime}${again(', повторіть перевірку')}`);
       const limited = l.errors.filter((x) => x.message === res.stop?.message);
-      if (l.notReviewedStopped + limited.length) details.push(`${res.stop?.kind === 'rate_limited' ? 'портал не віддав' : 'не отримано через ліміт порталу'} — ${l.notReviewedStopped + limited.length}`);
+      if (l.notReviewedStopped + limited.length) details.push(`${(res.stop?.kind !== 'rate_limited' && refusalShort(res.stop)) || 'портал не віддав'} — ${l.notReviewedStopped + limited.length}`);
       if (l.overLimit.length) details.push(`понад межу перегляду — ${l.overLimit.length}, перевірте їх вручну: ${firstOf(l.overLimit.map((d) => actIn(d.nreg, 0, 60)), 3, ', ')}`);
       const failed = l.errors.filter((x) => !limited.includes(x));
       const lost = failed.filter((x) => !outdated(x.message));
@@ -1415,7 +1427,7 @@ export function projectView(res) {
     }
     const at = q.targetLabels?.length ? q.targetLabels.map((x) => describe(pathSteps(x).steps, 'loc') || x).join(', ') : '';
     const place = at ? `${at.startsWith('а') ? 'В' : 'У'} ${at}` : 'В акті';
-    const later = r.oldSkipped ? '. Попередніх редакцій ще не переглянуто — повторіть перевірку' : r.oldError ? noOld(r.oldError) : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
+    const later = r.oldSkipped ? `. Попередніх редакцій ще не переглянуто${again(' — повторіть перевірку')}` : r.oldError ? noOld(r.oldError) : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
     const there = describe(pathSteps(r.where).steps) || r.where;
     const forms = ' (там збігаються не всі форми слів)';
     const say = {

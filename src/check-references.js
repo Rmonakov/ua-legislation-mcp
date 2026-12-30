@@ -5,7 +5,6 @@
 import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
-import { saysRefused } from './portal-pause.js';
 import { KIND_LABEL, findReferences, stems } from './references.js';
 import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
@@ -578,6 +577,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     }
     done++;
   }
+  // Портал відмовив чи вичерпано ліміт або квоту — зокрема вже після того, як на якийсь акт не вистачило часу: повторний виклик зараз нічого не дасть.
+  const stopped = () => stopReason ?? copies.refused?.message ?? null;
+  if (stopped()) for (const a of acts.values()) if (a.skipped === 'time') a.skipped = stopped();
   // Цитата не збіглася з поточною редакцією — чи не з попередньої вона (до двох попередніх редакцій, у межах ліміту часу).
   const oldTexts = new Map();
   for (const q of quotes) {
@@ -590,8 +592,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       if (!oldTexts.has(key)) {
         const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date); // за копією запиту не буде: є текст у кеші або відмова
         if (!cached && (stopReason || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
-          if (stopReason && saysRefused(stopReason)) q.result.oldError = stopReason;
-          else q.result.oldSkipped = true;
+          q.result.oldSkipped = true;
           break;
         }
         if (!cached) fetched++;
@@ -601,14 +602,11 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           oldTexts.set(key, { toks: plainTokens(got.text), stale: got.stale });
         } catch (err) {
           const msg = err instanceof RadaError ? err.message : String(err?.message || err);
-          // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе. Після 429 текстів
-          // теж більше не просимо, але «викличте ще раз» не радимо: коли портал їх віддасть, невідомо.
-          const refused = err?.kind === 'rate_limited';
-          const stop = refused ? err : stopOf(err);
+          // Після відмови (429 — хоч би й лише на тексти), ліміту чи квоти текстів у цьому виклику більше не просимо.
+          const stop = err?.kind === 'rate_limited' ? err : stopOf(err);
           if (stop) stopReason = stop.message;
           // Попередню редакцію за карткою змінено: чи був такий текст у ній, сказати не можна — ні «був», ні «немає» (після переліку актів — ofList нижче).
           if (err?.outdated && q.result.status === 'absent' && !q.ofList) q.result = { status: 'not_checked', reason: `у чинній редакції такого тексту немає${copyMark(a.summary.copy)}, а попередньої не звірено. ${msg}` };
-          else if (stop && !refused && !err.outdated) q.result.oldSkipped = true;
           else q.result.oldError = msg;
           break;
         }
@@ -623,6 +621,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       }
     }
   }
+  // «Викличте ще раз» (oldSkipped) — лише коли не вистачило часу; після відмови, ліміту чи квоти кажемо причину.
+  if (stopped()) for (const q of quotes) if (q.result?.oldSkipped) Object.assign(q.result, { oldSkipped: false, oldError: stopped() });
   // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
   for (const q of quotes) {
     if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: ofList(copyMark(q.act.summary.copy)), oldSkipped: q.result.oldSkipped, oldError: q.result.oldError, oldStale: q.result.oldStale };
@@ -814,7 +814,7 @@ function quoteView(q) {
   }
   if (['diff', 'absent', 'not_checked'].includes(r.status)) {
     if (r.oldSkipped) notes.push(RETRY_OLD);
-    else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError}`);
+    else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError.replace(/\.$/, '')}`);
     else if (r.oldStale) notes.push(`попередню редакцію звірено${staleMark(r.oldStale)}`);
   }
   const mark = r.status === 'not_checked' ? '' : copyMark(a?.summary?.copy);

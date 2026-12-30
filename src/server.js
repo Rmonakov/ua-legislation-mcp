@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, staleNote, statusByCard, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, refusalShort, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -129,8 +129,9 @@ const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && 
  */
 function portalErrorText(err) {
   const { nreg, edition, editionUnknown } = err.doc || {};
-  // Для 403 і 429 клієнт порталу вже назвав код, причину і скільки чекати. На 429 повторити не радимо: коли портал відповість, невідомо.
+  // Для 403 і 429 клієнт порталу вже назвав код і причину. На 429 повторити не радимо: коли портал відповість, невідомо; після 403 — не одразу.
   const refused = err.kind === 'rate_limited';
+  const again = refused ? '' : `повторіть запит ${err.status === 403 ? 'пізніше' : 'за кілька хвилин'} або `;
   const what = err.kind === 'http'
     ? `Портал Ради відповів помилкою HTTP ${err.status}.${err.retried ? ' Сервер повторив запит один раз, але портал знову відповів помилкою.' : ''}`
     : err.message;
@@ -140,7 +141,7 @@ function portalErrorText(err) {
   return [
     `${what} Офіційних даних не отримано.`,
     `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`}, сервер перевірити не зміг.` : ''}`,
-    `Що робити: ${refused ? '' : 'повторіть запит за кілька хвилин або '}${self}`,
+    `Що робити: ${again}${self}`,
     refused ? REFUSAL_ASSISTANT_ACT : "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
   ].join('\n');
 }
@@ -585,8 +586,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
     async ({ nreg }) => {
       try {
         const ref = parseDocRef(nreg);
-        const card = await client.getCard(ref.nreg, { copies: new Copies() });
-        const dicts = await client.getDicts();
+        const copies = new Copies();
+        const card = await client.getCard(ref.nreg, { copies });
+        const dicts = await client.getDicts({ onDisk: Boolean(copies.refused) }); // портал відмовив (403 тощо) — довідників у нього теж не просимо
         return ok(cardToText(summarizeCard(card, { dicts })));
       } catch (err) {
         return fail(err);
@@ -811,7 +813,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const copies = new Copies();
         const saved = [];
         let failed = 0;
-        let refusals = 0;
+        const refusals = new Map(); // чому портал не віддав картки (refusalShort) → скільки таких актів
         const mayRetry = retryInBudget({ client, started: Date.now(), budgetMs: checkBudget(client) });
         for (const [k, a] of acts.entries()) {
           try {
@@ -848,16 +850,17 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             out.push(lines.join('\n'));
           } catch (err) {
             if (isOutage(err)) failed += 1;
-            const paused = err?.kind === 'rate_limited';
-            if (paused) refusals += 1;
+            const why = refusalShort(err);
+            if (why) refusals.set(why, (refusals.get(why) ?? 0) + 1);
+            const again = err?.kind === 'rate_limited' ? '' : `повторіть перевірку ${err?.status === 403 ? 'пізніше' : 'за кілька хвилин'} або `;
             const refused = (portalRefused(err) || isOutage(err)) && !err.conflict && err.noCopy !== 'unchecked' // у цих двох посилання вже є в самій причині
-              ? `\n   Це не означає, що акта немає: ${paused ? '' : 'повторіть перевірку за кілька хвилин або '}відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
+              ? `\n   Це не означає, що акта немає: ${again}відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
               : '';
             out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
-        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал не відповідає: ${failed}` : '', refusals ? `не вдалося перевірити, бо портал тимчасово не віддає даних: ${refusals}` : ''].filter(Boolean).map((x) => `; ${x}`).join('');
-        return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - refusals}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
+        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал не відповідає: ${failed}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
+        return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - [...refusals.values()].reduce((s, n) => s + n, 0)}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
       } catch (err) {
         return fail(err);
       }

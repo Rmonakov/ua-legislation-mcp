@@ -27,12 +27,21 @@ const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Від�
 /** Перше речення повідомлення про помилку — що сталося, з кодом HTTP; далі в ньому йдуть пояснення й поради. */
 const firstSentence = (message) => String(message).split(/\.\s+(?=\p{Lu})/u)[0].replace(/\.$/, '');
 
-/** Коротка причина біля акта: від «Портал Ради не відповідає (чи: тимчасово не віддає …), а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
-const briefReason = (message) => firstSentence(message).replace(/^(Портал Ради (?:не відповідає|тимчасово не віддає [^:]*?), а [^:]+):.*$/su, '$1');
+/** Коротка причина біля акта: від «Портал Ради не відповідає (чи: тимчасово не віддає …, вичерпано …), а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
+const briefReason = (message) => firstSentence(message).replace(/^((?:Портал|Вичерпано) [^:]+, а [^:]+):.*$/su, '$1');
 
 /** Чому акт пропущено, словами. Повторити виклик радимо, лише коли не вистачило часу: після відмови порталу, ліміту чи квоти це нічого не дасть. */
 const skippedWhy = (skipped) =>
   skipped === 'time' ? 'не перевірено в цьому виклику — повторіть виклик' : `не перевірено: ${saysRefused(String(skipped)) ? REFUSED_SHORT : firstSentence(skipped)}`;
+
+/** Акти, на які не вистачило часу (skipped: 'time'), коли далі портал відмовив: повтор уже нічого не дасть, тож причина — відмова (reason). */
+export function stopLate(rep, reason) {
+  for (const a of rep.acts.values()) {
+    if (a.skipped !== 'time') continue;
+    a.skipped = reason;
+    for (const x of rep.results) if (x.nreg === a.nreg) x.r = { ...x.r, problems: [skippedWhy(reason)] };
+  }
+}
 
 /**
  * Чому тексту акта немає, коротко — для переліку актів; null — текст отримано. Ознака — застосовані зміни (a.results), а не a.edition чи a.error:
@@ -234,6 +243,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
   // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
   const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
+  if (stopReason) stopLate({ acts, results: sorted }, stopReason);
   return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason };
 }
 
