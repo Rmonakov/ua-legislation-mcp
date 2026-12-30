@@ -1917,6 +1917,7 @@ function notChange(x, srcLines) {
   const src = String(srcLines[x.line - 1] ?? '');
   const next = srcLines.slice(x.line, x.line + 3).find((l) => String(l).trim()) ?? '';
   const said = `${x.raw}\n${src}`;
+  if (/[»”]\s*[.;,]*\s*$/u.test(src) && quoteBalance(src, 1).at >= 0) return false; // зайва закривна лапка: рядок, мабуть, із нового тексту вище
   return !CHANGE_SAID.test(said) && !DONE_SAID.test(said) && !STATE_SAID.test(x.raw) && !WORDS_SAID.test(said) && !CHANGE_HINT.test(said) && !(ITEM_MARK.test(src) && !ENTERS_FORCE.test(said)) && !PLACE_SAID.test(x.raw) && !/:\s*$/u.test(x.raw)
     && !(/^\s*\p{Ll}/u.test(next) && CHANGE_SAID.test(next));
 }
@@ -2763,13 +2764,22 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         ? out.find((x) => x.n === itemFrom && !x.target?.length && x.status !== 'parsed' && /(?<!\p{L})(?:(?:під)?пункт|частин|статт|параграф)/iu.test(withoutQuoted(String(x.raw)))) : null;
       // type — який елемент вставляють: новий пункт стоїть поруч із названим, а підпункт, абзац чи речення можуть бути в ньому.
       const placeHidden = (type) => {
+        // Вставку чи виключення не застосовано: номери нижче в тому самому пункті могли змінитися (unappliedInserts).
+        const note = (x, host) => {
+          if (!/^виключити$|такого\s+змісту/iu.test(rest)) return;
+          lastInsert = { n: x.n, parent: null };
+          if (host) x.maybeIn = host;
+        };
         if (unread && (!type || RANK[type] > RANK.point)) {
-          fail('unrecognized', 'не видно, де ця зміна: зміну вище під тим самим номером сервер не перевіряє, а в самій зміні вищого елемента не названо — допишіть його чи перевірте вручну');
+          note(fail('unrecognized', 'не видно, де ця зміна: зміну вище під тим самим номером сервер не перевіряє, а в самій зміні вищого елемента не названо — допишіть його чи перевірте вручну'));
           return true;
         }
         const other = lower && !onlyPara && !(RANK[inIt.type] > RANK[step?.type]); // «підпункт 4 виключити» після «підпункт 3 …» — інший підпункт
         if (!step || other || !(RANK[step.type] >= RANK.paragraph && RANK[step.type] < RANK.subpara) || (type && type !== 'sentence' && !(RANK[type] > RANK[step.type]))) return false;
-        fail('unrecognized', `не видно, де ця зміна: під тим самим номером вище названо ${toRef(above.target)}, а в самій зміні вищого елемента не названо — допишіть його чи перевірте вручну`);
+        const host = paraHost(base, scope) || above.target.slice(0, scope.length + 1);
+        const x = fail('unrecognized', `не видно, де ця зміна: під тим самим номером вище названо ${toRef(above.target)}, а в самій зміні вищого елемента не названо — допишіть його чи перевірте вручну`);
+        homeless.add(x.n);
+        note(x, host);
         return true;
       };
       if (!inserting && placeHidden(null)) continue;
@@ -3467,8 +3477,10 @@ function findSpecial(doc, ins, step) {
 // Після цих скорочень крапка не закінчує речення: «м. Київ», «ст. 5», «2012 р. № 146», «у мм. Києві та Севастополі» (а «5 мм. Решта …» — закінчує).
 const ABBR_END = /(?:^|[\s(])(?:м|мм|р|рр|ст|п|пп|ч|абз|с|т|обл|вул|див|напр|тис|млн|млрд|грн|коп|і\.\s?е|т\.\s?ч)\.$/iu;
 
-// «мм.» — і «міста», і «міліметри»: міста — якщо далі відома назва чи кілька назв підряд («у мм. Бучі та Ірпені»).
-const CITIES = /^\s+(?:(?:Ки[їє]в|Києв|Севастоп|Дніпр|Запоріж|Харк[іо]в|Одес|Льв[іо]в)|(?:\p{Lu}[\p{L}'’-]+(?:\s\p{Lu}[\p{L}'’-]+)?\s*,\s*){0,20}\p{Lu}[\p{L}'’-]+(?:\s\p{Lu}[\p{L}'’-]+)?\s+(?:та|і|й)\s+\p{Lu})/u;
+// «мм.» — і «міста», і «міліметри» («25 мм.», «2,5 кв. мм.»): міста — якщо числа перед ним немає, а далі відома назва чи кілька назв підряд
+// («у мм. Бучі та Ірпені»).
+const MM_SIZE = /\d\s*(?:(?:кв|куб)\.?\s*)?мм\.$/iu;
+const CITIES = /^\s+(?:(?:Ки[їє]в(?:а|у|і|ом)?|Севастопол(?:ь|я|ю|і|ем)|Дніпр(?:о|а|у|і|ом)?|Запоріжж(?:я|ю|і|ям)|Харк(?:ів|ов[аіу]|овом)|Одес(?:а|и|і|у|ою)|Льв(?:ів|ов[аіу]|овом))(?!\p{L})|(?:\p{Lu}[\p{L}'’-]+(?:\s\p{Lu}[\p{L}'’-]+)?\s*,\s*){0,20}\p{Lu}[\p{L}'’-]+(?:\s\p{Lu}[\p{L}'’-]+)?\s+(?:та|і|й)\s+\p{Lu})/u;
 
 /** Межі речень у тексті: [{start, end}]; кінець — «.», «!», «?» перед пробілом і великою літерою чи лапкою (крім скорочень). */
 export function sentenceSpans(text) {
@@ -3477,8 +3489,8 @@ export function sentenceSpans(text) {
   const re = /[.!?…](?=\s+[\p{Lu}«"„“(])/gu;
   for (const m of text.matchAll(re)) {
     const end = m.index + 1;
-    const before = text.slice(Math.max(0, end - 12), end);
-    if (ABBR_END.test(before) && (!/мм\.$/iu.test(before) || CITIES.test(text.slice(end, end + 200)))) continue;
+    const before = text.slice(Math.max(0, end - 20), end);
+    if (ABBR_END.test(before) && (!/мм\.$/iu.test(before) || (!MM_SIZE.test(before) && CITIES.test(text.slice(end, end + 200))))) continue;
     // Номер пункту на початку абзацу («12. На пошкоджених …») — не окреме речення.
     if (start === 0 && /^\s*\d+(?:[-.]\d+)*\.$/.test(text.slice(0, end))) continue;
     out.push({ start, end });
