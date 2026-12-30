@@ -4002,7 +4002,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     }
     if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
     if (ins.sharedQuote) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}»; у тексті змін лапок відкрито більше, ніж закрито, тож де ці слова закінчуються, не видно — перевірте вручну`] });
-    const cell = isSpecial || loc.sentence ? null : cellAfter(doc, loc.node, look);
+    const cell = isSpecial || loc.sentence || ins.column ? null : cellAfter(doc, loc.node, look);
     if (cell) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але вони є в рядку «${cell.slice(0, 80)}» одразу після нього — схоже на комірку таблиці; перевірте вручну`] });
     const hint = isSpecial ? null : wordsHint(draft, loc.node, look);
     return result(ins, 'no_words', { ...base, problems: [`в елементі немає слів «${look}»`, ...(hint ? [hint] : [])] });
