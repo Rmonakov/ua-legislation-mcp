@@ -1843,7 +1843,8 @@ export function projectView(res) {
   fix.forEach((f, k) => (f.n = k + 1));
   self.sort((a, b) => SELF_ORDER.indexOf(a.kind) - SELF_ORDER.indexOf(b.kind));
   const total = changes.length;
-  const unparsed = changes.filter((c) => ['unrecognized', 'unsupported'].includes(c.r.status) && !(c.a && !c.a.results)).length;
+  // Зміни, для яких немає тексту акта чи затвердженого документа (noText), сервер прочитав: їх названо окремо, з причиною.
+  const unparsed = changes.filter((c) => ['unrecognized', 'unsupported'].includes(c.r.status) && !(c.a && !c.a.results) && !c.it.noText).length;
   const lineOfMissing = new Set([...elementRows.values()].flatMap((x) => x.lines));
   const quoted = new Set(refs.quotes.map((q) => q.mention).filter(Boolean));
   const paraphrase = uniq(found.filter(({ m }) => m.elements.length && !quoted.has(m) && !lineOfMissing.has(m.line) && !(total && /:\s*$/u.test(srcLines[m.line - 1] ?? '')) && !changes.some((c) => c.line === m.line)).map(({ m }) => m.line));
