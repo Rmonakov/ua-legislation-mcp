@@ -611,47 +611,60 @@ function namelessPlace(t) {
 
 // Лапки самої зміни: «слова «…»», «словами «…»», «такого змісту: «…»» або новий текст із початку рядка. Інші («у журналі «Вулик»») — назви.
 const CHANGE_QUOTE = /(?:^|(?<!\p{L})(?:слов\p{L}*|слів|цифр\p{L}*|знак\p{L}*|символ\p{L}*|літер\p{L}*|змісту|редакції)\s*:?\s*)[«“„"]|(?:змісту|редакції)\s*:\s*$/iu;
-/** Чи закривається лапка нового тексту далі як звичайно: від рядка j до закривної лапки лапок зміни немає — текст, мабуть, цілий. depth — скільки лапок відкрито. */
-function closesPlainly(lines, j, depth) {
+/**
+ * Де далі, від рядка j, закривається лапка нового тексту (depth — скільки лапок відкрито), або null. at — місце в тексті; plain — до неї лапок зміни
+ * немає, тож текст, мабуть, цілий; fresh — скільки до неї змін із власним новим текстом («… викласти в такій редакції:» / «…»).
+ */
+function closesAt(lines, j, depth) {
+  let plain = true;
+  let fresh = 0;
   for (let k = j; k < lines.length && k <= j + 400; k++) {
     const t = lines[k].t.trim();
-    if (BLOCK_HEAD.test(t)) return false;
+    if (BLOCK_HEAD.test(t)) return null;
     const { depth: left, at } = quoteBalance(t, depth);
-    if (CHANGE_QUOTE.test(at >= 0 ? t.slice(0, at) : t)) return false;
-    if (at >= 0) return true;
+    if (CHANGE_QUOTE.test(at >= 0 ? t.slice(0, at) : t)) plain = false;
+    if (/(?:змісту|редакції)\s*:\s*(?:$|[«“„"])/iu.test(t) && /[«“„"]/u.test(`${t.slice(-1) === ':' ? lines.slice(k + 1, k + 4).find((l) => l.t.trim())?.t.trim()[0] : '«'}`)) fresh++;
+    if (at >= 0) return { at: lines[k].at + lines[k].t.indexOf(t) + at, plain, fresh };
     depth = left;
   }
-  return false;
+  return null;
 }
 
 /**
- * Рядок j — уже наступна зміна, а не продовження нового тексту text: 'sure' — так, 'guess' — схоже, але текст далі закрито як слід, тож де він
- * закінчується, не видно; null — ні. Заголовок «у пункті 9:» — якщо зміна одразу під ним. depth — скільки лапок відкрито (0 — закривної немає).
+ * Рядок j — уже наступна зміна, а не продовження нового тексту text: null — ні; {} — так; {until} — схоже, але лапку далі (until) закрито, тож це може
+ * бути й рядок самого тексту. Заголовок «у пункті 9:» — якщо зміна одразу під ним. depth — скільки лапок відкрито (0 — закривної немає), own —
+ * номери останньої зміни: «2) …» після «1) …» — наступна зміна, якщо цей номер не продовжує переліку в самому тексті.
  */
-function nextChangeAt(lines, j, text, depth = 0) {
+function nextChangeAt(lines, j, text, depth = 0, own = {}) {
   const t = lines[j].t.trim();
   const renumber = NEXT_RENUMBER.test(withNext(lines, j, t));
   if ((!NEXT_CHANGE.test(t) && !renumber) || !endsBefore(text, t) || (!renumber && namelessPlace(t))) return null;
   const head = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu.test(t) ? lines.slice(j + 1, j + 4).find((l) => l.t.trim()) : null;
   if ((!saysChange(withNext(lines, j, t), text) && !(head && saysChange(head.t.trim(), t))) || OWN_CHANGES.test(text)) return null;
-  if (renumber || depth <= 0 || !closesPlainly(lines, j, depth)) return 'sure';
-  return NEXT_MARK.test(t) ? 'guess' : null;
+  const end = depth > 0 ? closesAt(lines, j, depth) : null;
+  if (!end) return {};
+  const [, num, kind] = t.match(/^(?:\d{1,2}\s+){0,3}(\d+)([.)])/u) || [];
+  const listed = [...text.matchAll(/(?<![^\s:;«„“"])(\d+)([.)])\s/gu)].filter((m) => m[2] === kind).at(-1)?.[1];
+  if (num && Number(num) === own[kind] + 1 && Number(num) !== Number(listed) + 1) return {};
+  // Кілька змін із власним новим текстом підряд, а сам текст змін не вносить, — лапку просто загублено, а закривна далі зайва.
+  if (end.fresh > 1 && !text.split('\n').some((l) => saysChange(l.trim(), ''))) return {};
+  return end.plain && !renumber && !NEXT_MARK.test(t) ? null : { until: end.at };
 }
 
 /**
  * Де закривається лапка нового змісту, відкрита в рядку li (open — текст після неї): {line, col} або null; col −1 — лапки немає, а в рядку line
- * починається наступна зміна (nextChangeAt; guess — лише схоже на те).
+ * починається наступна зміна (nextChangeAt; until — лише схоже на те, а лапку закрито аж там). own — номери останньої зміни.
  * Не знайшли за 400 рядків чи натрапили на заголовок нового блоку — null (лапку, мабуть, загублено; не ковтаємо решту).
  */
-function findClose(lines, li, open) {
+function findClose(lines, li, open, own) {
   let d = quoteBalance(open, 1).depth;
   if (d <= 0) return null;
   let text = open;
   for (let j = li + 1; j < lines.length && j <= li + 400; j++) {
     const t = lines[j].t.trim();
     if (BLOCK_HEAD.test(t)) return null;
-    const next = t && nextChangeAt(lines, j, text, d);
-    if (next) return { line: j, col: -1, guess: next === 'guess' };
+    const next = t && nextChangeAt(lines, j, text, d, own);
+    if (next) return { line: j, col: -1, until: next.until };
     if (t) text += `\n${t}`;
     const r = quoteBalance(t, d);
     if (r.at >= 0) return { line: j, col: r.at };
@@ -661,6 +674,15 @@ function findClose(lines, li, open) {
 }
 
 const stripOuter = (s) => s.trim().replace(/^[«„“"]/, '').replace(/[»”"“][\s.;,]*$/u, '');
+/**
+ * Новий текст, у якому на одну закривну лапку менше (s — після його відкривної лапки): «… веде товариство «Вулик».» — остання лапка закриває назву
+ * наприкінці, тож лишається; «… за довідником «Вулики.»;» чи «Систему «Вулик веде товариство. Доступ безоплатний».» — нею закрито сам текст.
+ */
+function cutText(s) {
+  const name = s.match(/[«“„"]([^«“„"»”]{1,250})[»”"]\s*[.;,]*\s*$/u);
+  const own = name && quoteBalance(s, 1).at < 0 && /[\p{L}\d)]\s*$/u.test(name[1]) && !/[.;:]\s+\p{Lu}/u.test(name[1].replace(/(?<!\p{L})(?:р|ст|п|м|ім)\.\s/gu, ''));
+  return own ? s.trim().replace(/[\s;,]+$/u, '') : stripOuter(`«${s}`);
+}
 
 // ─── Операції ──────────────────────────────────────────────────────────────
 
@@ -1223,14 +1245,19 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
   }
   if (!act && !scope.length) return null;
   // Після назви акта названо ще один акт («У Законі А і Законі Б статтю 5 …») — чий далі елемент, не видно (others).
-  const others = secondDoc(attachment?.name || '') || (nameEnd != null && refs.filter((m) => m.start >= nameEnd).map((m) => text.slice(nameEnd, m.start)).some((x) => x.split('(').length <= x.split(')').length));
+  const later = nameEnd == null ? [] : refs.filter((m) => m.start >= nameEnd && ((x) => x.split('(').length <= x.split(')').length)(text.slice(nameEnd, m.start)));
+  const others = secondDoc(attachment?.name || '') || later.length > 0;
+  // Два документи чи місця («Порядку … та Положення …», «пункту 2 та додатка 1 до Порядку …»): зміна одним реченням стосується обох. Той самий
+  // елемент того самого акта вдруге (назва проєкту й саме речення) — не другий акт.
+  const place = (m) => JSON.stringify([m.num, m.date, m.elements || []]);
+  const twoDocs = secondDoc(attachment?.name || '') || /(?:\s(?:та|і|й)|,)$/u.test(scopeText) || later.some((m) => !m.num || place(m) !== place(refs[0]));
   // Перед назвою акта названо елемент, якого не прочитано («У розділі «Ведення» Порядку …», «У преамбулі Закону …»): елемент після назви сам не каже, де зміна.
   let lead = scopeText;
   if (act && act !== ctxAct && (!attachment || annexBefore)) {
     const pre = text.slice(0, act.start).replace(/(?:^|(?<=\s))додат(?:ок|ку|ка)\s*(?:№\s*)?(?:\d+(?:-\d+)?)?\s+до\s*$/iu, '').replace(/(?:(?:під)?пункт\p{L}*\s+[-\d.\s¹²³⁴⁵⁶⁷⁸⁹⁰⁻]+)+$/iu, (m) => (scope.length ? '' : m));
     lead = !LEAD_PLAIN.test(pre) ? pre : act.elements?.length && !scope.length && !scopeRaw ? act.elements.join(', ') : '';
   } else if (scope.length || LEAD_PLAIN.test(lead)) lead = '';
-  return { act, attachment, scope, scopeRaw, rest: nameEnd == null ? '' : restAfter(nameEnd), others, lost: lead.replace(/^\s*(?:\d+\.|[IVXІХ]+\.)\s*/u, '').trim() };
+  return { act, attachment, scope, scopeRaw, rest: nameEnd == null ? '' : restAfter(nameEnd), others, twoDocs, lost: lead.replace(/^\s*(?:\d+\.|[IVXІХ]+\.)\s*/u, '').trim() };
 }
 
 /** «пункт ⟦3⟧» — літера в лапках є номером, а не словами: «пункт «д»». */
@@ -1238,7 +1265,7 @@ const letterNums = (s, quotes) => s.replace(/((?:під)?пункт\p{L}*)\s+⟦
 
 const ELEMENT_NAMED = /(?<![\p{L}\d'-])(?:(?:у|в|до)\s+)?(?:(?:під)?(?:пункт|розділ)|абзац|статт|стате|частин|глав|параграф|примітк|речен|додат|назв)\p{L}*/iu;
 // Перед назвою акта — лише слова, що не звужують місця зміни: «У», «Внести до», «У тексті».
-const LOST_PLACE = /(?<!\p{L})(?:(?:під)?(?:пункт|розділ)|абзац|статт|стате|частин|глав|параграф|приміт|речен|назв|преамбул|позиці|граф|ряд(?:ок|к)|колон|стовпц|таблиц|заголов)/iu;
+const LOST_PLACE = /(?<!\p{L})(?:(?:під)?(?:пункт|розділ)|абзац|статт|стате|частин|глав|параграф|приміт|речен|назв|преамбул|позиці|граф|ряд(?:ок|к)|колон|стовпц|таблиц|заголов|додат)/iu;
 const LEAD_PLAIN = /^\s*(?:(?:\d+|[IVXІХ]+)\.\s*)?(?:(?:[ву]нести|зміни|зміну|змін|доповнення|такі|та|і|до|у|в|тексті?)(?!\p{L})[\s,]*)*$/iu;
 /** «Порядку … та Положенні …, затверджених …» — чи названо в s ще один документ чи акт (з великої літери). */
 const secondDoc = (s) => [...s.matchAll(/(?:[\s,](?:та|і|й)|,)\s+(?:(?:у|в|до)\s+)?(\p{Lu}\p{Ll}+)/gu)].some((m) => ATTACH_WORD.test(m[1]) || /^(?:Закон|Кодекс|Постанов|Розпорядж|Наказ|Указ)/u.test(m[1]));
@@ -1398,7 +1425,8 @@ function gerundLines(line) {
   const start = starts.filter((x) => x < verbs[0].index).at(-1);
   if (start == null) return null;
   const pre = line.slice(0, start);
-  if (line[start] === 'в' && RETOLD.test(pre)) return null;
+  // «Пасічник має право внести зміни до журналу, доповнивши …» — не зміна акта: з малої літери — лише на початку («…: внести зміну до …»).
+  if (line[start] === 'в' && (RETOLD.test(pre) || !/(?:^|[:;.]|постановля\p{L}*|[\dа-щьюяєіїґ]\))\s*$/iu.test(pre))) return null;
   const said = line.slice(start, verbs[0].index);
   const m = said.match(/^[Вв]нести\s+(?:такі\s+)?змін[уи]\s+(до|[ув])\s+(.+?)[\s,]*$/su) || said.match(/^[Вв]нести\s+(до|[ув])\s+(.+?),?\s+(?:такі\s+)?змін[уи][\s,]*$/su);
   if (!m) return null;
@@ -1776,6 +1804,8 @@ function joinRequisites(text) {
 const CHANGE_SAID = /(?<!\p{L})(?:доповн|викла[сд]|виключ|замін|вилуч|скас|визна(?:ти|н|ч)|перестав|перенес|перемі(?:ст|щ)|перенум|нумер|[ув]важ|дода(?:ти|но|є|ю)|змін(?:ити|ено|ю)|внес|внос|викресл|об.?єдн|поділ|відмін|чита(?:ти|є)|виправ|уточн|зазнач(?:ити|ено)|пода(?:ти|но)|позиці|після\s+(?:сл|цифр|знак)|\p{L}{2,}(?:ити|іти|їти|яти|ути|сти)(?:ся|сь)?(?!\p{L}))/iu;
 // «Слова «…» словами «…»» без дієслова; «у пункті 5 …» — місце зміни, хоч самої зміни не прочитано.
 const WORDS_SAID = /(?<!\p{L})(?:слов|цифр|знак|символ|літер|числ)\p{L}*\s*[:,]?\s*[«“„"”]/iu;
+// Інші інфінітиви на «-ати», «-гти», «-зти» («прибрати», «скоригувати», «зберегти»); «плати», «результати» — іменники.
+const DONE_SAID = /(?<!\p{L})(?!(?:дати|(?:о|ви|до|з|зар|над|перед|від)?плати|(?:ви|в|за)трати|палати|депутати|делегати|кандидати|адвокати|результати|сертифікати|мандати|формати|автомати|агрегати|апарати|препарати)(?!\p{L}))\p{L}{2,}(?:ати|гти|зти)(?:ся|сь)?(?!\p{L})/iu;
 const PLACE_SAID = /^(?:у|в|до|після|перед|з|із|по)\s/iu;
 // «Пункт 4 у новій редакції …», «пункт 4 втратив чинність», «пункт 4: «4. …»» — зміна без дієслова; «1) …» під заголовком змін — теж мабуть зміна.
 const CHANGE_HINT = /редакц|втра(?:тив|тила|тило|тили|чає|чають)(?!\p{L})|[:–—-]\s*[«“„"]|[«“„"]\s*\d+\s*[.)]/iu;
@@ -1792,7 +1822,7 @@ function notChange(x, srcLines) {
   const src = String(srcLines[x.line - 1] ?? '');
   const next = srcLines.slice(x.line, x.line + 3).find((l) => String(l).trim()) ?? '';
   const said = `${x.raw}\n${src}`;
-  return !CHANGE_SAID.test(said) && !WORDS_SAID.test(said) && !CHANGE_HINT.test(said) && !(ITEM_MARK.test(src) && !ENTERS_FORCE.test(said)) && !PLACE_SAID.test(x.raw) && !/:\s*$/u.test(x.raw)
+  return !CHANGE_SAID.test(said) && !DONE_SAID.test(said) && !WORDS_SAID.test(said) && !CHANGE_HINT.test(said) && !(ITEM_MARK.test(src) && !ENTERS_FORCE.test(said)) && !PLACE_SAID.test(x.raw) && !/:\s*$/u.test(x.raw)
     && !(/^\s*\p{Ll}/u.test(next) && CHANGE_SAID.test(next));
 }
 
@@ -1935,15 +1965,15 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     }
     if (cuts.length) lines.splice(li, 1, ...[-1, ...cuts].map((k, i) => ({ t: t.slice(k + 1, cuts[i]), at: at + k + 1 })));
   }
-  // «Внести зміну до пункту 18 Порядку …, доповнивши його після абзацу четвертого …» — звичайним записом (gerundLines).
-  for (let li = lines.length - 1; li >= 0; li--) {
-    const said = gerundLines(lines[li].t) || verbBeforeAct(lines[li].t, codes);
-    if (said) lines.splice(li, 1, ...said.map((x) => ({ ...x, at: lines[li].at + x.at })));
-  }
   markChangesHeads(lines);
 
+  // Номери останньої зміни («2)») і останнього блоку («3.») — щоб упізнати наступну (nextChangeAt).
+  const marks = {};
+  // Доки (місце в text) рядки можуть бути частиною нового тексту вище: лапку закрито аж там. spot — де зараз розбір.
+  let doubtTo = -1;
+  let spot = 0;
   const add = (base, extra) => {
-    const ins = { n: out.length + 1, ...base, ...extra };
+    const ins = { n: out.length + 1, ...base, ...extra, ...(spot <= doubtTo && { inText: true }) };
     out.push(ins);
     return ins;
   };
@@ -1990,7 +2020,12 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   };
 
   for (let li = 0; li < lines.length; li++) {
+    // «Внести зміну до пункту 18 Порядку …, доповнивши його після абзацу четвертого …» — звичайним записом. Саме тут, а не заздалегідь: рядки
+    // нового тексту в лапках сюди не доходять, і переписувати їх не можна.
+    const said = lines[li].said ? null : gerundLines(lines[li].t) || verbBeforeAct(lines[li].t, codes);
+    if (said) lines.splice(li, 1, ...said.map((x, i) => ({ ...(i ? {} : lines[li]), ...x, at: lines[li].at + x.at, said: true })));
     let { t: t0, at: at0 } = lines[li];
+    spot = at0;
     let trimmed = t0.trim();
     if (!trimmed) continue;
     // PDF виносить надрядкові номери на початок рядка: «1 “Стаття 135 . …» (було «Стаття 135¹»).
@@ -2031,17 +2066,22 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       let body = trimmed;
       let j = li;
       if (!CLOSES_LINE.test(trimmed) || (trimmed.length === 1)) {
+        let seen = { depth: 1, to: 1 }; // лапки в body, полічені досі
         // Заголовок нового блоку («2. У Порядку …, затвердженому зазначеною постановою:») — лапку загублено, далі не ковтаємо.
         const stops = (k) => {
           if (sinkStops(pending, lines[k].t) || BLOCK_HEAD.test(lines[k].t.trim())) return true;
-          const next = nextChangeAt(lines, k, body, quoteBalance(body.slice(1), 1).depth);
-          if (next === 'guess') pending.endUnsure = true;
+          if (seen.depth > 0) seen = { depth: quoteBalance(body, seen.depth, seen.to).depth, to: body.length };
+          const next = nextChangeAt(lines, k, body, seen.depth, marks);
+          if (next?.until != null) {
+            pending.endUnsure = true;
+            doubtTo = next.until;
+          }
           return Boolean(next);
         };
         while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
         if (j + 1 < lines.length && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
       }
-      pending.contentRaw.push(stripOuter(body));
+      pending.contentRaw.push(cutText(body.slice(1)));
       li = j;
       continue;
     }
@@ -2181,6 +2221,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       const itemMark = c.match(/^\d+(?:[-¹²³⁴⁵⁶⁷⁸⁹]\d*)?\)\s*/u);
       const letterMark = itemMark ? null : c.match(/^[а-щьюяєіїґ]\)\s+/u);
       const mark = itemMark || letterMark;
+      spot = clauseAt;
+      for (const m of [blockMark, itemMark]) if (m) marks[m === blockMark ? '.' : ')'] = Number.parseInt(m[0], 10);
       if (blockMark) {
         level = 0;
         column = null;
@@ -2214,7 +2256,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         if (h?.act || h?.attachment) {
           // «Доповнити розділ «Облік» Порядку …, затвердженого …, пунктом 5» (gerundLines, verbBeforeAct): місце перед назвою не прочитано —
           // не «пункт 5 у кінці документа», а «не розпізнано» (#272).
-          if (lines[li].joined && h.lost && LOST_PLACE.test(h.lost)) h.scope = [{ type: 'unread', num: '', unread: h.lost.replace(/^(?:внести\s+)?(?:змін[иу]\s+)?(?:у|в|до)\s+/iu, '') }];
+          if (lines[li].joined && h.twoDocs) h.scope = [{ type: 'unread', num: '', unread: h.attachment?.name || 'два акти' }];
+          else if (lines[li].joined && h.lost && LOST_PLACE.test(h.lost)) h.scope = [{ type: 'unread', num: '', unread: h.lost.replace(/^(?:внести\s+)?(?:змін[иу]\s+)?(?:у|в|до)\s+/iu, '') }];
           // «У Законі України «…» (…) у статті 5:» — зміни нижче в статті 5; названо, але не прочитано — «не розпізнано» (#238).
           const named = elementAfterAct(h, quotes);
           if (named?.list?.length === 1 && !h.scopeRaw) {
@@ -2791,15 +2834,19 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     const last = clauses[clauses.length - 1];
     // Спершу — за балансом лапок: рядок, де закривається лапка нового змісту (вкладені «Про …» не рахуються).
     // Так текст забирається й тоді, коли саму інструкцію не розпізнано: інакше кожен його рядок став би «інструкцією».
-    const close = last?.open ? findClose(lines, li, last.open) : null;
+    const close = last?.open ? findClose(lines, li, last.open, marks) : null;
     if (close) {
       const target = pending || { contentRaw: [] };
-      let body = target.contentRaw.pop() ?? stripOuter(last.open);
+      const first = target.contentRaw.pop() ?? stripOuter(last.open);
+      let body = close.col < 0 ? last.open : first;
       for (let j = li + 1; j < close.line; j++) body += `\n${lines[j].t.trim()}`;
       const cl = lines[close.line];
       if (close.col < 0) {
-        if (close.guess) target.endUnsure = true;
-        target.contentRaw.push(stripOuter(body));
+        if (close.until != null) {
+          target.endUnsure = true;
+          doubtTo = close.until;
+        }
+        target.contentRaw.push(cutText(body));
         li = close.line - 1;
         continue;
       }
@@ -2885,6 +2932,10 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       ins.reason = 'не видно, де закінчується новий текст: після закритих лапок у ньому є ще одна зміна — перевірте вручну';
     }
     // Рядок усередині лапок схожий на наступну зміну, а лапку закрито аж за ним («1) …; 2) пункт 7 договору виключити; 3) …»;»).
+    if (ins.status === 'parsed' && ins.inText) {
+      ins.status = 'unrecognized';
+      ins.reason = 'можливо, це рядок нового тексту вище, а не окрема зміна: лапку того тексту закрито нижче — перевірте вручну';
+    }
     if (ins.status === 'parsed' && ins.endUnsure) {
       ins.status = 'unrecognized';
       ins.reason = 'не видно, де закінчується новий текст: рядок у ньому схожий на наступну зміну — перевірте вручну';
