@@ -675,6 +675,23 @@ function nextChangeAt(lines, j, text, depth = 0, own = {}) {
 }
 
 /**
+ * Рядок k закриває лапку нового тексту before (depth — скільки їх відкрито), а далі в ньому — наступна зміна чи її заголовок: «…»; у підпункті 6:
+ * в абзаці першому слова … замінити …;». Повертає місце, де вона починається, або -1. Без цього зміна губилася б, а рядки нижче шукалися б не в
+ * підпункті 6, а у вищому елементі (#272).
+ */
+function changeAfterClose(lines, k, before, depth) {
+  const { t } = lines[k];
+  const { at } = depth > 0 ? quoteBalance(t, depth) : { at: -1 };
+  const gap = at < 0 ? null : t.slice(at + 1).match(/^\s*[;.][\s.;,]*(?=\S)/u);
+  if (!gap || OWN_CHANGES.test(before)) return -1;
+  const from = at + 1 + gap[0].length;
+  const rest = t.slice(from).trim();
+  const head = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu.test(rest) ? lines.slice(k + 1, k + 4).find((l) => l.t.trim()) : null;
+  const next = NEXT_ENACTS.test(rest) || BLOCK_HEAD.test(rest) || ((saysChange(withNext(lines, k, rest), t.slice(0, from)) || (head && saysChange(head.t.trim(), rest))) && !namelessPlace(rest));
+  return next ? from : -1;
+}
+
+/**
  * Де закривається лапка нового змісту, відкрита в рядку li (open — текст після неї): {line, col} або null; col −1 — лапки немає, а в рядку line
  * починається наступна зміна (nextChangeAt; until — лише схоже на те, а лапку закрито аж там). own — номери останньої зміни.
  * Не знайшли за 400 рядків чи натрапили на заголовок нового блоку — null (лапку, мабуть, загублено; не ковтаємо решту).
@@ -2132,9 +2149,20 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         }
         return Boolean(next);
       };
+      // Рядок k — ще новий текст; якщо його лапку закрито посеред рядка, а далі йде зміна, решту рядка читаємо окремо (true).
+      const take = (k) => {
+        if (seen.depth > 0) seen = { depth: quoteBalance(body, seen.depth, seen.to).depth, to: body.length };
+        const from = changeAfterClose(lines, k, body, seen.depth);
+        const line = lines[k];
+        body += `\n${(from < 0 ? line.t : line.t.slice(0, from)).trim()}`;
+        if (from < 0) j = k;
+        else lines[k] = { ...line, t: line.t.slice(from), at: line.at + from };
+        return from >= 0;
+      };
       if (!CLOSES_LINE.test(trimmed) || (trimmed.length === 1)) {
-        while (j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
-        if (j + 1 < lines.length && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
+        let cut = false;
+        while (!cut && j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !stops(j + 1)) cut = take(j + 1);
+        if (!cut && j + 1 < lines.length && !stops(j + 1)) take(j + 1);
       }
       // Рядок скінчився лапкою, але не тією, що закриває текст («… Закону України «Про …».», «… викласти в такій редакції: «1. …»;»): текст іде далі,
       // якщо нижче його таки закрито.
