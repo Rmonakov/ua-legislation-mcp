@@ -576,10 +576,9 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       if (stopOf(err)) stopReason = stopOf(err).message;
     }
     done++;
+    // Відмова — після того, як на якийсь акт не вистачило часу: чекати порталу марно, тож беремо такий акт зі збереженого, а немає його — причина та сама.
+    if (stopReason ?? copies.refused) for (const x of acts.values()) if (x.skipped === 'time') order.push({ a: Object.assign(x, { skipped: null }), cached: false });
   }
-  // Портал відмовив чи вичерпано ліміт або квоту — зокрема вже після того, як на якийсь акт не вистачило часу: повторний виклик зараз нічого не дасть.
-  const stopped = () => stopReason ?? copies.refused?.message ?? null;
-  if (stopped()) for (const a of acts.values()) if (a.skipped === 'time') a.skipped = stopped();
   // Цитата не збіглася з поточною редакцією — чи не з попередньої вона (до двох попередніх редакцій, у межах ліміту часу).
   const oldTexts = new Map();
   for (const q of quotes) {
@@ -621,8 +620,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       }
     }
   }
-  // «Викличте ще раз» (oldSkipped) — лише коли не вистачило часу; після відмови, ліміту чи квоти кажемо причину.
-  if (stopped()) for (const q of quotes) if (q.result?.oldSkipped) Object.assign(q.result, { oldSkipped: false, oldError: stopped() });
+  // «Викличте ще раз» — лише коли не вистачило часу; після відмови, ліміту чи квоти (зокрема на попередній редакції) кажемо причину.
+  if (copies.refused) for (const a of acts.values()) if (a.skipped === 'time') a.skipped = copies.refused.message;
+  const stopped = stopReason ?? copies.refused?.message;
+  if (stopped) for (const q of quotes) if (q.result?.oldSkipped) Object.assign(q.result, { oldSkipped: false, oldError: stopped });
   // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
   for (const q of quotes) {
     if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: ofList(copyMark(q.act.summary.copy)), oldSkipped: q.result.oldSkipped, oldError: q.result.oldError, oldStale: q.result.oldStale };

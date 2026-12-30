@@ -5,7 +5,7 @@
 
 import { findWords } from './amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, relativeHits, twinNote } from './amendment-effects.js';
-import { checkAmendments, reportView as amendmentsView, stopLate } from './check-amendments.js';
+import { checkAmendments, reportView as amendmentsView } from './check-amendments.js';
 import { checkReferences, coverageOf, resolveMention, reportView as referencesView } from './check-references.js';
 import { fmtDate, siteLink } from './format.js';
 import { titleKey } from './index-store.js';
@@ -107,6 +107,9 @@ const unknownNote = (kind, x) => {
 
 // ─── Запуск ────────────────────────────────────────────────────────────────
 
+/** Майбутню редакцію не порівняно, бо не вистачило часу (futureCheck у check-amendments.js). */
+const LATE = /\(час\)/u;
+
 
 /**
  * Клієнт порталу на один спільний виклик: рахує звернення до порталу і після відмови через ліміт більше його не смикає —
@@ -174,22 +177,20 @@ export async function checkProject({
   const refs = await checkReferences({ ...common, text, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(1) });
   const refusal = copies.refused ?? textsRefused;
   copies.noTexts(refusal); // наслідки змін — знову зі збереженого: текстів портал не віддає
-  // Зміни до акта перевірено за збереженою карткою, а свіжа вже є: у ній може бути новіша редакція чи інший статус. Перевіряємо зміни ще раз — лише з диска.
-  if (refusal && [...rep.acts.values()].some((a) => cardCopy(a.summary?.copy) && client.peekCard(a.nreg))) {
+  // Зміни до акта перевірено за збереженою карткою, а свіжа вже є: у ній може бути новіша редакція чи інший статус. Або на зміни до акта не вистачило часу,
+  // а тепер портал відмовив: чекати його марно. Перевіряємо зміни ще раз — лише з диска.
+  if (refusal && [...rep.acts.values()].some((a) => a.skipped === 'time' || (cardCopy(a.summary?.copy) && client.peekCard(a.nreg)))) {
     rep = await checkAmendments({ ...common, client: portal.offline(refusal), text, table, budgetMs: Infinity });
   }
   const eff = await checkAmendmentEffects({ ...common, text, rep, links, linksState, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(2) });
   onProgress(300, 300, 'Готово');
-  // Картки взято зі збереженого, тож помилки порталу перевірки не дістали, а чогось через цю відмову все-таки бракує — причину називаємо й тоді.
-  const no = copies.refused?.message;
-  const missed = no && ([...rep.acts.values(), ...refs.acts.values()].some((a) => a.skipped === no) || refs.quotes.some((q) => q.result.oldError === no) || eff.acts.some((e) => e.linked?.stopped));
-  const stop = portal.stop ?? (missed ? copies.refused : portal.paused);
-  // На акт не вистачило часу, а наступній перевірці портал відмовив: «повторіть перевірку» вже не радимо ніде.
-  const halt = stopOf(stop)?.message;
-  if (halt) {
-    stopLate(rep, halt);
-    for (const a of refs.acts.values()) if (a.skipped === 'time') a.skipped = halt;
-  }
+  // Відмову покрили копії, тож помилки не дістала жодна перевірка, а щось через неї чи через брак часу до неї не перевірено — причину називаємо й тоді.
+  const acts = [...rep.acts.values(), ...refs.acts.values()];
+  const undone = acts.some((a) => a.skipped || a.future?.some((f) => LATE.test(f.error || ''))) || eff.acts.some((e) => e.linked?.stopped || e.linked?.skipped)
+    || refs.quotes.some((q) => q.result.oldSkipped || q.result.oldError === copies.refused?.message);
+  const stop = portal.stop ?? (copies.refused && undone ? copies.refused : portal.paused);
+  // Після відмови «повторіть перевірку» не радимо й для актів, на які не вистачило часу ще до неї.
+  if (stopOf(stop)) for (const a of acts) if (a.skipped === 'time') a.skipped = stopOf(stop).message;
   return { text, table, date, rep, refs, eff, stop, errors: portal.errors, index, dicts };
 }
 
@@ -1083,7 +1084,7 @@ export function projectView(res) {
         if (f.stale) {
           put(mine.filter((c) => f.unparsed.includes(c.r.eId) || !c.r.eId), 'не вдалося порівняти');
           put(mine.filter((c) => !hit.has(c.n)), 'у збереженому тексті така сама, а свіжого сервер не отримав');
-        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && /\(час\)/u.test(f.error) ? `не встигли порівняти${again(' (повторіть перевірку)')}` : 'не вдалося порівняти');
+        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && LATE.test(f.error) ? `не встигли порівняти${again(' (повторіть перевірку)')}` : 'не вдалося порівняти');
         put(rest, 'не порівняно, бо сервер не розібрав зміни або не знайшов елемента');
       }
       const unknown = unknownNote('future', f);
@@ -1813,7 +1814,7 @@ export function projectView(res) {
   const linked = effActs.filter((e) => e.targets.length && e.linked).map((e) => e.linked);
   const linkedErrors = linked.flatMap((l) => l.errors);
   const timeLeft = [...rep.acts.values(), ...refs.acts.values()].some((a) => a.skipped === 'time') || linked.some((l) => l.notReviewedTime)
-    || [...rep.acts.values()].some((a) => (a.future || []).some((f) => /\(час\)/u.test(f.error || ''))) || (!res.stop && refs.quotes.some((q) => q.result.oldSkipped));
+    || [...rep.acts.values()].some((a) => (a.future || []).some((f) => LATE.test(f.error || ''))) || (!res.stop && refs.quotes.some((q) => q.result.oldSkipped));
   const wanted = new Map();
   const want = (nreg, ok) => wanted.set(nreg, (wanted.get(nreg) ?? true) && ok);
   for (const a of rep.acts.values()) want(a.nreg, Boolean(a.results || a.noEdition));

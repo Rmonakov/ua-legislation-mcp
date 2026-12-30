@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
 import { checkAmendments, reportText as amendmentsText, reportView as amendmentsView } from '../src/check-amendments.js';
 import { checkProject, projectText, projectView } from '../src/check-project.js';
 import { checkReferences, reportText as referencesText, reportView as referencesView } from '../src/check-references.js';
@@ -397,6 +398,79 @@ each('застаріла копія акта у звітах: коротка п�
   await s.close();
 });
 
+// ─── Не вистачило часу, а далі — відмова ───────────────────────────────────
+
+each('акт, на який не вистачило часу до відмови, після неї беремо зі збереженого — жоден запит на нього не йде', async (c) => {
+  // Перший акт беремо завжди; на картку й текст другого часу вже немає, а на сам лише текст третього — ще є, і на ньому відмова.
+  const changes = [CHANGES.split('\n')[0], `2. Статтю 5 ${INFO_NAME} виключити.`, `3. Пункт 10 ${REG_NAME} виключити.`].join('\n');
+  const refs = `Відповідно до статті 23 ${LAW_NAME}, статті 2 ${INFO_NAME} та пункту 5 ${REG_NAME}.`;
+  for (const [name, text, fn] of [
+    ['check_amendments', changes, async (p) => amendmentsText(amendmentsView(await checkAmendments(p)))],
+    ['make_comparison_table', changes, async (p) => tableReportText(tableReportView(await makeComparisonTable(p)))],
+    ['check_references', refs, async (p) => referencesText(referencesView(await checkReferences(p)))],
+    ['check_project', changes, PROJECT],
+  ]) {
+    reset();
+    const s = await timed({ [INFO]: ['20250808'], [REG]: [] }, [REG], text);
+    await s.client.getText(LAW, '30000101');
+    fs.rmSync(cardFile(s.dir, LAW));
+    fake.requests.length = 0;
+    // check_references: картка першого акта й текст третього; решта — картка й текст першого, текст третього.
+    c.stop(s, 2, REG_TEXT);
+    const t = await s.run(fn);
+    assert.deepEqual(paths(), asked(c, [cardOf(LAW), LAW_TEXT], REG_TEXT), name);
+    assert.ok(t.includes(MARK), `${name}\n${t}`);
+    assert.doesNotMatch(t, /• 2939-17 —[^\n]*не перевірено:|Не перевірено[:*][^\n]*(?:2939-17|публічної інформації)/u, `${name}\n${t}`);
+    assert.doesNotMatch(t, AGAIN, `${name}\n${t}`);
+    assert.ok(c.error.test(t) || t.includes(c.reason), `${name}\n${t}`);
+    await s.close();
+  }
+});
+
+each('check_project: на зміни до акта не вистачило часу, а його картку в посиланнях покрила копія — причина в першому рядку, зміни перевірено чи названо відмову', async (c) => {
+  // Елемент названо не біля назви акта, тож посиланням потрібна лише картка (один запит), а змінам — картка й текст (два).
+  const text = `${CHANGES.split('\n')[0]}\n2. У ${INFO_NAME.replace('Закону', 'Законі')}:\n1) статтю 5 виключити.`;
+  for (const withText of [true, false]) {
+    reset();
+    const s = await timed({ [INFO]: withText ? ['20250808'] : [] }, [], text);
+    await s.client.getText(LAW, '30000101');
+    fs.rmSync(cardFile(s.dir, LAW));
+    fake.requests.length = 0;
+    c.stop(s, 2, cardOf(INFO));
+    const t = await s.run(PROJECT);
+    assert.deepEqual(paths(), asked(c, [cardOf(LAW), LAW_TEXT], cardOf(INFO)));
+    assert.doesNotMatch(t, AGAIN, t);
+    assert.doesNotMatch(t, /не встиг/, t);
+    if (withText) assert.ok(t.startsWith(`${c.first}. За збереженою копією перевірено актів: 1 з 2 — `), t);
+    else assert.ok(t.includes(`Перевірку не завершено: перевірено 1 з 2 актів; ${c.reason}.`), t);
+    await s.close();
+  }
+});
+
+each('check_amendment_effects: на один пов’язаний акт не вистачило часу, відмову на картку іншого покрила копія — «викличте ще раз» немає', async (c) => {
+  const PROC = '1178-2022-п';
+  for (const saved of [true, false]) {
+    reset();
+    const card = { nreg: PROC, nazva: 'Про затвердження Порядку тестування', status: 5, orgdat: 20221018, orgnum: '1178', poddat: 20241115, types: '2', org: 2, eds: [{ datred: 20241115 }] };
+    fake.state.acts = { [PROC]: { card, texts: { 20241115: 'ПОСТАНОВА\r\nПро затвердження Порядку тестування\r\n1. Затвердити Порядок.' } } };
+    fake.state.linksCsv = `${LINKS_CSV}\n9,6,p,6\n3,6,p,6`; // 376-2001-п і 1178-2022-п посилаються на 2939-17; першою переглядають новішу
+    const s = await worked({ [INFO]: ['20250808'], [REG]: ['20251011'], ...(saved && { [PROC]: ['20241115'] }) }, { fresh: [INFO] });
+    let asks = 0;
+    s.client.estimateWaitMs = () => (asks++ ? 0 : 1e6); // черга до порталу довга лише на початку: на 1178-2022-п часу немає, далі — є
+    c.stop(s, 0, cardOf(REG));
+    const p = { text: `3. Статтю 5 ${INFO_NAME} виключити.`, client: s.client, index: s.index, links: s.links, linksState: 'ready', budgetMs: 1500, now: () => 0, mayOverrun: false };
+    const t = await runWithKey('k1', async () => {
+      const res = await checkAmendmentEffects(p);
+      return effectsText(effectsView(res), res);
+    });
+    assert.deepEqual(paths(), asked(c, [], cardOf(REG)));
+    assert.doesNotMatch(t, AGAIN, t);
+    assert.match(t, saved ? /переглянуто 2 з 2 [^\n]*за збереженою копією: 2/ : /переглянуто 1 з 2 [^\n]*за збереженою копією: 1/, t);
+    if (!saved) assert.match(t, /після зупинки/, t);
+    await s.close();
+  }
+});
+
 // ─── Порада «повторіть» ────────────────────────────────────────────────────
 
 const QUOTE = `Статтею 23 ${LAW_NAME} встановлено: «Зовсім інші слова, яких у цьому законі ніколи не було».`;
@@ -504,7 +578,7 @@ each('на один акт не вистачило часу, а далі — в�
     const t = await s.run(fn);
     assert.deepEqual(paths(), asked(c, [cardOf(LAW), LAW_TEXT], REG_TEXT), name);
     assert.doesNotMatch(t, AGAIN, `${name}\n${t}`);
-    assert.ok(t.split('\n').some((l) => l.includes(INFO) && /не перевірено|не отримано/.test(l)) || name === 'check_project' || name === 'check_references', `${name}\n${t}`);
+    assert.ok(t.split('\n').some((l) => l.includes(INFO) && /не перевірено|не отримано/.test(l)) || name === 'check_project' || name === 'check_references', `${name}\n${t}`); // у цих двох акт названо інакше; причину звіряє наступний рядок
     assert.ok(c.error.test(t) || t.includes(c.reason), `${name}\n${t}`);
     await s.close();
   }

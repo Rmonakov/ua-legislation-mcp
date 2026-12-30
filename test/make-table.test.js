@@ -675,6 +675,22 @@ test('добовий ліміт, квота ключа, 403: причина є, 
   }
 });
 
+test('на один акт не вистачило часу, тексту іншого на порталі немає (404): викликати ще раз радимо лише про перший', async () => {
+  const REG = '376-2001-п';
+  const text = `${TWO_LAWS}\n3. У Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженому постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376:\n1) пункт 10 виключити.`;
+  const run = async (check) => {
+    const o = onPortal(text, { budgetMs: 1500, now: () => 0 });
+    await o.client.getCard(REG);
+    o.client.estimateWaitMs = (n) => n * 1000;
+    fake.state.fail = { [`/laws/show/${REG}/ed20251011.txt`]: [404], [`/laws/show/${REG}.txt`]: [404] };
+    return check(o);
+  };
+  const table = await run(async (o) => tableReportText(tableReportView(await makeComparisonTable(o))));
+  assert.ok(table.includes(`\nЧастину актів (2939-17) не опрацьовано ${TIME} make_comparison_table ${CACHED}\n`), table);
+  const amendments = await run(async (o) => amendmentsText(reportView(await checkAmendments(o))));
+  assert.ok(amendments.includes(`\nЧастину актів (2939-17) не перевірено ${TIME} check_amendments ${CACHED}\n`), amendments);
+});
+
 test('на один акт не вистачило часу, а на наступному портал відмовив (403): викликати ще раз не радимо, причина в обох — відмова', async () => {
   const REG = '376-2001-п';
   const text = `${TWO_LAWS}\n3. У Порядку ведення Єдиного державного реєстру нормативно-правових актів та користування ним, затвердженому постановою Кабінету Міністрів України від 23 квітня 2001 р. № 376:\n1) пункт 10 виключити.`;
