@@ -66,11 +66,45 @@ export async function checkAmendmentEffects({
   let stopReason = rep.stopReason || null;
   // Вид зупинки (з err.kind / err.status, не з тексту) — для поради в рядку «після зупинки»; null — порада загальна.
   let stopKind = null;
+  const kindOf = (err) => (err.status === 403 ? 'forbidden' : err.kind);
   let fetched = 0;
   let total = 0;
   const overBudget = () => now() - started > budgetMs;
   const wouldOverrun = (need) => now() - started + (client.estimateWaitMs?.(need) ?? 0) > budgetMs;
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
+  const cached = (d) => Boolean(client.peekCard(d.nreg)) && client.hasText(d.nreg, currentEdition(client.peekCard(d.nreg), d));
+  const noteRefusal = () => {
+    if (copies.refused && !stopReason) [stopReason, stopKind] = [copies.refused.message, kindOf(copies.refused)];
+  };
+  const late = []; // на що не вистачило часу
+  /** Шукає посилання на змінювані елементи акта e у тексті пов'язаного документа d. */
+  const review = async (e, d) => {
+    onProgress(0, 1, `Наслідки змін: ${d.title.slice(0, 80)}`);
+    try {
+      const card = await client.getCard(d.nreg, { mayRetry: mayRetry(1), copies });
+      const s = summarizeCard(card);
+      const ed = s.currentEdition;
+      if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
+      const t = takeText(s, await client.getText(d.nreg, ed, { mayRetry: mayRetry(), copies }));
+      const stop = s.copy?.text?.stop;
+      if (stop) [stopReason, stopKind] = [stop.message, kindOf(stop)];
+      const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed, ...(s.copy && { copy: s.copy }) };
+      e.linked.reviewed.push(r);
+      for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
+        h.target.hits.push({ ...h, act: r });
+      }
+    } catch (err) {
+      const msg = err instanceof RadaError ? err.message : String(err?.message || err);
+      e.linked.errors.push({ nreg: d.nreg, title: d.title, message: msg });
+      if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) {
+        stopReason = refusalMessage(err);
+        stopKind = kindOf(err);
+        copies.noTexts(err);
+      }
+      const stop = err?.outdated?.stop;
+      if (stop) [stopReason, stopKind] = [stop.message, kindOf(stop)];
+    }
+  };
   const withTargets = acts.filter((e) => e.targets?.length);
   for (const e of withTargets) {
     const l = (e.linked = { state: linksState, ids: 0, inCard: null, notInIndex: 0, inactive: 0, eligible: 0, reviewed: [], skipped: 0, stopped: 0, overLimit: [], errors: [] });
@@ -92,7 +126,6 @@ export async function checkAmendmentEffects({
       else docs.push(d);
     }
     l.eligible = docs.length;
-    const cached = (d) => Boolean(client.peekCard(d.nreg)) && client.hasText(d.nreg, currentEdition(client.peekCard(d.nreg), d));
     const order = docs
       .map((d) => ({ d, cached: cached(d) }))
       .sort((x, y) => Number(y.cached) - Number(x.cached) || (STATUS_RANK[x.d.status] ?? 3) - (STATUS_RANK[y.d.status] ?? 3) || adoptDate(y.d).localeCompare(adoptDate(x.d)) || y.d.dokid - x.d.dokid);
@@ -106,42 +139,26 @@ export async function checkAmendmentEffects({
       total++;
       const need = (client.peekCard(d.nreg) ? 0 : 1) + (ready ? 0 : 1);
       const inCache = ready || (stopReason && cached(d)) || fromSaved(client, d.nreg, copies, (card) => currentEdition(card, d), () => wouldOverrun(need)); // портал не відповідає чи відмовив — копія запиту не потребує
-      if (copies.refused && !stopReason) [stopReason, stopKind] = [copies.refused.message, 'rate_limited'];
+      noteRefusal();
       if (!inCache && stopReason) {
         l.stopped++;
         continue;
       }
       if (!inCache && (mayOverrun === null ? overBudget() || (fetched > 0 && wouldOverrun(need)) : (fetched > 0 || !mayOverrun) && wouldOverrun(need))) {
         l.skipped++;
+        late.push({ e, d });
         continue;
       }
       if (!inCache) fetched++;
-      onProgress(0, 1, `Наслідки змін: ${d.title.slice(0, 80)}`);
-      try {
-        const card = await client.getCard(d.nreg, { mayRetry: mayRetry(1), copies });
-        const s = summarizeCard(card);
-        const ed = s.currentEdition;
-        if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
-        const t = takeText(s, await client.getText(d.nreg, ed, { mayRetry: mayRetry(), copies }));
-        const stop = s.copy?.text?.stop;
-        if (stop) [stopReason, stopKind] = [stop.message, stop.status === 403 ? 'forbidden' : stop.kind];
-        const r = { nreg: d.nreg, title: s.title || d.title, status: s.status.label, edition: ed, ...(s.copy && { copy: s.copy }) };
-        l.reviewed.push(r);
-        for (const h of externalHits({ text: t, doc: e.a.structure, nreg: e.nreg, targets: e.targets, index, dicts, codes })) {
-          h.target.hits.push({ ...h, act: r });
-        }
-      } catch (err) {
-        const msg = err instanceof RadaError ? err.message : String(err?.message || err);
-        l.errors.push({ nreg: d.nreg, title: d.title, message: msg });
-        if (err instanceof RadaError && (err.kind === 'daily_limit' || err.kind === 'key_quota' || err.kind === 'rate_limited' || err.status === 403)) {
-          stopReason = refusalMessage(err);
-          stopKind = err.status === 403 ? 'forbidden' : err.kind;
-          copies.noTexts(err);
-        }
-        const stop = err?.outdated?.stop;
-        if (stop) [stopReason, stopKind] = [stop.message, stop.status === 403 ? 'forbidden' : stop.kind];
-      }
+      await review(e, d);
     }
+  }
+  // Відмова — після того, як на якийсь документ не вистачило часу: чекати порталу марно, тож беремо його зі збереженого, а немає — «після зупинки».
+  noteRefusal();
+  if (stopReason) for (const { e, d } of late) {
+    e.linked.skipped--;
+    if (cached(d) || fromSaved(client, d.nreg, copies, (card) => currentEdition(card, d))) await review(e, d);
+    else e.linked.stopped++;
   }
   return { date, rep, acts, stopReason, stopKind, limits: { perAct: perActLimit, total: totalLimit } };
 }

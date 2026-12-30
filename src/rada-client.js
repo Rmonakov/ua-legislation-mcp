@@ -22,7 +22,7 @@ export class RadaError extends Error {
     this.retried = false;
     /** Якого акта стосувався запит: { nreg, edition, … } (див. withDoc) — для офіційного посилання в поясненні людині. */
     this.doc = null;
-    /** Портал не відповідає або відмовив «429», а збережена копія застаріла: що саме новіше (див. copyConflict у saved-copy.js). */
+    /** Портал не відповідає або відмовив, а збережена копія застаріла: що саме новіше (див. copyConflict у saved-copy.js). */
     this.conflict = null;
     /**
      * Портал не відповідає, і копії показати не можна: 'card' — картки акта на сервері немає, 'text' — немає тексту цієї редакції,
@@ -35,7 +35,7 @@ export class RadaError extends Error {
     this.held = false;
     /**
      * Збережений текст редакції застарів за карткою, а свіжого не отримано: { stop, lost } — відмова порталу, після якої решти не просять (див.
-     * stopOf), і чи причина — збій або 429 (copyAllowed).
+     * stopOf), і чи причина — збій або відмова (copyAllowed).
      */
     this.outdated = null;
     /** Первинна помилка порталу, якщо ця — про конкретний акт: копії немає, вона застаріла чи звірити її нема з чим (див. _outageError). */
@@ -52,7 +52,7 @@ const stopsPortal = (err) =>
 
 /**
  * Відмова порталу, через яку перевірка в цьому виклику решти не просить, або null. Текст застарів — відмова на запит свіжого, а не сама ця помилка;
- * копія одного акта застаріла (429) — первинна відмова: причиною для решти актів чужа копія бути не може.
+ * копія одного акта застаріла — первинна відмова: причиною для решти актів чужа копія бути не може.
  */
 export const stopOf = (err) => {
   if (err?.outdated) return err.outdated.stop;
@@ -575,10 +575,10 @@ export class RadaClient {
         throw this._refusal(kind);
       }
       if (res.status === 403) {
-        this._refreshFailed.set('', { at: Date.now(), reason: 'Портал повернув 403 (доступ заборонено)', lost: false }); // збережені тексти теж не оновлюємо
+        this._refreshFailed.set('', { at: Date.now(), reason: 'Портал повернув 403 (доступ заборонено)', lost: true }); // збережені тексти теж не оновлюємо
         throw new RadaError(
           'forbidden',
-          'Портал повернув 403 (доступ заборонено). Можливі причини: тимчасове блокування IP захистом від DDoS або змінені вимоги порталу. Зачекайте кілька хвилин; якщо не минає — напишіть адміністратору lawup@rada.gov.ua (вкажіть IP і адресу запиту).',
+          'Портал повернув 403 (доступ заборонено). Можливі причини: тимчасове блокування IP захистом від DDoS або змінені вимоги порталу. Спробуйте пізніше; якщо не минає — напишіть адміністратору lawup@rada.gov.ua (вкажіть IP і адресу запиту).',
           403,
         );
       }
@@ -712,7 +712,7 @@ export class RadaClient {
     return { body: res.body, contentType, fromCache: false, notModified: false };
   }
 
-  // ---------- збережена копія під час збою (задача 220) і після відмови 429 (задача 266) ----------
+  // ---------- збережена копія під час збою (задача 220) і після відмови (задачі 266 і 273) ----------
 
   /** Картка з кешу будь-якого віку: { card, savedAt } або null. */
   _readCard(nreg) {
@@ -794,7 +794,7 @@ export class RadaClient {
   }
 
   /**
-   * Та сама помилка порталу, але про конкретний акт і з поясненням, чому копії не показано. Після 429 речення «збереженої копії немає» не додаємо:
+   * Та сама помилка порталу, але про конкретний акт і з поясненням, чому копії не показано. Після відмови (429, 403, ліміт, квота) речення «збереженої копії немає» не додаємо:
    * відмова звучить так само, як завжди.
    */
   _outageError(err, nreg, edition, { message = null, conflict = null, noCopy = null, noIndex = false, ...extra } = {}) {
@@ -804,7 +804,7 @@ export class RadaClient {
   }
 
   /**
-   * Збережена попередня редакція, коли тексту чинної не отримано через збій порталу або 429 (err — помилка getText, якому редакції не називали). Лише з
+   * Збережена попередня редакція, коли тексту чинної не отримано через збій порталу або відмову — copyAllowed (err — помилка getText, якому редакції не називали). Лише з
    * диска, без запитів. Показати її можна тільки під шапкою previousHead: для перевірок і висновків вона не годиться, тож ніхто, крім get_act_text і
    * fetch, її не бере. null — показати нічого: невідомо, яка редакція чинна, її текст є, але чинним його не визнано (інший статус, старий перелік),
    * або раніших немає.
@@ -862,8 +862,8 @@ export class RadaClient {
   /**
    * Картка документа з переліком редакцій: /laws/card/{nreg}.json. mayRetry — див. _get.
    * copies (new Copies() із saved-copy.js, один на виклик інструмента) передає той, хто вміє показати позначку «збережена копія»: під час збою
-   * порталу або після відмови 429 (copyAllowed) замість помилки — картка з кешу будь-якого віку з полем savedCopy. Без copies — помилка, як завжди:
-   * копія без позначки гірша за відмову. Після 429 у тому самому виклику портал більше не питаємо, навіть якщо пауза тим часом минула.
+   * порталу або після відмови (copyAllowed) замість помилки — картка з кешу будь-якого віку з полем savedCopy. Без copies — помилка, як завжди:
+   * копія без позначки гірша за відмову. Після відмови в тому самому виклику портал більше не питаємо, навіть якщо пауза після 429 тим часом минула.
    */
   async getCard(nreg, { fresh = false, mayRetry, copies = null } = {}) {
     const file = this._cachePath('cards', `${safeName(nreg)}.json`);
@@ -971,16 +971,16 @@ export class RadaClient {
 
   /**
    * Чому свіжого тексту замість збереженого зараз не просимо: пауза після 429, ліміт, квота або нещодавня невдача — { reason, when }, де when —
-   * коли сервер спробує знову; null — можна просити. refused — відмова 429 у цьому самому виклику (Copies): діє, навіть якщо пауза вже минула.
-   * lost — причина в самому порталі: збій або 429 (copyAllowed).
+   * коли сервер спробує знову; null — можна просити. refused — відмова в цьому самому виклику (Copies): діє, навіть якщо пауза після 429 вже минула.
+   * lost — свіжого тексту не буде через збій або відмову (copyAllowed), а не через ваду самої редакції.
    */
   _refreshHeld(file, refused = null) {
     const failed = [file, ''].map((k) => this._refreshFailed.get(k)).find((f) => f && Math.abs(Date.now() - f.at) < REFRESH_PAUSE_MS);
     const refusal = this._refusal('text') ?? refused;
     const limit = this._limitError(currentKey());
     if (!failed && !refusal && !limit) return null;
-    const until = Math.max(failed ? failed.at + REFRESH_PAUSE_MS : 0, refusal?.pause.until ?? 0);
-    return { reason: failed?.reason ?? firstSentence((refusal || limit).message), when: nextText(limit ? null : until), lost: failed ? failed.lost : Boolean(refusal) };
+    const until = Math.max(failed ? failed.at + REFRESH_PAUSE_MS : 0, refusal?.pause?.until ?? 0);
+    return { reason: failed?.reason ?? firstSentence((refusal || limit).message), when: nextText(limit ? null : until), lost: failed ? failed.lost : true };
   }
 
   /** Старий текст: { stale } — показати з позначкою; картка вже показує, що редакцію змінено, — помилка: за таким текстом висновків не роблять (правило 8). */
@@ -1145,10 +1145,15 @@ export class RadaClient {
     return rows;
   }
 
-  /** Довідник (typ, organs, pubs, stan) як Map id → назва. Кеш 30 днів, далі — умовний запит. */
-  async getDict(name) {
+  /**
+   * Довідник (typ, organs, pubs, stan) як Map id → назва. Кеш 30 днів, далі — умовний запит. onDisk — лише те, що вже є на сервері, хоч би й давнє,
+   * без запиту: портал у цьому виклику вже відмовив (Copies.refused).
+   */
+  async getDict(name, { onDisk = false } = {}) {
     if (this._memo.has(`dict:${name}`)) return this._memo.get(`dict:${name}`);
-    const { body: buf } = await this._getConditional(`/ogd/zak/laws/data/csv/${name}.txt`, this._cachePath('dicts', `${name}.txt`), this.cfg.dictTtlMs);
+    const file = this._cachePath('dicts', `${name}.txt`);
+    const buf = onDisk ? this._readCached(file, Infinity) : (await this._getConditional(`/ogd/zak/laws/data/csv/${name}.txt`, file, this.cfg.dictTtlMs)).body;
+    if (!buf) throw new RadaError('http', `Довідника ${name} на сервері немає.`);
     const map = new Map();
     for (const line of decodeCp1251(buf).split(/\r?\n/)) {
       const i = line.indexOf('\t');
@@ -1157,27 +1162,27 @@ export class RadaClient {
       const label = line.slice(i + 1).trim();
       if (Number.isFinite(id) && label) map.set(id, label);
     }
-    this._memo.set(`dict:${name}`, map);
+    if (!onDisk) this._memo.set(`dict:${name}`, map); // давній — лише для цієї відповіді
     return map;
   }
 
   /**
    * Довідники видів, видавників і видань (pubs — коди видань у полі publics картки).
-   * Якщо видів і видавників немає — null; без довідника видань картка покаже коди.
+   * Якщо видів і видавників немає — null; без довідника видань картка покаже коди. onDisk — див. getDict.
    */
-  async getDicts() {
+  async getDicts(opts) {
     let types;
     let organs;
     try {
-      types = await this.getDict('typ');
-      organs = await this.getDict('organs');
+      types = await this.getDict('typ', opts);
+      organs = await this.getDict('organs', opts);
     } catch (err) {
       this.log(`dicts unavailable: ${err.message}`);
       return null;
     }
     let pubs = null;
     try {
-      pubs = await this.getDict('pubs');
+      pubs = await this.getDict('pubs', opts);
     } catch (err) {
       this.log(`pubs dict unavailable: ${err.message}`);
     }

@@ -27,8 +27,8 @@ const OWN_LINE_REQUISITES = /^\(\s*(?:Відомост|ВВР)|^\(?\s*(?:Від�
 /** Перше речення повідомлення про помилку — що сталося, з кодом HTTP; далі в ньому йдуть пояснення й поради. */
 const firstSentence = (message) => String(message).split(/\.\s+(?=\p{Lu})/u)[0].replace(/\.$/, '');
 
-/** Коротка причина біля акта: від «Портал Ради не відповідає (чи: тимчасово не віддає …), а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
-const briefReason = (message) => firstSentence(message).replace(/^(Портал Ради (?:не відповідає|тимчасово не віддає [^:]*?), а [^:]+):.*$/su, '$1');
+/** Коротка причина біля акта: від «Портал Ради не відповідає (чи: тимчасово не віддає …, вичерпано …), а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
+const briefReason = (message) => firstSentence(message).replace(/^((?:Портал|Вичерпано) [^:]+, а [^:]+):.*$/su, '$1');
 
 /** Чому акт пропущено, словами. Повторити виклик радимо, лише коли не вистачило часу: після відмови порталу, ліміту чи квоти це нічого не дасть. */
 const skippedWhy = (skipped) =>
@@ -230,6 +230,8 @@ export async function checkAmendments({ text, table = null, date = null, client,
       results.set(ins.n, { ins, r, nreg: a.nreg });
     });
     done++;
+    // Відмова — після того, як на якийсь акт не вистачило часу: чекати порталу марно, тож беремо такий акт зі збереженого, а немає його — причина та сама.
+    if (stopReason ?? copies.refused) for (const x of acts.values()) if (x.skipped === 'time') order.push({ a: Object.assign(x, { skipped: null }), cached: false });
   }
   onProgress(order.length, order.length, 'Готово');
   // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
