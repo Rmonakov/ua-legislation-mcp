@@ -603,3 +603,63 @@ each('на один акт не вистачило часу, а далі — в�
     await s.close();
   }
 });
+
+// ─── Збірка 30.12.2026: #271, #272 і #273 в одному звіті ───────────────────
+
+/** Закону № 2939-VI у сервера немає; наступна зміна йде після нового тексту, у якому не закрито лапку; посилання — на кілька частин і на частину, якої сервер не читає. */
+const TOGETHER = [
+  'Кабінет Міністрів України постановляє:',
+  `1. Статтю 5 ${INFO_NAME} виключити.`,
+  `2. Внести до ${REG_NAME} такі зміни:`,
+  '1) пункт 3 викласти в такій редакції:',
+  '«3. Держатель Реєстру – товариство «Вулик», яке веде облік.',
+  '2) пункт 9 виключити.',
+  `3. Рішення ухвалюють відповідно до частин першої – третьої статті 23 ${LAW_NAME}.`,
+  `4. Строки визначають за останньою частиною статті 2 ${LAW_NAME} та частинами першою – третьою статті 7 ${INFO_NAME}.`,
+].join('\n');
+const lineWith = (t, re) => t.split('\n').find((l) => re.test(l)) ?? '';
+
+async function together(s, mark, noText) {
+  const text = TOGETHER;
+  const refs = await s.text('check_references', { text });
+  const range = lineWith(refs, /^\| \d+ \| .*статті 23/);
+  // Перевірено кожну частину проміжку, а не лише крайні; якої немає — про ту й сказано.
+  for (const part of ['першої', 2]) assert.match(range, new RegExp(`частин ${part} статті 23: є${mark}`), refs);
+  assert.match(range, new RegExp(`частин третьої статті 23: НЕМАЄ${mark}`), refs);
+  assert.match(lineWith(refs, /^\| \d+ \| .*статті 2 Закону України від 05/), new RegExp(`статті 2: є${mark}; частину посилання не прочитано`), refs);
+  assert.doesNotMatch(refs, /статті 7: (?:є|НЕМАЄ)/, refs); // тексту закону немає — жодної відповіді про його частини
+
+  const changes = await s.text('check_amendments', { text });
+  assert.match(changes, /Можна застосувати: 2; .*з помилками: 0; не розпізнано або не перевіряється автоматично: 0; не перевірено, бо немає тексту акта: 1[.;]/, changes);
+  assert.equal(/немає тексту акта: 1; з них за збереженою копією: 2\./.test(changes), Boolean(mark), changes);
+  assert.match(lineWith(changes, /^\| \d+ \| 4 \|/), new RegExp(`пункт 3 .*можна застосувати${mark}`), changes);
+  assert.match(lineWith(changes, /^\| \d+ \| 6 \|/), new RegExp(`пункт 9 .*можна застосувати${mark}`), changes); // не частина нового тексту пункту 3
+  assert.match(changes.split('Не перевірено, бо немає тексту акта')[1] ?? '', /^[^\n]*\n• рядок 2 — стаття 5 виключити: не (?:вдалося перевірити|перевірено)/, changes);
+
+  const project = await s.text('check_project', { text });
+  assert.match(lineWith(project, /^\| 1 \| пункт 3, рядок 7/), new RegExp(`Частини третьої у статті 23 немає: остання — друга${mark && ` \\(${MARK}\\)`}`), project);
+  assert.match(lineWith(project, /^- \*\*Не перевірено\*\*/), new RegExp(`зміни \\(рядок 2\\), посилання \\(рядки 2, 8\\): Закон «Про доступ до публічної інформації» — ${noText}`), project);
+  assert.match(lineWith(project, /^- \*\*Підпункт 2, рядок 6 \(пункт 9 — виключити\)/), new RegExp(`зміну можна внести, але після виключення пункту 9 нумерацію .* не змінено${mark && ` \\(${MARK}\\)`}`), project);
+  assert.match(lineWith(project, /Посилання, які сервер не перевірив/), /рядок 8 — .*частину посилання не прочитано: «останн/, project);
+  assert.doesNotMatch(project, /Сервер не розібрав/, project);
+  return [refs, changes, project];
+}
+
+each('посилання на кілька частин, зміна після незакритої лапки, акт без тексту й позначка копії — в одному звіті', async (c) => {
+  const s = await worked({ [LAW]: ['20250828'], [REG]: ['20251011'] });
+  c.stop(s, 0, cardOf(INFO));
+  if (c.sent) for (const nreg of [LAW, REG]) fake.state.fail[cardOf(nreg)] = Array(9).fill(403);
+  for (const t of await together(s, ` — ${MARK}`, c.reason)) {
+    assert.match(t, /^[^\n]*\. За збереженою копією перевірено актів: (?:2 з 3|1 з 2) — /, t); // check_amendments рахує лише змінювані акти
+    assert.ok(t.startsWith(`${c.first}. `), t);
+    assert.doesNotMatch(t, AGAIN, t);
+  }
+  await s.close();
+});
+
+test('те саме, коли портал працює, а тексту одного акта немає: позначок копії немає, причина — своя', async () => {
+  const s = await worked({ [LAW]: ['20250828'], [REG]: ['20251011'] }, { fresh: [LAW, REG] });
+  fake.state.fail = { [textPath(INFO, '20250808')]: Array(9).fill(404) };
+  for (const t of await together(s, '', 'на порталі Ради немає картки або тексту цієї редакції')) assert.doesNotMatch(t, /за збереженою копією|Вичерпано|закрив доступ/, t);
+  await s.close();
+});
