@@ -564,9 +564,11 @@ const BLOCK_HEAD = { test: (s) => BLOCK_HEAD_RE.test(s) && ACT_REQUISITES.test(s
 
 // Лапку нового тексту не закрито або вкладену закрито не там (#130, #272): наступна зміна починається з нового рядка — з елемента чи дієслова —
 // і в тому самому реченні каже, що зробити. Слів «такі зміни:» перед нею в новому тексті немає: інакше це текст, який сам вносить зміни.
-const NEXT_CHANGE = /^(?:\d{1,2}\s+){0,3}(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*|[а-щьюяєіїґ]\)\s+)?(?:(?:[ув]|після)\s+)?(?:\p{L}+\s+речення|(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|додат|назв|слов[ао]|цифр|доповнити|викласти|виключити|замінити)\p{L}*)\s/iu;
+const NEXT_CHANGE = /^(?:\d{1,2}\s+){0,3}(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*|[а-щьюяєіїґ]\)\s+)?(?:(?:[ув]|після)\s+)?(?:\p{L}+\s+речення|(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|додат|назв|слов[ао]|слів|цифр|доповнити|викласти|виключити|замінити)\p{L}*)\s/iu;
 // «У зв'язку з цим пункти 2–4 вважати відповідно …» — теж наступна зміна, а не продовження нового тексту.
 const NEXT_RENUMBER = new RegExp(`^${RENUMBER_LEAD}[^;]{1,600}?(?<!\\p{L})[ув]важати(?!\\p{L})`, 'iu');
+// Те саме без «у зв'язку з цим»: «абзаци третій і четвертий вважати відповідно абзацами п'ятим і шостим».
+const NEXT_COUNT = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?(?:(?:під)?пункти?|абзаци?|частин[иу]|статт[іюя])\s[^;.«»]{1,300}?(?<!\p{L})[ув]важати(?!\p{L})/iu;
 const OWN_CHANGES = /(?:внести|вносяться|внесення)\s[\s\S]{0,600}?змін|такі\s+зміни\s*:/iu;
 const NOT_COMMAND = /(?<!\p{L})(?:мож(?:е|уть|на|ливо)|повин\p{L}+|має|мають|право|прав[аі]|необхідно|забороня\p{L}+|пропону\p{L}+|якщо|щоб)(?!\p{L})/iu;
 /**
@@ -649,6 +651,8 @@ const DRAFT_END = /^(?:Прем.{0,2}єр\s*-\s*міністр\s+України|
 // «2. Внести до Порядку … такі зміни:», «2. Доповнити пункт 3 Порядку …, затвердженого …, підпунктом 3 …» — теж.
 const NEXT_ENACTS_RE = /^(?:\d{1,2}\s+){0,3}(?:\d+\.\s*)?(?:Внести\s+(?:(?:такі\s+)?змін[уи]\s+)?(?:до|[ув])\s|(?:Доповнити|Викласти)\s)/u;
 const NEXT_ENACTS = { test: (t) => NEXT_ENACTS_RE.test(t) && (/^[\d\s.]*Внести\s+(?:такі\s+)?змін/u.test(t) || ACT_REQUISITES.test(t)) };
+// Заголовок рівня елемента: «у пункті 9:», «2) в абзаці першому:».
+const CHANGE_HEAD = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu;
 
 /**
  * Рядок j — уже наступна зміна, а не продовження нового тексту text: null — ні; {} — так; {until} — схоже, але лапку далі (until) закрито, тож це може
@@ -657,11 +661,13 @@ const NEXT_ENACTS = { test: (t) => NEXT_ENACTS_RE.test(t) && (/^[\d\s.]*Внес
  */
 function nextChangeAt(lines, j, text, depth = 0, own = {}) {
   const t = lines[j].t.trim();
-  const renumber = NEXT_RENUMBER.test(withNext(lines, j, t));
+  const renumber = NEXT_RENUMBER.test(withNext(lines, j, t)) || NEXT_COUNT.test(t);
   const enacts = NEXT_ENACTS.test(t);
   if ((!NEXT_CHANGE.test(t) && !renumber && !enacts) || !endsBefore(text, t) || (!renumber && !enacts && namelessPlace(t))) return null;
-  const head = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu.test(t) ? lines.slice(j + 1, j + 4).find((l) => l.t.trim()) : null;
-  if ((!enacts && !saysChange(withNext(lines, j, t), text) && !(head && saysChange(head.t.trim(), t))) || OWN_CHANGES.test(text)) return null;
+  const head = CHANGE_HEAD.test(t) ? lines.slice(j + 1, j + 4).find((l) => l.t.trim()) : null;
+  // Новий текст закрито — заголовок «у пункті 6:» далі вже не його, хоч би що стояло під ним.
+  const under = head && (depth === 0 || CHANGE_HEAD.test(head.t.trim()) || saysChange(head.t.trim(), t));
+  if ((!enacts && !renumber && !saysChange(withNext(lines, j, t), text) && !under) || OWN_CHANGES.test(text)) return null;
   const end = depth > 0 ? closesAt(lines, j, depth) : null;
   if (!end) return {};
   const [, num, kind] = t.match(/^(?:\d{1,2}\s+){0,3}(\d+)([.)])/u) || [];
@@ -675,20 +681,33 @@ function nextChangeAt(lines, j, text, depth = 0, own = {}) {
 }
 
 /**
- * Рядок k закриває лапку нового тексту before (depth — скільки їх відкрито), а далі в ньому — наступна зміна чи її заголовок: «…»; у підпункті 6:
- * в абзаці першому слова … замінити …;». Повертає місце, де вона починається, або -1. Без цього зміна губилася б, а рядки нижче шукалися б не в
- * підпункті 6, а у вищому елементі (#272).
+ * Наступна зміна починається посеред рядка k нового тексту — після лапки, що закрила його чи назву в ньому: «…»; у підпункті 6: в абзаці першому слова …
+ * замінити …;». Рядок ділимо на два, далі їх читають звичайні правила (nextChangeAt). Без цього зміна губилася б, а рядки нижче шукалися б не в
+ * підпункті 6, а у вищому елементі (#272). before — текст вище, depth — скільки лапок відкрито, from — звідки в рядку їх лічити.
  */
-function changeAfterClose(lines, k, before, depth) {
-  const { t } = lines[k];
-  const { at } = depth > 0 ? quoteBalance(t, depth) : { at: -1 };
-  const gap = at < 0 ? null : t.slice(at + 1).match(/^\s*[;.][\s.;,]*(?=\S)/u);
-  if (!gap || OWN_CHANGES.test(before)) return -1;
-  const from = at + 1 + gap[0].length;
-  const rest = t.slice(from).trim();
-  const head = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu.test(rest) ? lines.slice(k + 1, k + 4).find((l) => l.t.trim()) : null;
-  const next = NEXT_ENACTS.test(rest) || BLOCK_HEAD.test(rest) || ((saysChange(withNext(lines, k, rest), t.slice(0, from)) || (head && saysChange(head.t.trim(), rest))) && !namelessPlace(rest));
-  return next ? from : -1;
+function cleave(lines, k, before, depth, own, from = 0) {
+  const line = lines[k];
+  const { t } = line;
+  if (!(depth > 0)) return;
+  const { at } = quoteBalance(t, depth, from);
+  const cuts = [...t.slice(0, at < 0 ? t.length : at).matchAll(/[»”"“]\s*[;.][\s.;,]*(?=\S)/gu)].map((m) => m.index + m[0].length).filter((p) => p > from);
+  if (at >= 0) cuts.push(at + 1 + t.slice(at + 1).match(/^[\s.;,]*/u)[0].length);
+  for (const p of cuts) {
+    const rest = t.slice(p);
+    if (!/\S/u.test(rest) || !(NEXT_CHANGE.test(rest) || NEXT_RENUMBER.test(rest) || NEXT_ENACTS.test(rest) || BLOCK_HEAD.test(rest))) continue;
+    const closed = at >= 0 && p > at;
+    lines.splice(k, 1, { ...line, t: t.slice(0, p) }, { ...line, t: rest, at: line.at + p });
+    if (BLOCK_HEAD.test(rest) || nextChangeAt(lines, k + 1, `${before}\n${t.slice(0, p).trim()}`, closed ? 0 : quoteBalance(t, depth, from, p).depth, own)) return;
+    lines.splice(k, 2, line);
+  }
+}
+
+/** Після лапки, що закрила новий текст (body — разом із відкривною), є ще текст, і не видно, що це: «…»; підпункт 6 перенести до пункту 8;». */
+function tailUnread(body) {
+  const { at } = quoteBalance(body, 1, 1);
+  const rest = at < 0 ? '' : body.slice(at + 1);
+  // Далі закрито ще одну лапку — отже, перша була не від цього тексту, а від назви в ньому.
+  return /\p{L}/u.test(rest) && quoteBalance(rest, 1).at < 0 && (/^\s*[;.]/u.test(rest) || saysChange(rest.trim(), body.slice(0, at + 1)));
 }
 
 /**
@@ -701,6 +720,7 @@ function findClose(lines, li, open, own) {
   if (d <= 0) return null;
   let text = open;
   for (let j = li + 1; j < lines.length && j <= li + 400; j++) {
+    cleave(lines, j, text, d, own);
     const t = lines[j].t.trim();
     if (BLOCK_HEAD.test(t)) return null;
     const next = t && nextChangeAt(lines, j, text, d, own);
@@ -834,7 +854,7 @@ function plainWords(body, open) {
     : s;
 }
 // Що зробити, сказано прямо (saysChange): «… виключити;», «… викласти в такій редакції», «… доповнити словами …», «… замінити словами …».
-const COMMAND = new RegExp(`(?<!\\p{L})(?:виключити\\s*(?:[;.,]|$)|викласти\\s+[ув]\\s+(?:(?:такій|новій|наступній)\\s+)?редакції|доповнити\\s(?:[^;.]*\\s)?(?:(?:такого|наступного)\\s+змісту|${WITH}[\\s:])|замінити\\s+(?:${WITH}[\\s:]|[^;.]*(?:такого\\s+змісту|такій\\s+редакції)))`, 'iu');
+const COMMAND = new RegExp(`(?<!\\p{L})(?:виключити\\s*(?:[;.,]|$)|викласти\\s+[ув]\\s+(?:(?:такій|новій|наступній)\\s+)?редакції|доповнити\\s(?:[^;.]*\\s)?(?:(?:такого|наступного)\\s+змісту|речення(?:м|ми)[\\s:]|${WITH}[\\s:])|замінити\\s+(?:${WITH}[\\s:]|[^;.]*(?:такого\\s+змісту|такій\\s+редакції)))`, 'iu');
 // «Після» — ознака інструкції лише перед «слів», «абзацу» тощо: у тексті нового закону «після його припинення» — не зміна.
 const VERB_RE = /(?:^|\s)(слова|слово|цифри|цифру|число|знаки|знак|після(?=\s+(?:слів|слова|цифр|цифри|числа|знак|абзац|пункт|підпункт|частин|статт|розділ|підрозділ|глав|речен|позиці|примітк|додат)\p{L}*)|доповнити|викласти|виключити|замінити|[ув]важати)(?=[\s:.;,]|$)/iu;
 // Заголовок статті в тексті нового закону («Стаття 27. Оскарження рішень …») — не інструкція.
@@ -2135,7 +2155,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       }
     }
     if (pending && OPEN_RE.test(trimmed[0])) {
-      let body = trimmed;
+      lines[li] = { ...lines[li], t: trimmed, at: at0 + t0.length - t0.trimStart().length };
+      cleave(lines, li, '', 1, marks, 1);
+      let body = lines[li].t.trim();
       let j = li;
       let seen = { depth: 1, to: 1 }; // лапки в body, полічені досі
       // Заголовок нового блоку («2. У Порядку …, затвердженому зазначеною постановою:») — лапку загублено, далі не ковтаємо.
@@ -2149,24 +2171,20 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         }
         return Boolean(next);
       };
-      // Рядок k — ще новий текст; якщо його лапку закрито посеред рядка, а далі йде зміна, решту рядка читаємо окремо (true).
-      const take = (k) => {
+      // Чи є ще рядок; зміну, що починається посеред нього, відділяємо.
+      const more = () => {
+        if (j + 1 >= lines.length) return false;
         if (seen.depth > 0) seen = { depth: quoteBalance(body, seen.depth, seen.to).depth, to: body.length };
-        const from = changeAfterClose(lines, k, body, seen.depth);
-        const line = lines[k];
-        body += `\n${(from < 0 ? line.t : line.t.slice(0, from)).trim()}`;
-        if (from < 0) j = k;
-        else lines[k] = { ...line, t: line.t.slice(from), at: line.at + from };
-        return from >= 0;
+        cleave(lines, j + 1, body, seen.depth, marks);
+        return true;
       };
-      if (!CLOSES_LINE.test(trimmed) || (trimmed.length === 1)) {
-        let cut = false;
-        while (!cut && j + 1 < lines.length && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !stops(j + 1)) cut = take(j + 1);
-        if (!cut && j + 1 < lines.length && !stops(j + 1)) take(j + 1);
+      if (!CLOSES_LINE.test(body) || (body.length === 1)) {
+        while (more() && !CLOSES_LINE.test(lines[j + 1].t.trim()) && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
+        if (j + 1 < lines.length && !stops(j + 1)) body += `\n${lines[++j].t.trim()}`;
       }
       // Рядок скінчився лапкою, але не тією, що закриває текст («… Закону України «Про …».», «… викласти в такій редакції: «1. …»;»): текст іде далі,
       // якщо нижче його таки закрито.
-      while (!pending.endUnsure && j + 1 < lines.length && quoteBalance(body, 1, 1).depth > 0 && !stops(j + 1)) {
+      while (!pending.endUnsure && quoteBalance(body, 1, 1).depth > 0 && more() && !stops(j + 1)) {
         const end = closesAt(lines, j + 1, seen.depth);
         if (!end) break;
         // Нижче лапка є, але чи вона закриває саме цей текст, не видно.
@@ -2187,6 +2205,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         body += `\n${line.t.trim()}`;
         j++;
       }
+      if (tailUnread(body)) pending.endUnsure = true;
       pending.contentRaw.push(cutText(body.slice(1)));
       li = j;
       continue;
@@ -2715,13 +2734,23 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       if (!inserting && underUnread(targets)) continue;
       // «3) пункт 3 викласти …: «…»; / слова … замінити …» під «У розділі III:»: під тим самим «3)» уже названо пункт. Чи зміна в ньому, чи в
       // усьому розділі, не видно — не вгадуємо.
-      const above = scope.length && !mark && !blockMark && itemFrom && (!targetText || onlyPara) ? out.findLast((x) => x.n >= itemFrom && x.target?.length) : null;
-      const step = above && !['delete_element', 'renumber'].includes(above.op) && above.target?.length > scope.length
+      const inIt = targetText ? targets[0]?.[scope.length] : null; // елемент, який названо в самій зміні
+      const loose = scope.length && !mark && !blockMark && itemFrom && (!targetText || onlyPara || RANK[inIt?.type] > RANK.point);
+      const above = loose ? out.findLast((x) => x.n >= itemFrom && x.target?.length) : null;
+      const gone = above?.op === 'renumber' || (above?.op === 'delete_element' && above.target.length === scope.length + 1); // пункту вже немає
+      const step = above && !gone && above.target.length > scope.length
         && pathKey(above.target.slice(0, scope.length)) === pathKey(scope) ? above.target[scope.length] : null;
+      // Зміну вище під тим самим номером не прочитано: який елемент у ній названо, сервер не знає.
+      const unread = loose && !above && RANK[scope.at(-1).type] < RANK.paragraph ? out.find((x) => x.n === itemFrom && !x.target?.length && x.status !== 'parsed') : null;
       // type — який елемент вставляють: новий пункт стоїть поруч із названим, а підпункт, абзац чи речення можуть бути в ньому.
       const placeHidden = (type) => {
-        if (!step || !(RANK[step.type] >= RANK.paragraph && RANK[step.type] < RANK.subpara) || (type && type !== 'sentence' && !(RANK[type] > RANK[step.type]))) return false;
-        fail('unrecognized', `не видно, де ця зміна: під тим самим номером вище названо ${toRef(above.target)}, а в самій зміні елемента не названо — допишіть його чи перевірте вручну`);
+        if (unread && (!type || RANK[type] > RANK.point)) {
+          fail('unrecognized', 'не видно, де ця зміна: зміну вище під тим самим номером сервер не прочитав, а в самій зміні вищого елемента не названо — допишіть його чи перевірте вручну');
+          return true;
+        }
+        const low = inIt && !onlyPara && !(RANK[inIt.type] > RANK[step?.type]); // «пункт 4 виключити» після «пункт 3 …» — інший пункт
+        if (!step || low || !(RANK[step.type] >= RANK.paragraph && RANK[step.type] < RANK.subpara) || (type && type !== 'sentence' && !(RANK[type] > RANK[step.type]))) return false;
+        fail('unrecognized', `не видно, де ця зміна: під тим самим номером вище названо ${toRef(above.target)}, а в самій зміні вищого елемента не названо — допишіть його чи перевірте вручну`);
         return true;
       };
       if (!inserting && placeHidden(null)) continue;
@@ -2959,6 +2988,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     const last = clauses[clauses.length - 1];
     // Спершу — за балансом лапок: рядок, де закривається лапка нового змісту (вкладені «Про …» не рахуються).
     // Так текст забирається й тоді, коли саму інструкцію не розпізнано: інакше кожен його рядок став би «інструкцією».
+    // Наступна зміна в тому самому рядку, де почався новий текст: «…: «5) товариство «Вулик»; у підпункті 6 слова …;».
+    if (last?.open && t.endsWith(last.open)) {
+      lines.splice(li + 1, 0, { t: last.open, at: at + t.length - last.open.length });
+      cleave(lines, li + 1, '', 1, marks);
+      last.open = lines[li + 1].t;
+      lines.splice(li + 1, 1);
+    }
     const close = last?.open ? findClose(lines, li, last.open, marks) : null;
     if (close) {
       const target = pending || { contentRaw: [] };
@@ -3409,8 +3445,10 @@ function findSpecial(doc, ins, step) {
 
 // ─── Речення ───────────────────────────────────────────────────────────────
 
-// Після цих скорочень крапка не закінчує речення: «м. Київ», «ст. 5», «2012 р. № 146», «у мм. Києві та Севастополі» (а «5 мм. Решта …» — закінчує).
-const ABBR_END = /(?:^|[\s(])(?:м|(?<!\d\s*)мм|р|рр|ст|п|пп|ч|абз|с|т|обл|вул|див|напр|тис|млн|млрд|грн|коп|і\.\s?е|т\.\s?ч)\.$/iu;
+// Після цих скорочень крапка не закінчує речення: «м. Київ», «ст. 5», «2012 р. № 146», «у мм. Києві та Севастополі» (а «5 кв. мм. Решта …» — закінчує: CITIES).
+const ABBR_END = /(?:^|[\s(])(?:м|мм|р|рр|ст|п|пп|ч|абз|с|т|обл|вул|див|напр|тис|млн|млрд|грн|коп|і\.\s?е|т\.\s?ч)\.$/iu;
+
+const CITIES = /^\s+(?:Ки[їє]в|Києв|Севастоп|Дніпр|Запоріж|Харк[іо]в|Одес|Льв[іо]в)/u;
 
 /** Межі речень у тексті: [{start, end}]; кінець — «.», «!», «?» перед пробілом і великою літерою чи лапкою (крім скорочень). */
 export function sentenceSpans(text) {
@@ -3419,7 +3457,8 @@ export function sentenceSpans(text) {
   const re = /[.!?…](?=\s+[\p{Lu}«"„“(])/gu;
   for (const m of text.matchAll(re)) {
     const end = m.index + 1;
-    if (ABBR_END.test(text.slice(Math.max(0, end - 12), end))) continue;
+    const before = text.slice(Math.max(0, end - 12), end);
+    if (ABBR_END.test(before) && (!/мм\.$/iu.test(before) || CITIES.test(text.slice(end, end + 20)))) continue;
     // Номер пункту на початку абзацу («12. На пошкоджених …») — не окреме речення.
     if (start === 0 && /^\s*\d+(?:[-.]\d+)*\.$/.test(text.slice(0, end))) continue;
     out.push({ start, end });
