@@ -58,7 +58,7 @@ export const REPORT_FIELDS = {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
     edit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', placeDoubt: 'текст пункту (problems)', remap: '—',
     docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
-    shadowApplied: '«їх уже змінює попередня зміна»',
+    shadowApplied: '«їх уже змінює попередня зміна»', numNote: 'текст пункту (problems; у помилках — наприкінці)', tornNums: '—',
   },
   amendAct: {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
@@ -855,8 +855,9 @@ export function projectView(res) {
     const { r, ins } = c;
     const base = { changes: [c.n], lines: [c.line], acts: [c.nreg], where: c.where };
     // Застереження «перевірте, чи це той документ» (#168) — окремо, наприкінці пункту: інакше воно губилося б серед підказок.
-    const problems = (r.problems || []).filter((p) => p !== r.docNote).map((p) => human(p, c));
-    const docTail = r.docNote ? `. ${cap(r.docNote)}` : '';
+    // Так само «номер … прочитано як 17¹» (#291): без нього порада лишається конкретною («Дати інший номер …»).
+    const problems = (r.problems || []).filter((p) => p !== r.docNote && p !== r.numNote).map((p) => human(p, c));
+    const docTail = [r.numNote, r.docNote].filter(Boolean).map((x) => `. ${cap(x)}`).join('');
     if (r.status === 'no_element') {
       const m = missing(r.problems?.[0], c);
       addFix({

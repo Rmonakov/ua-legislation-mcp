@@ -2300,9 +2300,11 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         const k = pending.insert.nums.indexOf(num);
         if (k >= 0) {
           pending.insert.nums[k] = `${num}-${digits[0]}`;
-          pending.insert.supRestored = true;
+          pending.insert.supRestored = [...(pending.insert.supRestored || []), pending.insert.nums[k]];
         }
       }
+      // Цифру запам'ятовуємо (#291): «пунктами 4¹ і 4²» + «1 «4 . …» — номер тексту доповнює wholeNumText; «3 “Розділ XVIII . …» — мабуть, розділ XVIII³ (applyInsert).
+      if (pending.op === 'insert_element' && digits.length === 1) (pending.insert.supNear ||= [])[pending.contentRaw.length] = digits[0]; // своя в кожного тексту
     }
     // Текст нового змісту окремим рядком (або кількома): «…» після «викласти в такій редакції:».
     if (pending && OPEN_RE.test(trimmed[0])) {
@@ -2987,6 +2989,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
             continue;
           }
           r.nums = r.nums.map((x, k) => `${x}-${sup[k]}`);
+          r.supRestored = r.nums;
         } else if (new Set(r.nums).size !== r.nums.length) {
           // «доповнити пунктами 5 та 5» — надрядкові номери загубилися, а цифр на початку рядка немає.
           fail('unrecognized', LOST_SUP);
@@ -3075,7 +3078,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           op: 'insert_element',
           target: parent,
           targetRef: parent.length ? toRef(parent) : null,
-          insert: { type: r.type, nums: r.nums, count: r.count, after: r.after ? compose(parent, r.after) : null, ...(supNums ? { supNums } : {}), ...(supAsk ? { supAsk } : {}), ...(pageAsk ? { pageAsk } : {}) },
+          insert: { type: r.type, nums: r.nums, count: r.count, after: r.after ? compose(parent, r.after) : null, ...(supNums ? { supNums } : {}), ...(supAsk ? { supAsk } : {}), ...(pageAsk ? { pageAsk } : {}), ...(r.supRestored ? { supRestored: [...r.supRestored] } : {}) },
           contentRaw: r.contents.map((i) => quotes[i]),
         });
         if (open) ins.contentRaw.push(stripOuter(open));
@@ -5280,6 +5283,31 @@ function noArticle(ins, parent) {
   return type === 'subpara' ? Boolean(ins.target?.length) || !ownLines(parent).length : !childrenNamed(parent, type).some((c) => c.parent === parent);
 }
 
+/**
+ * Номер на початку нового тексту, маленьку цифру якого PDF поставив окремо («1 «17 . Копію …», «1 17 . Копію …» для пункту 17¹), — повний: «17¹. Копію …»
+ * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». near(цифра, чи видно проміжок «17 .», крапка чи дужка) каже, чи є окрема цифра біля
+ * тексту: немає — це може бути описка проєкту, і текст лишається, як є.
+ */
+export function wholeNumText(text, num, near) {
+  const [, bare, sup] = String(num ?? '').match(/^(.*\d)-(\d+)$/u) || [];
+  if (!bare) return text;
+  // «Стаття 3 . 1. Журнали …» — стаття 3 і її частина 1; без слова «Стаття» «3 . 1. …» — крапковий номер 3.1. Глава буває й без крапки: «Глава 2» / «НАЗВА».
+  const named = `(?<word>(?:Стаття|Глава|Розділ|§)\\s*)${bare}(?:(?<gap>\\s?)\\.(?!\\d)|(?=\\s*$|\\s*\\n|\\s+\\p{L}))`;
+  const plain = `${bare.replace(/\./gu, '\\s?\\.\\s?')}(?<space>\\s?)(?<mark>[.)])(?!\\d|\\s?\\d+(?:\\s?\\.\\s?\\d+)*\\s?[.)])`;
+  const m = String(text).match(new RegExp(`^(?<start>\\s*)(?:(?<digit>\\d{1,2})\\s+)?(?:${named}|${plain})`, 'iu'));
+  const g = m?.groups;
+  if (!m || (g.digit ? g.digit !== sup : !near(sup, Boolean(g.gap || g.space), g.mark))) return text;
+  return `${g.start}${g.word || ''}${displayNum(num)}${g.mark || (g.gap === undefined ? '' : '.')}${String(text).slice(m[0].length)}`;
+}
+const FEMININE = new Set(['para', 'article', 'chapter', 'note']);
+/** Застереження до номера, який сервер відновив з окремої цифри (insert.supRestored): «номер нового пункту прочитано як 17¹ …». */
+function restoredNote({ type, nums, supRestored }) {
+  const list = nums.filter((x) => supRestored.includes(x)).map(displayNum);
+  const one = list.length === 1;
+  const whose = one ? `номер ${FEMININE.has(type) ? 'нової' : 'нового'} ${GEN[type]}` : 'номери нових елементів';
+  return `${whose} прочитано як ${list.join(', ')}: ${one ? 'маленьку цифру' : 'маленькі цифри'} сервер відновив з ${one ? 'окремої цифри' : 'окремих цифр'} у тексті змін, звірте ${one ? 'номер' : 'номери'} з оригіналом`;
+}
+
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
@@ -5300,8 +5328,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
   // Кілька нових елементів одним текстом у лапках — ділимо за їхніми номерами («197.29. … 197.30. …»), інакше за рядками.
   let given = ins.content || [];
   if (given.length === 1 && count > 1 && nums.length === count) given = splitByNumbers(given[0], nums, null, ['point', 'para'].includes(type) ? '.' : ['subpoint', 'item'].includes(type) ? ')' : '.)') || given;
-  const contents = splitContents(given, count);
+  let contents = splitContents(given, count);
   if (contents.length !== count) return result(ins, 'unrecognized', { ...base, problems: [`нових елементів ${count}, а текстів — ${contents.length}`] });
+  if (nums.length === count) contents = contents.map((x, k) => wholeNumText(x, nums[k], (d) => Boolean(ins.insert.supRestored?.includes(nums[k]) || ins.insert.supNear?.[k] === d)));
 
   const afterNumbered = type === 'subpara' && after && RANK[after.at(-1).type] < RANK.subpara;
   if (ins.insert.afterMoved && !afterNumbered) return result(ins, 'unrecognized', { ...base, problems: [afterMovedText(ins.insert)] });
@@ -5495,9 +5524,11 @@ function applyInsert(doc, ins, draft, renumber = null) {
     return result(ins, fits ? 'unrecognized' : 'numbering', { ...base, problems: [...problems, unsureText(doubt || doubts[0])] });
   }
   // «Доповнити пунктом 2», а поруч у тексті — відірвана в PDF цифра «1»: мабуть, це пункт 2¹ (#272). Цифру перед самою зміною вже враховано (supNums).
-  const torn = nums.length === 1 && !ins.insert.supNums && !ins.pageNumbers?.length && plainInt(nums[0]) != null && has(nums[0]) ? (ins.supDigits || []).find((d) => /^\d$/.test(d) && !has(`${nums[0]}-${d}`)) : null;
+  // Так само «розділ XVIII уже є», коли це розділ XVIII³ (#291): римських номерів із цифрою сервер у тексті акта не виділяє, тож лише «перевірте номер».
+  const roman = /^[IVXLC]+$/u.test(nums[0]);
+  const torn = nums.length === 1 && !ins.insert.supNums && !ins.pageNumbers?.length && (plainInt(nums[0]) != null || roman) && has(nums[0]) ? [roman && ins.insert.supNear?.[0], ...(ins.supDigits || [])].find((d) => /^\d$/.test(d || '') && !has(`${nums[0]}-${d}`)) : null;
   if (torn) {
-    return result(ins, 'unrecognized', { ...base, problems: [...problems, `але поруч у тексті змін є окрема цифра «${torn}» — можливо, це ${nameOf(type, `${nums[0]}-${torn}`)}, маленьку цифру якого відірвано під час копіювання з PDF; перевірте за текстом проєкту`] });
+    return result(ins, 'unrecognized', { ...base, problems: [...problems, `але поруч у тексті змін є окрема цифра «${torn}» — можливо, це ${nameOf(type, nums[0])}${SUP_OF(torn)}, маленьку цифру ${FEMININE.has(type) ? 'якої' : 'якого'} відірвано під час копіювання з PDF; перевірте за текстом проєкту`] });
   }
   if (problems.length && !ins.target?.length) {
     // Елемента не названо зовсім («після підпункту 3 доповнити підпунктом 3¹»): у документі загалом такого немає, але це загублений пункт чи стаття,
@@ -6339,7 +6370,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // «4 доповнити пунктом 5 …» після розриву сторінки (#223): «4» — номер сторінки чи маленька цифра (новий пункт 5⁴)? Стає на місце лише один
     // із двох — він і є; обидва (пункт 5 — замість виключеного) чи жоден — «перевірте номер».
     // Текст нового пункту 5⁴ починається з «5.» — цифра одна, на початку рядка (supRestored).
-    const supTry = (ins.insert?.supNums || []).map((nums) => ({ ...ins, insert: { ...ins.insert, nums, supRestored: true } }));
+    const supTry = (ins.insert?.supNums || []).map((nums) => ({ ...ins, insert: { ...ins.insert, nums, supRestored: nums.filter((x, k) => x !== ins.insert.nums[k]) } }));
     const supFits = supTry.filter((x) => applyInstruction(doc, x, { draft: forkDraft(work), renumber }).status === 'ok');
     const free = ins0.op === 'replace_elements' ? ins0.targets.find((x) => vacated.get(keyOf(ins0, x)) != null) : null;
     const freed = free && byN.get(vacated.get(keyOf(ins0, free)))?.ins;
@@ -6529,6 +6560,15 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       unappliedInserts.push({ n: ins.n, target: ins.target, ...(ins0.untitled && { doc: docOf(ins), type: ins.insert?.type, nums: (ins.insert?.nums || []).map(String) }) });
     }
     else if (ins.maybeIn) unappliedInserts.push({ n: ins.n, target: ins.maybeIn });
+    // Номер «17¹» сервер склав сам (#291): людина має звірити його з оригіналом. Біля помилки — теж: у проєкті такого номера немає; біля
+    // «не розпізнано» — коли номер там названо. numNote — сама примітка (check_project показує її окремо).
+    const restored = ins.insert?.supRestored || [];
+    if (restored.length && (['ok', 'check_element'].includes(r.status) || ERROR_STATUS.has(r.status) || restored.some((num) => (r.problems || []).some((p) => p.includes(displayNum(num)))))) {
+      const numNote = restoredNote(ins.insert);
+      r = { ...r, numNote, problems: [...(r.problems || []), numNote] };
+    }
+    // Для звірки з таблицею людини: які номери в новому тексті могли бути рвані (compareBlock).
+    if (r.status === 'ok' && (restored.length || ins.insert?.supNear)) r = { ...r, tornNums: ins.insert.nums.map((num) => ({ num, restored: restored.includes(num) })) };
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
     // виконується, але сервер не певен щодо документа, — лише в shadow.

@@ -5,7 +5,7 @@
 // Текст з PDF (жодної табуляції чи «|»): клітинки йдуть одна за одною, кожен абзац розірвано на рядки завширшки з колонку —
 // рядки склеюємо в абзаци (до крапки, «;», «:» чи початку нового елемента), колонку визначає звірка.
 
-import { normalizeForMatch, parseActHeading } from './amendments.js';
+import { normalizeForMatch, parseActHeading, wholeNumText } from './amendments.js';
 import { prepareText, stems, stripStamps } from './references.js';
 import { changedFragment, ordinalValue } from './structure.js';
 
@@ -378,11 +378,12 @@ const UNKNOWN_MIN = 0.75;
  * @param {{paras, marks?}} block
  * @param {string} before — офіційний текст (затвердженого документа чи акта)
  * @param {string} after — той самий текст після застосованих інструкцій
- * @param {{unapplied?: boolean}} opts — частину змін до цього акта сервер не застосував
+ * @param {{unapplied?: boolean, torn?: Array<{num, restored: boolean}>}} opts — частину змін до цього акта сервер не застосував; номери нових
+ *   елементів, які в тексті змін були рвані (#291): «17 . …» у таблиці з того самого PDF — не розбіжність, якщо в тексті після змін є «17¹. …»
  * @returns {{checked, matched, items: Array<{line, side, status: 'differs'|'not_found'|'not_applied', text, official?, against, fragment?}>,
  *   notes?: Array<{line, note}>}} notes — застереження до написів «Без змін», готовими словами для людини (check_project показує їх як є)
  */
-export function compareBlock(block, before, after, { unapplied = false } = {}) {
+export function compareBlock(block, before, after, { unapplied = false, torn = [] } = {}) {
   const prep = (t) => {
     const lines = t.split('\n').map((x) => joinRoman(x.trim())).filter(Boolean);
     return { lines, set: new Set(lines.map((x) => normalizeForMatch(x).t)), joined: normalizeForMatch(lines.join(' ')).t };
@@ -423,13 +424,18 @@ export function compareBlock(block, before, after, { unapplied = false } = {}) {
   }
   const whole = endings.size ? block.paras.map((p) => (endings.has(p) ? { ...p, text: `${p.text} ${endings.get(p).text}` } : p)) : block.paras;
   const all = own.length ? [...whole, ...own].sort((x, y) => x.line - y.line) : whole;
+  /**
+   * Рваний номер у таблиці: видно проміжок («17 .») або номер склав сервер і вже попросив його звірити. Інакше «17. …» замість «17¹. …» — розбіжність.
+   * Проміжку перед дужкою («1 ) …») у таблиці з PDF уже не видно (pdfSpaces) — там його не вимагаємо.
+   */
+  const wholes = (text) => torn.map(({ num, restored }) => wholeNumText(text, num, (_, gap, mark) => restored || gap || (block.pdf && mark === ')'))).filter((x) => x !== text);
   /** PDF: напис злився з початком сусідньої клітинки, а решта абзацу — дослівно початок абзацу акта (до чи після змін). */
-  const glued = (text) => afterMark(text).map((x) => normalizeForMatch(x).t.trim())
+  const glued = (text) => afterMark(text).flatMap((x) => [x, ...wholes(x)]).map((x) => normalizeForMatch(x).t.trim())
     .some((x) => [B, A].some(({ set }) => set.has(x) || (x.length >= 20 && [...set].some((l) => l.startsWith(x)))));
   /** Розбіжність абзацу або null, якщо він збігається. */
   const check = (p) => {
     const inB = present(p.text, B.set, B.joined);
-    const inA = present(p.text, A.set, A.joined);
+    const inA = [p.text, ...wholes(p.text)].some((x) => present(x, A.set, A.joined));
     const ok = p.side === 'left' ? inB : p.side === 'right' ? inA : inB || inA;
     if (ok || (block.pdf && glued(p.text))) return null;
     // Найближчий абзац: для лівої колонки — у чинному тексті, для правої — у тексті після змін, для невизначеної — де ближче.
