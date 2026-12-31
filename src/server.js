@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, staleNote, statusByCard, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, refusalShort, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -129,8 +129,9 @@ const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && 
  */
 function portalErrorText(err) {
   const { nreg, edition, editionUnknown } = err.doc || {};
-  // Для 403 і 429 клієнт порталу вже назвав код, причину і скільки чекати. На 429 повторити не радимо: коли портал відповість, невідомо.
+  // Для 403 і 429 клієнт порталу вже назвав код і причину. На 429 повторити не радимо: коли портал відповість, невідомо; після 403 — не одразу.
   const refused = err.kind === 'rate_limited';
+  const again = refused ? '' : `повторіть запит ${err.status === 403 ? 'пізніше' : 'за кілька хвилин'} або `;
   const what = err.kind === 'http'
     ? `Портал Ради відповів помилкою HTTP ${err.status}.${err.retried ? ' Сервер повторив запит один раз, але портал знову відповів помилкою.' : ''}`
     : err.message;
@@ -140,7 +141,7 @@ function portalErrorText(err) {
   return [
     `${what} Офіційних даних не отримано.`,
     `Це не означає, що акта чи редакції немає: портал лише не віддав даних.${editionUnknown ? ` Чи є в акта редакція${isUndeterminedDate(edition) ? ', дату якої ще не визначено' : ` від ${fmtDate(edition)}`}, сервер перевірити не зміг.` : ''}`,
-    `Що робити: ${refused ? '' : 'повторіть запит за кілька хвилин або '}${self}`,
+    `Що робити: ${again}${self}`,
     refused ? REFUSAL_ASSISTANT_ACT : "Асистентові: не наводьте текст акта з пам'яті чи з інших сайтів — скажіть людині, що офіційних даних зараз не отримано, і дайте їй це посилання.",
   ].join('\n');
 }
@@ -169,12 +170,36 @@ function json(obj) {
 // Запит, що починається видом затвердженого документа: «Положення про Міністерство …», «Порядок ведення …».
 const APPROVED_DOC_QUERY = /^(положення|порядок|правила|статут|інструкція|регламент|методика|методичні\s+рекомендації)\s+(?:про\s+)?(.+)$/iu;
 
-/** Як зрозуміли скорочення запиту («ПКУ» — «Податковий кодекс України»): людина має бачити, що саме шукали. */
-function abbreviationNote({ expanded, asIsOnly }) {
-  if (!expanded?.length) return [];
-  const list = expanded.map((e) => `«${e.from}» — «${e.to}»`).join('; ');
-  const asIs = asIsOnly ? ', але за повною назвою нічого не знайдено; нижче — назви, де скорочення стоїть як є' : '';
-  return [`Скорочення розкрито: ${list}${asIs}. Якщо йдеться про інше, напишіть повну назву.`];
+/** Як прочитано запит — скорочення («ПКУ» — «Податковий кодекс України»), вид документа, номер без дати: людина має бачити, що саме шукали. */
+function readingNote({ expanded, asIsOnly, ambiguous, approved, sameNumber, partial, missing, docs = [] }) {
+  const lines = [];
+  if (expanded?.length) {
+    const list = expanded.map((e) => `«${e.from}» — «${e.to}»`).join('; ');
+    const asIs = asIsOnly ? ', але за повною назвою нічого не знайдено; нижче — назви, де скорочення стоїть як є' : '';
+    lines.push(`Скорочення розкрито: ${list}${asIs}. Якщо йдеться про інше, напишіть повну назву.`);
+  }
+  for (const { from, options } of ambiguous ?? []) {
+    lines.push(`«${from}» має кілька значень (${options.map((o) => `«${o}»`).join(', ')}), тому шукали саме ці літери. Напишіть повну назву.`);
+  }
+  if (!partial && missing?.size) {
+    const names = [...new Set([...missing.values()].flat())].map((w) => `«${w}»`).join(', ');
+    lines.push(`${names} — не в кожній назві (позначено): хто видав акт, видно з його реквізитів, а не з назви.`);
+  }
+  const unnamed = docs.filter((d) => approved?.has(d.nreg));
+  if (unnamed.length) {
+    const word = approved.get(unnamed[0].nreg);
+    lines.push(`Слова «${word}» в назві ${unnamed.map((d) => d.nreg).join(', ')} немає, але, за переліком бази, там є або був документ такого виду. Про що саме він і чи досі чинний, перелік не каже — перевірте get_act_text.`);
+  }
+  if (sameNumber) {
+    lines.push(`Номер названо без дати, його мають кілька актів (${sameNumber}${docs.length < sameNumber ? `, показано ${docs.length}` : ''}): потрібний оберіть за датою й видавцем або додайте рік.`);
+  }
+  return lines;
+}
+
+/** Рядок акта, а під ним — яких слів запиту немає в його назві. */
+function foundLine(d, r, dicts) {
+  const missing = r.missing?.get(d.nreg);
+  return `${docLine(d, dicts)}${missing?.length ? `\n  немає в назві: ${missing.map((w) => `«${w}»`).join(', ')}` : ''}`;
 }
 
 /** Порожній результат search_acts: що саме перевірено і чому це ще не означає, що акта немає. */
@@ -187,7 +212,7 @@ function notFoundText(query, r, inForceOnly) {
   const note = [asOf, 'без архівних копій давніх редакцій'].filter(Boolean).join('; ');
   const lines = [
     `За запитом «${query}» у назвах актів нічого не знайдено.`,
-    ...abbreviationNote(r),
+    ...readingNote(r),
     `Що перевірено: ${what} ${count} ${inForceOnly ? 'чинних ' : ''}документів бази «Законодавство України» (${note}).`,
   ];
   if (r.words?.length) {
@@ -479,9 +504,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
       return { mode: 'index', ...index.searchEx(query, { limit, inForceOnly, partial }), asOf: index.loadedFrom };
     }
     // Індекс ще завантажується — офіційний пошук порталу за назвою.
-    const { query: full, expanded } = expandAbbreviations(query);
+    const { query: full, expanded, ambiguous } = expandAbbreviations(query);
     const r = await client.findByName(full);
-    return { mode: 'find', state, found: r, expanded };
+    return { mode: 'find', state, found: r, expanded, ambiguous };
   }
 
   /**
@@ -540,23 +565,23 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const r = await searchActs(query, { limit: limit ?? 10, inForceOnly: !!in_force_only, partial: true });
         if (r.mode === 'index') {
           const dicts = await client.getDicts();
-          const extra = await approvingActs(query, r.docs, dicts);
+          const extra = await approvingActs(r.exact ? query : r.query ?? query, r.docs, dicts);
           if (!r.docs.length) return ok([notFoundText(query, r, !!in_force_only), ...extra].join('\n'));
           if (r.partial) {
             return ok([
               `Акта, у назві якого є всі слова запиту «${query}» (як є чи в іншій формі${r.formWords.length < r.words.length ? `; в інших формах — лише перші ${r.formWords.length} слів` : ''}), не знайдено.`,
-              ...abbreviationNote(r),
+              ...readingNote(r),
               `Найближчі за частиною слів (${r.docs.length}) — перевірте, чи це потрібний акт:`,
-              ...r.docs.map((d) => `${docLine(d, dicts)}\n  немає в назві: ${r.missing.get(d.nreg).map((w) => `«${w}»`).join(', ')}`),
+              ...r.docs.map((d) => foundLine(d, r, dicts)),
               '',
               'Порожній чи неповний результат пошуку не означає, що акта немає: пошук іде лише за назвою. Спробуйте номер або дату акта, інші слова з назви.',
               ...extra,
             ].join('\n'));
           }
-          return ok([`Знайдено (${r.docs.length}):`, ...abbreviationNote(r), ...r.docs.map((d) => docLine(d, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.', ...extra].join('\n'));
+          return ok([`Знайдено (${r.docs.length}):`, ...readingNote(r), ...r.docs.map((d) => foundLine(d, r, dicts)), '', 'Далі: get_act_card або get_act_text з потрібним nreg.', ...extra].join('\n'));
         }
         const why = r.state === 'building' ? 'Локальний перелік документів ще завантажується; результат з офіційного пошуку порталу.' : 'Локальний перелік документів недоступний; результат з офіційного пошуку порталу.';
-        const note = [why, ...abbreviationNote(r)].join('\n');
+        const note = [why, ...readingNote(r)].join('\n');
         if (r.found.nreg) return ok(`${note}\nОднозначний збіг: nreg ${r.found.nreg}. Перевірте його через get_act_card.`);
         if (r.found.candidates.length) return ok([note, 'Можливі збіги:', ...r.found.candidates.map((c) => `${c.nreg} — ${c.title}`)].join('\n'));
         // «За хвилину» — лише поки перелік справді завантажується: після невдачі сервер не проситиме його ще пів години.
@@ -585,8 +610,9 @@ export function createMcpServer({ client, index, links = null, compat = false, o
     async ({ nreg }) => {
       try {
         const ref = parseDocRef(nreg);
-        const card = await client.getCard(ref.nreg, { copies: new Copies() });
-        const dicts = await client.getDicts();
+        const copies = new Copies();
+        const card = await client.getCard(ref.nreg, { copies });
+        const dicts = await client.getDicts({ onDisk: Boolean(copies.refused) }); // портал відмовив (403 тощо) — довідників у нього теж не просимо
         return ok(cardToText(summarizeCard(card, { dicts })));
       } catch (err) {
         return fail(err);
@@ -811,7 +837,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const copies = new Copies();
         const saved = [];
         let failed = 0;
-        let refusals = 0;
+        const refusals = new Map(); // чому портал не віддав картки (refusalShort) → скільки таких актів
         const mayRetry = retryInBudget({ client, started: Date.now(), budgetMs: checkBudget(client) });
         for (const [k, a] of acts.entries()) {
           try {
@@ -848,16 +874,17 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             out.push(lines.join('\n'));
           } catch (err) {
             if (isOutage(err)) failed += 1;
-            const paused = err?.kind === 'rate_limited';
-            if (paused) refusals += 1;
+            const why = refusalShort(err);
+            if (why) refusals.set(why, (refusals.get(why) ?? 0) + 1);
+            const again = err?.kind === 'rate_limited' ? '' : `повторіть перевірку ${err?.status === 403 ? 'пізніше' : 'за кілька хвилин'} або `;
             const refused = (portalRefused(err) || isOutage(err)) && !err.conflict && err.noCopy !== 'unchecked' // у цих двох посилання вже є в самій причині
-              ? `\n   Це не означає, що акта немає: ${paused ? '' : 'повторіть перевірку за кілька хвилин або '}відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
+              ? `\n   Це не означає, що акта немає: ${again}відкрийте акт на офіційному сайті самостійно: ${siteLink(err.doc?.nreg || a.nreg)}`
               : '';
             out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
-        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал не відповідає: ${failed}` : '', refusals ? `не вдалося перевірити, бо портал тимчасово не віддає даних: ${refusals}` : ''].filter(Boolean).map((x) => `; ${x}`).join('');
-        return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - refusals}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
+        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал не відповідає: ${failed}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
+        return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - [...refusals.values()].reduce((s, n) => s + n, 0)}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
       } catch (err) {
         return fail(err);
       }

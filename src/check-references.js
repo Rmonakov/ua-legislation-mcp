@@ -5,11 +5,10 @@
 import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
-import { saysRefused } from './portal-pause.js';
-import { KIND_LABEL, findReferences, stems } from './references.js';
+import { KIND_LABEL, MAX_REFS, findReferences, stems } from './references.js';
 import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle } from './structure.js';
+import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle, rangeRefs } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -516,7 +515,12 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             row.elements = row.m.elements.map((ref) => ({ ref, found: false, error, unverifiable: true }));
             continue;
           }
-          row.elements = row.m.elements.map((ref) => {
+          // «Підпунктів «а» – «в»»: які літери між ними, знає лише перелік самого акта (#271).
+          const asked = row.m.elements.flatMap((ref) => rangeRefs(doc, ref, { title }));
+          if (asked.length > MAX_REFS) row.m.elementsMore = (row.m.elementsMore || 0) + asked.splice(MAX_REFS).length;
+          row.m.elements = asked.map((x) => x.ref);
+          row.elements = asked.map(({ ref, error: gap }) => {
+            if (gap) return { ref, found: false, error: gap, unverifiable: true };
             const loc = locate(doc, ref, { title });
             // «14.1.167. виключено;» — рядок лишився, а підпункту немає; немає і його «абзацу першого».
             const stub = loc.found && (loc.node.type === 'subpara' ? loc.node.parent : loc.node);
@@ -577,6 +581,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       if (stopOf(err)) stopReason = stopOf(err).message;
     }
     done++;
+    // Відмова — після того, як на якийсь акт не вистачило часу: чекати порталу марно, тож беремо такий акт зі збереженого, а немає його — причина та сама.
+    if (stopReason ?? copies.refused) for (const x of acts.values()) if (x.skipped === 'time') order.push({ a: Object.assign(x, { skipped: null }), cached: false });
   }
   // Цитата не збіглася з поточною редакцією — чи не з попередньої вона (до двох попередніх редакцій, у межах ліміту часу).
   const oldTexts = new Map();
@@ -590,8 +596,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       if (!oldTexts.has(key)) {
         const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date); // за копією запиту не буде: є текст у кеші або відмова
         if (!cached && (stopReason || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
-          if (stopReason && saysRefused(stopReason)) q.result.oldError = stopReason;
-          else q.result.oldSkipped = true;
+          q.result.oldSkipped = true;
           break;
         }
         if (!cached) fetched++;
@@ -601,14 +606,11 @@ export async function checkReferences({ text, date = null, client, index, dicts 
           oldTexts.set(key, { toks: plainTokens(got.text), stale: got.stale });
         } catch (err) {
           const msg = err instanceof RadaError ? err.message : String(err?.message || err);
-          // Ліміт порталу — повторити пізніше має сенс; інша помилка (немає тексту редакції тощо) — повтор не допоможе. Після 429 текстів
-          // теж більше не просимо, але «викличте ще раз» не радимо: коли портал їх віддасть, невідомо.
-          const refused = err?.kind === 'rate_limited';
-          const stop = refused ? err : stopOf(err);
+          // Після відмови (429 — хоч би й лише на тексти), ліміту чи квоти текстів у цьому виклику більше не просимо.
+          const stop = err?.kind === 'rate_limited' ? err : stopOf(err);
           if (stop) stopReason = stop.message;
           // Попередню редакцію за карткою змінено: чи був такий текст у ній, сказати не можна — ні «був», ні «немає» (після переліку актів — ofList нижче).
           if (err?.outdated && q.result.status === 'absent' && !q.ofList) q.result = { status: 'not_checked', reason: `у чинній редакції такого тексту немає${copyMark(a.summary.copy)}, а попередньої не звірено. ${msg}` };
-          else if (stop && !refused && !err.outdated) q.result.oldSkipped = true;
           else q.result.oldError = msg;
           break;
         }
@@ -623,6 +625,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       }
     }
   }
+  // «Викличте ще раз» — лише коли не вистачило часу; після відмови, ліміту чи квоти (зокрема на попередній редакції) кажемо причину.
+  if (copies.refused) for (const a of acts.values()) if (a.skipped === 'time') a.skipped = copies.refused.message;
+  const stopped = stopReason ?? copies.refused?.message;
+  if (stopped) for (const q of quotes) if (q.result?.oldSkipped) Object.assign(q.result, { oldSkipped: false, oldError: stopped });
   // Перелік актів перед цитатою: в останньому (і в його попередніх редакціях) її немає — може бути в іншому, а не «немає в акті».
   for (const q of quotes) {
     if (q.ofList && q.result?.status === 'absent') q.result = { status: 'not_checked', reason: ofList(copyMark(q.act.summary.copy)), oldSkipped: q.result.oldSkipped, oldError: q.result.oldError, oldStale: q.result.oldStale };
@@ -814,7 +820,7 @@ function quoteView(q) {
   }
   if (['diff', 'absent', 'not_checked'].includes(r.status)) {
     if (r.oldSkipped) notes.push(RETRY_OLD);
-    else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError}`);
+    else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError.replace(/\.$/, '')}`);
     else if (r.oldStale) notes.push(`попередню редакцію звірено${staleMark(r.oldStale)}`);
   }
   const mark = r.status === 'not_checked' ? '' : copyMark(a?.summary?.copy);

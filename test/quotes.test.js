@@ -223,7 +223,7 @@ test('звірка: форми слів, дефіс, злитий з PDF', () =>
   assert.notEqual(res('нормативи актів, інженерно-технічних').status, 'forms');
 });
 
-test('цитати: помилка порталу на попередній редакції — без марного «викличте ще раз»; ліміт — з ним', async () => {
+test('цитати: помилка порталу на попередній редакції — без марного «викличте ще раз»; ліміт — теж, із причиною', async () => {
   const text = `Частиною другою статті 2 ${LAW} встановлено: «Реєстр оновлюється протягом десяти днів з дня надходження заяви».`;
   const run = async (failOld) => reportView(await checkReferences({ text, client: stubClient({ failOld }), index: makeIndex(), dicts: DICTS }));
   const v1 = await run(new RadaError('not_found', 'Тексту цієї редакції на порталі немає', 404));
@@ -231,8 +231,9 @@ test('цитати: помилка порталу на попередній ре
   assert.match(v1.quotes[0].note, /попередню редакцію отримати не вдалося: Тексту цієї редакції на порталі немає/);
   assert.doesNotMatch(v1.quotes[0].note, /викличте/);
   const v2 = await run(new RadaError('daily_limit', 'Вичерпано добовий ліміт'));
-  assert.equal(v2.quotes[0].oldSkipped, true);
-  assert.match(v2.quotes[0].note, /викличте check_references ще раз/);
+  assert.ok(!v2.quotes[0].oldSkipped);
+  assert.match(v2.quotes[0].note, /попередню редакцію отримати не вдалося: Вичерпано добовий ліміт/);
+  assert.doesNotMatch(v2.quotes[0].note, /викличте/);
 });
 
 test('цитати: акт, на який не вистачило часу, — «не перевірено в цьому виклику»', async () => {

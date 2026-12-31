@@ -12,7 +12,6 @@ import { safeName } from '../src/format.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
 import { RadaClient } from '../src/rada-client.js';
-import { runWithKey } from '../src/request-context.js';
 import { dayOf, lostForce, previousMore, previousStatus } from '../src/saved-copy.js';
 import { createMcpServer } from '../src/server.js';
 import { DOC_TXT, LINKS_CSV, R_TSV, startFakeRada } from './fake-rada.js';
@@ -303,21 +302,6 @@ test('попередню редакцію показано частинами: �
   await s.close();
 });
 
-test('квота ключа: попередньої редакції замість чинної немає', async () => {
-  addAct();
-  const s = await worked({ [ACT]: ['20220101'] });
-  let used = 0;
-  s.client.quotaFor = () => 1;
-  await runWithKey('k1', async () => {
-    const r = await s.call('get_act_text', { nreg: ACT }); // квоти вистачить лише на картку
-    used = paths().length;
-    assert.equal(r.isError, true);
-    assert.doesNotMatch(textOf(r), /попередн|Норма першої статті|HTTP 429/);
-  });
-  assert.equal(used, 1);
-  await s.close();
-});
-
 test('людина назвала редакцію: іншої не підставляємо', async () => {
   for (const args of [{ nreg: ACT, edition: '01.01.2025' }, { nreg: `${ACT}@20250101` }, { nreg: site(ACT, '20250101') }]) {
     addAct();
@@ -331,20 +315,14 @@ test('людина назвала редакцію: іншої не підста
   }
 });
 
-test('403, добовий ліміт, 404: попередньої редакції замість чинної немає', async () => {
-  for (const [name, setup] of Object.entries({
-    403: () => (fake.state.fail = { [ACT_TEXT]: [403] }),
-    ліміт: (s) => (s.client.cfg.dailyRequestLimit = s.client.usageInfo().requests + 1), // вистачить лише на картку
-    404: () => (fake.state.fail = { [ACT_TEXT]: [404], [`/laws/show/${ACT}.txt`]: [404] }),
-  })) {
-    addAct();
-    const s = await worked({ [ACT]: ['20220101'] });
-    setup(s);
-    const r = await s.call('get_act_text', { nreg: ACT });
-    assert.equal(r.isError, true, name);
-    assert.doesNotMatch(textOf(r), /попередн|Норма першої статті|HTTP 429/, name);
-    await s.close();
-  }
+test('404: попередньої редакції замість чинної немає', async () => {
+  addAct();
+  const s = await worked({ [ACT]: ['20220101'] });
+  fake.state.fail = { [ACT_TEXT]: [404], [`/laws/show/${ACT}.txt`]: [404] };
+  const r = await s.call('get_act_text', { nreg: ACT });
+  assert.equal(r.isError, true);
+  assert.doesNotMatch(textOf(r), /попередн|Норма першої статті|HTTP 429/);
+  await s.close();
 });
 
 test('акт утратив чинність: статус названо, «чинної» не обіцяємо; розходиться лише статус — тексту не показано', async () => {

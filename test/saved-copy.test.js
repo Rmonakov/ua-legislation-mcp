@@ -357,48 +357,23 @@ test('новіша редакція без визначеної дати: не �
   for (const ed of ['30000101', '20270301']) assert.doesNotMatch(m(ed), /від 01\.01\.3000|застаріла/);
 });
 
-// ─── 403, ліміт, квота: як і раніше, відмова без копії (429 — test/saved-429.test.js) ───
+// ─── Збій, а на повтор ліміту чи квоти вже немає (403, ліміт і квота самі — test/saved-limits.test.js, 429 — test/saved-429.test.js) ───
 
-test('403, добовий ліміт і квота ключа: копії замість відмови немає, текст — як без копії, зайвих запитів немає', async () => {
-  const run = async (s, setup, key = null) => {
-    await setup(s);
-    fake.requests.length = 0;
-    const call = async () => [textOf(await s.call('get_act_card', { nreg: LAW })), paths().length];
-    return key ? runWithKey(key, call) : call();
-  };
-  const cases = [
-    ['403', () => (fake.state.down = 403)],
-    ['ліміт', (s) => (s.client.cfg.dailyRequestLimit = s.client.usageInfo().requests)],
-    ['500, а на повтор ліміту вже немає', (s) => {
-      fake.state.down = 500;
-      s.client.cfg.dailyRequestLimit = s.client.usageInfo().requests + 1;
-    }],
-  ];
-  for (const [name, setup] of cases) {
+test('500, а на повторний запит ліміту чи квоти вже немає: збережене з позначкою, запит один', async () => {
+  for (const [setup, reason] of [
+    [(s) => (s.client.cfg.dailyRequestLimit = s.client.usageInfo().requests + 1), 'Вичерпано добовий ліміт завантажень із порталу Ради (оновиться завтра)'],
+    [(s) => (s.client.quotaFor = () => 1), 'Вичерпано денну квоту вашого ключа на завантаження з порталу Ради (оновиться завтра)'],
+  ]) {
     fake.state.down = 0;
-    const saved = await worked([['get_act_card', { nreg: LAW }]]);
-    const [withCopy, asked] = await run(saved, setup);
-    fake.state.down = 0;
-    const empty = await worked();
-    const [without, askedToo] = await run(empty, setup);
-    const plain = (s) => s.replace(/\d+ (?:із|з) \d+|\(\d+[^)]*\)|\d+ запит\p{L}*/gu, '…');
-    assert.equal(plain(withCopy), plain(without), name);
-    assert.doesNotMatch(withCopy, /збережен|Статус:/, name);
-    assert.ok(asked <= 1, `${name}: ${asked}`);
-    assert.equal(asked, askedToo, name);
-    await saved.close();
-    await empty.close();
-  }
-  // Квота ключа: рахується за ключем звернення, тож перевіряємо клієнт напряму.
-  fake.state.down = 0;
-  const s = await worked([['get_act_card', { nreg: LAW }]]);
-  s.client.quotaFor = () => 1;
-  await runWithKey('k1', async () => {
+    const s = await worked([['get_act_card', { nreg: LAW }]]);
     fake.state.down = 500;
-    await assert.rejects(s.client.getCard(LAW, { copies: new Copies() }), (e) => e.kind === 'key_quota', 'на повтор квоти вже немає');
-    await assert.rejects(s.client.getCard(LAW, { copies: new Copies() }), (e) => e.kind === 'key_quota');
-  });
-  await s.close();
+    setup(s);
+    fake.requests.length = 0;
+    const t = await runWithKey('k1', () => s.text('get_act_card', { nreg: LAW }));
+    assert.ok(t.startsWith(`${reason}. Це збережена копія: `), t);
+    assert.equal(paths().length, 1);
+    await s.close();
+  }
 });
 
 // ─── Портал працює ─────────────────────────────────────────────────────────
@@ -737,8 +712,8 @@ test('інструкції сервера, повідомлення про зб�
   const [, a, b] = skill.match(/### А\.([\s\S]*?)### Б\.([\s\S]*?)### В\./);
   assert.match(a, /«за збереженою копією від …»/);
   assert.match(b, /«сервером не перевірено»/);
-  // Після 429 — далі через сервер; режим Б — лише для актів, яких він не дав (задача 266).
-  assert.match(a, /після відмови 429 працюємо через сервер далі/);
+  // Після відмови — далі через сервер; режим Б — лише для актів, яких він не дав (задачі 266 і 273).
+  assert.match(a, /після відмови \(429, 403\), ліміту чи квоти працюємо через сервер далі/);
   assert.match(a, /«за збереженим текстом від …», «за збереженим текстом без картки акта …»/);
   assert.match(a, /Це не чинна редакція[^\n]*Як чинну норму його не цитуємо[^\n]*передаємо посилання на чинну редакцію/);
   assert.match(a, /переходимо в режим Б — лише для цього акта, решту й далі беремо з сервера/);
