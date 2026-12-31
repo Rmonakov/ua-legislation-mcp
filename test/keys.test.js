@@ -247,7 +247,7 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     assert.equal((await post(`${r.base}/mcp/${b.key}`)).status, 200);
 
     // Журнал звернень: id ключа, інструмент, тривалість, результат; ключів і шляхів немає.
-    await waitFor(() => r.out.stdout.trim().split('\n').at(-1).includes('"key":"k2","method":"initialize"'), 'останній запит у журналі');
+    await waitFor(() => r.out.stdout.split('"key":"k2","method":"initialize"').length === 3, 'останній запит у журналі'); // перший такий — від клієнта вище
     const lines = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
     const call = lines.find((l) => l.method === 'tools/call');
     assert.equal(call.key, 'k1');
