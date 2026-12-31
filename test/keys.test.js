@@ -218,6 +218,9 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     assert.ok(!card.isError);
     // Невідомий параметр: сервер відмовив, інструмента не викликано — у журналі це помилка, а не «ok».
     assert.equal((await c1.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', date: '20250828' } })).isError, true);
+    // Невідомий параметр замість обов'язкового і невідомий інструмент: відмовив сам SDK, ще до інструмента, — теж помилка.
+    assert.equal((await c1.callTool({ name: 'get_act_links', arguments: { id: '1315-18' } })).isError, true);
+    assert.equal((await c1.callTool({ name: 'no_such_tool', arguments: {} }).catch(() => ({ isError: true }))).isError, true);
     await c1.close();
 
     // Ключ у заголовку.
@@ -244,7 +247,7 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     assert.equal((await post(`${r.base}/mcp/${b.key}`)).status, 200);
 
     // Журнал звернень: id ключа, інструмент, тривалість, результат; ключів і шляхів немає.
-    await waitFor(() => r.out.stdout.split('\n').filter((l) => l.includes('"status":200')).length >= 3, 'три виклики в журналі');
+    await waitFor(() => r.out.stdout.trim().split('\n').at(-1).includes('"key":"k2","method":"initialize"'), 'останній запит у журналі');
     const lines = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
     const call = lines.find((l) => l.method === 'tools/call');
     assert.equal(call.key, 'k1');
@@ -255,6 +258,7 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     const refused = lines.find((l) => l.tool === 'get_act_text');
     assert.equal(refused.result, 'error');
     assert.ok(refused.stats.out > 0, 'розмір відповіді — як у решти викликів');
+    for (const tool of ['get_act_links', 'no_such_tool']) assert.equal(lines.find((l) => l.tool === tool).result, 'error', tool);
     assert.ok(lines.some((l) => l.key === 'k2' && l.method === 'tools/list'));
     assert.ok(lines.some((l) => l.key === 'k3' && l.method === 'initialize'));
     assert.ok(lines.some((l) => l.key === null && l.status === 404 && l.result === 'denied'));
