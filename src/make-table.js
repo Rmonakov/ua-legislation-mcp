@@ -409,7 +409,10 @@ function notMadeReason(r) {
   if (p && String(p).includes(label)) return p.replace(/\s+/g, ' ').slice(0, 700);
   // Помилка в документі «перевірте, чи це той документ»: застереження — наприкінці (у problems воно останнє).
   if (p && r.docNote && p !== r.docNote) return `${label} (${p.replace(/\s+/g, ' ').slice(0, 200)}); ${r.docNote}`.slice(0, 900);
-  return p && !String(label).includes(p) ? `${label} (${p.replace(/\s+/g, ' ').slice(0, 200)})` : label;
+  const why = String(p ?? '').replace(/\s+/g, ' ');
+  // Чому місце непевне — повністю: за цим поясненням людина й вирішує, куди вписати.
+  if (p && r.placeDoubt) return `${label} (${why})`;
+  return p && !String(label).includes(p) ? `${label} (${why.slice(0, 200)})` : label;
 }
 
 /** Офіційний текст положення для рядка «Не складено автоматично»: довгий — початок і «…». */

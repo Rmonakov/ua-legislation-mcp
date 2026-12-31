@@ -4612,10 +4612,11 @@ export class Draft {
       });
     } else if (edit.kind === 'before' || edit.kind === 'after') {
       const w = get(edit.line);
-      const add = edit.add.map((text) => ({ text, owner: edit.owner || null }));
-      // Кілька вставок біля того самого рядка — у порядку інструкцій.
-      const at = edit.at ?? w.post.length;
-      work.set(edit.line, edit.kind === 'before' ? { ...w, pre: [...w.pre, ...add] } : { ...w, post: [...w.post.slice(0, at), ...add, ...w.post.slice(at)] });
+      const add = edit.add.map((text, k) => ({ text, owner: edit.owner || null, num: edit.nums?.list[k] == null ? null : { type: edit.nums.type, num: edit.nums.list[k] } }));
+      // Кілька вставок біля того самого рядка — у порядку інструкцій або (at) за номером.
+      const side = edit.kind === 'before' ? 'pre' : 'post';
+      const k = edit.at ?? w[side].length;
+      work.set(edit.line, { ...w, [side]: [...w[side].slice(0, k), ...add, ...w[side].slice(k)] });
     } else if (edit.kind === 'several') {
       for (const e of edit.edits) this.apply(e, work);
     } else if (edit.kind === 'renum') {
@@ -5189,7 +5190,10 @@ const saysThis = (text, node) => {
  * абзацом (#294). Так само «Примітка. …» після останнього пункту. Рядки з першого такого; перелік у самому підпункті («2) …: / …; / ….») — ні.
  */
 function looseTail(node) {
-  if (!LISTED.includes(node.type) || node.dotted || node.children.length) return [];
+  if (!LISTED.includes(node.type) || node.dotted) return [];
+  // «2) зберігає: / а) записи; / б) витяги; / Держатель …» — такий рядок розбір лишає останньому вкладеному.
+  const inner = node.children.at(-1);
+  if (inner) return nodeLines(inner).at(-1) === nodeLines(node).at(-1) ? looseTail(inner) : [];
   const k = node.own.findIndex((l, i) => i > 0 && (/^Примітк[аи][\s.:]/u.test(l.text) || (ENDS_OPEN.test(node.own[i - 1].text) && startsUpper(l.text) && /\.\s*$/u.test(l.text) && !node.own.slice(0, i).some((x) => /:\s*$/u.test(x.text)))));
   return k < 0 ? [] : node.own.slice(k).map((l) => l.n);
 }
@@ -5203,49 +5207,72 @@ function looseTail(node) {
  * – проєкт змінив крапку на «;» у кінці prev (перелік продовжується одразу за ним) чи в кінці самого рядка (тоді рядок — ще prev, новий після нього);
  * – проєкт дає цим абзацам нові номери (moved — рядок першого з них): «абзаци шостий – восьмий вважати … восьмим – десятим», тож новий — перед ними.
  */
-function placeByNumber({ draft, parent, type, name, prev, next, all, end, moved }) {
+function placeByNumber({ draft, parent, type, name, want, prev, next, all, end, moved }) {
+  // Місце біля рядка line серед того, що проєкт уже вставив: перед більшим номером того самого виду (greater), перед рядком без номера (row) чи перед
+  // вставленим у вищий елемент. Вставлене в сам prev — його частина.
+  const slot = (kind, line) => {
+    const list = draft.parts(line)[kind === 'before' ? 'pre' : 'post'];
+    let greater = false;
+    let row = null;
+    const at = list.findIndex((e) => {
+      if (kind === 'after' && (!e.owner || !within(e.owner, parent))) return true;
+      if (e.num) {
+        const key = e.num.type === type ? orderKey(type, e.num.num) : null;
+        return (greater = Boolean(key && want && key.kind === want.kind && cmpKey(key.key, want.key) > 0));
+      }
+      if (kind === 'before' || within(e.owner, prev)) return false;
+      row = e.text;
+      return true;
+    });
+    return { edit: { kind, line, ...(at >= 0 && { at }) }, greater, row };
+  };
   const nextLine = next && nodeLines(next)[0];
-  const usual = nextLine != null ? { kind: 'before', line: nextLine } : { kind: 'after', line: end };
+  const usual = nextLine != null ? slot('before', nextLine).edit : { kind: 'after', line: end };
   const from = prev ? all.indexOf(nodeLines(prev).at(-1)) : -1;
   if (from < 0) return { edit: usual };
   const to = nextLine != null ? all.indexOf(nextLine) : all.indexOf(end) + 1;
   const loose = next ? [] : looseTail(prev);
   const left = (n) => draft.parts(n).core.some((x) => x.trim()); // рядок, якого проєкт не виключив
   const rows = [...loose, ...all.slice(from + 1, to)].filter(left);
-  const last = all[from - loose.length];
-  // Абзац, який проєкт уже додав після цього рядка, — такий самий рядок без номера; вставлене в сам prev — його частина.
-  const post = draft.parts(last).post;
-  const at = post.findIndex((e) => !e.owner || !within(e.owner, parent) || (!within(e.owner, prev) && !leadingNum(e.text)));
-  const added = at >= 0 && post[at].owner && within(post[at].owner, parent) ? post[at].text : null;
-  const here = { kind: 'after', line: last, ...(at >= 0 && { at }) };
-  if (!rows.length && added == null) return { edit: nextLine != null ? usual : here };
-  // Далі — інший елемент: розділ зі своїм заголовком, примітка.
-  const other = rows.length && added == null ? parent.children.flatMap(function own(c) { return within(prev, c) ? c.children.flatMap(own) : nodeLines(c)[0] === rows[0] ? [c] : []; })[0] : null;
-  if (other && (other.rawNum != null || other.type === 'note' || RANK[other.type] < RANK.article)) {
+  const here = slot('after', all[from - loose.length]);
+  if (here.greater) return { edit: here.edit };
+  if (!rows.length && here.row == null) return { edit: nextLine != null ? usual : here.edit };
+  // Далі — інший елемент: розділ зі своїм заголовком, примітка. Перелік того самого виду, але інший («2) …» / «а) …»), — не ознака.
+  const other = rows.length && here.row == null ? parent.children.flatMap(function own(c) { return within(prev, c) ? c.children.flatMap(own) : nodeLines(c)[0] === rows[0] ? [c] : []; })[0] : null;
+  if (other && (other.rawNum != null || other.type === 'note' || RANK[other.type] < RANK.article) && (other.type !== type || other.dotted)) {
     const note = RANK[other.type] < RANK.article ? `${name} сервер ставить одразу після ${genOf(type, prev.num)}, перед «${snippetOf(draft.src.get(rows[0]))}»; якщо його місце — вже там, проєкт мав би це назвати` : null;
-    return { edit: here, note };
+    return { edit: here.edit, note };
   }
   const now = (n) => draft.line(n, undefined, prev).at(-1) ?? '';
   const closed = (n) => ENDS_OPEN.test(now(n)) && !ENDS_OPEN.test(draft.src.get(n));
   const shift = rows.indexOf(moved);
-  if (added == null && shift >= 0) return { edit: shift ? { kind: 'after', line: rows[shift - 1] } : here };
+  if (here.row == null && shift >= 0) return { edit: shift ? slot('after', rows[shift - 1]).edit : here.edit };
   const shut = rows.findLastIndex(closed);
   const listed = (prev.own || []).some((l, i, list) => i < list.length - 1 && /:\s*$/u.test(l.text));
   const small = listed ? rows.findIndex((n) => !startsLower(now(n))) : 0;
   const taken = Math.max(shut, rows.findLastIndex((n) => saysThis(now(n), prev)), (small < 0 ? rows.length : small) - 1);
-  const edit = taken < 0 ? here : { kind: 'after', line: rows[taken] };
+  const spot = taken < 0 ? here : slot('after', rows[taken]);
+  if (spot.greater) return { edit: spot.edit };
   const open = ENDS_OPEN.test(draft.textOf(prev)) && !ENDS_OPEN.test(draft.textOf(prev, new Map()));
-  if (added == null && (taken === rows.length - 1 || (taken < 0 ? open : shut === taken))) return { edit };
-  if (added != null && open) return { edit };
-  const row = added ?? now(rows[taken + 1]);
+  if ((taken < 0 ? open : shut === taken) || (spot.row == null && taken === rows.length - 1)) return { edit: spot.edit };
+  const row = spot.row ?? now(rows[taken + 1]);
+  const list = spot.row == null && Boolean(leadingNum(row)); // «а) номер;» після «2) …» — інший перелік чи вкладений у 2)
   const whose = prev.parent?.rawNum != null ? ` ${genOf(lawType(prev.parent), prev.parent.num)}` : '';
   const of = genOf(type, prev.num);
-  return { edit, doubt: `після ${of} стоїть абзац без номера${added != null ? ', який додає сам проєкт' : ''}: «${snippetOf(row)}». З тексту не видно, загальний це абзац${whose} чи продовження ${of}. ${name.charAt(0).toUpperCase()}${name.slice(1)} сервер ставить перед цим абзацом; якщо він — продовження ${of}, місце нового — після нього` };
+  const what = list ? `стоїть інший перелік: «${snippetOf(row)}»` : `стоїть абзац без номера${spot.row != null ? ', який додає сам проєкт' : ''}: «${snippetOf(row)}»`;
+  return {
+    edit: spot.edit,
+    doubt: `після ${of} ${what}. З тексту не видно, ${list ? 'окремий це перелік' : 'загальний це абзац'}${whose} чи продовження ${of}. ${name.charAt(0).toUpperCase()}${name.slice(1)} сервер ставить перед цим ${list ? 'переліком' : 'абзацом'}; якщо він — продовження ${of}, місце нового — після нього`,
+  };
 }
 
 /** Результат для нового номерного елемента: місце однозначне — «можна застосувати», ні — «перевірте місце» (placeEdit — куди його поставив сервер). */
 function placedResult(ins, draft, { base, view, owner, edits, info, notes, doubt }) {
-  edits.forEach((e) => withNode(e, 'owner', owner));
+  edits.forEach((e) => {
+    withNode(e, 'owner', owner);
+    if (e.kinds) withNode(e, 'nums', e.kinds);
+    delete e.kinds;
+  });
   const edit = edits.length > 1 ? { kind: 'several', edits } : edits[0];
   const shown = { ...base, newText: draft.preview(edit, view), info };
   if (!doubt) return result(ins, 'ok', { ...shown, edit, problems: notes });
@@ -5262,25 +5289,54 @@ const newName = (type, nums) => (nums.length > 1 ? `нові елементи ($
  * для порядку, want(номер) — те саме для нового. → {edits, doubt, notes, next, prev}: next, prev — сусіди першого нового.
  */
 function placesByNumber({ draft, parent, type, nums, contents, sibs, key, want, all, end, fused, moved = null }) {
-  const nextOf = (num) => { const w = want(num); return (w && sibs.find((c) => { const k = key(c); return k && k.kind === w.kind && cmpKey(k.key, w.key) > 0; })) || null; };
+  // Сусіди — з того самого переліку: «1) …; 2) ….» і нижче «а) …; б) ….» — різні. Нумерація починається наново («1) …; 2) ….» / «1) …; 2) ….») — той
+  // перелік, у якому є попередній номер; підходять кілька чи жоден — не видно (torn).
+  const byKind = new Map(); // «num», «letter» → переліки
+  const runsOf = (kind) => {
+    if (!byKind.has(kind)) {
+      byKind.set(kind, sibs.filter((c) => key(c)?.kind === kind).reduce((runs, c) => {
+        const k = key(c).key;
+        const first = k.length === 1 && k[0] === (kind === 'letter' ? 0 : 1); // двічі записаний у базі «52)» — ще не новий перелік
+        if (!runs.length || (first && cmpKey(k, key(runs.at(-1).at(-1)).key) < 0)) runs.push([]);
+        runs.at(-1).push(c);
+        return runs;
+      }, []));
+    }
+    return byKind.get(kind);
+  };
+  const chainOf = (num) => {
+    const w = want(num);
+    const runs = w ? runsOf(w.kind) : [];
+    if (!runs.length) return { w: null, list: sibs };
+    const base = w.key.slice(0, -1);
+    const before = [[...base, w.key.at(-1) - 1], ...(base.length ? [base] : [])]; // перед 4 — 3, перед 4² — 4¹ чи 4
+    const fit = runs.length > 1 ? runs.filter((r) => r.some((c) => before.some((x) => cmpKey(key(c).key, x) === 0))) : runs;
+    return { w, list: fit.length === 1 ? fit[0] : runs.at(-1), torn: fit.length !== 1 };
+  };
   const groups = [];
   nums.forEach((num, k) => {
-    const next = nextOf(num);
-    if (!groups.length || groups.at(-1).next !== next) groups.push({ next, nums: [], add: [] });
+    const chain = chainOf(num);
+    // «Підпунктами 3 і 4»: 4 — після нового 3, у тому самому переліку.
+    const last = groups.at(-1);
+    if (last && chain.torn !== false && last.w && chain.w?.kind === last.w.kind) Object.assign(chain, { list: last.list, torn: last.torn });
+    const { w, list } = chain;
+    const next = (w && list.find((c) => cmpKey(key(c).key, w.key) > 0)) || null;
+    if (!last || last.next !== next || last.list !== list) groups.push({ ...chain, next, nums: [], add: [] });
     groups.at(-1).nums.push(num);
     groups.at(-1).add.push(contents[k]);
   });
   const notes = [];
   let doubt = null;
   const edits = groups.map((g) => {
-    const prev = (g.next ? sibs[sibs.indexOf(g.next) - 1] : sibs.at(-1)) ?? null;
+    const prev = (g.next ? g.list[g.list.indexOf(g.next) - 1] : g.list.at(-1)) ?? null;
     Object.assign(g, { prev });
-    const place = placeByNumber({ draft, parent, type, name: newName(type, g.nums), prev, next: g.next, all, end, moved });
+    const place = placeByNumber({ draft, parent, type, name: newName(type, g.nums), want: g.w, prev, next: g.next, all, end, moved });
+    if (g.torn && prev) doubt ??= `у «${nodePath(parent)}» кілька переліків із тією самою нумерацією; до котрого належить ${newName(type, g.nums)}, з тексту не видно, сервер ставить після «${snippetOf(draft.textOf(prev))}»`;
     const torn = fused.get(prev);
     if (torn && !torn.sure) doubt ??= `номер «${prev.num}» у тексті бази — мабуть, ${displayNum(torn.num)} (маленьку цифру втрачено), тож ${newName(type, g.nums)} сервер ставить після нього`;
     if (place.note) notes.push(place.note);
     doubt ??= place.doubt ?? null;
-    return { ...place.edit, add: g.add };
+    return { ...place.edit, add: g.add, kinds: { type, list: g.nums } };
   });
   return { edits, doubt, notes, next: groups[0].next, prev: groups[0].prev, last: groups.at(-1) };
 }
@@ -5443,23 +5499,31 @@ function restoredNote({ type, nums, supRestored }) {
 
 /**
  * «До складу комісії входять: / …; / …. / Комісія може …» (#294): пункт доповнюють абзацом, а перелік без номерів у ньому — не останній. own — абзаци.
- * Новий з малої літери чи з «;» у кінці — схожий на продовження переліку; проєкт ще й змінив крапку в кінці переліку на «;» — там йому й місце (sure).
- * → {at: останній рядок переліку, sure} або null: переліку немає, після нього нічого немає, пункт кінчається ще одним переліком чи з малої літери або новий —
+ * Новий з малої літери чи з «;» у кінці (або рядки самого переліку — з великої) — схожий на продовження переліку; проєкт ще й змінив крапку в кінці
+ * переліку на «;» — там йому й місце (sure). → {last: останній рядок переліку, next: рядок після нього, sure} або null: переліку немає, після нього нічого немає, пункт кінчається ще одним переліком чи з малої літери або новий —
  * звичайне речення: як і раніше — в кінець.
  */
 function listPlace(draft, own, contents) {
   const now = (l) => draft.line(l.n).at(-1) ?? '';
+  const rows = own.filter((l) => draft.parts(l.n).core.some((x) => x.trim())); // без виключених проєктом
   let at = -1;
-  own.forEach((l, i) => {
+  let from = 0;
+  rows.forEach((l, i) => {
     if (!/:\s*$/u.test(l.text)) return;
     let k = i + 1;
-    while (k < own.length && ENDS_OPEN.test(own[k].text)) k++;
-    if (k > i + 1 && k < own.length - 1 && /\.\s*$/u.test(own[k].text)) at = k;
+    while (k < rows.length && ENDS_OPEN.test(rows[k].text)) k++;
+    if (k > i + 1 && k < rows.length - 1 && /\.\s*$/u.test(rows[k].text)) [from, at] = [i + 1, k];
   });
-  if (at < 0 || startsLower(own.at(-1).text) || ENDS_OPEN.test(own.at(-2).text)) return null;
-  const opened = ENDS_OPEN.test(now(own[at]));
-  const alike = contents.every((x) => startsLower(x) || ENDS_OPEN.test(x));
-  return opened || alike ? { at, sure: opened && (alike || startsUpper(own[at].text)) } : null;
+  if (at < 0 || startsLower(rows.at(-1).text) || ENDS_OPEN.test(rows.at(-2).text)) return null;
+  const opened = ENDS_OPEN.test(now(rows[at]));
+  // «Мінвигадки; / Держвигадки.»: рядки переліку й самі з великої, тож велика літера нового — не ознака речення. З великої лише деякі — новий, не
+  // довший за них.
+  const items = rows.slice(from, at + 1).map((l) => l.text);
+  const upper = items.filter(startsUpper);
+  const size = Math.max(...items.map((x) => x.length));
+  const capital = upper.length === items.length || (upper.length > 0 && contents.every((x) => x.length <= size));
+  const alike = capital || contents.every((x) => startsLower(x) || ENDS_OPEN.test(x));
+  return opened || alike ? { last: rows[at], next: rows[at + 1], sure: opened && alike } : null;
 }
 
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
@@ -5477,6 +5541,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   // Вставлене належить елементу, який доповнюють (а не сусідньому, біля рядка якого воно стоїть).
   const done = (edit, info) => {
     withNode(edit, 'owner', info.home || parent);
+    if (info.nums) withNode(edit, 'nums', { type: info.type, list: info.nums });
     return result(ins, 'ok', { ...base, newText: draft.preview(edit, parent), edit, info });
   };
   // Кілька нових елементів одним текстом у лапках — ділимо за їхніми номерами («197.29. … 197.30. …»), інакше за рядками.
@@ -5548,13 +5613,13 @@ function applyInsert(doc, ins, draft, renumber = null) {
     }
     const listed = !after && !nums.length && pos === total ? listPlace(draft, own, contents) : null;
     if (listed && own.at(-1).n === all.at(-1)) {
-      const edit = { kind: 'after', line: own[listed.at].n, add: contents };
-      const info = { type, parent, pos: listed.at + 1, count, total, ...unsure };
+      const edit = { kind: 'after', line: listed.last.n, add: contents };
+      const info = { type, parent, pos: own.indexOf(listed.last) + 1, count, total, ...unsure };
       if (listed.sure) return done(edit, info);
       const [what, many] = contents.length > 1 ? ['нові абзаци', true] : ['новий абзац', false];
       return placedResult(ins, draft, {
         base, view: parent, owner: parent, edits: [edit], info: undefined, notes: [],
-        doubt: `${what} ${many ? 'схожі на продовження' : 'схожий на продовження'} переліку, що закінчується на «${snippetOf(own[listed.at].text)}», а після переліку є ще «${snippetOf(own[listed.at + 1].text)}»: сервер ставить ${many ? 'їх' : 'його'} в перелік, перед цим абзацом; перевірте, чи там ${many ? 'їхнє' : 'його'} місце`,
+        doubt: `${what} ${many ? 'схожі на продовження' : 'схожий на продовження'} переліку, що закінчується на «${snippetOf(listed.last.text)}», а після переліку є ще «${snippetOf(listed.next.text)}»: сервер ставить ${many ? 'їх' : 'його'} в перелік, перед цим абзацом; перевірте, чи там ${many ? 'їхнє' : 'його'} місце`,
       });
     }
     // Новий абзац стає перед наступним абзацом (або в кінці елемента).
@@ -5620,7 +5685,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const numOf = (c) => fused.get(c)?.num ?? c.num;
   const same = (c, num) => normalizeNum(numOf(c)) === normalizeNum(num) || (/^\d+$/.test(num) && c.rawNum != null && digitsOf(c.rawNum) === num);
   const has = (num) => sibs.some((c) => same(c, num));
-  const placeClash = () => afterClash(doc, ins, sibs.map(numOf), numKey, (num) => has(num) || excludedNums(parent, type).has(String(num)));
+  const letters = orderKey(type, nums[0])?.kind === 'letter';
+  const placeKey = letters ? (num) => { const k = orderKey(type, num); return k?.kind === 'letter' ? k.key : null; } : numKey;
+  const placeClash = () => afterClash(doc, ins, sibs.map(numOf), placeKey, (num) => has(num) || excludedNums(parent, type).has(String(num)));
   // «доповнити новим підпунктом 4 …» + «підпункти 4–13 вважати відповідно підпунктами 5–14»: новий стає перед чинним 4.
   // Чи узгоджена сама перенумерація, перевіряє checkRenumber.
   const shifted = (renumber?.renumber?.from || []).map((x) => x[x.length - 1]).filter((x) => x.type === type).map((x) => String(x.num));
@@ -5719,7 +5786,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const moved = shiftFrom ? wholeLines(parent)?.[shiftFrom - 1]?.n ?? null : null;
   const place = placesByNumber({ draft, parent, type, nums, contents, moved, sibs: list, key: (c) => (fused.has(c) ? { kind: 'num', key: fused.get(c).key } : orderKey(type, c.num)), want: (num) => orderKey(type, num), all, end, fused });
   // «Статтю 7 доповнити пунктом 5», а пункти — у частині другій, після якої є ще частина третя: чий це пункт, не сказано, а кінець статті — не його місце.
-  const host = place.last.next ? null : list.at(-1)?.parent;
+  const host = place.last.next ? null : (place.last.prev ?? list.at(-1))?.parent;
   if (host && host !== parent && RANK[host.type] > RANK.article && nodeLines(host).at(-1) !== end) {
     return result(ins, 'unrecognized', { ...base, problems: [`${missingHost(host.type)} належить новий ${NOM[type]}: останній такий — у «${nodePath(host)}», а далі в «${p.path}» є ще текст; допишіть це в текст змін і повторіть перевірку`] });
   }
@@ -5745,7 +5812,7 @@ function afterClash(doc, ins, sibs, key, known) {
     if (!loc.found) return loc.special ? { status: 'unrecognized', problem: loc.error } : { status: 'numbering', problem: `немає ${was}, після ${['para', 'article'].includes(type) ? 'якої' : 'якого'} вставляють ${fresh}` };
   }
   const [from, to] = [key(a.num), key(nums[0])];
-  // Літери: новий стає в кінці, тож названий має бути останнім.
+  // Порядку номерів не видно: новий стає в кінці, тож названий має бути останнім.
   const before = from && to ? sibs.filter((x) => key(x) && cmpKey(key(x), to) < 0).sort((x, y) => cmpKey(key(x), key(y))).at(-1) : sibs.at(-1);
   if (from && to ? cmpKey(from, to) < 0 && !(before != null && cmpKey(key(before), from) > 0) : normalizeNum(before) === normalizeNum(a.num)) return null;
   const by = `а новий ${fresh} за номером стає ${before == null ? 'на початку' : `після ${GEN[type]} ${displayNum(before)}`}`;
