@@ -1,5 +1,6 @@
 // Пошук за звичними скороченнями й короткими назвами: «закон про ЦОВВ», «держслужба», «Положення про Мінфін», «постанова 1178».
-// Набір запитів — test/fixtures/search-queries.json: [запит, nreg потрібного акта (кілька — через «|»), місце до зміни, null — не знайдено].
+// Набір запитів — test/fixtures/search-queries.json: [запит, nreg потрібного акта (кілька — через «|»), місце до зміни, місце після неї]. null — не
+// знайдено; четвертого поля немає — потрібний акт перший. Місця — на повному переліку документів, а не на вибірці з нього в тестах.
 // test/fixtures/search-docs.tsv — рядки справжнього переліку документів (відкриті дані порталу Ради, грудень 2026 року): потрібні акти й ті, що
 // змагаються з ними за перші місця. Решта назв у цьому файлі вигадані.
 import test from 'node:test';
@@ -25,16 +26,19 @@ const store = (rows) =>
   index(rows.map(([nreg, title, { status = 5, types = [], date = '20200101', num = '', org = 0 } = {}], i) => ({ dokid: i + 1, nreg, title, status, types, organs: [{ org, date, num }], minjust: '', edition: date })));
 const found = (idx, q, opts) => idx.searchEx(q, { partial: true, ...opts }).docs.map((d) => d.nreg);
 
-test('набір звичних запитів: потрібний акт — перший', () => {
+test('набір звичних запитів: потрібний акт — перший, а де відомо, що ні, — не нижче за записане місце', () => {
   const idx = real();
   const queries = JSON.parse(fixture('search-queries.json'));
   assert.ok(queries.length >= 40);
   const wrong = [];
-  for (const [q, nreg] of queries) {
+  for (const [q, nreg, before, known = 1] of queries) {
     const want = nreg.split('|');
     assert.ok(want.some((n) => idx.byNreg(n)), `${nreg} є в переліку`);
-    const list = found(idx, q);
-    if (!want.includes(list[0])) wrong.push(`${q}: ${list[0] ?? 'порожньо'} замість ${nreg}`);
+    const list = found(idx, q, { limit: 50 });
+    const place = list.findIndex((n) => want.includes(n)) + 1 || Infinity;
+    if (place > (known ?? Infinity)) wrong.push(`${q}: ${nreg} на місці ${place}, має бути не нижче ${known}; перший — ${list[0] ?? 'порожньо'}`);
+    if (place < (known ?? Infinity)) wrong.push(`${q}: ${nreg} тепер на місці ${place} — запишіть його замість ${known}`);
+    if ((known ?? Infinity) > (before ?? Infinity)) wrong.push(`${q}: записане місце ${known} гірше, ніж було (${before})`);
   }
   assert.deepEqual(wrong, []);
 });
@@ -445,6 +449,23 @@ test('звична назва з кількох слів: акти, де вон�
     ['d3', 'Про плату за оренду заробітної майстерні', { types: [1] }],
   ]);
   assert.deepEqual(found(idx, 'закон про заробітну плату'), ['d1', 'd2']);
+});
+
+test('запит з одного-двох слів: постанова чи розпорядження, що з них починається, — не вище за закон, де вони стоять підряд', () => {
+  const idx = store([
+    ['w1', 'Про заготівлю вугілля', { types: [6], date: '20240101' }],
+    ['w2', 'Деякі питання заготівлі сіна', { types: [2], date: '20240101' }],
+    ['w3', 'Про громадські заготівлі', { types: [1] }],
+    ['w4', 'Про джерела фінансування вигаданого господарства України', { types: [1] }],
+    ['w5', 'Деякі питання вигаданого господарства', { types: [6], date: '20240101' }],
+  ]);
+  assert.equal(found(idx, 'заготівлі')[0], 'w3');
+  assert.equal(found(idx, 'вигадане господарство')[0], 'w4');
+  const part = store([['x1', 'Про розвиток співпраці вигаданих громад', { types: [1] }], ['x2', 'Про гідні умови праці вигаданих ткачів', { types: [2] }]]);
+  assert.deepEqual(found(part, 'праця'), ['x2']);
+  assert.equal(found(part, 'праці')[0], 'x2', 'у законі «праці» — лише частина іншого слова');
+  const plan = store([['y1', 'Про планування вигаданих доріг', { types: [1] }], ['y2', 'Про виконання Плану вигаданої громади', { types: [6] }]]);
+  assert.equal(found(plan, 'план')[0], 'y2');
 });
 
 test('список заповнили акти про зміни — чинні акти, де звична назва стоїть дослівно, все одно є в кінці', () => {

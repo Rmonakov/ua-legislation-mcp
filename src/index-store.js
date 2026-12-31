@@ -698,10 +698,13 @@ export class IndexStore {
               sameName = sameName || onlyAfter(title.filter((w) => !yearWords.includes(w)), yearForms, ['про']);
             }
             // Слова підряд («України» в запиті є — у назві теж не рахуємо) — вище, ніж з іншими словами між ними.
-            close = close || (inside(withUkraine ? title : this._titleTokens(k), phraseForms) ? 1 : 0.6 * closeness(title, phraseForms));
+            let inRow = inside(withUkraine ? title : this._titleTokens(k), phraseForms);
+            close = close || (inRow ? 1 : 0.6 * closeness(title, phraseForms));
             if (withTopic) {
               score += 40 * close; // тема й орган поруч: «Комісія Міністерства …»
-              close = Math.max(close, inside(title, topicForms) ? 1 : 0.6 * closeness(title, topicForms));
+              const topicInRow = inside(title, topicForms);
+              inRow = inRow || topicInRow;
+              close = Math.max(close, topicInRow ? 1 : 0.6 * closeness(title, topicForms));
               if (!changes && d.types.includes(1)) score += 20; // закон про цю тему — вище за рішення про окремий випадок
               if (startsWithTopic(title)) score += 40;
               if (missing && onlyAfter(title, topicForms, ['про'])) score += 80;
@@ -709,7 +712,8 @@ export class IndexStore {
             // Закон чи кодекс — ймовірніше те, що шукають. Між словами запиту в назві є інші («оренда державного та комунального майна») —
             // тим імовірніше, що більшу частку назви вони займають.
             if (!kind && !changes && d.types.includes(1)) score += close === 1 ? 25 : 10 + (70 * Math.min(phraseForms.length, title.length)) / title.length;
-            if (lowerChanges && startsWithPhrase(title)) score += 30;
+            // Закон, де ці слова (цілі) стоять підряд, — теж: «закупівлі» — «Про публічні закупівлі», а не постанова «Про закупівлю мазуту».
+            if (lowerChanges && (startsWithPhrase(title) || (inRow && !kind && !approvedKind && !changes && d.types.includes(1)))) score += 30;
             const issues = !missing && !exact(d, 0) && !inForm(k, 0) ? isApproved(d, k) : 0;
             if (issues) {
               close = issues === 1 ? 0.3 : 0.5 * issues; // нижче за акти, де це слово в самій назві
