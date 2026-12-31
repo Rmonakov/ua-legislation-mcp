@@ -17,6 +17,7 @@ import { Copies, OUTAGE_ASSISTANT, conflictMessage, copiedAct, copiesLine, copyC
 import { safeName } from '../src/format.js';
 import { SERVER_INSTRUCTIONS, createMcpServer } from '../src/server.js';
 import { DOC_TXT, R_TSV, startFakeRada } from './fake-rada.js';
+import { stampFiles, stopClock } from './clock.js';
 
 const DAY = 864e5;
 const LAW = '1315-18';
@@ -25,6 +26,7 @@ const CARD = `/laws/card/${LAW}.json`;
 const REG_CARD = `/laws/card/${REG}.json`;
 const TEXT = `/laws/show/${LAW}/ed20250828.txt`;
 const LINK = `https://zakon.rada.gov.ua/laws/show/${LAW}/ed20250828`;
+stopClock('2026-12-28T12:00:00+02:00'); // годинник стоїть: паузи після відмови й «сьогодні» не залежать від того, коли й як швидко йдуть тести
 const OLD = new Date(Date.now() - 2 * DAY); // коли отримано збережені картки
 const SAVED = dayOf(OLD);
 const TODAY = dayOf(Date.now());
@@ -84,6 +86,7 @@ async function worked(calls = [], { feed = true, opts = {}, env = {} } = {}) {
   if (feed) await s.client.getUpdates();
   await s.client.getDicts();
   for (const [name, args] of calls) assert.notEqual((await s.call(name, args)).isError, true, name);
+  stampFiles(dir);
   age(dir);
   fake.requests.length = 0;
   return { ...s, dir };
@@ -134,9 +137,8 @@ test('500, копія є: get_act_card, get_act_text і fetch дають її з
 });
 
 test('тайм-аут і обрив зв’язку, копія є: той самий рядок; запит один — тайм-аут не повторюємо', async () => {
-  for (const kind of ['hang', 'cut']) {
+  for (const kind of ['timeout', 'cut']) {
     const s = await worked([['get_act_card', { nreg: LAW }]]);
-    s.client.cfg.timeoutMs = kind === 'hang' ? 300 : 5000;
     fake.state.fail = { [CARD]: [kind] };
     const r = await s.call('get_act_card', { nreg: LAW });
     assert.notEqual(r.isError, true, kind);
@@ -148,9 +150,12 @@ test('тайм-аут і обрив зв’язку, копія є: той са�
 
 test('обрив зв’язку посеред стиснутої відповіді — помилка одразу, а не вічне очікування', async () => {
   fake.state.fail = { [CARD]: ['cut'] };
-  const started = Date.now();
-  await assert.rejects(httpGet(`${fake.url}${CARD}`, { headers: { 'User-Agent': 'OpenData' }, timeoutMs: 20000 }));
-  assert.ok(Date.now() - started < 10000);
+  await assert.rejects(httpGet(`${fake.url}${CARD}`, { headers: { 'User-Agent': 'OpenData' }, timeoutMs: 20000 }), (e) => !/Тайм-аут/.test(e.message));
+});
+
+test('портал мовчить — тайм-аут справжнього запиту', async () => {
+  fake.state.fail = { [CARD]: ['hang'] };
+  await assert.rejects(httpGet(`${fake.url}${CARD}`, { headers: { 'User-Agent': 'OpenData' }, timeoutMs: 300 }), /Тайм-аут/);
 });
 
 test('картка ще свіжа, а тексту редакції портал не віддав: відмова «збереженого тексту немає», а не інша редакція', async () => {
@@ -217,8 +222,7 @@ test('500 і тайм-аут, копії немає: збій — на боці 
     "Асистентові: тексту акта з пам'яті не наводьте. Отримане не від сервера позначайте «сервером не перевірено» і, коли портал запрацює, перевірте через check_references.",
   ].join('\n'));
   assert.deepEqual(paths(), [CARD, CARD]);
-  s.client.cfg.timeoutMs = 300;
-  fake.state.fail = { [CARD]: ['hang'] };
+  fake.state.fail = { [CARD]: ['timeout'] };
   fake.requests.length = 0;
   const t = await s.text('get_act_text', { nreg: LAW, article: '23' });
   assert.match(t, /^Збій на боці порталу Ради; сервер справний\. .*Тайм-аут.*Збереженої копії цього акта на сервері немає\.$/m);
@@ -655,11 +659,9 @@ test('портал поспіль не віддав двох карток — р
   assert.deepEqual(paths(), [CARD, CARD, REG_CARD, REG_CARD]);
   fake.requests.length = 0;
   fake.state.down = 0;
-  fake.state.fail = { [CARD]: ['hang'] };
-  s.client.cfg.timeoutMs = 300;
+  fake.state.fail = { [CARD]: ['timeout'] };
   assert.match(await s.text('check_act_editions', { acts }), /За збереженою копією перевірено актів: 4 з 4/);
   assert.deepEqual(paths(), [CARD]);
-  s.client.cfg.timeoutMs = 10000;
   assert.doesNotMatch(await s.text('check_act_editions', { acts }), /збережен/, 'портал запрацював — копій немає');
   await s.close();
 });

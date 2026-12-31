@@ -15,6 +15,7 @@ import { RadaClient } from '../src/rada-client.js';
 import { dayOf, lostForce, previousMore, previousStatus } from '../src/saved-copy.js';
 import { createMcpServer } from '../src/server.js';
 import { DOC_TXT, LINKS_CSV, R_TSV, startFakeRada } from './fake-rada.js';
+import { stampFiles, stopClock } from './clock.js';
 
 const DAY = 864e5;
 const LAW = '1315-18'; // редакції 19.04.2020 … 28.08.2025 і майбутня
@@ -25,6 +26,7 @@ const cardOf = (nreg) => `/laws/card/${nreg}.json`;
 const textPath = (nreg, ed) => `/laws/show/${nreg}/ed${ed}.txt`;
 const site = (nreg, ed = '') => `https://zakon.rada.gov.ua/laws/show/${nreg}${ed && `/ed${ed}`}`;
 const LAW_TEXT = textPath(LAW, '20250828');
+stopClock('2026-12-28T12:00:00+02:00'); // годинник стоїть: паузи після відмови й «сьогодні» не залежать від того, коли й як швидко йдуть тести
 const OLD = new Date(Date.now() - 2 * DAY); // коли отримано збережені картки
 const SAVED = dayOf(OLD);
 const TODAY = dayOf(Date.now());
@@ -78,6 +80,7 @@ async function worked(saved = {}, { opts = {}, feed = true, env = {} } = {}) {
     await client.getCard(nreg);
     for (const ed of eds) await client.getText(nreg, ed);
   }
+  stampFiles(dir);
   age(dir);
   fake.requests.length = 0;
   const call = (name, args) => mcp.callTool({ name, arguments: args });

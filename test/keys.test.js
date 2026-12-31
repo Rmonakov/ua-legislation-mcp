@@ -9,7 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startFakeRada } from './fake-rada.js';
-import { startHttp as startHttpServer } from './http-server.js';
+import { startHttp as startHttpServer, waitFor } from './http-server.js';
 import { addKey, listKeys, disableKey, readKeysFile, setKeyReport, sha256Hex, KeyStore } from '../src/keys.js';
 import { USAGE_LOG_FILE } from '../src/usage-report.js';
 import { createAccess } from '../src/access.js';
@@ -57,15 +57,6 @@ const post = (url, headers = {}) =>
     headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } }),
   });
-
-const waitFor = async (fn, ms = 3000) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (fn()) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return fn();
-};
 
 test('файл ключів: add / list / disable; у файлі лише хеші', () => {
   const file = path.join(newDir(), 'keys.json');
@@ -253,7 +244,7 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     assert.equal((await post(`${r.base}/mcp/${b.key}`)).status, 200);
 
     // Журнал звернень: id ключа, інструмент, тривалість, результат; ключів і шляхів немає.
-    await waitFor(() => r.out.stdout.split('\n').filter((l) => l.includes('"status":200')).length >= 3);
+    await waitFor(() => r.out.stdout.split('\n').filter((l) => l.includes('"status":200')).length >= 3, 'три виклики в журналі');
     const lines = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
     const call = lines.find((l) => l.method === 'tools/call');
     assert.equal(call.key, 'k1');
@@ -294,7 +285,7 @@ test('HTTP: службова проба ChatGPT server/discover — у журн�
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
     });
     assert.equal(bad.status, 400);
-    await waitFor(() => r.out.stdout.trim().split('\n').length >= 2);
+    await waitFor(() => r.out.stdout.trim().split('\n').length >= 2, 'обидва запити в журналі');
     const lines = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
     assert.deepEqual(
       lines.map((l) => [l.key, l.method, l.status, l.result]),
@@ -315,8 +306,7 @@ test('HTTP: спільний секрет і далі працює поруч і
   try {
     assert.equal((await post(`${r.base}/mcp/shared-s3cr3t`)).status, 200);
     assert.equal((await post(`${r.base}/mcp/${a.key}`)).status, 200);
-    await waitFor(() => r.out.stdout.includes('"key":"secret"'));
-    assert.match(r.out.stdout, /"key":"secret"/);
+    await waitFor(() => r.out.stdout.includes('"key":"secret"'), 'запит зі спільним секретом у журналі');
     assert.ok(!(r.out.stdout + r.out.stderr).includes('shared-s3cr3t'));
   } finally {
     await r.stop();
@@ -458,7 +448,7 @@ test('зведення бачить лише ключ із позначкою: �
     await assertNoUsageTool(s, 'спільний секрет');
     await s.close();
     await post(`${r.base}/mcp/${'f'.repeat(64)}`);
-    await waitFor(() => r.out.stdout.includes('"denied"'));
+    await waitFor(() => r.out.stdout.includes('"denied"'), 'відмова в журналі');
 
     const a = await connectTo(`${r.base}/mcp/${admin.key}`);
     const tool = (await a.listTools()).tools.find((t) => t.name === 'usage_report');
