@@ -297,6 +297,7 @@ test('навички й інструкції сервера: застереже�
   assert.ok(fs.readFileSync(new URL('../src/check-amendments.js', import.meta.url), 'utf8').includes(`; ${NO_TEXT}: `), 'напис у звіті сервера — такий самий');
   assert.match(check, new RegExp(`^\\| \\*\\*${NO_TEXT}\\*\\* \\|`, 'mu'));
   assert.match(check, new RegExp(`\\*\\*Не перевірено автоматично\\*\\* — два окремі переліки: «не розпізнано».*«${NO_TEXT}»`, 'u'));
+  assert.ok(check.includes(`Зміни з написом **«${NO_TEXT}»** — не вада проєкту`), 'і в порівняльній таблиці — не серед місць, які «треба виправити»');
   assert.ok(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8').includes(`«${NO_TEXT}»`));
   // 0.2г: навичка висновку спирається на обидві навички, розрізняє перевірене сервером і оцінки, дає позиції за Регламентом.
   const vysnovok = fs.readFileSync(new URL('npa-vysnovok/SKILL.md', dir), 'utf8');
