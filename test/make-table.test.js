@@ -497,6 +497,7 @@ const onPortal = (text, { env = {}, ...extra } = {}) => ({
   client: new RadaClient(loadConfig({ RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: fs.mkdtempSync(path.join(tmp, 'd-')), ...env })),
   index: makeIndex(FAKE_DOC_TXT),
   dicts: DICTS,
+  now: () => 0, // межу часу задає budgetMs, а не те, як швидко йде тест
   ...extra,
 });
 const tableOf = async (...args) => tableReportText(tableReportView(await makeComparisonTable(onPortal(...args))));

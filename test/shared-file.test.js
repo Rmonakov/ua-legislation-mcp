@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../src/config.js';
 import { RadaClient, RadaError } from '../src/rada-client.js';
 import { startFakeRada } from './fake-rada.js';
+import { askedToWait } from './clock.js';
 
 const PACE_MS = 300;
 const TEXT = '/laws/show/1315-18/ed20250828.txt';
@@ -238,10 +239,9 @@ test('pace.json не прочитався: сервер не вважає, що 
   left = 3; // на мить
   await ask(b);
   left = Infinity; // назавжди: чекаємо повну паузу, але не довше
-  const t0 = Date.now();
-  await ask(c);
+  const asked = await askedToWait(() => ask(c));
   assertPaced(starts, 3);
-  assert.ok(Date.now() - t0 < 10_000, `чекали ${Date.now() - t0} мс`);
+  assert.ok(asked < 10_000, `чекали ${asked} мс`);
 });
 
 test('Windows: pace.json монопольно тримає інша програма — пауза між копіями лишається', { skip: process.platform !== 'win32' && 'лише Windows' }, async () => {
@@ -282,10 +282,12 @@ test('годинник перевели назад, а pace.json не запис
   fs.writeFileSync(path.join(dir, 'pace.json.spare'), JSON.stringify({ lastStart: Date.now() + 7_200_000 }));
   failRename('pace.json', Infinity);
   const t0 = Date.now();
-  await ask(mk(dir, starts));
-  await ask(mk(dir, starts));
+  const asked = await askedToWait(async () => {
+    await ask(mk(dir, starts));
+    await ask(mk(dir, starts));
+  });
   assert.ok(starts[0] - t0 >= PACE_MS, `чекали ${starts[0] - t0} мс`);
-  assert.ok(Date.now() - t0 < 10_000, `чекали ${Date.now() - t0} мс`);
+  assert.ok(asked < 10_000, `чекали ${asked} мс`);
   assertPaced(starts, 2);
 });
 
@@ -295,10 +297,11 @@ test('теки кешу не стало: пауза в межах процесу
   const client = mk(dir, starts);
   fs.rmSync(dir, { recursive: true });
   fs.writeFileSync(dir, 'тут тепер файл'); // ні замка, ні pace.json, ні запасного файла не створити
-  const t0 = Date.now();
-  for (let i = 0; i < 3; i++) assert.equal((await ask(client)).nreg, '1315-18');
+  const asked = await askedToWait(async () => {
+    for (let i = 0; i < 3; i++) assert.equal((await ask(client)).nreg, '1315-18');
+  });
   assertPaced(starts, 3);
-  assert.ok(Date.now() - t0 < 10_000, `три запити — ${Date.now() - t0} мс`);
+  assert.ok(asked < 10_000, `три запити — ${asked} мс`);
   assert.equal(client.notes.length, 1, client.notes.join('\n'));
 });
 

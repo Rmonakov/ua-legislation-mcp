@@ -396,7 +396,10 @@ async function runHttp() {
         reminder = null;
       } else {
         entry.status = res.statusCode;
-        entry.result = toolResult || (res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
+        // Виклик інструмента, про який onToolResult не сказав нічого, до інструмента не дійшов: SDK відхилив його сам (бракує параметра, хибний тип,
+        // немає такого інструмента) — з кодом 200, але це помилка, а не «ok».
+        const refused = entry.method === 'tools/call' && res.statusCode === 200 && !toolResult;
+        entry.result = toolResult || (refused ? 'error' : res.statusCode < 400 ? 'ok' : res.statusCode < 500 && PROBE_METHODS.has(entry.method) ? 'unsupported' : 'error');
       }
       if (listTaken?.list && entry.result === 'ok') toolList.taken(verdict.key, listTaken.families, listTaken.list);
       if (reminder) entry.reminded = true;

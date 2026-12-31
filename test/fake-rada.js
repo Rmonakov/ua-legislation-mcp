@@ -1,6 +1,7 @@
 // Імітація порталу data.rada.gov.ua для тестів.
 // Тексти актів вигадані (тестові). Картка 1315-18 — справжня, отримана з порталу (test/fixtures).
 import crypto from 'node:crypto';
+import diagnostics from 'node:diagnostics_channel';
 import fs from 'node:fs';
 import http from 'node:http';
 import zlib from 'node:zlib';
@@ -258,12 +259,17 @@ export function startFakeRada({ gzip = true } = {}) {
     etag: true,
     lastModified: new Date('2026-07-27T07:57:35Z'),
     // Збої порталу: шлях → що відповісти на наступні запити по черзі: код HTTP (500), { status, headers } — код із заголовками (429 з
-    // Retry-After), 'hang' — не відповідати взагалі, 'cut' — обірвати зв'язок посеред відповіді; коли вичерпано — звичайна відповідь.
+    // Retry-After), 'hang' — не відповідати взагалі, 'timeout' — теж не відповідати, а клієнтові (в цьому самому процесі) час вийде, щойно запит
+    // дійшов: за подією, а не за годинником, 'cut' — обірвати зв'язок посеред відповіді; коли вичерпано — звичайна відповідь.
     fail: {},
     acts: {}, // акти, які додає чи змінює сам тест: nreg → { card, texts: { РРРРММДД: текст } }, як в EXTRA_ACTS
     down: 0, // код HTTP на всі картки й тексти (портал не працює, а стрічка оновлень і переліки — так); 0 — портал працює
+    hold: {}, // шлях → проміс: відповісти лише тоді, коли він здійсниться
   };
-  const server = http.createServer((req, res) => {
+  const sent = new Map(); // останній запит цього процесу на кожну адресу — для 'timeout'
+  const onRequest = ({ request }) => sent.set(`${request.getHeader('host')}${request.path}`, request);
+  diagnostics.subscribe('http.client.request.start', onRequest);
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const p = decodeURIComponent(url.pathname);
     requests.push({
@@ -274,6 +280,7 @@ export function startFakeRada({ gzip = true } = {}) {
       ims: req.headers['if-modified-since'],
       at: Date.now(),
     });
+    if (state.hold[p]) await state.hold[p];
 
     const send = (status, body, type = 'text/plain; charset=utf-8', extra = {}) => {
       let buf = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
@@ -307,7 +314,8 @@ export function startFakeRada({ gzip = true } = {}) {
 
     if (req.headers['user-agent'] !== 'OpenData') return send(403, 'Forbidden');
     const fail = state.fail[p]?.length ? state.fail[p].shift() : /^\/laws\/(?:card|show)\//.test(p) ? state.down : 0;
-    if (fail === 'hang') return;
+    if (fail === 'timeout') sent.get(`${req.headers.host}${req.url}`).emit('timeout');
+    if (fail === 'hang' || fail === 'timeout') return;
     if (fail === 'cut') {
       const body = zlib.gzipSync(crypto.randomBytes(4000));
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Encoding': 'gzip', 'Content-Length': body.length });
@@ -357,10 +365,19 @@ export function startFakeRada({ gzip = true } = {}) {
     }
     return send(404, 'Not found');
   });
+  // Типово сервер закриває вільне з'єднання за кілька секунд. Якщо процес тесту стояв довше (зайнятий комп'ютер), клієнт брав саме таке
+  // з'єднання, і запит обривався (ECONNRESET) — щоразу в іншому тесті.
+  server.keepAliveTimeout = 0;
+  const close = () =>
+    new Promise((r) => {
+      diagnostics.unsubscribe('http.client.request.start', onRequest);
+      server.close(r);
+      server.closeIdleConnections();
+    });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      resolve({ url: `http://127.0.0.1:${port}`, requests, state, close: () => new Promise((r) => server.close(r)) });
+      resolve({ url: `http://127.0.0.1:${port}`, requests, state, close });
     });
   });
 }

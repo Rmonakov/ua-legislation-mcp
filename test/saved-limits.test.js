@@ -22,6 +22,7 @@ import { runWithKey } from '../src/request-context.js';
 import { dayOf } from '../src/saved-copy.js';
 import { createMcpServer } from '../src/server.js';
 import { DOC_TXT, LINKS_CSV, R_TSV, startFakeRada } from './fake-rada.js';
+import { stampFiles, stopClock } from './clock.js';
 
 const DAY = 864e5;
 const LAW = '1315-18'; // редакції 19.04.2020 … 28.08.2025 і майбутня
@@ -33,6 +34,7 @@ const textPath = (nreg, ed) => `/laws/show/${nreg}/ed${ed}.txt`;
 const site = (nreg, ed = '') => `https://zakon.rada.gov.ua/laws/show/${nreg}${ed && `/ed${ed}`}`;
 const LAW_TEXT = textPath(LAW, '20250828');
 const REG_TEXT = textPath(REG, '20251011');
+stopClock('2026-12-28T12:00:00+02:00'); // годинник стоїть: паузи після відмови й «сьогодні» не залежать від того, коли й як швидко йдуть тести
 const OLD = new Date(Date.now() - 2 * DAY); // коли отримано збережені картки
 const SAVED = dayOf(OLD);
 const TODAY = dayOf(Date.now());
@@ -119,8 +121,9 @@ async function worked(saved = {}, { opts = {}, fresh = [] } = {}) {
   for (const [nreg, eds] of Object.entries(saved)) {
     await client.getCard(nreg);
     for (const ed of eds) await client.getText(nreg, ed);
-    if (!fresh.includes(nreg)) fs.utimesSync(cardFile(dir, nreg), OLD, OLD);
   }
+  stampFiles(dir);
+  for (const nreg of Object.keys(saved)) if (!fresh.includes(nreg)) fs.utimesSync(cardFile(dir, nreg), OLD, OLD);
   fake.requests.length = 0;
   const call = (name, args) => runWithKey('k1', () => mcp.callTool({ name, arguments: args }));
   return { client, index, links, dir, call, text: async (name, args) => textOf(await call(name, args)), close: () => mcp.close() };

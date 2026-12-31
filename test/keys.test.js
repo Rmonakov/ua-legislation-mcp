@@ -9,7 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { startFakeRada } from './fake-rada.js';
-import { startHttp as startHttpServer } from './http-server.js';
+import { logLines, startHttp as startHttpServer, waitFor } from './http-server.js';
 import { addKey, listKeys, disableKey, readKeysFile, setKeyReport, sha256Hex, KeyStore } from '../src/keys.js';
 import { USAGE_LOG_FILE } from '../src/usage-report.js';
 import { createAccess } from '../src/access.js';
@@ -43,7 +43,7 @@ function runCli(args, extraEnv) {
     let stderr = '';
     p.stdout.on('data', (d) => (stdout += d));
     p.stderr.on('data', (d) => (stderr += d));
-    p.on('exit', (code) => resolve({ code, stdout, stderr }));
+    p.on('close', (code) => resolve({ code, stdout, stderr })); // не 'exit': тоді вивід ще не дочитано
   });
 }
 
@@ -57,15 +57,6 @@ const post = (url, headers = {}) =>
     headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', ...headers },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } } }),
   });
-
-const waitFor = async (fn, ms = 3000) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (fn()) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return fn();
-};
 
 test('файл ключів: add / list / disable; у файлі лише хеші', () => {
   const file = path.join(newDir(), 'keys.json');
@@ -225,6 +216,11 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     await c1.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
     const card = await c1.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } });
     assert.ok(!card.isError);
+    // Невідомий параметр: сервер відмовив, інструмента не викликано — у журналі це помилка, а не «ok».
+    assert.equal((await c1.callTool({ name: 'get_act_text', arguments: { nreg: '1315-18', date: '20250828' } })).isError, true);
+    // Невідомий параметр замість обов'язкового і невідомий інструмент: відмовив сам SDK, ще до інструмента, — теж помилка.
+    assert.equal((await c1.callTool({ name: 'get_act_links', arguments: { id: '1315-18' } })).isError, true);
+    assert.equal((await c1.callTool({ name: 'no_such_tool', arguments: {} }).catch(() => ({ isError: true }))).isError, true);
     await c1.close();
 
     // Ключ у заголовку.
@@ -251,21 +247,27 @@ test('HTTP з файлом ключів: шлях і заголовок, 404 б�
     assert.equal((await post(`${r.base}/mcp/${b.key}`)).status, 200);
 
     // Журнал звернень: id ключа, інструмент, тривалість, результат; ключів і шляхів немає.
-    await waitFor(() => r.out.stdout.split('\n').filter((l) => l.includes('"status":200')).length >= 3);
-    const lines = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
-    const call = lines.find((l) => l.method === 'tools/call');
+    // Рядок сервер пише після відповіді, тож порядок рядків не гарантовано: чекаємо на кожен потрібний.
+    const line = (what, own) => waitFor(() => logLines(r).find(own), `${what} — у журналі`);
+    const call = await line('виклик', (l) => l.tool === 'get_act_card');
+    assert.equal(call.method, 'tools/call');
     assert.equal(call.key, 'k1');
-    assert.equal(call.tool, 'get_act_card');
     assert.equal(call.result, 'ok');
     assert.equal(call.status, 200);
     assert.equal(typeof call.ms, 'number');
-    assert.ok(lines.some((l) => l.key === 'k2' && l.method === 'tools/list'));
-    assert.ok(lines.some((l) => l.key === 'k3' && l.method === 'initialize'));
-    assert.ok(lines.some((l) => l.key === null && l.status === 404 && l.result === 'denied'));
+    const refused = await line('невідомий параметр', (l) => l.tool === 'get_act_text');
+    assert.equal(refused.result, 'error');
+    assert.ok(refused.stats.out > 0, 'розмір відповіді — як у решти викликів');
+    for (const tool of ['get_act_links', 'no_such_tool']) assert.equal((await line(tool, (l) => l.tool === tool)).result, 'error', tool);
+    await line('ключ у заголовку', (l) => l.key === 'k2' && l.method === 'tools/list');
+    await line('новий ключ', (l) => l.key === 'k3' && l.method === 'initialize');
+    const count = (own) => logLines(r).filter(own).length;
+    await waitFor(() => count((l) => l.key === null && l.status === 404 && l.result === 'denied') === 4, 'чотири відмови в журналі');
+    await waitFor(() => count((l) => l.key === 'k2' && l.method === 'initialize') === 2, 'останній запит у журналі');
+    await waitFor(() => /Файл ключів прочитано: активних ключів — 1\./.test(r.out.stderr), 'перечитування видно в журналі');
     const all = r.out.stdout + r.out.stderr;
     for (const k of [a.key, b.key, c.key, sha256Hex(a.key)]) assert.ok(!all.includes(k), 'ключа чи хешу немає в журналі');
     assert.ok(!/\/mcp\/[0-9a-f]{16,}/.test(all), 'шляху з ключем немає в журналі');
-    assert.match(r.out.stderr, /Файл ключів прочитано: активних ключів — 1\./, 'перечитування видно в журналі');
   } finally {
     await r.stop();
   }
@@ -289,10 +291,9 @@ test('HTTP: службова проба ChatGPT server/discover — у журн�
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
     });
     assert.equal(bad.status, 400);
-    await waitFor(() => r.out.stdout.trim().split('\n').length >= 2);
-    const lines = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    await waitFor(() => logLines(r).length >= 2, 'обидва запити в журналі');
     assert.deepEqual(
-      lines.map((l) => [l.key, l.method, l.status, l.result]),
+      logLines(r).map((l) => [l.key, l.method, l.status, l.result]).sort(), // рядки сервер пише після відповідей — порядок може бути інший
       [
         ['k1', 'server/discover', 400, 'unsupported'],
         ['k1', 'tools/list', 400, 'error'],
@@ -310,8 +311,7 @@ test('HTTP: спільний секрет і далі працює поруч і
   try {
     assert.equal((await post(`${r.base}/mcp/shared-s3cr3t`)).status, 200);
     assert.equal((await post(`${r.base}/mcp/${a.key}`)).status, 200);
-    await waitFor(() => r.out.stdout.includes('"key":"secret"'));
-    assert.match(r.out.stdout, /"key":"secret"/);
+    await waitFor(() => r.out.stdout.includes('"key":"secret"'), 'запит зі спільним секретом у журналі');
     assert.ok(!(r.out.stdout + r.out.stderr).includes('shared-s3cr3t'));
   } finally {
     await r.stop();
@@ -453,7 +453,9 @@ test('зведення бачить лише ключ із позначкою: �
     await assertNoUsageTool(s, 'спільний секрет');
     await s.close();
     await post(`${r.base}/mcp/${'f'.repeat(64)}`);
-    await waitFor(() => r.out.stdout.includes('"denied"'));
+    for (const own of [(l) => l.tool === 'search_acts', (l) => l.tool === 'get_act_card', (l) => l.tool === 'прізвище_замість_інструмента', (l) => l.result === 'denied']) {
+      await waitFor(() => logLines(r).some(own), 'усі виклики й відмова в журналі');
+    }
 
     const a = await connectTo(`${r.base}/mcp/${admin.key}`);
     const tool = (await a.listTools()).tools.find((t) => t.name === 'usage_report');

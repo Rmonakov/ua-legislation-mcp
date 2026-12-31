@@ -16,23 +16,15 @@ import { runWithKey } from '../src/request-context.js';
 import { dayOf } from '../src/saved-copy.js';
 import { createMcpServer } from '../src/server.js';
 import { DOC_TXT, LINKS_CSV, startFakeRada } from './fake-rada.js';
+import { stampFiles, stopClock } from './clock.js';
 
 const DAY = 864e5;
-const RealDate = Date;
-/** Годинник, що пішов уперед на days діб (і minutes хвилин); clock(0) — справжній. */
-function clock(days, minutes = 0) {
-  const shift = days * DAY + minutes * 60_000;
-  globalThis.Date = !shift ? RealDate : class extends RealDate {
-    constructor(...a) {
-      super(...(a.length ? a : [RealDate.now() + shift]));
-    }
-    static now() {
-      return RealDate.now() + shift;
-    }
-  };
-}
+const START = Math.floor(Date.now() / 1000) * 1000; // цілі секунди: час файлу диск зберігає не точніше
+/** Годинник, що пішов уперед на days діб (і minutes хвилин) від початку тестів; сам він стоїть, тож північ чи довгий прогін нічого не міняють. */
+const clock = (days, minutes = 0) => stopClock(START + days * DAY + minutes * 60_000);
+clock(0);
 
-const ymd = (days) => todayYmd(new RealDate(RealDate.now() + days * DAY));
+const ymd = (days) => todayYmd(new Date(START + days * DAY));
 const NOW = '20251120'; // чинна редакція, давніша за першу версію сервера (24.11.2026): її тексту без запису не оновлюємо
 const SOON = ymd(5); // набере чинності за 5 днів
 const FAR = ymd(200);
@@ -43,7 +35,7 @@ const TITLE = 'Про тестові майбутні зміни';
 const CARD = `/laws/card/${LAW}.json`;
 const TEXT = (ed) => `/laws/show/${LAW}/ed${ed}.txt`;
 const LINK = (ed) => `https://zakon.rada.gov.ua/laws/show/${LAW}/ed${ed}`;
-const SAVED = dayOf(RealDate.now());
+const SAVED = dayOf(START);
 
 const body = (first, second) => ['ЗАКОН УКРАЇНИ', TITLE, 'Стаття 1. Перша стаття', `1. ${first}`, 'Стаття 2. Друга стаття', `1. ${second}`].join('\r\n');
 const act = () => ({
@@ -372,6 +364,7 @@ async function served(eds, days, { env = {} } = {}) {
   await index.ensure();
   await links.ensure();
   for (const ed of eds) await client.getText(LAW, ed);
+  stampFiles(client.dir);
   clock(days);
   fake.requests.length = 0;
   return {
@@ -555,7 +548,7 @@ test('одночасні звернення до того самого стар�
 });
 
 /** Годинник на полудень дня day (РРРРММДД), хоч би коли запущено тести. */
-const at = (day) => clock((RealDate.UTC(day.slice(0, 4), day.slice(4, 6) - 1, day.slice(6), 10) - RealDate.now()) / DAY);
+const at = (day) => clock((Date.UTC(day.slice(0, 4), day.slice(4, 6) - 1, day.slice(6), 10) - START) / DAY);
 /** Кеш давнішої версії (без дат збереження) з текстами редакцій eds, збереженими дня day; остання з eds — чинна. */
 async function oldCache(eds, day) {
   Object.assign(the().card, { eds: eds.map((ed, k) => ({ datred: Number(ed), pidstava: `${6000 + k}-20`, size: 1000 + k })), poddat: Number(eds.at(-1)), pidstava: `${6000 + eds.length - 1}-20` });
@@ -614,7 +607,7 @@ test('дати збереження не записано, а портал ві�
     assert.match(r.stale.reason, /HTTP 500/);
   }
   assert.equal(count(TEXT('20261201')), 1);
-  const passed = Date.now() - RealDate.now();
+  const passed = Date.now() - START;
   clock(passed / DAY, 31);
   for (let k = 0; k < 2; k++) assert.equal((await client.getText(LAW)).stale, undefined);
   assert.equal(count(TEXT('20261201')), 2, 'за пів години — ще один, далі без строку');
