@@ -773,7 +773,7 @@ function fullTitle(big, rest, next = null) {
       continue;
     }
     if (/[.;:]$/u.test(s.replace(/\sрр?\.$/u, '')) || (i > 0 && s.length > 400)) break;
-    if (/^[\p{Ll}\d«“„"(–—-]/u.test(s) || /[-,«“„]$/u.test(out.at(-1).trim()) || /^(?:\p{Lu}\p{L}*(?:ої|ого|их|ому|ій|им|ими)|\p{Lu}\p{L}+[ую]|України)(?!\p{L})/u.test(s)) out.push(s);
+    if (/^[\p{Ll}\d«“„"(–—-]/u.test(s) || /[-,«“„]$/u.test(out.at(-1).trim()) || /^(?:\p{Lu}\p{L}*(?:ої|ого|их|ому|ій|им|ими)|\p{Lu}\p{L}+[ую]|України|Міністерства|Агентства|Служби|Комісії|Інспекції|Адміністрації)(?!\p{L})/u.test(s)) out.push(s);
     else return { title: out.join(' '), more: [...out, s].join(' ') };
   }
   return { title: out.join(' ') };

@@ -1124,7 +1124,24 @@ const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu
  */
 const ANNEX_HEAD = /^(?:\d+\.\s*)?(?:(?:у|в)\s+додатку|додаток)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s+(.+?)\s*$/iu;
 // «До додаткового переліку …», «у примірному договорі …»: прикметник з малої літери — теж частина назви (#175); не порядковий номер («пункту першого Порядку») і не «цього».
-const LEAD_ADJ = /^(?!(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|двадцят|тридцят|сороков|останн|передостанн|нов|так|сам|наступн|\p{L}+надцят|цього|цієї|цих|зазначен|вказан|назван|затверджен|відповідн)\p{L}*$)\p{Ll}{3,}(?:ого|ої|их|ому|ій)$/u;
+const LEAD_ADJ = /^(?!(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|двадцят|тридцят|сороков|останн|передостанн|нов|так|сам|наступн|\p{L}+надцят|цього|цієї|цих|зазначен|вказан|назван|затверджен|відповідн|дан|згадан|вищ|чинн)\p{L}*$)\p{Ll}{3,}(?:ого|ої|их|ому|ій)$/u;
+/**
+ * З якого слова (не далі at) починається назва документа: «додаткового переліку», «Єдиних державних вимог», «Державних санітарних норм і правил» —
+ * слова перед словом виду (words[at]), що належать до назви.
+ */
+function leadStart(words, at) {
+  let k = at;
+  while (k > 0 && LEAD_ADJ.test(words[k - 1])) k--;
+  const upper = (w) => /^\p{Lu}\p{Ll}+(?:ого|ої|их|ому|ій)$/u.test(w || '');
+  if (k > 0 && k < at && upper(words[k - 1])) return k - 1;
+  if (/^(?:та|і|й)$/u.test(words[at - 1] || '')) {
+    const from = words.slice(0, at).findLastIndex((w) => /^(?:до|у|в)$/iu.test(w)) + 1;
+    if (from > 0 && at - from <= 6 && upper(words[from]) && words.slice(from, at).every((w) => /^\p{L}[\p{L}'’-]*$/u.test(w))) return from;
+  }
+  return k;
+}
+/** Слова-відсилки перед видом документа: «цього Порядку», «зазначеного Положення» — не частина назви. */
+const POINTING = /^(?:цього|цієї|цих|зазначен\p{L}*|вказан\p{L}*|назван\p{L}*|згадан\p{L}*|вище(?:зазначен|вказан|назван)\p{L}*)\s+/iu;
 /** Назва документа, як її пише проєкт, разом із прикметником з малої літери. */
 const saidTitle = (x) => (x.lead ? `${x.lead} ${x.name}` : x.name);
 const annexOf = (num, of) => ({ annex: num || '', name: `додаток${num ? ` ${num}` : ''} до ${of}`.replace(/\s+/g, ' '), word: 'додаток', of });
@@ -1162,7 +1179,7 @@ function splitOwn(text, act, attachment) {
   const annex = doc.match(/^додат(?:ка|ку)\s*(?:№\s*)?(\d+(?:-\d+)?)?(?:\s+до\s+(.+))?$/iu);
   const host = annex && !annex[2] ? { attachment: main } : docOf(annex ? annex[2] : doc);
   if (!host) return null;
-  return { elements, attachment: annex ? { ...annexOf(annex[1], host.attachment?.name || act.raw), ...(!annex[2] && !host.attachment ? { ofImplied: true } : {}) } : host.attachment };
+  return { elements, attachment: annex ? { ...annexOf(annex[1], host.attachment ? saidTitle(host.attachment) : act.raw), ...(!annex[2] && !host.attachment ? { ofImplied: true } : {}) } : host.attachment };
 }
 
 // Римський номер розділу перед назвою документа («до розділу II Порядку …») — не частина назви, хоч і з великої літери (#171).
@@ -1320,14 +1337,13 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
     const at = before.findIndex((w) => ATTACH_WORD.test(w.replace(/[^\p{L}]/gu, '')));
     if (at >= 0) {
       const start = at > 0 && /^\p{Lu}/u.test(before[at - 1]) && !/^(У|В|До)$/.test(before[at - 1]) && !ROMAN_NUM.test(before[at - 1]) ? at - 1 : at;
-      let lead = start;
-      while (start === at && lead > 0 && LEAD_ADJ.test(before[lead - 1])) lead--;
+      const lead = start === at ? leadStart(before, at) : start;
       attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase(), ...(lead < start ? { lead: before.slice(lead, start).join(' ') } : {}) };
-      scopeText = before.slice(0, start).join(' ');
+      scopeText = before.slice(0, lead).join(' ');
       // «Внести у Додаток до Порядку …, затвердженого постановою …» — зміни в додатку до Порядку, а не в самому Порядку.
       const annexOfDoc = scopeText.match(/(?:^|\s)додат(?:ок|ку|ка)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до$/iu);
       if (annexOfDoc) {
-        attachment = annexOf(annexOfDoc[1], attachment.name);
+        attachment = annexOf(annexOfDoc[1], saidTitle(attachment));
         scopeText = scopeText.slice(0, annexOfDoc.index).trim();
       }
     } else if (APPROVED_BY.test(text.slice(appr))) {
@@ -1864,7 +1880,7 @@ function headTarget(name, targets) {
   // Назва — це акт («постанов …», «деяких постанов …»), а не документ чи частина акта: такі випадки — лише через HEAD_KIND.
   const actLead = (s) => HEAD_ACT_LEAD.test(String(s || '').trim());
   // Без затвердженого документа («до складу комісії …», «до Стратегії …, схваленої …») — назва та сама, що в реченні постанови.
-  const docName = (t) => (annex == null ? t.attachment.name : t.attachment.of);
+  const docName = (t) => (annex == null ? saidTitle(t.attachment) : t.attachment.of);
   const level = (t) => (t.attachment
     ? ((annex == null ? t.attachment.annex == null : t.attachment.annex === annex) ? sameDocName(rest, docName(t), t.name) : null)
     : annex == null && !scope.length && Boolean(t.name) && !actLead(t.name) && !actLead(rest) ? sameDocName(rest, t.name, t.name) : null);
@@ -1882,8 +1898,10 @@ function headTarget(name, targets) {
     return /^,?\s+затверджен\p{L}*\s/iu.test(after) && !isRequisites(after);
   };
   const unsureOf = (t, cut) => ({ head: clean(rest), doc: clean(t.attachment ? docName(t) : String(t.name || '').replace(DOC_NAME_END, '')), truncated: cut });
-  const key = (t) => JSON.stringify([t.act.kind, t.act.date, t.act.num, t.act.title, t.attachment?.name || '']);
-  const uniq = [...new Map(fits.map((t) => [key(t), t])).values()];
+  const key = (t, named = saidTitle) => JSON.stringify([t.act.kind, t.act.date, t.act.num, t.act.title, t.attachment ? named(t.attachment) : '']);
+  let uniq = [...new Map(fits.map((t) => [key(t), t])).values()];
+  // Постанова змінює і «перелік …», і «додатковий перелік …» того самого акта: заголовок — до того, назва якого збігається повністю (#175).
+  if (uniq.length > 1 && new Set(uniq.map((t) => key(t, (a) => a.name))).size === 1) uniq = ((x) => (x.length === 1 ? x : uniq))(uniq.filter((t) => t.attachment && sameTitle(rest, docName(t))));
   // Постанова вносить «зміни, що додаються» лише до акта цілого («Внести до постанови … № …»: одна ціль, без документа й елемента), а
   // заголовок називає не акт, а щось у ньому («до складу комісії …», «до Положення про …», «до Типового положення …»): той самий акт.
   const word0 = (rest.split(/\s+/)[0] || '').replace(/[^\p{L}]/gu, '');
@@ -2183,9 +2201,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   };
   const ownerNamed = (x, act) => {
     keepMain();
-    if (x?.annex == null || x.ofFull || !kindOnly(String(x.of || '').toLowerCase().split(/\s+/u))) return x;
+    if (x?.annex == null || x.ofFull || x.ofImplied) return x;
+    const of = String(x.of || '').replace(POINTING, '');
+    const n = of.split(/\s+/u).length;
     const mains = [mainNamed?.act === actKey(act) ? mainNamed.attachment : null, !block || actKey(docAct) === actKey(act) ? docAttachment : null];
-    const main = mains.find((m) => m?.name && m.annex == null && sameAttachment(`у ${x.of}`, m) && String(m.name).split(/\s+/u).length > String(x.of).split(/\s+/u).length);
+    // «До Порядку», «до Ліцензійних умов», «до Програми» — початок назви документа, названого вище повністю.
+    const main = mains.find((m) => m?.name && m.annex == null && saidTitle(m).split(/\s+/u).length > n
+      && (sameTitle(of, saidTitle(m).split(/\s+/u).slice(0, n).join(' ')) || (kindOnly(of.toLowerCase().split(/\s+/u)) && sameAttachment(`у ${of}`, m))));
     return main ? { ...x, ofFull: saidTitle(main) } : x;
   };
   const add = (base, extra) => {
@@ -3509,7 +3531,7 @@ function annexDoubt(doc, check) {
   // «У додатку 1» без документа — немає з чим звіряти.
   if (!annex?.annexTo || ofImplied) return null;
   const owner = annexOwner(doc, annex);
-  const plain = said.replace(/^(?:цього|цієї|цих|зазначен\p{L}*|вказан\p{L}*|назван\p{L}*)\s+/iu, '');
+  const plain = said.replace(POINTING, '');
   // «До додатка 1 до постанови …», а додаток 1 — до Порядку: порівнюємо вид акта; реквізити вже звірено.
   const kindOf = (s) => s.match(/^(постанов|розпорядженн|наказ|указ|закон|кодекс|рішенн)/iu)?.[1].toLowerCase();
   if (kindOf(plain) ? kindOf(plain) === kindOf(owner.row) : [owner.name, owner.more, annex.fullTitle, ...(check.renamed?.(owner.host) || [])].some((n) => n && sameTitle(plain, n))) return null;
@@ -3540,7 +3562,8 @@ function similarAttachment(doc, attachment) {
     const same = list.filter((a) => a.annex === attachment.annex);
     if (same.length <= 1) return same[0] || null;
     // «Додаток 1 до Положення Б», а «додаток 1» є і в Порядку А: той, чий документ названо (#176).
-    const owned = same.filter((a) => ((x) => [x.name, x.more].some((n) => n && sameTitle(attachment.ofFull || attachment.of, n)))(annexOwner(doc, a)));
+    const of = String(attachment.ofFull || attachment.of || '').replace(POINTING, '');
+    const owned = same.filter((a) => ((x) => [x.name, x.more].some((n) => n && sameTitle(of, n)))(annexOwner(doc, a)));
     if (owned.length === 1) return owned[0];
     const ofStems = stems(attachment.of || '');
     const key = ofStems[0];
@@ -5760,7 +5783,11 @@ function sameHeadAnyCase(head, name) {
 }
 
 /** Лише слова виду документа: «Порядку», «Порядку та умовах» — сама назва документа не звужує. */
-const kindOnly = (words) => words.length > 0 && words.length <= 3 && words.every((w) => ATTACH_WORD.test(w) || /^(?:та|і|й)$/u.test(w));
+const DOC_KIND = /^(?:програм|стратегі|концепці|політик|план|склад|норм|стандарт|схем|класифікатор|кодекс)\p{L}*$/iu;
+const kindOnly = (all) => {
+  const words = all.length > 1 && /(?:ого|ої|их|ому|ій|им)$/u.test(all[0]) ? all.slice(1) : all; // «Ліцензійних умов», «Типового положення»
+  return (words.length > 0 && words.length <= 3 && words.every((w) => ATTACH_WORD.test(w) || DOC_KIND.test(w) || /^(?:та|і|й)$/u.test(w))) || /^план\p{L}* (?:заходів|дій)$/iu.test(words.join(' '));
+};
 
 /**
  * Назва документа в проєкті (said) і в офіційному тексті (name) — та сама, попри відмінок і набір (#175): «проєкту» / «проекту», апостроф, слово,
@@ -5882,7 +5909,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   const nameDoubts = new Map();
   // Нові назви, які проєкт дає цьому акту чи його документу, — від тексту до змін цього проєкту.
   const asWas = forkDraft(draft);
-  const newNames = (of) => (att) => instructions.filter((x) => x.status === 'parsed' && x.target?.length === 1 && ['title', 'heading'].includes(x.target[0].type) && JSON.stringify(x.act) === JSON.stringify(of.act)
+  const actKeyOf = (x) => [x?.kind, x?.num, x?.date].join('|');
+  const newNames = (of) => (att) => instructions.filter((x) => x.status === 'parsed' && x.target?.length === 1 && ['title', 'heading'].includes(x.target[0].type) && actKeyOf(x.act) === actKeyOf(of.act)
     && (!x.attachment || !att || findAttachment(doc, x.attachment) === att))
     .map((x) => applyInstruction(doc, x, { draft: forkDraft(asWas) }).newText).filter(Boolean).map((x) => x.replace(/^[\s«“„"]+|[\s»”".;]+$/gu, '').replace(/^(?:Деякі питання|Про затвердження)\s+/u, ''));
   const saidChecks = new Map();
