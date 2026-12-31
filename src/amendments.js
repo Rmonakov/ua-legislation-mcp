@@ -3443,22 +3443,68 @@ export function normalizeForMatch(s, { loose = false, words = false } = {}) {
 
 const isWordCh = (c) => c != null && /[\p{L}\d']/u.test(c);
 
+// Проміжок номерів (#282): «статтях 218 - 221», «статей 41-1 – 41-4». Поруч немає іншого числа, розрядів («1 100», «300 000»), дробу чи номера з рисками
+// («1178-2022-п»). Чи це справді проміжок, а не номер із маленькою цифрою («5-10» = 5¹⁰), вирішує isRange.
+const RANGE_SP = '[ \\u00a0\\u202f]';
+const RANGE_DASH = '[-–—‐‑―]';
+const NUMBER_RANGE = new RegExp(
+  `(?<![\\p{L}\\d'])(?<!\\d[.,/])(?<!\\d${RANGE_SP})(?<!${RANGE_DASH}\\s{0,3})(\\d{1,6})(?:${RANGE_DASH}(\\d{1,3}))?(${RANGE_SP}{0,3})(${RANGE_DASH})(${RANGE_SP}{0,3})(\\d{1,6})(?:${RANGE_DASH}(\\d{1,3}))?`
+  + `(?![\\p{L}\\d'])(?![.,/]\\d)(?!${RANGE_SP}\\d{3}(?!\\d))(?!${RANGE_DASH}\\p{L})(?!\\s{0,3}${RANGE_DASH}\\s{0,3}\\d)`, 'gu');
+const ONE_ELEMENT_BEFORE = /(?<!\p{L})(?:статт(?:я|ю|ею)|(?:під)?пункт(?:у|ом|і)?|частин(?:а|у|ою|і)|абзац(?:у|ом|і)?|розділ(?:у|ом|і)?|глав(?:а|у|ою|і)|параграф(?:у|ом|і)?|додат(?:ок|ку|ком))\s*$/iu;
+const MANY_ELEMENTS_BEFORE = /(?<!\p{L})(?:стат(?:ей|тям|тями|тях)|(?:під)?пункт(?:и|ів|ам|ами|ах)|частин(?:ам|ами|ах)?|абзац(?:и|ів|ам|ами|ах)|розділ(?:и|ів|ам|ами|ах)|глав(?:ам|ами|ах)?|параграф(?:и|ів|ам|ами|ах)|додатк(?:и|ів|ам|ами|ах))\s*$/iu;
+/** Чи є збіг NUMBER_RANGE безсумнівним проміжком; не видно — false (сервер скаже «не розпізнано», а не вгадуватиме). */
+function isRange(m) {
+  const [whole, a, aSup, left, , right, b, bSup] = m;
+  const before = m.input.slice(Math.max(0, m.index - 30), m.index);
+  if (/^0\d/.test(a) || /^0\d/.test(b) || ONE_ELEMENT_BEFORE.test(before)) return false;
+  if (Number(a) > Number(b) || (Number(a) === Number(b) && Number(aSup || 0) >= Number(bSup || 0))) return false;
+  if (left && right) return true;
+  // «41-1–41-4» без пробілів: де тут риска проміжку, не видно.
+  if (aSup || bSup || /(?:№|(?<!\p{L})N|\p{Lu}{2,})\s*$/u.test(before)) return false;
+  // Без пробілів: «218-221», «2021-2025» — маленька цифра такою довгою не буває. «Пунктами 1-4» — у множині, а номер один, тож це проміжок;
+  // «статтях 5-10 і 12» — може бути й 5¹⁰.
+  if (a.length === b.length && b.length >= 3) return true;
+  return MANY_ELEMENTS_BEFORE.test(before) && !/^\s*(?:,|і|й|та|або|чи)\s*\d/u.test(m.input.slice(m.index + whole.length));
+}
+/** Текст, у якому риску безсумнівних проміжків замінено знаком \u0001 (та сама довжина); проміжків немає — null. */
+function splitRanges(text) {
+  const src = String(text ?? '');
+  let out = src;
+  for (const m of src.matchAll(NUMBER_RANGE)) {
+    if (!isRange(m)) continue;
+    const at = m.index + m[1].length + (m[2] ? m[2].length + 1 : 0) + m[3].length;
+    out = `${out.slice(0, at)}\u0001${out.slice(at + 1)}`;
+  }
+  return out === src ? null : out;
+}
+
 /** Входження слів у текст (цілими словами) → позиції у вихідному тексті. */
 export function findWords(text, words, { loose = false } = {}) {
-  const T = normalizeForMatch(text, { loose });
   const P = normalizeForMatch(words, { loose, words: true }).t.trim();
   if (!P) return [];
-  const hits = [];
-  // Число з пробілами між розрядами — одне ціле: «1 000» чи «000 000» не знаходимо всередині «1 000 000» (пробіл там не
-  // межа слова). Збіг, що покриває все число або виходить за нього, лишається.
-  const numbers = loose ? [] : [...T.t.matchAll(GROUPED_NUMBER)].map((m) => [m.index, m.index + m[0].length]);
-  const insideNumber = (x) => numbers.some(([a, b]) => x > a && x < b);
-  for (let i = T.t.indexOf(P); i >= 0; i = T.t.indexOf(P, i + 1)) {
-    const end = i + P.length;
-    if (isWordCh(P[0]) && isWordCh(T.t[i - 1])) continue;
-    if (isWordCh(P[P.length - 1]) && isWordCh(T.t[end])) continue;
-    if (insideNumber(i) || insideNumber(end)) continue;
-    hits.push({ start: T.map[i], end: T.map[end - 1] + 1 });
+  const scan = (T) => {
+    const hits = [];
+    // Число з пробілами між розрядами — одне ціле: «1 000» чи «000 000» не знаходимо всередині «1 000 000» (пробіл там не
+    // межа слова). Збіг, що покриває все число або виходить за нього, лишається.
+    const numbers = loose ? [] : [...T.t.matchAll(GROUPED_NUMBER)].map((m) => [m.index, m.index + m[0].length]);
+    const insideNumber = (x) => numbers.some(([a, b]) => x > a && x < b);
+    for (let i = T.t.indexOf(P); i >= 0; i = T.t.indexOf(P, i + 1)) {
+      const end = i + P.length;
+      if (isWordCh(P[0]) && isWordCh(T.t[i - 1])) continue;
+      if (isWordCh(P[P.length - 1]) && isWordCh(T.t[end])) continue;
+      if (insideNumber(i) || insideNumber(end)) continue;
+      hits.push({ start: T.map[i], end: T.map[end - 1] + 1 });
+    }
+    return hits;
+  };
+  const hits = scan(normalizeForMatch(text, { loose }));
+  // «цифри «221»» у «статтях 218 - 221» (#282): дефіс між цифрами прибрано, тож «221» — край злитого «218221». Шукаємо ще й там, де риска
+  // проміжку лишилася рискою, — завжди, а не лише коли нічого не знайдено: інакше друге входження числа зникало б мовчки.
+  const ranges = !loose && /\d/.test(P) ? splitRanges(text) : null;
+  if (ranges) {
+    const T = normalizeForMatch(ranges);
+    for (const h of scan({ ...T, t: T.t.replace(/\u0001/g, '-') })) if (!hits.some((x) => x.start === h.start && x.end === h.end)) hits.push(h);
+    hits.sort((x, y) => x.start - y.start);
   }
   // Дослівно немає — друга спроба без пробілів біля дефіса між літерами (PDF: «Господарсько- фінансовим»).
   // Так само для чисел із пробілами між розрядами («1 250 000,50» у проєкті й «1250000,50» в акті — або навпаки).
@@ -4636,7 +4682,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
       return result(ins, 'unrecognized', { ...base, problems: [`у словах «${look}» порожні дужки — імовірно, виключаються лише дужки без їхнього вмісту; сервер так не перевіряє — перевірте вручну`] });
     }
     if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
-    // «цифри «4»», а в тексті «пунктами 1-4»: діапазон чи номер із маленькою цифрою, з тексту не видно (#279).
+    // «цифри «4»», а в тексті «пунктами 1-4»: діапазон чи номер із маленькою цифрою, з тексту не видно (#279); безсумнівний проміжок знаходить findWords (#282).
     const inRange = /^\d+$/u.test(String(look ?? '').trim()) && oldText.match(new RegExp(`\\d+\\s?[-–—]\\s?${look.trim()}(?!\\d)|(?<!\\d)${look.trim()}\\s?[-–—]\\s?\\d+`, 'u'));
     if (inRange) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» в елементі є лише в складі «${inRange[0]}» — перевірте вручну, чи цю цифру змінює проєкт`] });
     const torn = isSpecial ? null : tornRowsNote(doc, ins);
