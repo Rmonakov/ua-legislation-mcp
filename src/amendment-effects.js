@@ -446,7 +446,8 @@ const LIST_NUM = "(?:\\d+(?:[.-]\\d+)*(?!\\p{L})|(?:(?:двадцять|трид
 const LIST_SPAN = new RegExp(`(${LIST_NUM})\\s*[-–—]\\s*(?=(${LIST_NUM}))`, 'giu');
 const LIST_TAIL = new RegExp(`^(?:${LIST_SEP}${LIST_NUM})+`, 'iu');
 /** Перед «цього пункту» є назва елемента, але розібрати її не вдалося: «підпунктами, зазначеними вище, цього пункту». */
-const LISTED = new RegExp(`^\\p{L}+\\s+${LIST_NUM}(?:${LIST_SEP}${LIST_NUM})*\\s*`, 'iu');
+/** Злите посилання сумнівного переліку — за видами: «частини другої», «пунктів 1-2, 4, 5», «частини третьої». */
+const KIND_GROUP = /(?<!\p{L})(підпункт|пункт|абзац|стат(?=т|ей)|частин|підрозділ|розділ|глав|параграф)\p{L}*\s+(.*?)(?=\s+(?:підпункт|пункт|абзац|стат(?:т|ей)|частин|підрозділ|розділ|глав|параграф)\p{L}*\s|$)/giu;
 const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
 
 const RANGE_REF = /^(.*?)(\S+) (\S+) – (\S+)(?=\s|$)/u;
@@ -498,6 +499,8 @@ export function relativeHits(doc, targets) {
   const owners = lineOwners(doc);
   const meta = noteLines(doc);
   const named = (node, type) => node.type === type || lawType(node) === type || (type === 'subpoint' && node.type === 'item');
+  /** Пункт і підпункт у посиланнях плутають: «підпунктом 1 цієї частини», а в розборі це пункт 1. */
+  const sameKind = (node, type) => named(node, type) || (NUMBERED.has(type) && NUMBERED.has(node.type));
   const hits = [];
   const seen = new Set();
   const put = (x, owner, start, end, ref) => {
@@ -524,12 +527,12 @@ export function relativeHits(doc, targets) {
   };
   /**
    * «підпунктом 1 цієї частини», а в розборі це пункт 1; «пунктом 1 цієї статті», а таких у статті кілька: точного елемента немає, але
-   * збігаються номери — і самої цілі, і названого вище («підпунктом «а» пункту 1» — і про сам пункт 1). Пункти статей за «пунктом 3 цього розділу» не рахуємо.
+   * збігаються номери — і самої цілі, і названого вище («підпунктом «а» пункту 1» — і про сам пункт 1, «пунктом 2 статті 5» — і про статтю). Пункти статей за «пунктом 3 цього розділу» не рахуємо.
    */
   const alike = (x, steps, box) => {
     const to = x.up.findIndex((y) => y.eId === box.eId);
-    return NUMBERED.has(x.node.type) && !x.up.slice(0, to < 0 ? undefined : to).some((y) => y.type === 'article')
-      && steps.some((step, i) => NUMBERED.has(step.type) && normalizeNum(step.num) === x.num
+    return !x.up.slice(0, to < 0 ? undefined : to).some((y) => y.type === 'article')
+      && steps.some((step, i) => sameKind(x.node, step.type) && normalizeNum(step.num) === x.num
         && steps.slice(0, i).every((s) => x.up.some((y) => normalizeNum(y.num) === normalizeNum(s.num))));
   };
   const resolve = (el, box, owner, end) => {
@@ -549,20 +552,17 @@ export function relativeHits(doc, targets) {
     const el = elementsBefore(simple, pos, { limit: Infinity, unsure: true });
     return el.refs.length && el.start != null ? el : null;
   };
-  /** «підпунктів 1-2, 4 – 5»: 1² чи від 1 до 2, не видно, — показуємо всі елементи цього виду, а не мовчимо. */
-  const doubtful = (el, boxes, owner, end) => {
-    const [ref] = el.refs;
-    const kind = TYPE_BY_STEM[ref.match(/^(?:підпункт|пункт|абзац|стат|частин)/iu)?.[0].toLowerCase()];
-    if (!kind) return;
-    // «… частини першої цієї статті»: лише в цій частині; і сама вона — теж.
-    const above = ref.replace(LISTED, '');
-    const upper = above !== ref && parseReference(above).ok ? { ...el, refs: [above] } : null;
-    for (const box of boxes) {
-      if (upper) resolve(upper, box, owner, end);
-      const loc = upper && locateScoped(doc, box, above);
-      for (const x of inside(box)) if (named(x.node, kind) && (!loc?.found || x.up.some((y) => y.eId === loc.eId))) put(x, owner, el.start, end, ref);
-    }
-    if (!boxes.length) for (const x of list.filter(beside(owner))) if (named(x.node, kind)) put(x, owner, el.start, end, ref);
+  /**
+   * «підпунктів 1-2, 4 – 5»: 1² чи від 1 до 2, не видно, — показуємо всі елементи цього виду, а не мовчимо. Поруч може бути названо й інший вид із
+   * чітким номером («… частини першої»): його — лише з цим номером.
+   */
+  const doubtful = (el, pool, owner, end) => {
+    const groups = [...el.refs[0].matchAll(KIND_GROUP)].map(([, stem, nums]) => {
+      const list = nums.trim().split(', ').map((n) => (/[\s–-]/u.test(n) ? '' : lastNum(`пункт ${n}`)));
+      return { type: TYPE_BY_STEM[stem.toLowerCase()], nums: list.every(Boolean) ? list : null };
+    });
+    const clear = groups.some((g) => !g.nums);
+    for (const x of pool) if (groups.some((g) => sameKind(x.node, g.type) && (!clear || !g.nums || g.nums.includes(x.num)))) put(x, owner, el.start, end, el.refs[0]);
   };
   for (const m of text.matchAll(CONTAINER_SCAN)) {
     const owner = at(m);
@@ -587,7 +587,7 @@ export function relativeHits(doc, targets) {
         const hit = askedFor(el, x.num).find((ref) => parseReference(ref).steps?.some((s) => named(x.node, s.type) && normalizeNum(s.num) === x.num));
         if (hit) put(x, owner, el.start, end, hit);
       }
-      if (el.uncertain) doubtful(el, boxes, owner, end);
+      if (el.uncertain) doubtful(el, boxes.length ? boxes.flatMap(inside) : list.filter(beside(owner)), owner, end);
       continue;
     }
     const from = text.lastIndexOf('\n', m.index) + 1;
