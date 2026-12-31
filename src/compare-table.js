@@ -424,15 +424,18 @@ export function compareBlock(block, before, after, { unapplied = false, torn = [
   }
   const whole = endings.size ? block.paras.map((p) => (endings.has(p) ? { ...p, text: `${p.text} ${endings.get(p).text}` } : p)) : block.paras;
   const all = own.length ? [...whole, ...own].sort((x, y) => x.line - y.line) : whole;
+  /**
+   * Рваний номер у таблиці: видно проміжок («17 .») або номер склав сервер і вже попросив його звірити. Інакше «17. …» замість «17¹. …» — розбіжність.
+   * Проміжку перед дужкою («1 ) …») у таблиці з PDF уже не видно (pdfSpaces) — там його не вимагаємо.
+   */
+  const wholes = (text) => torn.map(({ num, restored }) => wholeNumText(text, num, (_, gap, mark) => restored || gap || (block.pdf && mark === ')'))).filter((x) => x !== text);
   /** PDF: напис злився з початком сусідньої клітинки, а решта абзацу — дослівно початок абзацу акта (до чи після змін). */
-  const glued = (text) => afterMark(text).map((x) => normalizeForMatch(x).t.trim())
+  const glued = (text) => afterMark(text).flatMap((x) => [x, ...wholes(x)]).map((x) => normalizeForMatch(x).t.trim())
     .some((x) => [B, A].some(({ set }) => set.has(x) || (x.length >= 20 && [...set].some((l) => l.startsWith(x)))));
   /** Розбіжність абзацу або null, якщо він збігається. */
   const check = (p) => {
     const inB = present(p.text, B.set, B.joined);
-    // Рваний номер у таблиці: видно проміжок («17 .») або номер склав сервер і вже попросив його звірити. Інакше «17. …» замість «17¹. …» — розбіжність.
-    const wholes = torn.map(({ num, restored }) => wholeNumText(p.text, num, (_, gap) => restored || gap)).filter((x) => x !== p.text);
-    const inA = [p.text, ...wholes].some((x) => present(x, A.set, A.joined));
+    const inA = [p.text, ...wholes(p.text)].some((x) => present(x, A.set, A.joined));
     const ok = p.side === 'left' ? inB : p.side === 'right' ? inA : inB || inA;
     if (ok || (block.pdf && glued(p.text))) return null;
     // Найближчий абзац: для лівої колонки — у чинному тексті, для правої — у тексті після змін, для невизначеної — де ближче.

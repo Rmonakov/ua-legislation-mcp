@@ -5285,7 +5285,7 @@ function noArticle(ins, parent) {
 
 /**
  * Номер на початку нового тексту, маленьку цифру якого PDF поставив окремо («1 «17 . Копію …», «1 17 . Копію …» для пункту 17¹), — повний: «17¹. Копію …»
- * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». near(цифра, чи видно перед крапкою проміжок «17 .») каже, чи є окрема цифра біля
+ * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». near(цифра, чи видно проміжок «17 .», крапка чи дужка) каже, чи є окрема цифра біля
  * тексту: немає — це може бути описка проєкту, і текст лишається, як є.
  */
 export function wholeNumText(text, num, near) {
@@ -5296,7 +5296,7 @@ export function wholeNumText(text, num, near) {
   const plain = `${bare.replace(/\./gu, '\\s?\\.\\s?')}(?<space>\\s?)(?<mark>[.)])(?!\\d|\\s?\\d+(?:\\s?\\.\\s?\\d+)*\\s?[.)])`;
   const m = String(text).match(new RegExp(`^(?<start>\\s*)(?:(?<digit>\\d{1,2})\\s+)?(?:${named}|${plain})`, 'iu'));
   const g = m?.groups;
-  if (!m || (g.digit ? g.digit !== sup : !near(sup, Boolean(g.gap || g.space)))) return text;
+  if (!m || (g.digit ? g.digit !== sup : !near(sup, Boolean(g.gap || g.space), g.mark))) return text;
   return `${g.start}${g.word || ''}${displayNum(num)}${g.mark || (g.gap === undefined ? '' : '.')}${String(text).slice(m[0].length)}`;
 }
 const FEMININE = new Set(['para', 'article', 'chapter', 'note']);
