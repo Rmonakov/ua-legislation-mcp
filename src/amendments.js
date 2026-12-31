@@ -3451,6 +3451,8 @@ const NUMBER_RANGE = new RegExp(
   `(?<![\\p{L}\\d'])(?<!\\d[.,/])(?<!\\d${RANGE_SP})(?<!${RANGE_DASH}\\s{0,3})(\\d{1,6})(?:${RANGE_DASH}(\\d{1,3}))?(${RANGE_SP}{0,3})(${RANGE_DASH})(${RANGE_SP}{0,3})(\\d{1,6})(?:${RANGE_DASH}(\\d{1,3}))?`
   + `(?![\\p{L}\\d'])(?![.,/]\\d)(?!${RANGE_SP}\\d{3}(?!\\d))(?!${RANGE_DASH}\\p{L})(?!\\s{0,3}${RANGE_DASH}\\s{0,3}\\d)`, 'gu');
 const ONE_ELEMENT_BEFORE = /(?<!\p{L})(?:статт(?:я|ю|ею)|(?:під)?пункт(?:у|ом|і)?|частин(?:а|у|ою|і)|абзац(?:у|ом|і)?|розділ(?:у|ом|і)?|глав(?:а|у|ою|і)|параграф(?:у|ом|і)?|додат(?:ок|ку|ком))\s*$/iu;
+// «Статті 5 - 10», «ст. 5 - 10» — і «у статті 5¹⁰», і «статті з п'ятої по десяту»: однина чи множина, не видно.
+const MAYBE_ONE_BEFORE = /(?<!\p{L})(?:статті|частини|глави|(?:ст|ч|п|пп|підп|абз|гл|розд|дод)\.?)\s*$/iu;
 const MANY_ELEMENTS_BEFORE = /(?<!\p{L})(?:стат(?:ей|тям|тями|тях)|(?:під)?пункт(?:и|ів|ам|ами|ах)|частин(?:ам|ами|ах)?|абзац(?:и|ів|ам|ами|ах)|розділ(?:и|ів|ам|ами|ах)|глав(?:ам|ами|ах)?|параграф(?:и|ів|ам|ами|ах)|додатк(?:и|ів|ам|ами|ах))\s*$/iu;
 /** Чи є збіг NUMBER_RANGE безсумнівним проміжком; не видно — false (сервер скаже «не розпізнано», а не вгадуватиме). */
 function isRange(m) {
@@ -3458,13 +3460,19 @@ function isRange(m) {
   const before = m.input.slice(Math.max(0, m.index - 30), m.index);
   if (/^0\d/.test(a) || /^0\d/.test(b) || ONE_ELEMENT_BEFORE.test(before)) return false;
   if (Number(a) > Number(b) || (Number(a) === Number(b) && Number(aSup || 0) >= Number(bSup || 0))) return false;
-  if (left && right) return true;
+  // «№ 45-2021», «ДСТУ 218-2021» — номер документа.
+  if (/(?:№|(?<!\p{L})N|\p{Lu}{2,})\s*$/u.test(before)) return false;
+  // «218-221», «2021-2025» — маленька цифра такою довгою не буває.
+  const long = !aSup && !bSup && a.length === b.length && b.length >= 3;
+  if (long) return true;
+  if (left && right) return Boolean(aSup || bSup) || !MAYBE_ONE_BEFORE.test(before);
   // «41-1–41-4» без пробілів: де тут риска проміжку, не видно.
-  if (aSup || bSup || /(?:№|(?<!\p{L})N|\p{Lu}{2,})\s*$/u.test(before)) return false;
-  // Без пробілів: «218-221», «2021-2025» — маленька цифра такою довгою не буває. «Пунктами 1-4» — у множині, а номер один, тож це проміжок;
-  // «статтях 5-10 і 12» — може бути й 5¹⁰.
-  if (a.length === b.length && b.length >= 3) return true;
-  return MANY_ELEMENTS_BEFORE.test(before) && !/^\s*(?:,|і|й|та|або|чи)\s*\d/u.test(m.input.slice(m.index + whole.length));
+  if (aSup || bSup) return false;
+  // «Пунктами 1-4» — у множині, а номер один, тож це проміжок; «статтях 5-10 і 12» — може бути й 5¹⁰.
+  if (!MANY_ELEMENTS_BEFORE.test(before)) return false;
+  // Ще один номер до кінця речення («у пунктах 1-2 частини першої та 3 частини другої», «1-2, а також 5»): множина може бути через нього.
+  const rest = m.input.slice(m.index + whole.length, m.index + whole.length + 600).split(/\n|[.!?](?=\s|$)/u, 1)[0].replace(/\([^()]*\)/gu, ' ').split(')', 1)[0];
+  return !/(?:[,;/]|(?<!\p{L})(?:і|й|та|або|чи|також))\s*\d/u.test(rest);
 }
 /** Текст, у якому риску безсумнівних проміжків замінено знаком \u0001 (та сама довжина); проміжків немає — null. */
 function splitRanges(text) {
@@ -3478,7 +3486,33 @@ function splitRanges(text) {
   return out === src ? null : out;
 }
 
-/** Входження слів у текст (цілими словами) → позиції у вихідному тексті. */
+/** Число, яке слова називають, стоїть у тексті ще й із маленькою цифрою («310-313, 313-2» для «313»; у базі буває й злито, «3132») → «313-2»; ні — null. */
+function indexedTwin(text, words) {
+  const src = splitRanges(text) ?? String(text ?? '');
+  for (const [n] of String(words ?? '').matchAll(/(?<![\d-])\d+(?![\d-])/gu)) {
+    const m = src.match(new RegExp(`(?<![\\d.,-])${n}(?:${RANGE_DASH}\\d{1,2}(?!\\d)|[${SUP_DIGITS}]+|\\d{1,2}(?![\\d.,]\\d|\\d))`, 'u'));
+    if (m) return m[0];
+  }
+  return null;
+}
+
+/**
+ * Слова починаються чи закінчуються числом, яке в тексті є лише через риску з іншим («цифри «4»» у «пунктами 1-4», «10 днів» у «5-10 днів»): проміжок це
+ * чи номер із маленькою цифрою, з тексту не видно (#279); безсумнівний проміжок знаходить findWords (#282). → «1-4» або null.
+ */
+function glueOf(text, words) {
+  const w = String(words ?? '').trim();
+  if (!/^\d|\d$/u.test(w)) return null;
+  const re = w.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&').replace(/\s+/gu, '\\s+').replace(/[-–—‐‑―]/gu, RANGE_DASH);
+  const any = `\\d+(?:${RANGE_DASH}\\d+)?`;
+  const forms = [];
+  if (/^\d/u.test(w)) forms.push(`(?<!\\d)${any}\\s?${RANGE_DASH}\\s?${re}(?![\\p{L}\\d])`);
+  if (/\d$/u.test(w)) forms.push(`(?<![\\p{L}\\d])${re}\\s?${RANGE_DASH}\\s?${any}`);
+  return String(text ?? '').match(new RegExp(forms.join('|'), 'u'))?.[0] ?? null;
+}
+const glueNote = (look, glue) => `«${look}» в елементі є лише в складі «${glue}» — перевірте вручну, чи цю цифру змінює проєкт`;
+
+/** Входження слів у текст (цілими словами) → позиції у вихідному тексті; edge — збіг біля риски проміжку (#282). */
 export function findWords(text, words, { loose = false } = {}) {
   const P = normalizeForMatch(words, { loose, words: true }).t.trim();
   if (!P) return [];
@@ -3502,8 +3536,10 @@ export function findWords(text, words, { loose = false } = {}) {
   // проміжку лишилася рискою, — завжди, а не лише коли нічого не знайдено: інакше друге входження числа зникало б мовчки.
   const ranges = !loose && /\d/.test(P) ? splitRanges(text) : null;
   if (ranges) {
+    // Навпаки, «14» — не «1 - 4»: через риску проміжку збігаються лише слова, у яких вона теж є.
+    if (!new RegExp(`\\d\\s*${RANGE_DASH}\\s*\\d`, 'u').test(words)) hits.splice(0, hits.length, ...hits.filter((h) => !ranges.slice(h.start, h.end).includes('\u0001')));
     const T = normalizeForMatch(ranges);
-    for (const h of scan({ ...T, t: T.t.replace(/\u0001/g, '-') })) if (!hits.some((x) => x.start === h.start && x.end === h.end)) hits.push(h);
+    for (const h of scan({ ...T, t: T.t.replace(/\u0001/g, '-') })) if (!hits.some((x) => x.start === h.start && x.end === h.end)) hits.push({ ...h, edge: true });
     hits.sort((x, y) => x.start - y.start);
   }
   // Дослівно немає — друга спроба без пробілів біля дефіса між літерами (PDF: «Господарсько- фінансовим»).
@@ -4656,6 +4692,8 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     const s = spans[loc.sentence - 1];
     if (!s) return noSentence(ins, loc, base, spans.length, loc.sentence);
     hits = hits.filter((h) => h.start >= s.start && h.end <= s.end);
+    const glue = hits.length ? null : glueOf(oldText.slice(s.start, s.end), look);
+    if (glue) return result(ins, 'unrecognized', { ...base, problems: [glueNote(look, glue)] });
     if (!hits.length) return result(ins, ins.sharedQuote ? 'unrecognized' : 'no_words', { ...base, problems: [`у реченні ${loc.sentence} немає слів «${look}»`] });
   }
   if (!hits.length) {
@@ -4682,9 +4720,8 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
       return result(ins, 'unrecognized', { ...base, problems: [`у словах «${look}» порожні дужки — імовірно, виключаються лише дужки без їхнього вмісту; сервер так не перевіряє — перевірте вручну`] });
     }
     if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
-    // «цифри «4»», а в тексті «пунктами 1-4»: діапазон чи номер із маленькою цифрою, з тексту не видно (#279); безсумнівний проміжок знаходить findWords (#282).
-    const inRange = /^\d+$/u.test(String(look ?? '').trim()) && oldText.match(new RegExp(`\\d+\\s?[-–—]\\s?${look.trim()}(?!\\d)|(?<!\\d)${look.trim()}\\s?[-–—]\\s?\\d+`, 'u'));
-    if (inRange) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» в елементі є лише в складі «${inRange[0]}» — перевірте вручну, чи цю цифру змінює проєкт`] });
+    const glue = glueOf(oldText, look);
+    if (glue) return result(ins, 'unrecognized', { ...base, problems: [glueNote(look, glue)] });
     const torn = isSpecial ? null : tornRowsNote(doc, ins);
     if (torn) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}». ${torn}`] });
     if (ins.sharedQuote) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}»; у тексті змін лапок відкрито більше, ніж закрито, тож де ці слова закінчуються, не видно — перевірте вручну`] });
@@ -4697,7 +4734,18 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   // Ті самі слова є і в рядку, про який не видно, чий він (#213): якщо це абзац цього пункту, слова трапляються двічі.
   const twice = loc.sentence ? [] : goneTailNote(loc.node, `слова «${look}» є і в елементі, і в рядку після нього`, look);
   if (twice.length) return result(ins, 'check_element', { ...base, label: 'перевірте, чи це той абзац', newText: wordsEdit(oldText, hits[0], ins.op, w), warning: true, problems: twice });
-  return ok(wordsEdit(oldText, hits[0], ins.op, w));
+  // Край проміжку, а поруч — те саме число з маленькою цифрою («310-313, 313-2»): у PDF проєкту «313²» стає «313», тож яке з них, не видно (#282).
+  const twin = hits[0].edge ? indexedTwin(oldText, look) : null;
+  if (twin) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» в елементі — край проміжку, але є й «${twin}»: можливо, у проєкті загублено маленьку цифру. Перевірте вручну, яке число змінює проєкт`] });
+  const edited = wordsEdit(oldText, hits[0], ins.op, w);
+  // «Цифри «167» виключити» у «164 - 167»: лишається «164 -».
+  const bareDash = () => new RegExp(`^\\s*${RANGE_DASH}`, 'u').test(oldText.slice(hits[0].end)) || new RegExp(`${RANGE_DASH}\\s*$`, 'u').test(oldText.slice(0, hits[0].start));
+  if (ins.op === 'delete_words' && hits[0].edge && bareDash()) {
+    return result(ins, 'unrecognized', { ...base, problems: [`«${look}» — край проміжку: якщо виключити лише це число, лишиться риска без нього. Перевірте, що саме виключає проєкт`] });
+  }
+  // «цифри «167» замінити цифрами «167»»: нічого не змінюється — у PDF загубилася маленька цифра («167²»).
+  if (ins.op === 'replace_words' && edited === oldText) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» замінюють на те саме «${w.new}» — перевірте проєкт${/\d/.test(look) ? `: ${LOST_SUP}` : ''}`] });
+  return ok(edited);
 }
 
 /** Речення з таким номером в елементі немає. Після елемента стоїть рядок, який може бути і його абзацом (#213), — речення може бути там: «перевірте». */
