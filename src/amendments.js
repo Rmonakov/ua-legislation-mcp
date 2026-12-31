@@ -3323,6 +3323,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     const torn = [...(ins.headLines || []).flatMap((k) => tornAt(srcLines, k, true)), ...tornAt(srcLines, ins.line)];
     if (torn.length) ins.torn = torn;
     delete ins.headLines;
+    if (ins.content && cutAtQuote(ins, srcLines)) ins.cutText = true;
     // «1» / «7. У статті 7 :» — на місці маленької цифри лишився проміжок перед двокрапкою (стаття 7¹): bareSupNote.
     const nums = new Set((ins.target || []).map((s) => String(s.num)));
     for (let k = ins.line - 1; ins.supDigitsAbove?.length && k > 0 && k > ins.line - 400; k--) {
@@ -3631,6 +3632,8 @@ function sharedNote(ins) {
   return `один новий текст на кілька елементів (${names}): який рядок до якого з них належить, сервер не знає — перевірте за оригіналом документа й розподіліть текст самі`;
 }
 
+const cutNote = (ins) => `новий текст прочитано лише до слів «${snippetOf([].concat(ins.content).join('\n').trim().split(/\s+/u).slice(-6).join(' '))}»: далі в ньому є свої лапки, і де він закінчується, сервер не бачить — перевірте за оригіналом документа`;
+
 /** Чи може затверджений документ бути документом такого виду («поряд», «догов»): невідома назва — може. */
 function kindFits(att, key) {
   if (!key || !att.nameKey) return true;
@@ -3911,6 +3914,23 @@ function supNote(doc, ins, { digitsOnly = false } = {}) {
 
 /** Номери в рядку проєкту — поза лапками й без номера самої зміни («1 2) у пункті 5 …» → 5); «5-1», «5¹», «5.1» — не 5. */
 const lineNums = (s) => new Set([...s.replace(/^\s*(?:\d{1,2}\s+)*\d+[.)]\s/u, ' ').matchAll(/(?<![\d.¹²³⁴⁵⁶⁷⁸⁹⁰]|\d[-–])\d+(?![\d¹²³⁴⁵⁶⁷⁸⁹⁰]|[-–]\d|\.\d)/gu)].map((m) => m[0]));
+const plainQuotes = (s) => String(s).replace(/[«»„“”‟]/gu, '"');
+/**
+ * Новий текст закінчується перед лапкою, після якої в тому самому рядку проєкту одразу йде слово чи знак («… проставляють символ » | «–”, про що …»):
+ * це відкрито внутрішню лапку, а не закрито текст, — його обірвано.
+ */
+function cutAtQuote(ins, srcLines) {
+  const last = [].concat(ins.content).join('\n').split('\n').at(-1);
+  if (!/\S[^\S\n]*[\s(]$/u.test(last)) return false;
+  const tail = plainQuotes(last).slice(-40);
+  for (let k = ins.line; k <= srcLines.length && k < ins.line + 400; k++) {
+    const line = plainQuotes(srcLines[k - 1]);
+    const at = line.indexOf(tail);
+    if (at >= 0) return /^"[^\s".,:;)!?…]/u.test(line.slice(at + tail.length));
+  }
+  return false;
+}
+
 const TEXT_LEAD = /^\s*(?:\d{1,2}\s+)*[«"“„]\s*(?:Стаття\s+|§\s*)?(\d+)(\s+)?(?=[.)])/iu;
 /**
  * Сліди маленької цифри, загубленої в PDF, біля зміни чи її заголовка (рядок from): цифри окремим рядком вище або на початку рядка (digits), номери,
@@ -6451,9 +6471,10 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     else if (low?.note || (low?.none && (ERROR_STATUS.has(r.status) || r.status === 'unrecognized'))) r = { ...r, problems: [...(r.problems || []), low.note || low.none] };
     if (ins0.titleNote) r = { ...r, problems: [...(r.problems || []), ins0.titleNote] };
     // Той самий текст дано кільком елементам: сам елемент є, а його нового тексту сервер не знає (#289). Помилка («немає такого елемента») лишається.
-    if (ins.sharedText && ['ok', 'check_element'].includes(r.status)) {
-      r = result(ins, 'unrecognized', { ref: r.ref, eId: r.eId, path: r.path, oldText: r.oldText, problems: [sharedNote(ins), ...(r.problems || [])] });
-      unappliedTexts.push({ n: ins.n, doc: docOf(ins), target: ins.target });
+    if ((ins.sharedText || ins.cutText) && ['ok', 'check_element'].includes(r.status)) {
+      r = result(ins, 'unrecognized', { ref: r.ref, eId: r.eId, path: r.path, oldText: r.oldText, problems: [ins.sharedText ? sharedNote(ins) : cutNote(ins), ...(r.problems || [])] });
+      // Доповнення: чинний текст елемента не змінюється, тож інші зміни до нього сервер перевіряє, як і раніше.
+      if (!ins.insert) unappliedTexts.push({ n: ins.n, doc: docOf(ins), target: ins.target });
     } else if (ins.op !== 'renumber' && ins.target?.length && (ERROR_STATUS.has(r.status) || ['ok', 'check_element'].includes(r.status))) {
       const was = unappliedTexts.find((p) => p.doc === docOf(ins) && p.target.length <= ins.target.length && pathKey(ins.target.slice(0, p.target.length)) === pathKey(p.target));
       if (was) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(ERROR_STATUS.has(r.status) ? r.problems || [] : []), `не перевірено: новий текст цього елемента (зміна № ${was.n}) сервер не вніс, а ця зміна може стосуватися вже його — перевірте вручну`] });
