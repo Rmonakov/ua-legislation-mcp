@@ -5837,7 +5837,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   const levelMoved = (x, types) => [...vacated.keys(), ...renamed.keys()].some((k) => k.startsWith(`${docOf(x)}#`) && types.includes(k.split('/').at(-1).split('#').at(-1).split(':')[0]));
   for (const ins0 of instructions) {
     // Номер розділу, знайдений за назвою, — з офіційного тексту, а решта номерів у проєкті після «розділ III вважати розділом II» — уже нові. Не змішуємо й не вгадуємо.
-    if (ins0.byTitle && levelMoved(ins0, ins0.byTitle.types)) ins0.untitled = `вище проєкт змінює нумерацію розділів (глав), а тут місце названо заголовком (${ins0.byTitle.said}): де саме ця зміна, сервер не визначив — перевірте вручну`;
+    // Місце лишаємо таким, як у проєкті (saidAs): номер з офіційного тексту тут означав би вже інший розділ.
+    if (ins0.byTitle && levelMoved(ins0, ins0.byTitle.types)) Object.assign(ins0, ins0.saidAs, { untitled: `вище проєкт змінює нумерацію розділів (глав), а тут місце названо заголовком (${ins0.byTitle.said}): де саме ця зміна, сервер не визначив — перевірте вручну` });
     let ins = ins0;
     if (renamed.size && ins.target?.length) {
       const t = translate(ins, ins.target);
@@ -5979,7 +5980,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // «2) після частини другої доповнити новими частинами …» не застосовано, далі «4) після частини п'ятої доповнити …»:
     // частини п'ятої ще немає саме тому, що не застосовано попередню вставку, — це не помилка проєкту.
     if ((r.status === 'no_element' || r.status === 'numbering') && ins.target?.length) {
-      const dep = unappliedInserts.find((p) => p.target.length <= ins.target.length && pathKey(ins.target.slice(0, p.target.length)) === pathKey(p.target));
+      const dep = unappliedInserts.find((p) => p.nums && p.doc === docOf(ins) && ins.target.some((s) => s.type === p.type && p.nums.includes(String(s.num))))
+        || unappliedInserts.find((p) => p.target.length <= ins.target.length && pathKey(ins.target.slice(0, p.target.length)) === pathKey(p.target));
       if (dep) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), `не перевірено: попередню вставку (зміна № ${dep.n}) не застосовано, а з нею номери в цьому елементі змінюються`] });
     }
     // «абзац десятий», якого в чинному тексті немає (або слова не там), після перенумерації, якої сервер не прочитав, — не доведене «немає» (#224).
@@ -6060,7 +6062,10 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     }
     // Лише вставки, яких сервер не зміг перевірити (зокрема за іншою лічбою абзаців — до чернетки вони не йдуть):
     // вставка з помилкою (номер уже є, пропуск) — вада самого проєкту.
-    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount || r.wholeCount || r.partsCount || r.placeDoubt) && ins.target?.length) unappliedInserts.push({ n: ins.n, target: ins.target });
+    if (ins.op === 'insert_element' && (r.status === 'unrecognized' || r.status === 'unsupported' || r.excludedCount || r.wholeCount || r.partsCount || r.placeDoubt) && ins.target?.length) {
+      // Куди вставка, не визначено (untitled) — «немає пункту 4» нижче може бути саме про доданий нею пункт 4.
+      unappliedInserts.push({ n: ins.n, target: ins.target, ...(ins0.untitled && { doc: docOf(ins), type: ins.insert?.type, nums: (ins.insert?.nums || []).map(String) }) });
+    }
     else if (ins.maybeIn) unappliedInserts.push({ n: ins.n, target: ins.maybeIn });
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
