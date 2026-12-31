@@ -2937,6 +2937,7 @@ export function locate(doc, ref, { title = null } = {}) {
 }
 
 const unreadCache = new WeakMap();
+const UNREAD_TYPES = ['article', 'para', 'point', 'subpoint'];
 /** Рядки з номером («16. …», «16) …», «Стаття 16. …»), які розбір не зробив елементами: у незакритій примітці, у таблиці, у незвичному оформленні. */
 function unreadRows(doc) {
   if (!unreadCache.has(doc)) {
@@ -2957,11 +2958,6 @@ function unreadRows(doc) {
   return unreadCache.get(doc);
 }
 
-/**
- * Елемента не знайдено, а рядок із його номером у тому самому місці тексту є — розбір лише не виділив його («4. Витяг …» у незакритій примітці,
- * «7.» окремою клітинкою таблиці, «1.1) …» у статті з крапковою нумерацією). «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком.
- * Елемент знайдено, місце неоднозначне чи такого рядка немає — null.
- */
 const unreadText = (step, row) => `${upFirst(stepLabel(step))}: не вдалося прочитати — у тексті є рядок «${snippetOf(row.text)}», але окремим елементом сервер його не виділив; перевірте за офіційним текстом.`;
 
 /**
@@ -2973,19 +2969,26 @@ export function unreadChild(doc, at, type, num) {
   const want = normalizeNum(num);
   const to = at.type === 'body' ? (doc.attachments[0]?.lineStart ?? Infinity) - 1 : at.lineEnd;
   const here = (n) => n >= at.lineStart && n <= to;
-  const row = /\d\.\d/.test(want)
+  const dotted = /\d\.\d/.test(want);
+  if (!dotted && !UNREAD_TYPES.includes(type)) return null; // «4) …» — не глава 4
+  const row = dotted
     ? doc.lines.find((l) => here(l.n) && !l.quoted && !read.has(l.n) && normalizeNum(l.text.match(DOTTED_HEAD)?.[1] || '') === want)
     : rows.find((x) => here(x.n) && x.num === want && x.article === (type === 'article') && (type !== 'para' || x.mark === '.'));
   return row ? unreadText({ type, num }, row) : null;
 }
 
+/**
+ * Елемента не знайдено, а рядок із його номером у тому самому місці тексту є — розбір лише не виділив його («4. Витяг …» у незакритій примітці,
+ * «7.» окремою клітинкою таблиці, «1.1) …» у статті з крапковою нумерацією). «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком.
+ * Елемент знайдено, місце неоднозначне чи такого рядка немає — null.
+ */
 export function unreadRow(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
   const r = parsed.ok ? locateParsed(doc, parsed, title) : null;
   if (!r || r.found || r.ambiguous || r.unverifiable || !r.at || !/^\d/.test(r.want?.num || '')) return null;
   const want = normalizeNum(r.want.num);
   if (!/\d\.\d/.test(r.want.num)) {
-    if (!['article', 'para', 'point', 'subpoint'].includes(r.want.type)) return null;
+    if (!UNREAD_TYPES.includes(r.want.type)) return null;
     // Основний текст: до першого затвердженого документа, якщо його названо («пункт 7 постанови»), інакше — весь текст, як і locate.
     const body = r.at.type === 'body';
     const from = body ? 0 : r.at.lineStart;
