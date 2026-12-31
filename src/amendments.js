@@ -3450,10 +3450,10 @@ const RANGE_DASH = '[-–—‐‑―]';
 const NUMBER_RANGE = new RegExp(
   `(?<![\\p{L}\\d'])(?<!\\d[.,/])(?<!\\d${RANGE_SP})(?<!${RANGE_DASH}\\s{0,3})(\\d{1,6})(?:${RANGE_DASH}(\\d{1,3}))?(${RANGE_SP}{0,3})(${RANGE_DASH})(${RANGE_SP}{0,3})(\\d{1,6})(?:${RANGE_DASH}(\\d{1,3}))?`
   + `(?![\\p{L}\\d'])(?![.,/]\\d)(?!${RANGE_SP}\\d{3}(?!\\d))(?!${RANGE_DASH}\\p{L})(?!\\s{0,3}${RANGE_DASH}\\s{0,3}\\d)`, 'gu');
-const ONE_ELEMENT_BEFORE = /(?<!\p{L})(?:статт(?:я|ю|ею)|(?:під)?пункт(?:у|ом|і)?|частин(?:а|у|ою|і)|абзац(?:у|ом|і)?|розділ(?:у|ом|і)?|глав(?:а|у|ою|і)|параграф(?:у|ом|і)?|додат(?:ок|ку|ком))\s*$/iu;
+const ONE_ELEMENT_BEFORE = /(?<!\p{L})(?:статт(?:я|ю|ею)|(?:під)?пункт(?:у|ом|і)?|частин(?:а|у|ою|і)|абзац(?:у|ом|і)?|(?:під)?розділ(?:у|ом|і)?|позиці(?:я|ю|єю)|глав(?:а|у|ою|і)|параграф(?:у|ом|і)?|додат(?:ок|ку|ком))\s*$/iu;
 // «Статті 5 - 10», «ст. 5 - 10» — і «у статті 5¹⁰», і «статті з п'ятої по десяту»: однина чи множина, не видно.
-const MAYBE_ONE_BEFORE = /(?<!\p{L})(?:статті|частини|глави|(?:ст|ч|п|пп|підп|абз|гл|розд|дод)\.?)\s*$/iu;
-const MANY_ELEMENTS_BEFORE = /(?<!\p{L})(?:стат(?:ей|тям|тями|тях)|(?:під)?пункт(?:и|ів|ам|ами|ах)|частин(?:ам|ами|ах)?|абзац(?:и|ів|ам|ами|ах)|розділ(?:и|ів|ам|ами|ах)|глав(?:ам|ами|ах)?|параграф(?:и|ів|ам|ами|ах)|додатк(?:и|ів|ам|ами|ах))\s*$/iu;
+const MAYBE_ONE_BEFORE = /(?<!\p{L})(?:статті|частини|глави|позиції|(?:ст|ч|п|пп|підп|абз|гл|розд|дод)\.?)\s*$/iu;
+const MANY_ELEMENTS_BEFORE = /(?<!\p{L})(?:стат(?:ей|тям|тями|тях)|(?:під)?пункт(?:и|ів|ам|ами|ах)|частин(?:ам|ами|ах)?|абзац(?:и|ів|ам|ами|ах)|(?:під)?розділ(?:и|ів|ам|ами|ах)|глав(?:ам|ами|ах)?|параграф(?:и|ів|ам|ами|ах)|додатк(?:и|ів|ам|ами|ах))\s*$/iu;
 /** Чи є збіг NUMBER_RANGE безсумнівним проміжком; не видно — false (сервер скаже «не розпізнано», а не вгадуватиме). */
 function isRange(m) {
   const [whole, a, aSup, left, , right, b, bSup] = m;
@@ -3471,7 +3471,7 @@ function isRange(m) {
   // «Пунктами 1-4» — у множині, а номер один, тож це проміжок; «статтях 5-10 і 12» — може бути й 5¹⁰.
   if (!MANY_ELEMENTS_BEFORE.test(before)) return false;
   // Ще один номер до кінця речення («у пунктах 1-2 частини першої та 3 частини другої», «1-2, а також 5»): множина може бути через нього.
-  const rest = m.input.slice(m.index + whole.length, m.index + whole.length + 600).split(/\n|[.!?](?=\s|$)/u, 1)[0].replace(/\([^()]*\)/gu, ' ').split(')', 1)[0];
+  const rest = m.input.slice(m.index + whole.length, m.index + whole.length + 600).split(/\n|[.!?](?=\s+\p{Lu}|\s*$)/u, 1)[0].replace(/\([^()]*\)/gu, ' ').split(')', 1)[0];
   return !/(?:[,;/]|(?<!\p{L})(?:і|й|та|або|чи|також))\s*\d/u.test(rest);
 }
 /** Текст, у якому риску безсумнівних проміжків замінено знаком \u0001 (та сама довжина); проміжків немає — null. */
@@ -3486,11 +3486,12 @@ function splitRanges(text) {
   return out === src ? null : out;
 }
 
-/** Число, яке слова називають, стоїть у тексті ще й із маленькою цифрою («310-313, 313-2» для «313»; у базі буває й злито, «3132») → «313-2»; ні — null. */
+/** Число, яке слова називають, стоїть у тексті ще й із маленькою цифрою («310-313, 313-2» для «313»; у базі буває й злито, «313, 3132», — лише в переліку номерів) → «313-2»; ні — null. */
 function indexedTwin(text, words) {
   const src = splitRanges(text) ?? String(text ?? '');
   for (const [n] of String(words ?? '').matchAll(/(?<![\d-])\d+(?![\d-])/gu)) {
-    const m = src.match(new RegExp(`(?<![\\d.,-])${n}(?:${RANGE_DASH}\\d{1,2}(?!\\d)|[${SUP_DIGITS}]+|\\d{1,2}(?![\\d.,]\\d|\\d))`, 'u'));
+    const m = src.match(new RegExp(`(?<![\\d.,-])${n}(?:${RANGE_DASH}\\d{1,2}(?!\\d)|[${SUP_DIGITS}]+)`, 'u'))
+      || (n.length > 1 && src.match(new RegExp(`(?<=(?:[,;]|\\s(?:і|й|та|або))\\s{0,3})${n}\\d{1,2}(?![.,]?\\d)`, 'u')));
     if (m) return m[0];
   }
   return null;
@@ -3501,7 +3502,7 @@ function indexedTwin(text, words) {
  * чи номер із маленькою цифрою, з тексту не видно (#279); безсумнівний проміжок знаходить findWords (#282). → «1-4» або null.
  */
 function glueOf(text, words) {
-  const w = String(words ?? '').trim();
+  const w = String(words ?? '').trim().replace(new RegExp(`(?<=\\d)[${SUP_DIGITS}]+`, 'gu'), (x) => `-${[...x].map((c) => SUP_DIGITS.indexOf(c)).join('')}`); // «41⁴» = «41-4»
   if (!/^\d|\d$/u.test(w)) return null;
   const re = w.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&').replace(/\s+/gu, '\\s+').replace(/[-–—‐‑―]/gu, RANGE_DASH);
   const any = `\\d+(?:${RANGE_DASH}\\d+)?`;
@@ -3534,12 +3535,12 @@ export function findWords(text, words, { loose = false } = {}) {
   const hits = scan(normalizeForMatch(text, { loose }));
   // «цифри «221»» у «статтях 218 - 221» (#282): дефіс між цифрами прибрано, тож «221» — край злитого «218221». Шукаємо ще й там, де риска
   // проміжку лишилася рискою, — завжди, а не лише коли нічого не знайдено: інакше друге входження числа зникало б мовчки.
-  const ranges = !loose && /\d/.test(P) ? splitRanges(text) : null;
+  const ranges = /\d/.test(P) ? splitRanges(text) : null;
   if (ranges) {
     // Навпаки, «14» — не «1 - 4»: через риску проміжку збігаються лише слова, у яких вона теж є.
-    if (!new RegExp(`\\d\\s*${RANGE_DASH}\\s*\\d`, 'u').test(words)) hits.splice(0, hits.length, ...hits.filter((h) => !ranges.slice(h.start, h.end).includes('\u0001')));
-    const T = normalizeForMatch(ranges);
-    for (const h of scan({ ...T, t: T.t.replace(/\u0001/g, '-') })) if (!hits.some((x) => x.start === h.start && x.end === h.end)) hits.push({ ...h, edge: true });
+    if (!new RegExp(`[\\d${SUP_DIGITS}]\\s*${RANGE_DASH}\\s*\\d`, 'u').test(words)) hits.splice(0, hits.length, ...hits.filter((h) => !ranges.slice(h.start, h.end).includes('\u0001')));
+    const T = loose ? null : normalizeForMatch(ranges);
+    if (T) for (const h of scan({ ...T, t: T.t.replace(/\u0001/g, '-') })) if (!hits.some((x) => x.start === h.start && x.end === h.end)) hits.push({ ...h, edge: true });
     hits.sort((x, y) => x.start - y.start);
   }
   // Дослівно немає — друга спроба без пробілів біля дефіса між літерами (PDF: «Господарсько- фінансовим»).
@@ -4721,7 +4722,8 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     }
     if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
     const glue = glueOf(oldText, look);
-    if (glue) return result(ins, 'unrecognized', { ...base, problems: [glueNote(look, glue)] });
+    const near = glue && !isSpecial ? wordsHint(draft, loc.node, look) : null;
+    if (glue) return result(ins, 'unrecognized', { ...base, problems: [glueNote(look, glue), ...(near ? [near] : [])] });
     const torn = isSpecial ? null : tornRowsNote(doc, ins);
     if (torn) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}». ${torn}`] });
     if (ins.sharedQuote) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}»; у тексті змін лапок відкрито більше, ніж закрито, тож де ці слова закінчуються, не видно — перевірте вручну`] });
@@ -4744,7 +4746,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     return result(ins, 'unrecognized', { ...base, problems: [`«${look}» — край проміжку: якщо виключити лише це число, лишиться риска без нього. Перевірте, що саме виключає проєкт`] });
   }
   // «цифри «167» замінити цифрами «167»»: нічого не змінюється — у PDF загубилася маленька цифра («167²»).
-  if (ins.op === 'replace_words' && edited === oldText) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» замінюють на те саме «${w.new}» — перевірте проєкт${/\d/.test(look) ? `: ${LOST_SUP}` : ''}`] });
+  if (ins.op === 'replace_words' && edited === oldText) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» замінюють на те саме «${w.new}» — перевірте проєкт${/\d/.test(look) ? ': можливо, загубилася маленька цифра (надрядковий номер)' : ''}`] });
   return ok(edited);
 }
 
