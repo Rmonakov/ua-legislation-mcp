@@ -194,8 +194,9 @@ export async function checkAmendments({ text, table = null, date = null, client,
           // Нові елементи, номер яких сервер доповнив («17 .» → «17¹.», #291): таблицю могли скопіювати з того самого PDF.
           const torn = a.results.flatMap((r) => r.tornNums || []);
           // Новий елемент, місце якого перевіряє людина (#294): текст його відомий, а місця звірка таблиці не порівнює — тож звіряємо й ці абзаци.
-          const work = new Map(a.results.draft.work);
-          for (const r of a.results) if (r.placeEdit && !r.docUnsure) a.results.draft.apply(r.placeEdit, work);
+          const held = a.results.filter((r) => r.placeEdit && !r.docUnsure);
+          const work = held.length ? new Map(a.results.draft.work) : null;
+          for (const r of held) a.results.draft.apply(r.placeEdit, work);
           for (const b of a.blocks || []) {
             const scope = b.attachment ? findAttachment(doc, b.attachment) : doc.root;
             if (!scope) {
@@ -209,7 +210,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
               ? [...nodeLines(doc.root), ...doc.attachments.flatMap((att) => [...headLines(doc, att), ...nodeLines(att)])]
               : [...headLines(doc, scope), ...nodeLines(scope)];
             const textOf = (work) => ns.flatMap((n) => draft.line(n, work, b.wholeAct ? null : scope)).join('\n');
-            b.result = compareBlock(b, textOf(new Map()), textOf(work), { unapplied: a.unapplied, torn });
+            b.result = compareBlock(b, textOf(new Map()), textOf(draft.work), { unapplied: a.unapplied, torn, placed: work && textOf(work) });
             if (b.headIssues?.length) b.result.notes = [{ line: b.line, note: `у заголовку таблиці ${b.headIssues.join('; ')}` }, ...(b.result.notes || [])];
           }
         }

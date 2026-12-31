@@ -658,7 +658,7 @@ export function tableReportText(v) {
       // Помилка в документі «перевірте, чи це той документ»: застереження (останнє) — повністю, після обрізаної причини.
       const note = !own ? x.problems.find((p) => /^(?:назву прочитано не повністю; )?перевірте, чи це той документ:/u.test(p)) : null;
       const rest = note ? x.problems.filter((p) => p !== note) : x.problems;
-      out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${own ? short(x.problems.join('; '), 700) : `${x.label}${rest.length ? ` — ${short(rest.join('; '), 240)}` : ''}${note ? `; ${short(note, 700)}` : ''}`}${copyMark(x.copy)}`);
+      out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${own ? short(x.problems.join('; '), 700) : `${x.label}${rest.length ? ` — ${short(rest.join('; '), x.label === 'перевірте місце' ? 700 : 240)}` : ''}${note ? `; ${short(note, 700)}` : ''}`}${copyMark(x.copy)}`);
     }
   }
   if (v.remarks?.length) {

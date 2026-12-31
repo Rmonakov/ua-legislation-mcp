@@ -5179,6 +5179,14 @@ const ENDS_OPEN = /;\s*$/u;
 const startsLower = (text) => /^[^\p{L}\d]*\p{Ll}/u.test(text);
 const startsUpper = (text) => /^[^\p{L}\d]*\p{Lu}/u.test(text);
 const LISTED = ['point', 'subpoint', 'item'];
+/** «звітує», «оприлюднюють», «здійснюється», «є» — ознака речення. */
+const VERB = /(?:[аиую]ть|[аіую]є|ться|(?<!\p{L})є)(?!\p{L})/iu;
+/**
+ * Рядок text закінчує перелік items чи це вже абзац після нього: «заявникові; / Держвигадці.» — ще перелік, «записи; / Держатель звітує щороку.» — речення з
+ * великої літери після рядків із малої. Без дієслова й не довге — перелік.
+ */
+const endsList = (text, items) => Boolean(leadingNum(text)) || !startsUpper(text) || !items.every((x) => startsLower(x.replace(/^\s*\S{1,4}\)\s*/u, '')))
+  || (!VERB.test(text) && text.length <= Math.max(40, ...items.map((x) => x.length)));
 /** «цього підпункту», «цей пункт», «цієї частини» — рядок сам називає елемент, до якого належить. */
 const THIS_ONE = { point: 'ц(?:ей|ього|ьому|им)\\s+пункт', subpoint: 'ц(?:ей|ього|ьому|им)\\s+підпункт', item: 'ц(?:ей|ього|ьому|им)\\s+підпункт', para: 'ц(?:я|ю|ієї|ій|ією)\\s+частин' };
 const saysThis = (text, node) => {
@@ -5188,7 +5196,7 @@ const saysThis = (text, node) => {
 /**
  * «2) зберігає записи;», а далі, хоч пункт і не закрито крапкою, — «Держатель звітує щороку.»: розбір лишає такий рядок підпункту 2, а може бути й загальним
  * абзацом (#294). Так само «Примітка. …» після останнього пункту. Рядки з першого такого. Останній рядок переліку в самому підпункті («2) …: / …; / ….») — ні,
- * хіба що він один із великої літери. Після пункту «5. …» абзац завжди його (чи його підпункту) — новий пункт 6 стає після нього.
+ * хіба що це вже речення (endsList). Після пункту «5. …» абзац завжди його (чи його підпункту) — новий пункт 6 стає після нього.
  */
 function looseTail(node) {
   if (!LISTED.includes(node.type) || node.dotted) return [];
@@ -5200,7 +5208,7 @@ function looseTail(node) {
   const k = node.own.findIndex((l, i) => {
     if (!i || /^Примітк[аи][\s.:]/u.test(l.text)) return i > 0;
     const items = node.own.slice(node.own.slice(0, i).findLastIndex((x) => /:\s*$/u.test(x.text)) + 1, i); // рядки переліку перед ним
-    return bracket && ENDS_OPEN.test(node.own[i - 1].text) && startsUpper(l.text) && /\.\s*$/u.test(l.text) && (items.length === i || items.every((x) => startsLower(x.text)));
+    return bracket && ENDS_OPEN.test(node.own[i - 1].text) && startsUpper(l.text) && /\.\s*$/u.test(l.text) && (items.length === i || !endsList(l.text, items.map((x) => x.text)));
   });
   return k < 0 ? [] : node.own.slice(k).map((l) => l.n);
 }
@@ -5248,13 +5256,14 @@ function placeByNumber({ draft, parent, type, name, want, prev, next, all, end, 
   // Далі — інший елемент: розділ зі своїм заголовком, примітка. Перелік того самого виду, але інший («2) …» / «а) …»), — не ознака.
   const other = rows.length && here.row == null ? parent.children.flatMap(function own(c) { return within(prev, c) ? c.children.flatMap(own) : nodeLines(c)[0] === rows[0] ? [c] : []; })[0] : null;
   if (other && (other.rawNum != null || other.type === 'note' || RANK[other.type] < RANK.article) && (other.type !== type || other.dotted)) {
-    const note = RANK[other.type] < RANK.article ? `${name} сервер ставить одразу після ${genOf(type, prev.num)}, перед «${snippetOf(draft.src.get(rows[0]))}»; якщо його місце — вже там, проєкт мав би це назвати` : null;
+    const note = RANK[other.type] < RANK.article ? `${name} сервер ставить одразу після ${genOf(type, prev.num)}, перед «${snippetOf(draft.src.get(rows[0]))}»; якщо місце — вже там, проєкт мав би це назвати` : null;
     return { edit: here.edit, note };
   }
   const now = (n) => draft.line(n, undefined, prev).at(-1) ?? '';
   const closed = (n) => ENDS_OPEN.test(now(n)) && !ENDS_OPEN.test(draft.src.get(n));
   const shift = rows.indexOf(moved);
   if (here.row == null && shift >= 0) return { edit: shift ? slot('after', rows[shift - 1]).edit : here.edit };
+  const open = ENDS_OPEN.test(draft.textOf(prev)) && !ENDS_OPEN.test(draft.textOf(prev, new Map()));
   const says = (n) => saysThis(now(n), prev);
   const stop = rows.findIndex((n) => (leadingNum(now(n)) || /:\s*$/u.test(now(n))) && !says(n));
   const near = stop < 0 ? rows : rows.slice(0, stop);
@@ -5262,16 +5271,18 @@ function placeByNumber({ draft, parent, type, name, want, prev, next, all, end, 
   const listed = (prev.own || []).some((l, i, list) => i < list.length - 1 && /:\s*$/u.test(l.text));
   const small = listed ? near.findIndex((n) => !startsLower(now(n))) : 0;
   let taken = Math.max(shut, near.findLastIndex(says), (small < 0 ? near.length : small) - 1);
-  // «Для цілей цього підпункту враховують: / доходи; / витрати.» — разом із переліком.
-  if (taken > shut && /:\s*$/u.test(now(rows[taken]))) {
-    const last = near.findIndex((n, i) => i > taken && !ENDS_OPEN.test(now(n)));
-    const alone = last > taken + 1 && startsUpper(now(near[last])) && near.slice(taken + 1, last).every((n) => startsLower(now(n))); // далі — звичайний абзац
-    taken = last < 0 ? near.length - 1 : last - (alone ? 1 : 0);
+  // «Для цілей цього підпункту враховують: / а) доходи; / б) витрати.» — разом із переліком, з номерами чи без.
+  if (taken > shut && taken < rows.length - 1 && /:\s*$/u.test(now(rows[taken]))) {
+    const goesOn = (n) => ENDS_OPEN.test(now(n)) || (/:\s*$/u.test(now(n)) && (leadingNum(now(n)) || startsLower(now(n))));
+    let last = taken + 1;
+    while (last < rows.length - 1 && (goesOn(rows[last]) || leadingNum(now(rows[last + 1])))) last++;
+    const items = rows.slice(taken + 1, last).map(now);
+    taken = items.length && !endsList(now(rows[last]), items) ? last - 1 : last;
   }
+  const both = open && shut >= 0; // «;» і в кінці prev, і в кінці абзацу після нього
+  if (both) taken = -1;
   const spot = taken < 0 ? here : slot('after', rows[taken]);
   if (spot.greater) return { edit: spot.edit };
-  const open = ENDS_OPEN.test(draft.textOf(prev)) && !ENDS_OPEN.test(draft.textOf(prev, new Map()));
-  const both = open && shut >= 0;
   if (!both && ((taken < 0 ? open : shut === taken) || (spot.row == null && taken === rows.length - 1))) return { edit: spot.edit };
   const row = spot.row ?? now(rows[taken + 1]);
   const list = spot.row == null && Boolean(leadingNum(row)); // «а) номер;» після «2) …» — інший перелік чи вкладений у 2)
@@ -6781,7 +6792,10 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
         else if (eid) shadowSkipped.push({ n: ins.n, eId: eid });
       } else if (r.status === 'ok') shadowEdit = again.ok ? again.edit : null;
       // «Підпунктом 4» після підпункту 3, місце якого теж перевіряє людина: показуємо обидва.
-      else if (r.placeDoubt && r.info?.nums && again.placeEdit) r = again;
+      else if (r.placeDoubt && r.info?.nums && again.placeEdit) {
+        const kept = r.problems.slice(1).filter((p) => !again.problems.includes(p)); // «номер переведено за перенумерацією вище …»
+        r = { ...again, ref: r.ref ?? again.ref, problems: [...again.problems, ...kept] };
+      }
     }
     // Попередню зміну того самого елемента правило копії не внесло ніде (див. вище), а проєкт рахує з нею: ні «можна застосувати», ні
     // помилки тут не доведено.
