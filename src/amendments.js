@@ -3471,7 +3471,8 @@ function isRange(m) {
   // «Пунктами 1-4» — у множині, а номер один, тож це проміжок; «статтях 5-10 і 12» — може бути й 5¹⁰.
   if (!MANY_ELEMENTS_BEFORE.test(before)) return false;
   // Ще один номер до кінця речення («у пунктах 1-2 частини першої та 3 частини другої», «1-2, а також 5»): множина може бути через нього.
-  const rest = m.input.slice(m.index + whole.length, m.index + whole.length + 600).split(/\n|[.!?](?=\s+\p{Lu}|\s*$)/u, 1)[0].replace(/\([^()]*\)/gu, ' ').split(')', 1)[0];
+  // Кінець речення — крапка після цілого слова, а не після скорочення («р. N 376», «м. Києва»).
+  const rest = m.input.slice(m.index + whole.length, m.index + whole.length + 600).split(/\n|(?:^\s*|(?<=\p{L}{5}[)»"”]?))[.!?](?=\s+\p{Lu}|\s*$)/u, 1)[0].replace(/\([^()]*\)/gu, ' ').split(')', 1)[0];
   return !/(?:[,;/]|(?<!\p{L})(?:і|й|та|або|чи|також))\s*\d/u.test(rest);
 }
 /** Текст, у якому риску безсумнівних проміжків замінено знаком \u0001 (та сама довжина); проміжків немає — null. */
@@ -4722,7 +4723,7 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     }
     if (TORN_WORDS.test(String(look ?? ''))) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}», але цифри в них схожі на відірвані надрядкові номери: ${LOST_SUP}`] });
     const glue = glueOf(oldText, look);
-    const near = glue && !isSpecial ? wordsHint(draft, loc.node, look) : null;
+    const near = glue && !isSpecial && /\p{L}/u.test(look) ? wordsHint(draft, loc.node, look) : null; // саме число є будь-де — підказка збивала б
     if (glue) return result(ins, 'unrecognized', { ...base, problems: [glueNote(look, glue), ...(near ? [near] : [])] });
     const torn = isSpecial ? null : tornRowsNote(doc, ins);
     if (torn) return result(ins, 'unrecognized', { ...base, problems: [`в елементі немає слів «${look}». ${torn}`] });
@@ -4739,6 +4740,9 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   // Край проміжку, а поруч — те саме число з маленькою цифрою («310-313, 313-2»): у PDF проєкту «313²» стає «313», тож яке з них, не видно (#282).
   const twin = hits[0].edge ? indexedTwin(oldText, look) : null;
   if (twin) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» в елементі — край проміжку, але є й «${twin}»: можливо, у проєкті загублено маленьку цифру. Перевірте вручну, яке число змінює проєкт`] });
+  // «Статтями 3-10 і 12 … 5 - 10 днів», цифри «10»: перше місце — проміжок чи 3¹⁰, не видно; якщо проміжок, «10» тут двічі.
+  const other = hits[0].edge ? glueOf(splitRanges(oldText) ?? oldText, look) : null;
+  if (other) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» в елементі — край проміжку, але є й «${other}», і не видно, чи це теж проміжок. Перевірте вручну, яке число змінює проєкт`] });
   const edited = wordsEdit(oldText, hits[0], ins.op, w);
   // «Цифри «167» виключити» у «164 - 167»: лишається «164 -».
   const bareDash = () => new RegExp(`^\\s*${RANGE_DASH}`, 'u').test(oldText.slice(hits[0].end)) || new RegExp(`${RANGE_DASH}\\s*$`, 'u').test(oldText.slice(0, hits[0].start));
