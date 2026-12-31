@@ -855,8 +855,9 @@ export function projectView(res) {
     const { r, ins } = c;
     const base = { changes: [c.n], lines: [c.line], acts: [c.nreg], where: c.where };
     // Застереження «перевірте, чи це той документ» (#168) — окремо, наприкінці пункту: інакше воно губилося б серед підказок.
-    const problems = (r.problems || []).filter((p) => p !== r.docNote).map((p) => human(p, c));
-    const docTail = r.docNote ? `. ${cap(r.docNote)}` : '';
+    // Так само «номер … прочитано як 17¹» (#291): без нього порада лишається конкретною («Дати інший номер …»).
+    const problems = (r.problems || []).filter((p) => p !== r.docNote && p !== r.numNote).map((p) => human(p, c));
+    const docTail = [r.numNote, r.docNote].filter(Boolean).map((x) => `. ${cap(x)}`).join('');
     if (r.status === 'no_element') {
       const m = missing(r.problems?.[0], c);
       addFix({

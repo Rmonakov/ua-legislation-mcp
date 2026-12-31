@@ -378,17 +378,23 @@ const UNKNOWN_MIN = 0.75;
  * @param {{paras, marks?}} block
  * @param {string} before — офіційний текст (затвердженого документа чи акта)
  * @param {string} after — той самий текст після застосованих інструкцій
- * @param {{unapplied?: boolean}} opts — частину змін до цього акта сервер не застосував
+ * @param {{unapplied?: boolean, torn?: string[]}} opts — частину змін до цього акта сервер не застосував; рядки нового тексту, як вони в проєкті, —
+ *   коли номер у тексті після змін сервер доповнив: «17 . …» у таблиці так само не розбіжність, як і «17¹. …»
  * @returns {{checked, matched, items: Array<{line, side, status: 'differs'|'not_found'|'not_applied', text, official?, against, fragment?}>,
  *   notes?: Array<{line, note}>}} notes — застереження до написів «Без змін», готовими словами для людини (check_project показує їх як є)
  */
-export function compareBlock(block, before, after, { unapplied = false } = {}) {
+export function compareBlock(block, before, after, { unapplied = false, torn = [] } = {}) {
   const prep = (t) => {
     const lines = t.split('\n').map((x) => joinRoman(x.trim())).filter(Boolean);
     return { lines, set: new Set(lines.map((x) => normalizeForMatch(x).t)), joined: normalizeForMatch(lines.join(' ')).t };
   };
   const B = prep(before);
   const A = prep(after);
+  if (torn.length) {
+    const own = prep(torn.join('\n'));
+    for (const x of own.set) A.set.add(x);
+    A.joined += ` ${own.joined}`;
+  }
   // Напис не звіряється — крім випадків, коли це може бути абзац самого акта: такий рядок є в тексті, хай і з іншим номером
   // («3) відсутні;» — «2) відсутні;»; «Пункт 3 виключено» — ні: це примітка про вже виключене), або акт сам змінює інші акти, а напис
   // називає елемент («пункт 9 виключити;»). Навпроти звичайного абзацу (не зміни до іншого акта) у лівій клітинці — завжди напис. Де лівої

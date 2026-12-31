@@ -2304,7 +2304,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         }
       }
       // Цифру запам'ятовуємо (#291): «пунктами 4¹ і 4²» + «1 «4 . …» — номер тексту доповнює wholeNumText; «3 “Розділ XVIII . …» — мабуть, розділ XVIII³ (applyInsert).
-      if (pending.op === 'insert_element' && digits.length === 1) pending.insert.supNear = digits[0];
+      if (pending.op === 'insert_element' && digits.length === 1) (pending.insert.supNear ||= [])[pending.contentRaw.length] = digits[0]; // своя в кожного тексту
     }
     // Текст нового змісту окремим рядком (або кількома): «…» після «викласти в такій редакції:».
     if (pending && OPEN_RE.test(trimmed[0])) {
@@ -5285,19 +5285,21 @@ function noArticle(ins, parent) {
 
 /**
  * Номер на початку нового тексту, маленьку цифру якого PDF поставив окремо («1 «17 . Копію …», «1 17 . Копію …» для пункту 17¹), — повний: «17¹. Копію …»
- * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». Окремої цифри немає (loose) — це може бути описка проєкту: текст лишається, як є.
+ * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». Окремої цифри біля тексту немає (near) — це може бути описка проєкту: текст лишається, як є.
  */
-function wholeNumText(text, num, loose) {
+function wholeNumText(text, num, near) {
   const [, bare, sup] = String(num ?? '').match(/^(.*\d)-(\d+)$/u) || [];
-  const m = bare && String(text).match(/^(\s*)(?:(\d{1,2})\s+)?((?:Стаття|Глава|Розділ|§)\s*)?(\d+(?:-\d+)*(?:\s?\.\s?\d+(?:-\d+)*)*)\s?([.)])(?=\s|$)/u);
-  if (!m || (m[2] ? m[2] !== sup : !loose(sup)) || m[4].replace(/\s/gu, '') !== bare) return text;
-  return `${m[1]}${m[3] || ''}${displayNum(num)}${m[5]}${String(text).slice(m[0].length)}`;
+  // «Стаття 3 . 1. Журнали …» — стаття 3 і її частина 1; без слова «Стаття» «3 . 1. …» — крапковий номер 3.1.
+  const m = bare && String(text).match(new RegExp(`^(\\s*)(?:(\\d{1,2})\\s+)?(?:(Стаття\\s*)${bare}\\s?\\.(?!\\d)|${bare.replace(/\./gu, '\\s?\\.\\s?')}\\s?([.)])(?!\\d|\\s?\\d+(?:\\s?\\.\\s?\\d+)*\\s?[.)]))`, 'u'));
+  if (!m || (m[2] ? m[2] !== sup : !near(sup))) return text;
+  return `${m[1]}${m[3] || ''}${displayNum(num)}${m[4] || '.'}${String(text).slice(m[0].length)}`;
 }
+const FEMININE = new Set(['para', 'article', 'chapter', 'note']);
 /** Застереження до номера, який сервер відновив з окремої цифри (insert.supRestored): «номер нового пункту прочитано як 17¹ …». */
 function restoredNote({ type, nums, supRestored }) {
   const list = nums.filter((x) => supRestored.includes(x)).map(displayNum);
   const one = list.length === 1;
-  const whose = one ? `номер ${['para', 'article', 'chapter'].includes(type) ? 'нової' : 'нового'} ${GEN[type]}` : 'номери нових елементів';
+  const whose = one ? `номер ${FEMININE.has(type) ? 'нової' : 'нового'} ${GEN[type]}` : 'номери нових елементів';
   return `${whose} прочитано як ${list.join(', ')}: ${one ? 'маленьку цифру' : 'маленькі цифри'} сервер відновив з ${one ? 'окремої цифри' : 'окремих цифр'} у тексті змін, звірте ${one ? 'номер' : 'номери'} з оригіналом`;
 }
 
@@ -5323,7 +5325,7 @@ function applyInsert(doc, ins, draft, renumber = null) {
   if (given.length === 1 && count > 1 && nums.length === count) given = splitByNumbers(given[0], nums, null, ['point', 'para'].includes(type) ? '.' : ['subpoint', 'item'].includes(type) ? ')' : '.)') || given;
   let contents = splitContents(given, count);
   if (contents.length !== count) return result(ins, 'unrecognized', { ...base, problems: [`нових елементів ${count}, а текстів — ${contents.length}`] });
-  if (nums.length === count) contents = contents.map((x, k) => wholeNumText(x, nums[k], (d) => Boolean(ins.insert.supRestored?.includes(nums[k]) || ins.insert.supNear === d || ins.supDigits?.includes(d))));
+  if (nums.length === count) contents = contents.map((x, k) => wholeNumText(x, nums[k], (d) => Boolean(ins.insert.supRestored?.includes(nums[k]) || ins.insert.supNear?.[k] === d)));
 
   const afterNumbered = type === 'subpara' && after && RANK[after.at(-1).type] < RANK.subpara;
   if (ins.insert.afterMoved && !afterNumbered) return result(ins, 'unrecognized', { ...base, problems: [afterMovedText(ins.insert)] });
@@ -5519,9 +5521,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
   // «Доповнити пунктом 2», а поруч у тексті — відірвана в PDF цифра «1»: мабуть, це пункт 2¹ (#272). Цифру перед самою зміною вже враховано (supNums).
   // Так само «розділ XVIII уже є», коли це розділ XVIII³ (#291): римських номерів із цифрою сервер у тексті акта не виділяє, тож лише «перевірте номер».
   const roman = /^[IVXLC]+$/u.test(nums[0]);
-  const torn = nums.length === 1 && !ins.insert.supNums && !ins.pageNumbers?.length && (plainInt(nums[0]) != null || roman) && has(nums[0]) ? [roman && ins.insert.supNear, ...(ins.supDigits || [])].find((d) => /^\d$/.test(d || '') && !has(`${nums[0]}-${d}`)) : null;
+  const torn = nums.length === 1 && !ins.insert.supNums && !ins.pageNumbers?.length && (plainInt(nums[0]) != null || roman) && has(nums[0]) ? [roman && ins.insert.supNear?.[0], ...(ins.supDigits || [])].find((d) => /^\d$/.test(d || '') && !has(`${nums[0]}-${d}`)) : null;
   if (torn) {
-    return result(ins, 'unrecognized', { ...base, problems: [...problems, `але поруч у тексті змін є окрема цифра «${torn}» — можливо, це ${nameOf(type, nums[0])}${SUP_OF(torn)}, маленьку цифру якого відірвано під час копіювання з PDF; перевірте за текстом проєкту`] });
+    return result(ins, 'unrecognized', { ...base, problems: [...problems, `але поруч у тексті змін є окрема цифра «${torn}» — можливо, це ${nameOf(type, nums[0])}${SUP_OF(torn)}, маленьку цифру ${FEMININE.has(type) ? 'якої' : 'якого'} відірвано під час копіювання з PDF; перевірте за текстом проєкту`] });
   }
   if (problems.length && !ins.target?.length) {
     // Елемента не названо зовсім («після підпункту 3 доповнити підпунктом 3¹»): у документі загалом такого немає, але це загублений пункт чи стаття,
@@ -6439,8 +6441,6 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     const bareNote = ['ok', 'check_element'].includes(r.status) ? bareSupNote(doc, ins) || supDoubt || pageNumberNote(doc, ins) || tornNumNote(doc, ins, work, renumber) : null;
     // «Перевірте, чи це той елемент» лишається: там людина бачить обидва тексти.
     if (bareNote) r = r.status === 'ok' ? result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), bareNote] }) : { ...r, problems: [...(r.problems || []), bareNote] };
-    // Номер «17¹» сервер склав сам (#291): людина має звірити його з оригіналом. Біля помилки — теж: у проєкті такого номера немає.
-    if (ins.insert?.supRestored?.length && (ERROR_STATUS.has(r.status) || ['ok', 'check_element'].includes(r.status))) r = { ...r, problems: [...(r.problems || []), restoredNote(ins.insert)] };
     // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
     // окремо від рядка таблиці (або його немає зовсім): відсутність цифр у рядку ще не помилка проєкту.
     if (ins.column && r.status === 'no_words') {
@@ -6555,6 +6555,13 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       unappliedInserts.push({ n: ins.n, target: ins.target, ...(ins0.untitled && { doc: docOf(ins), type: ins.insert?.type, nums: (ins.insert?.nums || []).map(String) }) });
     }
     else if (ins.maybeIn) unappliedInserts.push({ n: ins.n, target: ins.maybeIn });
+    // Номер «17¹» сервер склав сам (#291): людина має звірити його з оригіналом. Біля помилки — теж: у проєкті такого номера немає; біля
+    // «не розпізнано» — коли номер там названо. numNote — сама примітка (check_project показує її окремо).
+    const restored = ins.insert?.supRestored || [];
+    if (restored.length && (['ok', 'check_element'].includes(r.status) || ERROR_STATUS.has(r.status) || restored.some((num) => (r.problems || []).some((p) => p.includes(displayNum(num)))))) {
+      const numNote = restoredNote(ins.insert);
+      r = { ...r, numNote, problems: [...(r.problems || []), numNote] };
+    }
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
     // виконується, але сервер не певен щодо документа, — лише в shadow.
