@@ -443,8 +443,10 @@ const NEIGHBOUR_SCAN = /(?<![\p{L}'’])(попередн|наступн)(\p{L}*
 /** Решта переліку чи проміжку після першого номера: «абзацах другому - шостому підпункту 1», «пунктів 1, 2 та 3 частини першої». */
 const LIST_SEP = "\\s*(?:,|[-–—]|(?:та\\s*/\\s*або|і|й|та|або|чи)(?!\\p{L}))\\s*";
 const LIST_NUM = "(?:\\d+(?:[.-]\\d+)*(?!\\p{L})|(?:(?:двадцять|тридцять|сорок|п['’]ятдесят)\\s+)?(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|одинадцят|сороков|[\\p{L}'’]+(?:надцят|дцят|сят))(?:ому|ьому|ого|ього|ій|ої|ьої|им|ім|ою|ьою|ий|а|я|у|ю|і|их|іх|ими|іми)(?!\\p{L}))";
+const LIST_SPAN = new RegExp(`(${LIST_NUM})\\s*[-–—]\\s*(?=(${LIST_NUM}))`, 'giu');
 const LIST_TAIL = new RegExp(`^(?:${LIST_SEP}${LIST_NUM})+`, 'iu');
 /** Перед «цього пункту» є назва елемента, але розібрати її не вдалося: «підпунктами, зазначеними вище, цього пункту». */
+const NAMED_KIND = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*/giu;
 const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
 
 const RANGE_REF = /^(.*?)(\S+) (\S+) – (\S+)(?=\s|$)/u;
@@ -465,9 +467,11 @@ function askedFor(el, num) {
     const [from, to] = [m[3], m[4]].map((n) => orderOf(lastNum(`${m[2]} ${n}`)));
     return [m[3], m[4], ...(at !== null && from <= at && at <= to ? [/^\d/.test(num) ? num : `«${num}»`] : [])].map(one);
   });
-  const base = num.match(/^(\d+)-\d+$/)?.[1];
-  const low = base && /[-–—]/.test(el.raw || '') && out.find((ref) => lastNum(ref) === base);
-  if (low && out.some((ref) => lastNum(ref) === String(Number(base) + 1))) out.push(low.replace(/(?<=^\S+ )\S+/u, num));
+  // «4-6», «другій – четвертій» elementsBefore уже розгорнув: 4, 5, 6 — а 5¹ бачить лише той, хто знає акт.
+  const base = Number(num.match(/^(\d+)-\d+$/)?.[1]);
+  const low = base && el.raw && out.find((ref) => lastNum(ref) === String(base));
+  const spans = low ? [...el.raw.replace(/(\d)[-–—](?=\d)/gu, '$1 – ').matchAll(LIST_SPAN)].map((m) => m.slice(1).map((n) => Number(lastNum(`абзац ${n}`)))) : [];
+  if (spans.some(([a, b]) => a <= base && base < b)) out.push(low.replace(/(?<=^\S+ )\S+/u, num));
   return out;
 }
 
@@ -520,14 +524,13 @@ export function relativeHits(doc, targets) {
   };
   /**
    * «підпунктом 1 цієї частини», а в розборі це пункт 1; «пунктом 1 цієї статті», а таких у статті кілька: точного елемента немає, але
-   * збігаються номери — і самої цілі, і названого вище. Пункти статей за «пунктом 3 цього розділу» не рахуємо.
+   * збігаються номери — і самої цілі, і названого вище («підпунктом «а» пункту 1» — і про сам пункт 1). Пункти статей за «пунктом 3 цього розділу» не рахуємо.
    */
   const alike = (x, steps, box) => {
-    const last = steps.at(-1);
     const to = x.up.findIndex((y) => y.eId === box.eId);
-    return NUMBERED.has(last.type) && NUMBERED.has(x.node.type) && normalizeNum(last.num) === x.num
-      && !x.up.slice(0, to < 0 ? undefined : to).some((y) => y.type === 'article')
-      && steps.slice(0, -1).every((s) => x.up.some((y) => normalizeNum(y.num) === normalizeNum(s.num)));
+    return NUMBERED.has(x.node.type) && !x.up.slice(0, to < 0 ? undefined : to).some((y) => y.type === 'article')
+      && steps.some((step, i) => NUMBERED.has(step.type) && normalizeNum(step.num) === x.num
+        && steps.slice(0, i).every((s) => x.up.some((y) => normalizeNum(y.num) === normalizeNum(s.num))));
   };
   const resolve = (el, box, owner, end) => {
     for (const x of inside(box)) {
@@ -552,14 +555,15 @@ export function relativeHits(doc, targets) {
     const type = TYPE_BY_STEM[m[1].toLowerCase()];
     const end = m.index + m[0].length;
     // Розділи, що мають лише назву без номера, розбір елементами не вважає: «пунктом 4 цього розділу» шукаємо в усьому документі.
-    const box = up(owner).find((x) => named(x, type)) || (TITLED.has(type) ? scopeOf(doc, owner) : null);
+    // «Цей пункт» у рядку пункту 1.2 — він сам, хоч у розборі це підпункт пункту 1.
+    const box = up(owner).find((x) => named(x, type) || (type === 'point' && x.dotted && /^[^.]+\.[^.]+$/.test(x.num))) || (TITLED.has(type) ? scopeOf(doc, owner) : null);
     if (box && !inside(box).length) continue;
     if (OPEN_QUOTE.test(text.slice(text.lastIndexOf('\n', m.index) + 1, m.index))) continue;
     const el = read(m.index);
     if (el) {
       if (inAmendment(text, el.start, end)) continue;
       if (box) resolve(el, box, owner, end);
-      else {
+      if (!box) {
         // Розбір не виділив цього пункту чи статті: збіг виду й номера поруч (у тому самому елементі) — уже привід перевірити. Деінде — ні:
         // «частиною першою цієї статті» в прикінцевих положеннях — здебільшого слова іншого закону, до якого вносять зміни.
         for (const x of list.filter(beside(owner))) {
@@ -567,11 +571,16 @@ export function relativeHits(doc, targets) {
           if (hit) put(x, owner, el.start, end, hit);
         }
       }
+      // «підпунктів 1-2, 4 – 5»: 1² чи від 1 до 2, не видно, — показуємо всі елементи названого виду, а не мовчимо.
+      if (!el.uncertain) continue;
+      const said = text.slice(el.start, m.index);
+      const kinds = [...said.matchAll(NAMED_KIND)].map((w) => TYPE_BY_STEM[w[1].toLowerCase()]);
+      for (const x of box ? inside(box) : list.filter(beside(owner))) if (kinds.some((k) => named(x.node, k))) put(x, owner, el.start, end, flatRef(said));
       continue;
     }
     const from = text.lastIndexOf('\n', m.index) + 1;
     const near = text.slice(Math.max(from, m.index - 90), m.index).match(ELEMENT_NEAR);
-    if (!near || !box || inAmendment(text, m.index, end)) continue;
+    if (!near || !box || isDoc(box) || inAmendment(text, m.index, end)) continue;
     const want = TYPE_BY_STEM[near[1].toLowerCase()];
     for (const x of inside(box)) if (named(x.node, want)) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
   }
@@ -590,7 +599,7 @@ export function relativeHits(doc, targets) {
     if (!el || inAmendment(text, el.start, end)) continue;
     const root = scopeOf(doc, owner);
     for (const ref of el.refs) {
-      if (locateScoped(doc, root, ref).found) continue; // таке знаходить internalHits
+      if (locateScoped(doc, root, ref).found) continue; // таке знаходить internalHits (крапкові номери — ще ні: NEXT.md)
       const box = boxes.find((x) => locateScoped(doc, x, ref).found);
       if (box) resolve({ ...el, refs: [ref] }, box, owner, end);
     }
