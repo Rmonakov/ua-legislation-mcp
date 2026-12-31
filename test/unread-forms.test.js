@@ -843,8 +843,13 @@ test('«1» окремим рядком над «2. У статті 5 :» і с�
   const torn = change('1', '2) у статті 5 :');
   assert.equal(torn.status, 'unrecognized', show([torn]));
   assert.match(torn.problems.join(' '), /5¹/u);
-  // Проміжку перед двокрапкою немає — «1» може бути номером сторінки; немає цифри — самого проміжку замало.
-  for (const head of [['1', '2) у статті 5:'], ['2) у статті 5 :']]) assert.equal(change(...head).status, 'ok', head.join(' / '));
+  // Одна з двох ознак — теж сумнів, поки в законі є обидві статті (#289); жодної — звичайна зміна статті 5.
+  for (const head of [['1', '2) у статті 5:'], ['2) у статті 5 :']]) {
+    const one = change(...head);
+    assert.equal(one.status, 'unrecognized', `${head.join(' / ')}\n${show([one])}`);
+    assert.match(one.problems.join(' '), /перевірте номер.*5¹/su);
+  }
+  assert.equal(change('2) у статті 5:').status, 'ok');
 });
 
 test('зміна одним реченням до документа, якого не впізнано, не лягає на документ із блоку вище', () => {

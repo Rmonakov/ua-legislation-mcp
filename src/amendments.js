@@ -4,7 +4,7 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { missedChanges } from './missed-changes.js';
-import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits } from './references.js';
+import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits, tornList } from './references.js';
 import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
@@ -2255,11 +2255,11 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   };
 
   let wholeText = false; // останній заголовок — «у тексті Порядку:»
-  const pushSub = (scope, blockMark, mark, digits, pages, attachment = null) => {
+  const pushSub = (scope, blockMark, mark, line, pages, attachment = null) => {
     const inner = blockMark ? null : sub;
     // attachment — заголовок назвав інший документ («2) у додатку 5:»): елементи вище його не стосуються.
     const doc = attachment || inner?.attachment;
-    sub = { ...(doc ? { attachment: doc } : {}), scope: inner && !attachment ? nest(inner.scope, scope) : scope, level: blockMark ? 0 : mark ? level : level + 0.5, parent: inner, digits: [...(inner?.digits || []), ...digits], pages: [...(inner?.pages || []), ...pages.map((d) => ({ d, scope }))] };
+    sub = { ...(doc ? { attachment: doc } : {}), scope: inner && !attachment ? nest(inner.scope, scope) : scope, level: blockMark ? 0 : mark ? level : level + 0.5, parent: inner, digits: [...(inner?.digits || []), ...tornDigits(srcLines, line)], lines: [...(inner?.lines || []), line], pages: [...(inner?.pages || []), ...pages.map((d) => ({ d, scope }))] };
   };
 
   /**
@@ -2571,7 +2571,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           }
           // Число перед номером блоку («3 2. У Порядку …:») може належати лише елементу, названому в самому заголовку.
           keepMain();
-          block = { ...h, digits: tornDigits(srcLines, line), pages: h.scope?.length ? pages.map((d) => ({ d, scope: h.scope })) : [] };
+          block = { ...h, digits: tornDigits(srcLines, line), lines: [line], pages: h.scope?.length ? pages.map((d) => ({ d, scope: h.scope })) : [] };
           if (h.act) lastAct = h.act;
           sub = null;
         } else if (h?.scope.length) {
@@ -2579,13 +2579,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           // («л) у статті 287: … у частині третій: … у пункті 2: …» → пункт 2 частини 3 статті 287). Заголовок з маркером
           // уточнює заданий вище («10. У частині першій статті 255:» → «1) у пункті 1:» → пункт 1 частини 1 статті 255),
           // а наступний маркер того самого рівня повертає до нього («2) в абзаці другому пункту 9 …» — теж у статті 255).
-          pushSub(h.scope, blockMark, mark, tornDigits(srcLines, line), pages);
+          pushSub(h.scope, blockMark, mark, line, pages);
         } else if (shortHead(c, blockMark)) {
           // «1. У додатку 2:», «1. У пункті 5 додатка 2:», «1. У пункті 9 Порядку:», «1. У пункті 2 постанови:» — у тому самому акті (#272).
           const own = shortHead(c, blockMark);
-          if (own.inBlock) pushSub(own.scope, blockMark, mark, tornDigits(srcLines, line), pages, own.attachment);
+          if (own.inBlock) pushSub(own.scope, blockMark, mark, line, pages, own.attachment);
           else {
-            block = { act: docAct, attachment: own.attachment, own: true, scope: own.scope, digits: tornDigits(srcLines, line), pages: own.scope.length ? pages.map((d) => ({ d, scope: own.scope })) : [] };
+            block = { act: docAct, attachment: own.attachment, own: true, scope: own.scope, digits: tornDigits(srcLines, line), lines: [line], pages: own.scope.length ? pages.map((d) => ({ d, scope: own.scope })) : [] };
             lastAct = docAct;
             sub = null;
           }
@@ -2597,7 +2597,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           sub = null;
         } else if (lines[li].joined && block && mark && !blockMark) {
           // «1) внести зміну до розділу «Облік», доповнивши …» — не прочитано лише місце цієї зміни, а не «2)» нижче.
-          pushSub([{ type: 'unread', num: '', unread: c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`).replace(/^.*?(?<!\p{L})[Вв]нести\s+(?:(?:такі\s+)?змін[уи]\s+)?(?:до|[ув])\s+|\s*такі зміни:\s*$/giu, '') }], blockMark, mark, tornDigits(srcLines, line), pages);
+          pushSub([{ type: 'unread', num: '', unread: c.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`).replace(/^.*?(?<!\p{L})[Вв]нести\s+(?:(?:такі\s+)?змін[уи]\s+)?(?:до|[ув])\s+|\s*такі зміни:\s*$/giu, '') }], blockMark, mark, line, pages);
         } else if (blockMark || (lines[li].joined && (block || !docAct?.num || !oneLowerDoc(c, docAct.num))) || /^(?:у|в)\s+\p{Lu}/u.test(c)) {
           // Новий блок, акт якого не визначено: не успадковуємо акт попереднього блоку. Так само зміна одним реченням («Внести зміни до журналу …»).
           block = { act: null, attachment: null, scope: [], unknown: true };
@@ -2606,7 +2606,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           // Заголовок елемента, якого не прочитано (#223): зміни під ним — не в попередньому елементі, а «не розпізнано».
           const head = c.replace(/:\s*$/, '');
           const unread = unreadHead(head, head.replace(/⟦(\d+)⟧/g, (_, i) => `«${quotes[Number(i)]}»`));
-          if (unread) pushSub([unread], blockMark, mark, tornDigits(srcLines, line), pages);
+          if (unread) pushSub([unread], blockMark, mark, line, pages);
         }
         pending = null;
         continue;
@@ -2666,6 +2666,8 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         ...([...c.matchAll(/⟦(\d+)⟧/g)].some((m) => quotes.shared?.has(Number(m[1]))) ? { sharedQuote: true } : {}),
         // Маленькі цифри, які PDF відірвав від номерів у заголовках вище («12» / «3. У статті 166:»); цифри самої інструкції — наприкінці.
         ...(block?.digits?.length || sub?.digits.length ? { supDigitsAbove: [...(block?.digits || []), ...(sub?.digits || [])] } : {}),
+        // Рядки заголовків над зміною — у них теж шукаємо сліди загубленої маленької цифри (tornAt).
+        ...(block?.lines || sub ? { headLines: [...(block?.lines || []), ...(sub?.lines || [])] } : {}),
         // Числа, які прочитано як номери сторінок, — біля самої зміни й заголовків над нею (pageNumberNote); scope — елемент, названий у заголовку.
         ...(page || named?.page || block?.pages?.length || sub?.pages.length ? { pageNumbers: [...(block?.pages || []), ...(sub?.pages || []), ...[page, named?.page].filter(Boolean).map((d) => ({ d, scope: [] }))] } : {}),
         // Елемент названо лише після назви акта — чи не забуто статтю або пункт, у якому він лежить (unhosted).
@@ -3318,6 +3320,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     const above = String(srcLines[ins.line - 2] ?? '').trim();
     const digits = [...new Set([...tornDigits(srcLines, ins.line), ...(/^[1-9]\d?$/.test(above) ? [above] : [])])];
     if (digits.length) ins.supDigits = digits;
+    const torn = [...(ins.headLines || []).flatMap((k) => tornAt(srcLines, k, true)), ...tornAt(srcLines, ins.line)];
+    if (torn.length) ins.torn = torn;
+    delete ins.headLines;
     // «1» / «7. У статті 7 :» — на місці маленької цифри лишився проміжок перед двокрапкою (стаття 7¹): bareSupNote.
     const nums = new Set((ins.target || []).map((s) => String(s.num)));
     for (let k = ins.line - 1; ins.supDigitsAbove?.length && k > 0 && k > ins.line - 400; k--) {
@@ -3902,6 +3907,79 @@ function supNote(doc, ins, { digitsOnly = false } = {}) {
     notes.push(`такий елемент є, якщо номер — ${lost.label}: можливо, у тексті загубилася маленька цифра номера${tornNote(lost.byDigits)}; перевірте номер за оригіналом документа${lost.rest ? `. З іншою маленькою цифрою він є ще тут: ${lost.rest}` : ''}`);
   }
   return notes.length ? [...new Set(notes)].join('; ') : null;
+}
+
+/** Номери в рядку проєкту — поза лапками й без номера самої зміни («1 2) у пункті 5 …» → 5); «5-1», «5¹», «5.1» — не 5. */
+const lineNums = (s) => new Set([...s.replace(/^\s*(?:\d{1,2}\s+)*\d+[.)]\s/u, ' ').matchAll(/(?<![\d.¹²³⁴⁵⁶⁷⁸⁹⁰]|\d[-–])\d+(?![\d¹²³⁴⁵⁶⁷⁸⁹⁰]|[-–]\d|\.\d)/gu)].map((m) => m[0]));
+const TEXT_LEAD = /^\s*(?:\d{1,2}\s+)*[«"“„]\s*(?:Стаття\s+|§\s*)?(\d+)(\s+)?(?=[.)])/iu;
+/**
+ * Сліди маленької цифри, загубленої в PDF, біля зміни чи її заголовка (рядок from): цифри окремим рядком вище або на початку рядка (digits), номери,
+ * біля яких вони стоять (nums), і номери з проміжком на місці цифри — «пункт 5 .», «У статті 7 :», «“5 . Запис …» (gaps). Рядки зміни — до лапки, з
+ * якої починається новий текст; рядок, що починається з нового тексту («1 “5 . Запис …»), — окремо (lead): його цифра належить номерові цього тексту.
+ */
+function tornAt(srcLines, from, head = false) {
+  const digits = [];
+  const nums = new Set();
+  const gaps = new Set();
+  const out = [{ digits, nums, gaps }];
+  for (let k = from; k <= srcLines.length && k < from + (head ? 1 : 6); k++) {
+    const line = String(srcLines[k - 1] ?? '');
+    if (k > from && !line.trim()) break;
+    const lead = line.match(TEXT_LEAD);
+    if (lead) {
+      out.push({ digits: tornList(srcLines, k), nums: new Set([lead[1]]), gaps: new Set(lead[2] ? [lead[1]] : []), lead: true });
+      break;
+    }
+    digits.push(...tornList(srcLines, k));
+    const at = line.search(/[«"“„]/u);
+    const own = at < 0 ? line : line.slice(0, at);
+    lineNums(own).forEach((n) => nums.add(n));
+    for (const m of own.matchAll(/\p{L}\s+(\d+)\s+(?=[.:;,)](?:\s|$))/gu)) gaps.add(m[1]);
+    const inner = at >= 0 && line.slice(at).match(TEXT_LEAD);
+    if (inner?.[2] && /:\s*$/u.test(own)) out.push({ digits: [], nums: new Set([inner[1]]), gaps: new Set([inner[1]]), lead: true });
+    if (at >= 0 || /[.;]\s*$/u.test(line)) break;
+  }
+  return out.filter((x) => x.digits.length || x.gaps.size);
+}
+
+/**
+ * Елемент знайдено, але біля його номера — сліди загубленої маленької цифри, і в акті є й елемент із нею («1» / «пункт 5 викласти …», «1 ст. 100),
+ * виключивши пункт 5 .», а в акті — пункти 5 і 5¹): котрий із них змінюють, з тексту не видно. Що перевірити, або null (#289).
+ * Зміну слів, яких в елементі з маленькою цифрою немає, лишаємо: вона виконується лише тут.
+ */
+function tornNumNote(doc, ins, draft, renumber) {
+  for (const [i, target] of [ins.target, ...(ins.targets || []), ins.insert?.after].entries()) {
+    const steps = (target || []).filter((s) => !['heading', 'sentence'].includes(s.type));
+    if (!steps.length || SPECIAL.has(steps[0].type)) continue;
+    // Після перенумерації в проєкті: номер у тексті змін — projectTarget, а шукаємо чинний.
+    const saidNum = (s) => String((i === 0 && ins.projectTarget?.[target.indexOf(s)]?.num) ?? s.num);
+    for (const { digits: all, nums, gaps, lead } of ins.torn || []) {
+      if (lead && ins.insert) continue; // це номер нового елемента
+      // «1 доповнити пунктом 5 …» — цифру вже прочитано як частину номера нового пункту 5¹: для елемента, який доповнюють, вона нічого не каже.
+      const digits = [...all];
+      for (const n of ins.insert?.nums || []) {
+        const [, base, sup] = String(n).match(/^(\d+)-(\d+)$/) || [];
+        const k = base && nums.has(base) ? digits.indexOf(sup) : -1;
+        if (k >= 0) digits.splice(k, 1);
+      }
+      if (all.length && !digits.length) continue;
+      const near = steps.filter((s) => /^\d+$/.test(String(s.num)) && (digits.length ? nums : gaps).has(saidNum(s)));
+      const { ref } = near.length ? refFor(doc, ins, steps) : {};
+      const lost = ref ? lostSup(doc, ref, { digits }) : null;
+      if (!lost || (digits.length && !lost.byDigits.length)) continue;
+      const own = (c) => near.find((s) => s.type === c.type && String(c.num).startsWith(`${s.num}-`));
+      const hits = lost.hits.filter((h) => h.changed.length === 1 && own(h.changed[0])).filter((h) => {
+        if (!WORD_OPS.has(ins.op) || i) return true;
+        const from = own(h.changed[0]);
+        const r = applyInstruction(doc, { ...ins, target: target.map((s) => (s === from ? { ...s, num: h.changed[0].num } : s)) }, { draft: forkDraft(draft), renumber });
+        return !['no_words', 'no_element'].includes(r.status);
+      });
+      if (!hits.length) continue;
+      const from = own(hits[0].changed[0]);
+      return `перевірте номер: в акті є й ${supVariantsLabel(hits)}, не лише ${nameOf(from.type, from.num)}, а в тексті могла загубитися маленька цифра номера${tornNote(lost.byDigits) || ' (на її місці — проміжок)'}`;
+    }
+  }
+  return null;
 }
 
 /**
@@ -6283,7 +6361,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер» — нижче, разом з
     // іншими причинами, чому «немає» не доведено.
     const lostNote = r.status === 'no_element' ? supNote(doc, ins) : null;
-    const bareNote = ['ok', 'check_element'].includes(r.status) ? bareSupNote(doc, ins) || supDoubt || pageNumberNote(doc, ins) : null;
+    const bareNote = ['ok', 'check_element'].includes(r.status) ? bareSupNote(doc, ins) || supDoubt || pageNumberNote(doc, ins) || tornNumNote(doc, ins, work, renumber) : null;
     // «Перевірте, чи це той елемент» лишається: там людина бачить обидва тексти.
     if (bareNote) r = r.status === 'ok' ? result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), bareNote] }) : { ...r, problems: [...(r.problems || []), bareNote] };
     // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
