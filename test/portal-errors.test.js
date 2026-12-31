@@ -23,7 +23,7 @@ import { runInBackground, runWithKey } from '../src/request-context.js';
 import { USAGE_LOG_FILE, UsageLog, buildReport, parseAccessLog, usageText } from '../src/usage-report.js';
 import { addKey } from '../src/keys.js';
 import { LINKS_CSV, startFakeRada } from './fake-rada.js';
-import { startHttp, waitFor } from './http-server.js';
+import { logLines, logged, startHttp, waitFor } from './http-server.js';
 
 const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
 const CARD = '/laws/card/1315-18.json';
@@ -567,16 +567,15 @@ test('HTTP: у журналі — код помилки порталу, без �
   try {
     const mcp = new Client({ name: 't', version: '1.0.0' });
     await mcp.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${k.key}`)));
-    const get = (args) => mcp.callTool({ name: 'get_act_text', arguments: args });
+    const isCall = (l) => l.tool === 'get_act_text';
+    const get = (args) => logged(r, isCall, () => mcp.callTool({ name: 'get_act_text', arguments: args }));
     fake.state.fail = { [TEXT]: [500, 500, 503] };
     assert.equal((await get({ nreg: '1315-18', find: 'таємний запит' })).isError, true);
     assert.notEqual((await get({ nreg: '1315-18', find: 'таємний запит' })).isError, true, 'повтор після 503 вдався');
     await get({ nreg: '1315-18' }); // з кешу
     await get({ nreg: 'no-such' }); // 404 — не відмова порталу
     await mcp.close();
-    const calls = () => r.out.stdout.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.tool === 'get_act_text');
-    await waitFor(() => calls().length === 4, 'чотири виклики в журналі');
-    assert.deepEqual(calls().map((l) => [l.result, l.portalErrors ?? null]), [['error', { 500: 2 }], ['ok', { 503: 1 }], ['ok', null], ['error', null]]);
+    assert.deepEqual(logLines(r).filter(isCall).map((l) => [l.result, l.portalErrors ?? null]), [['error', { 500: 2 }], ['ok', { 503: 1 }], ['ok', null], ['error', null]]);
     for (const secret of ['1315', 'стандартизац', 'таємний', 'ed2025', 'laws/', 'no-such', k.key]) assert.ok(!r.out.stdout.includes(secret), `у журналі є «${secret}»`);
 
     const log = path.join(dir, 'access.log');

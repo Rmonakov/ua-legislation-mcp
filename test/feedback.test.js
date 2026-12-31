@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { startFakeRada } from './fake-rada.js';
-import { startHttp as startHttpServer, waitFor } from './http-server.js';
+import { logLines, startHttp as startHttpServer, waitFor } from './http-server.js';
 import { addKey } from '../src/keys.js';
 import { COMMENT_MAX, feedbackRecord, readFeedback, sanitizeComment, writeFeedback } from '../src/feedback.js';
 import { statsOf } from '../src/usage-stats.js';
@@ -279,8 +279,10 @@ test('HTTP: відгук записується з номером ключа; ж
     assert.equal(readFeedback(feedbackFile).length, 1);
     await client.close();
 
-    await waitFor(() => r.out.stdout.includes('"tool":"send_feedback"'), 'send_feedback у журналі');
-    const log = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    // Рядок сервер пише після відповіді, тож порядок рядків не гарантовано: чекаємо на всі, про які йдеться нижче.
+    const kinds = () => logLines(r).map((l) => l.tool || l.method).filter((k) => ['initialize', 'check_references', 'send_feedback'].includes(k));
+    await waitFor(() => kinds().length === 4, 'підключення, перевірка й два відгуки в журналі');
+    const log = logLines(r);
     const init = log.find((l) => l.method === 'initialize');
     assert.equal(init.client, 'test-feedback');
     const crLine = log.find((l) => l.tool === 'check_references');
@@ -476,8 +478,9 @@ test('HTTP: журнал зберігається у файл поруч із к
   };
   await session({});
   assert.equal(fs.existsSync(file), false, 'типово файлу немає');
-  const first = await session({ RADA_ACCESS_LOG_SAVE: 'on' });
-  const human = () => linesOf(file).filter((l) => 'result' in l);
+  const human = () => (fs.existsSync(file) ? linesOf(file).filter((l) => 'result' in l) : []);
+  // Рядок іде спершу в stdout, тоді у файл: чекаємо на обидва, бо сервер далі зупиняють.
+  const first = await session({ RADA_ACCESS_LOG_SAVE: 'on' }, (out) => human().some((l) => l.tool === 'get_act_card') && human().length === logLines({ out }).length);
   assert.deepEqual(human(), first.stdout.trim().split('\n').map((l) => JSON.parse(l)), 'у файлі ті самі рядки, що в stdout');
   const n = human().length;
   // Журнал у stdout вимкнено — файл пишеться й далі.
@@ -503,7 +506,7 @@ test('HTTP: файл журналу недоступний — людина от
     assert.ok(!(await c.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } })).isError);
     await c.close();
     await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"'), 'виклик у журналі');
-    assert.match(r.out.stderr, /журнал звернень не записано/i);
+    await waitFor(() => /журнал звернень не записано/i.test(r.out.stderr), 'причина в журналі сервера');
   } finally {
     await r.stop();
   }

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { applyAll, parseInstructions, sentenceSpans } from '../src/amendments.js';
 import { parseStructure } from '../src/structure.js';
+import { withinCpu } from './clock.js';
 
 const parsed = (text) => parseInstructions(text, { missed: true }).instructions;
 const brief = (r) => ({ status: r.status, ref: r.ref ?? r.targetRef, raw: r.raw, reason: r.reason, problems: r.problems, newText: r.newText });
@@ -30,7 +31,6 @@ const statuses = (rs) => rs.map((x) => x.status);
 // ─── Зміна одним реченням: «Внести зміну до …, виклавши / доповнивши / замінивши / виключивши …» ───
 
 /** Час процесора, а не годинника: інші тести поруч і зайнятий комп'ютер його майже не міняють. */
-const cpuMs = (from) => { const { user, system } = process.cpuUsage(from); return Math.round((user + system) / 1000); };
 
 test('«Внести зміну до Порядку …, доповнивши його пунктом 5 …» — новий пункт документа', () => {
   const rs = hives(`Внести зміну до ${DOC}, доповнивши його пунктом 5 такого змісту:`, '«5. Облік ведуть українською мовою.».');
@@ -679,9 +679,7 @@ test('довга таблиця без крапок і тисячі рядків
     ['1) пункт 2 виключити;', ...rows((k) => `пункт ${k} Порядку обліку вигаданих вуликів Високий Середній`)],
     ['1) пункт 2 викласти в такій редакції:', '«2. Вигаданий «вулик:', ...rows((k) => `пункт ${k} порядку обліку вуликів у «Реєстрі» забезпечити;`)],
   ]) {
-    const from = process.cpuUsage();
-    all([`1. Внести до ${OF_ACT} такі зміни:`, ...lines]);
-    assert.ok(cpuMs(from) < 5000, `${lines[1]}: ${cpuMs(from)} мс`);
+    withinCpu(5000, () => all([`1. Внести до ${OF_ACT} такі зміни:`, ...lines]), lines[1]);
   }
 });
 
@@ -837,9 +835,7 @@ test('рядок нового тексту закінчується назвою
 
 test('тисячі змін без закривних лапок розбираємо швидко', () => {
   const body = Array.from({ length: 2500 }, (_, i) => `${i + 1}) пункт ${i + 1} викласти в такій редакції:\n«${i + 1}. Текст.`).join('\n');
-  const t = process.cpuUsage();
-  parsed(`${IN_DOC}\n${body}`);
-  assert.ok(cpuMs(t) < 5000, `${cpuMs(t)} мс`);
+  withinCpu(5000, () => parsed(`${IN_DOC}\n${body}`));
 });
 
 test('«1» окремим рядком над «2. У статті 5 :» і стаття 5¹ в акті є — «перевірте номер», а не зміна статті 5', () => {

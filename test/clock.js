@@ -55,3 +55,27 @@ export function cpuMs(fn) {
   const { user, system } = process.cpuUsage(from);
   return Math.round((user + system) / 1000);
 }
+
+/** Стала робота з рядками: на вільному комп'ютері — близько 160 мс процесора. */
+const yardstick = () => {
+  let n = 0;
+  for (let i = 0; i < 100_000; i++) n += `пункт ${i} статті ${i % 97}`.replace(/\d+/gu, (d) => `«${d}»`).split(' ').length;
+  return n;
+};
+const slowness = () => Math.max(1, cpuMs(yardstick) / 160);
+
+/**
+ * fn вкладається в limit мс часу процесора. Під навантаженням повільнішає й сам процесор (спільні ядра, нижча частота), тож межа росте разом із
+ * часом сталої роботи, виміряної до й після; на вільному комп'ютері вона рівно limit. Справжнє сповільнення не вкладеться й утретє.
+ */
+export function withinCpu(limit, fn, what = 'розбір') {
+  const tries = [];
+  for (let k = 0; k < 3; k++) {
+    const before = slowness();
+    const ms = cpuMs(fn);
+    const max = Math.round(limit * Math.max(before, slowness()));
+    if (ms < max) return;
+    tries.push(`${ms} мс процесора за межі ${max}`);
+  }
+  throw new Error(`${what}: ${tries.join('; ')}`);
+}

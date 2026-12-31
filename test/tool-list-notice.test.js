@@ -11,7 +11,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { startFakeRada } from './fake-rada.js';
-import { startHttp, waitFor } from './http-server.js';
+import { logLines, logged, startHttp, waitFor } from './http-server.js';
 import { addKey, setKeyReport, sha256Hex } from '../src/keys.js';
 import { VERSION } from '../src/config.js';
 import { createMcpServer } from '../src/server.js';
@@ -41,6 +41,8 @@ after(async () => {
 });
 
 const newDir = () => fs.mkdtempSync(path.join(tmp, 'd-'));
+/** Запущені сервери з журналом звернень: адреса → сервер. */
+const servers = new Map();
 
 /** Тека сервера, його ключі й методики. start() — запуск (і перезапуск) із тими самими файлами. */
 function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
@@ -73,7 +75,11 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
     keys: keys.map((label) => addKey(keysFile, label).key),
     stateFile: path.join(cache, TOOL_LIST_FILE),
     state: () => JSON.parse(fs.readFileSync(path.join(cache, TOOL_LIST_FILE), 'utf8')),
-    start: () => startHttp({ env }),
+    start: async () => {
+      const r = await startHttp({ env });
+      if (keys.length && env.RADA_ACCESS_LOG !== 'off') servers.set(r.base, r);
+      return r;
+    },
     later: (ms) => fs.writeFileSync(clock, String(Number(fs.readFileSync(clock, 'utf8')) + ms)),
     /** Змінює перелік: нова тема в get_guide і рядок в інструкції. */
     addGuide: (topic, description = 'Вигадана методика') => {
@@ -87,9 +93,16 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
 async function connect(url, name, { list = false } = {}) {
   const c = new Client({ name, version: '1.0.0' });
   await c.connect(new StreamableHTTPClientTransport(new URL(url)));
-  if (list) await c.listTools();
+  if (list) await takeList(c, url);
   return c;
 }
+
+/** Виконує запит і чекає, доки сервер про нього запише. Журналу в сервера немає — чекати нема на що. */
+const settled = (url, own, fn) => {
+  const r = servers.get(new URL(url).origin);
+  return r ? logged(r, own, fn) : fn();
+};
+const takeList = (c, url) => settled(url, (l) => l.method === 'tools/list', () => c.listTools());
 
 const noticesOf = (r) => r.content.map((c) => c.text).filter((t) => t.includes('переліку його інструментів'));
 
@@ -97,7 +110,7 @@ const noticesOf = (r) => r.content.map((c) => c.text).filter((t) => t.includes('
 async function ask(url, name, { list = false, tool = 'service_status', args = {} } = {}) {
   const c = await connect(url, name, { list });
   try {
-    const found = noticesOf(await c.callTool({ name: tool, arguments: args }));
+    const found = noticesOf(await settled(url, (l) => l.tool === tool, () => c.callTool({ name: tool, arguments: args })));
     assert.ok(found.length <= 1, 'не більше одного рядка у відповіді');
     return found[0] ?? null;
   } finally {
@@ -321,7 +334,7 @@ test('HTTP: перелік змінився — рядок раз на день,
     await refresh(url, CHATGPT);
     assert.equal(await ask(url, CHATGPT), null, 'перелік оновлено');
 
-    const lines = () => r.out.stdout.trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.tool);
+    const lines = () => logLines(r).filter((l) => l.tool);
     // Журнал і стан сервер дописує одразу після відповіді — за мить після того, як її отримав асистент.
     await waitFor(() => lines().length === 5, 'п’ять викликів у журналі');
     assert.deepEqual(lines().map((l) => l.reminded), [undefined, true, undefined, true, undefined]);
@@ -365,12 +378,12 @@ test('HTTP: змінилася лише інструкція — теж нага
   const url = `${r.base}/mcp/${s.keys[0]}`;
   try {
     const a = await connect(url, CHATGPT);
-    const before = [JSON.stringify((await a.listTools()).tools), a.getInstructions()];
+    const before = [JSON.stringify((await takeList(a, url)).tools), a.getInstructions()];
     await a.close();
     s.addGuide('forma', 'Зовсім інший опис');
     s.later(10 * MIN);
     const third = await connect(url, 'cursor'); // інший асистент: перелік ChatGPT від цього не оновлюється
-    assert.equal(JSON.stringify((await third.listTools()).tools), before[0], 'перелік той самий');
+    assert.equal(JSON.stringify((await takeList(third, url)).tools), before[0], 'перелік той самий');
     assert.notEqual(third.getInstructions(), before[1]);
     await third.close();
     s.later(10 * MIN);
@@ -583,7 +596,7 @@ test('HTTP: файл стану недоступний чи пошкоджени
       assert.ok(!(await c.callTool({ name: 'service_status', arguments: {} })).isError);
       await c.close();
       assert.equal(await ask(url, CHATGPT), null);
-      assert.match(r.out.stderr, reason);
+      await waitFor(() => reason.test(r.out.stderr), 'причина в журналі сервера');
       assert.ok(!r.out.stderr.includes(s.keys[0]));
     } finally {
       await r.stop();

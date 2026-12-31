@@ -11,7 +11,7 @@ import { checkProject, projectView } from '../src/check-project.js';
 import { checkReferences, reportText, reportView } from '../src/check-references.js';
 import { findReferences } from '../src/references.js';
 import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
-import { cpuMs } from './clock.js';
+import { withinCpu } from './clock.js';
 
 const CODES = [{ nreg: '9001-17', title: 'Лісовий мостовий кодекс України', status: 5 }];
 const CODE = 'Лісового мостового кодексу України';
@@ -110,8 +110,7 @@ test('пробіл перед крапкою номера (так ріже PDF) 
 });
 
 test('довгий ряд маленьких цифр не зупиняє сервер', () => {
-  const ms = cpuMs(() => refs(`Відповідно до пункту 1.1${'¹'.repeat(60)}я та пункту 1${'¹'.repeat(60)}я статті 42 ${CODE} діє інше.`));
-  assert.ok(ms < 2000, `${ms} мс`);
+  withinCpu(2000, () => refs(`Відповідно до пункту 1.1${'¹'.repeat(60)}я та пункту 1${'¹'.repeat(60)}я статті 42 ${CODE} діє інше.`));
 });
 
 test('«ч. ІІ ст. 43» — частина 2; «п. ІІ» — не перевірено, а не «немає»', () => {
@@ -619,10 +618,9 @@ test('десяткове число через кому в назві докум
 });
 
 test('довге слово з цифр і ком не зупиняє сервер', () => {
-  const ms = cpuMs(() => {
+  withinCpu(2000, () => {
     for (const word of [`п.${'1,'.repeat(20000)}я`, `п.${'1'.repeat(20000)}я`, 'п.1'.repeat(20000)]) refs(`Відповідно до ${word} статті 42 ${CODE} діє інше.`);
   });
-  assert.ok(ms < 2000, `${ms} мс`);
 });
 
 test('розбір змін читає записане без пробілів, як раніше', () => {
