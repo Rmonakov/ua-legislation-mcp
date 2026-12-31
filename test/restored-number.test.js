@@ -1,5 +1,5 @@
 // Маленьку цифру нового номера сервер відновив з окремої цифри (#291): «1» / «1 «17 . Копію …» — новий пункт 17¹. Номер названо в усіх звітах,
-// біля нього — застереження звірити з оригіналом. Без мережі; усі акти вигадані.
+// біля нього — застереження звірити з оригіналом; «Розділ XVIII уже є» з окремою «3» поруч — «перевірте номер». Без мережі; усі акти вигадані.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -118,4 +118,19 @@ test('усі інструменти називають той самий ном�
   assert.deepEqual(torn.table.blocks, whole.table.blocks);
   assert.deepEqual(torn.table.blocks[0].rows[0].right, ['**17¹. Копію витягу видають безоплатно.**']);
   assert.equal(torn.effects, whole.effects);
+});
+
+test('«розділ XVIII уже є», а поруч окрема «3»: «перевірте — можливо, розділ XVIII³»; без цифри поруч помилка лишається', () => {
+  const add = (num, word = 'розділом', title = 'Розділ') => [`1) доповнити Закон ${word} ${num} такого змісту:`, `«${title} ${num} . СПІВПРАЦЯ`, 'Стаття 30. Співпраця', '1. Рада співпрацює.»;'];
+  for (const lines of [['3', ...add('XVIII')], add('XVIII').map((x, k) => (k === 1 ? `3 ${x}` : x)), ['3', ...add('XVIII')].map((x, k) => (k === 2 ? `3 ${x}` : x))]) {
+    const [r] = run(LAW, ...lines);
+    assert.equal(r.status, 'unrecognized', show(r));
+    assert.match(said(r), /окрема цифра «3» — можливо, це розділ XVIII³,/u);
+  }
+  const [chapter] = run(LAW, ...['1', ...add('IX', 'главою', 'Глава')]);
+  assert.equal(chapter.status, 'unrecognized', show(chapter));
+  assert.match(said(chapter), /можливо, це глава IX¹,/u);
+  const [bare] = run(LAW, ...add('XVIII'));
+  assert.equal(bare.status, 'numbering', show(bare));
+  assert.match(said(bare), /^розділ XVIII уже є/u);
 });

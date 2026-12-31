@@ -2303,7 +2303,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           pending.insert.supRestored = [...(pending.insert.supRestored || []), pending.insert.nums[k]];
         }
       }
-      // Цифру запам'ятовуємо (#291): «пунктами 4¹ і 4²» + «1 «4 . …» — номер тексту доповнює wholeNumText.
+      // Цифру запам'ятовуємо (#291): «пунктами 4¹ і 4²» + «1 «4 . …» — номер тексту доповнює wholeNumText; «3 “Розділ XVIII . …» — мабуть, розділ XVIII³ (applyInsert).
       if (pending.op === 'insert_element' && digits.length === 1) pending.insert.supNear = digits[0];
     }
     // Текст нового змісту окремим рядком (або кількома): «…» після «викласти в такій редакції:».
@@ -5517,9 +5517,11 @@ function applyInsert(doc, ins, draft, renumber = null) {
     return result(ins, fits ? 'unrecognized' : 'numbering', { ...base, problems: [...problems, unsureText(doubt || doubts[0])] });
   }
   // «Доповнити пунктом 2», а поруч у тексті — відірвана в PDF цифра «1»: мабуть, це пункт 2¹ (#272). Цифру перед самою зміною вже враховано (supNums).
-  const torn = nums.length === 1 && !ins.insert.supNums && !ins.pageNumbers?.length && plainInt(nums[0]) != null && has(nums[0]) ? (ins.supDigits || []).find((d) => /^\d$/.test(d) && !has(`${nums[0]}-${d}`)) : null;
+  // Так само «розділ XVIII уже є», коли це розділ XVIII³ (#291): римських номерів із цифрою сервер у тексті акта не виділяє, тож лише «перевірте номер».
+  const roman = /^[IVXLC]+$/u.test(nums[0]);
+  const torn = nums.length === 1 && !ins.insert.supNums && !ins.pageNumbers?.length && (plainInt(nums[0]) != null || roman) && has(nums[0]) ? [roman && ins.insert.supNear, ...(ins.supDigits || [])].find((d) => /^\d$/.test(d || '') && !has(`${nums[0]}-${d}`)) : null;
   if (torn) {
-    return result(ins, 'unrecognized', { ...base, problems: [...problems, `але поруч у тексті змін є окрема цифра «${torn}» — можливо, це ${nameOf(type, `${nums[0]}-${torn}`)}, маленьку цифру якого відірвано під час копіювання з PDF; перевірте за текстом проєкту`] });
+    return result(ins, 'unrecognized', { ...base, problems: [...problems, `але поруч у тексті змін є окрема цифра «${torn}» — можливо, це ${nameOf(type, nums[0])}${SUP_OF(torn)}, маленьку цифру якого відірвано під час копіювання з PDF; перевірте за текстом проєкту`] });
   }
   if (problems.length && !ins.target?.length) {
     // Елемента не названо зовсім («після підпункту 3 доповнити підпунктом 3¹»): у документі загалом такого немає, але це загублений пункт чи стаття,
