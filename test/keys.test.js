@@ -43,7 +43,7 @@ function runCli(args, extraEnv) {
     let stderr = '';
     p.stdout.on('data', (d) => (stdout += d));
     p.stderr.on('data', (d) => (stderr += d));
-    p.on('exit', (code) => resolve({ code, stdout, stderr }));
+    p.on('close', (code) => resolve({ code, stdout, stderr })); // не 'exit': тоді вивід ще не дочитано
   });
 }
 

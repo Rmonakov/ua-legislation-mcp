@@ -77,6 +77,7 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
     state: () => JSON.parse(fs.readFileSync(path.join(cache, TOOL_LIST_FILE), 'utf8')),
     start: async () => {
       const r = await startHttp({ env });
+      servers.delete(r.base); // порт міг лишитися від зупиненого сервера
       if (keys.length && env.RADA_ACCESS_LOG !== 'off') servers.set(r.base, r);
       return r;
     },

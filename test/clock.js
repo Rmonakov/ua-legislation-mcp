@@ -48,7 +48,7 @@ export async function askedToWait(fn) {
   return ms;
 }
 
-/** Скільки мілісекунд працював процесор, поки йшла fn: інші програми поруч цього майже не міняють. */
+/** Скільки мілісекунд працював процесор, поки йшла fn. Чекання черги до процесора сюди не входить, а його швидкість — входить (див. withinCpu). */
 export function cpuMs(fn) {
   const from = process.cpuUsage();
   fn();

@@ -497,7 +497,7 @@ test('--check повідомляє про доступність порталу'
       let out = '';
       p.stdout.on('data', (d) => (out += d));
       p.stderr.on('data', (d) => (out += d));
-      p.on('exit', (code) => resolve({ code, out }));
+      p.on('close', (code) => resolve({ code, out })); // не 'exit': тоді вивід ще не дочитано
     });
   const okRun = await run(fake.url);
   assert.equal(okRun.code, 0, okRun.out);

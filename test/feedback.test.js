@@ -45,7 +45,7 @@ function runCli(args, { input = null, extraEnv = {} } = {}) {
     let stderr = '';
     p.stdout.on('data', (d) => (stdout += d));
     p.stderr.on('data', (d) => (stderr += d));
-    p.on('exit', (code) => resolve({ code, stdout, stderr }));
+    p.on('close', (code) => resolve({ code, stdout, stderr })); // не 'exit': тоді вивід ще не дочитано
     if (input !== null) p.stdin.end(input);
     else p.stdin.end();
   });
