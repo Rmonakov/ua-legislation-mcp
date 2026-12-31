@@ -5,9 +5,9 @@ import path from 'node:path';
 
 const RealDate = Date;
 
-/** Зупиняє годинник цього процесу на часі at («2026-12-28T12:00:00+02:00»). Далі його рухає лише сам тест: Date.now = () => …, і new Date() — теж. */
+/** Зупиняє годинник цього процесу на часі at («2026-12-28T12:00:00+02:00» або мілісекунди). Далі його рухає лише сам тест: Date.now = () => …, і new Date() — теж. */
 export function stopClock(at) {
-  const now = RealDate.parse(at);
+  const now = typeof at === 'number' ? at : RealDate.parse(at);
   globalThis.Date = class extends RealDate {
     constructor(...a) {
       super(...(a.length ? a : [globalThis.Date.now()]));
