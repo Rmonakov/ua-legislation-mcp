@@ -3937,7 +3937,7 @@ function cutAtQuote(ins, srcLines) {
   if (!tail || at < 0) return false;
   let k = 0; // місце в тексті з пробілами, де закінчилися ці знаки
   for (let left = at + tail.length; left > 0; k++) if (!SKIP.test(text[k])) left--;
-  return /^\s*"[^\s".,:;)!?…]/u.test(text.slice(k, k + 40));
+  return /^[\s\u00ad‐-]*"[^\s".,:;)!?…]/u.test(text.slice(k, k + 40));
 }
 
 const TEXT_LEAD = /^\s*(?:\d{1,2}\s+)*[«"“„]\s*(?:Стаття\s+|§\s*)?(\d+)(\s+)?(?=[.)])/iu;
