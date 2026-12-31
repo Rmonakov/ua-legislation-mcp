@@ -394,8 +394,9 @@ test('рядки між пунктами «4)» і «5)» — абзаци пу�
     '2. Реєстр відкритий.'].join('\n'));
   const rs = applyAll(reg, parsed([KMU_HEAD, '1) абзаци другий – четвертий пункту 1 викласти в такій редакції: «До заходів належать:', '1) перевірка;', '2) інші заходи.»;'].join('\n')), { edition: '20200101' });
   const a = rs[rs.length - 1];
-  assert.equal(a.status, 'check_element', show(rs));
-  assert.equal(a.edit, null);
+  // Текст один на три абзаци, тож готового нового тексту немає (#289), а пояснення про лічбу абзаців лишається.
+  assert.equal(a.status, 'unrecognized', show(rs));
+  assert.ok(!a.edit && !a.newText, show(rs));
   assert.match(a.problems.join(' '), /абзаців без рядків пунктів — 2; .*абзац 4 — це «2\) виправлення помилок;», і зміна виконується; перевірте/);
 });
 

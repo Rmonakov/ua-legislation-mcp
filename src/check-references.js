@@ -8,7 +8,7 @@ import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { KIND_LABEL, MAX_REFS, findReferences, stems } from './references.js';
 import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
-import { descendantsOfType, dottedUnread, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle, rangeRefs } from './structure.js';
+import { descendantsOfType, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle, rangeRefs, unreadRow } from './structure.js';
 
 /** Коди видів документів (довідник typ порталу; перевірено на справжньому typ.txt 24.11.2026). */
 export const KIND_TYPES = {
@@ -543,7 +543,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
             }
             const unclear = !loc.found && !loc.unverifiable && !loc.ambiguous ? unclearRef(doc, row, ref, loc, rows) : null;
             if (unclear) return { ref, found: false, unverifiable: true, ...unclear };
-            const unread = loc.found ? null : dottedUnread(doc, ref, { title });
+            // «Немає», а рядок із цим номером у тексті є: розбір його лише не виділив — «не вдалося прочитати».
+            const unread = loc.found ? null : unreadRow(doc, ref, { title });
             if (unread) return { ref, found: false, error: unread, unverifiable: true };
             return loc.found
               ? { ref, found: true, path: loc.path, eId: loc.eId, text: loc.text, ...(loc.cutTail && { cutTail: loc.cutTail.text }), suspended: suspensionOf(doc, loc.node), countNote: loc.countNote || null, count: loc.count || null, ...(loc.inDoc && { inDoc: loc.inDoc }), ...(fusedSup(ref, loc.node) && { fusedSup: fusedSup(ref, loc.node) }), ...(loc.bare && { bareArticle: loc.bare }) }

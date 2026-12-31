@@ -13,6 +13,7 @@ import { IndexStore } from '../src/index-store.js';
 import { LinksStore, groupRelations, parseLinks, parseVidnosh, relationsOf } from '../src/links.js';
 import { createMcpServer } from '../src/server.js';
 import { startFakeRada, LINKS_CSV } from './fake-rada.js';
+import { startClock, stopClock } from './clock.js';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
 const VIDNOSH = parseVidnosh(fixture('vidnosh.txt'));
@@ -174,6 +175,7 @@ test('get_act_links: групи з назвами vidnosh, реквізити, �
 });
 
 test('get_act_links: портал не віддав links.csv — відмова, а не порожній перелік', async () => {
+  stopClock('2026-12-28T12:00:00+02:00'); // наступна спроба — за пів години: перед північчю це вже «завтра о …»
   const saved = fake.state.linksCsv;
   const { cfg } = mk();
   const client = new RadaClient(cfg);
@@ -184,9 +186,10 @@ test('get_act_links: портал не віддав links.csv — відмова
   try {
     const r = await s.call({ nreg: '1315-18' });
     assert.equal(r.isError, true);
-    assert.match(r.text, /Не вдалося отримати офіційний набір зв'язків links\.csv \(Портал повернув помилку HTTP 500\. Сервер знову проситиме цей перелік не раніше \d\d:\d\d \(за Києвом\)\.\)/);
+    assert.match(r.text, /Не вдалося отримати офіційний набір зв'язків links\.csv \(Портал повернув помилку HTTP 500\. Сервер знову проситиме цей перелік не раніше 12:30 \(за Києвом\)\)\. Зв'язків не показано/);
     assert.match(r.text, /не робіть висновків про зміни акта без них/);
   } finally {
+    startClock();
     await s.close();
     fake.state.linksCsv = saved;
   }

@@ -5,8 +5,42 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const CLI = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.js');
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const CLI = path.join(HERE, '..', 'bin', 'cli.js');
+const KEEP_ALIVE = path.join(HERE, 'keep-alive.cjs');
 const STARTED = /HTTP-сервер запущено[\s\S]*Стан: http:\/\/127\.0\.0\.1:(\d+)\/health\r?\n/;
+
+/** Запобіжник для waitFor: стільки ж чекаємо й на запуск сервера. */
+const WAIT_MS = 180_000;
+
+/**
+ * Чекає на подію, а не на годинник: доки fn() не поверне щось істинне (рядок у журналі, запит до імітації порталу). Сервер — окремий процес,
+ * і скільки мине до події, залежить від того, чим зайнятий комп'ютер. Не дочекалися за три хвилини — помилка з назвою події.
+ */
+export async function waitFor(fn, what) {
+  const end = performance.now() + WAIT_MS;
+  for (;;) {
+    const got = fn();
+    if (got) return got;
+    if (performance.now() > end) throw new Error(`не дочекалися: ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/** Рядки журналу звернень, які сервер r уже написав у stdout. */
+export const logLines = (r) => r.out.stdout.split('\n').slice(0, -1).filter(Boolean).map((l) => JSON.parse(l));
+
+/**
+ * Виконує запит fn до сервера r і чекає, доки в журналі додасться рядок про нього (own — чий він). Журнал, і хто який перелік інструментів узяв,
+ * сервер записує вже після відповіді, тож без цього наступний запит чи перевірка може випередити запис.
+ */
+export async function logged(r, own, fn) {
+  const count = () => logLines(r).filter(own).length;
+  const before = count();
+  const got = await fn();
+  await waitFor(() => count() > before, 'рядок про запит у журналі');
+  return got;
+}
 
 /** Стільки чекаємо, доки сервер завершиться сам; далі — SIGKILL. Так само робить `docker stop`. */
 const STOP_MS = 10_000;
@@ -32,8 +66,8 @@ async function stopServer(child) {
  * stdout: 'pipe' (типово) чи 'ignore'. Повертає { port, base, out, stop }; out.stderr і out.stdout доповнюються й далі.
  * Зупиняти — лише `await stop()`: самого процесу не віддаємо, щоб тест не послав йому kill() і не пішов далі, не дочекавшись.
  */
-export async function startHttp({ args = [], env = process.env, stdout = 'pipe', timeoutMs = 60000 } = {}) {
-  const child = spawn(process.execPath, [CLI, '--http', '--port', '0', ...args], { env, stdio: ['ignore', stdout, 'pipe'] });
+export async function startHttp({ args = [], env = process.env, stdout = 'pipe', timeoutMs = WAIT_MS } = {}) {
+  const child = spawn(process.execPath, ['--require', KEEP_ALIVE, CLI, '--http', '--port', '0', ...args], { env, stdio: ['ignore', stdout, 'pipe'] });
   const out = { stdout: '', stderr: '' };
   if (child.stdout) child.stdout.on('data', (d) => (out.stdout += d));
   const port = await new Promise((resolve, reject) => {

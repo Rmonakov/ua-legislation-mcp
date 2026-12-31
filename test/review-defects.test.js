@@ -250,7 +250,8 @@ test('невідомий параметр інструмента — відмо�
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-step4p-'));
   let called = 0;
   const client = { cfg: { cacheDir: dir }, getText: async () => { called++; throw new Error('не мало викликатися'); }, getCard: async () => { called++; throw new Error('не мало викликатися'); } };
-  const server = createMcpServer({ client, index: new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 1 }) });
+  const journal = [];
+  const server = createMcpServer({ client, index: new IndexStore(null, { cacheDir: dir, indexMaxAgeMs: 1 }), onToolResult: (x) => journal.push(x), notice: async () => 'нагадування' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
   const mcp = new Client({ name: 'test', version: '1.0.0' });
@@ -261,6 +262,8 @@ test('невідомий параметр інструмента — відмо�
   assert.match(r.content[0].text, /Параметри: nreg, edition, article, element/);
   assert.match(r.content[0].text, /Редакцію задає edition/);
   assert.equal(called, 0);
+  assert.equal(r.content.length, 1, 'до відмови нагадування не додаємо');
+  assert.deepEqual(journal.map((x) => [x.tool, x.result]), [['get_act_text', 'error']], 'у журналі звернень — помилка');
   // Схема інструмента для клієнта — та сама (додаткові ключі не заборонено, як і раніше).
   const tool = (await mcp.listTools()).tools.find((x) => x.name === 'get_act_text');
   assert.deepEqual(tool.inputSchema.required, ['nreg']);

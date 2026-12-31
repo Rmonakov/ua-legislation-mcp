@@ -35,7 +35,8 @@ const TYPE_BY_PREFIX = Object.fromEntries(Object.entries(PREFIX).map(([t, p]) =>
 const isContainer = (t) => t in CONTAINER_RANK;
 
 const DOTTED_HEAD = /^\s*(\d+(?:[-‐-―]\d+)*(?:\.\d+(?:[-‐-―]\d+)*)+)(?!\d)/; // номер із крапкою на початку рядка, хай що далі: «1.1)», «2.1-»
-const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
+// Пробілу після крапки портал зрідка не ставить: «16.Сторінка набору даних …», «2.У разі …» (#289). «1.ІІ.2020» і «357.a.» — не номери пунктів.
+const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.(?:\s+|(?=["«“„(]?[А-ЯҐЄІЇ](?![ІІVXХ]*\.)[\p{L}'’ʼ\s]))/u;
 // Крапкова нумерація (Податковий кодекс, накази): «73.1.», «73.3.1.», «14.1.286.1.» — номер сам каже, де елемент.
 // Маленьку цифру портал пише злито («421.2.») або через дефіс («42-1.2.», «14.1.1-1.») — чи це не проміжок «5.3-5.5.», вирішує supFits.
 const DOTTED_RE = /^(\d+(?:[-‐-―]\d+)*(?:\.\d+(?:[-‐-―]\d+)*)+)\.?(?=\s|$)/;
@@ -752,6 +753,34 @@ function articleHasNumberedParts(lines, i) {
 }
 
 /**
+ * Назва затвердженого документа цілком (#175): рядки великими (big) і рядки після них (rest) — «ПОРЯДОК» / «ведення вигаданого реєстру» / «боржників».
+ * Рядок, що сам є реченням («Цей Порядок визначає …»), і підзаголовок («ЗАГАЛЬНІ ПОЛОЖЕННЯ», «Вступ») — уже не назва. Рядок з великої літери може бути й
+ * продовженням («суб'єктів» / «Національної системи», «Фонду …»), і підзаголовком чи шапкою таблиці («Основні терміни», «Найменування заходу»): за відмінком видно — у
+ * назві; ні — не в назві, а more — назва разом із ним: якщо проєкт назвав саме так, це той документ.
+ * Показуємо, як і раніше, heading; повна назва — щоб звірити її з названою в проєкті. next — рядок, з якого розбір уже почав текст документа.
+ */
+function fullTitle(big, rest, next = null) {
+  const sub = big.findIndex((t, i) => i > 0 && /^(?:ВСТУП|ПРЕАМБУЛА|ЗАГАЛЬН[ІА] (?:ПОЛОЖЕННЯ|ЧАСТИНА))\s*$/u.test(t.trim()));
+  if (sub > 0) return { title: big.slice(0, sub).join(' ') };
+  const out = [...big];
+  // Одне слово великими — як у heading: «Порядок ведення …».
+  const one = big.length === 1 && !/\s/u.test(big[0].trim());
+  if (big.length === 1) out[0] = big[0].charAt(0) + big[0].slice(1).toLowerCase();
+  for (const [i, t] of [...rest, ...(next ? [next] : [])].entries()) {
+    const s = t.trim();
+    if (isTitleLine(t) || /^(?:Цей|Ця|Ці|Це)\s/u.test(s)) break;
+    if (i === 0 && one) {
+      out.push(s);
+      continue;
+    }
+    if (/[.;:]$/u.test(s.replace(/\sрр?\.$/u, '')) || (i > 0 && s.length > 400)) break;
+    if (/^[\p{Ll}\d«“„"(–—-]/u.test(s) || /[-,«“„]$/u.test(out.at(-1).trim()) || /^(?:\p{Lu}\p{L}*(?:ої|ого|их|ому|ій|им|ими)|\p{Lu}\p{L}+[ую]|України|Міністерства|Агентства|Служби|Комісії|Інспекції|Адміністрації)(?!\p{L})/u.test(s)) out.push(s);
+    else return { title: out.join(' '), more: [...out, s].join(' ') };
+  }
+  return { title: out.join(' ') };
+}
+
+/**
  * Будує дерево структури тексту.
  * bareArticles — номери документів (0 — основний текст, k — k-й затверджений), де «N. …» верхнього рівня — статті без слова «Стаття» (bareDoc).
  * @returns {{root, attachments, lines}} root — основний текст; attachments — затверджені документи.
@@ -788,7 +817,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
   const bareHere = () => bareArticles?.has(scope === root ? 0 : doc.attachments.indexOf(scope) + 1) && !(scope === root && bareEnd);
   // Назва затвердженого документа з рядків шапки («ПОРЯДОК» + продовження). Шапка без тексту норми («ТИПОВИЙ ДОГОВІР» /
   // «{Текст Типового договору з додатками}») — документ подано на порталі окремим файлом: позначаємо noText.
-  const closeHeader = () => {
+  const closeHeader = (next = null) => {
     const ti = header.findIndex(isTitleLine);
     if (ti >= 0) {
       const comma = /,\s*$/u.test(header[ti]) ? ',' : '';
@@ -800,6 +829,11 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       // (pickByTitle); показуємо, як і раніше, heading, а як назву документа, вибраного серед кількох, — її (inDoc у locate).
       let k = ti + 1;
       while (k < header.length && k <= ti + 3 && isTitleLine(header[k])) k++;
+      let n = k;
+      while (n < header.length && n < ti + 10 && isTitleLine(header[n])) n++;
+      const whole = fullTitle(header.slice(ti, n), header.slice(n), next);
+      scope.fullTitle = whole.title;
+      if (whole.more) scope.titleMore = whole.more;
       if (k > ti + 1) scope.titleText = `${header.slice(ti, k).join(' ')}${header[k] && !isTitleLine(header[k]) ? ` ${header[k]}` : ''}`;
     }
     if (scope.annex != null) {
@@ -1425,13 +1459,15 @@ export function parseStructure(text, { bareArticles = null } = {}) {
     if (header) {
       // Рядок одразу після «ПОРЯДОК» — продовження назви («передачі, збереження …»), навіть якщо далі одразу «1. …».
       const afterWord = header.length && isTitleLine(header[header.length - 1]);
-      const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isTitleLine) && !afterWord);
+      // «ПОРЯДОК» / «ведення вигаданого реєстру» / «боржників» / «1. …»: рядок з малої літери після незакінченого рядка назви — її продовження (#175).
+      const goesOn = header.length > 1 && header.slice(0, -1).some(isTitleLine) && /^\p{Ll}/u.test(t) && !isTitleLine(header.at(-1)) && !ENDS_SENTENCE.test(header.at(-1)) && header.length - header.findIndex(isTitleLine) < 8;
+      const isStart = l.kind === 'article' || l.kind === 'section' || PARA_RE.test(t) || (!ENDS_SENTENCE.test(t) && PARA_RE.test(nextContent(lines, i)?.text.trim() || '') && !isUpperHeading(t) && header.some(isTitleLine) && !afterWord && !goesOn);
       if (!isStart) {
         header.push(t);
         headerLines.push(l);
         continue;
       }
-      closeHeader();
+      closeHeader(l.kind === 'text' && !PARA_RE.test(t) && /^\p{Lu}/u.test(t) ? t : null);
     }
 
     if (bareSeen && !bareEnd && scope === root && l.kind === 'text' && (BARE_END.test(t) || t.match(PARA_RE)?.[1] === '1')) {
@@ -1892,10 +1928,13 @@ export function sameNameAnyCase(a, b) {
 
 /** Єдиний затверджений документ (не додаток), назва якого збігається з названою повністю, крім відмінка; інакше — null. */
 export function pickByExactTitle(list, title) {
-  const hits = list.filter((a) => {
-    const name = a.annex == null ? a.titleText || a.heading || '' : '';
+  const by = (nameOf) => list.filter((a) => {
+    const name = a.annex == null ? nameOf(a) || '' : '';
     return name && (sameNameAnyCase(name, title) || sameNameAnyCase(name.replace(SUBTITLE_END, ''), title));
   });
+  // Спершу назва з усіх рядків: «Порядок ведення реєстру» і «Порядок ведення реєстру» / «боржників» — різні документи (#175).
+  const full = by((a) => a.fullTitle);
+  const hits = full.length ? full : by((a) => a.titleText || a.heading);
   return hits.length === 1 ? hits[0] : null;
 }
 
@@ -2897,15 +2936,66 @@ export function locate(doc, ref, { title = null } = {}) {
   return parsed.ok ? locateParsed(doc, parsed, title) : { found: false, error: parsed.error };
 }
 
+const unreadCache = new WeakMap();
+const UNREAD_TYPES = ['article', 'para', 'point', 'subpoint'];
+/** Рядки з номером («16. …», «16) …», «Стаття 16. …»), які розбір не зробив елементами: у незакритій примітці, у таблиці, у незвичному оформленні. */
+function unreadRows(doc) {
+  if (!unreadCache.has(doc)) {
+    const read = new Set(); // рядки елементів, а також приміток до статей: «4. …» у примітці — не частина статті
+    const walk = (node) => {
+      read.add(node.lineStart);
+      if (node.type === 'note') for (let n = node.lineStart; n <= node.lineEnd; n++) read.add(n);
+      node.children.forEach(walk);
+    };
+    [doc.root, ...doc.attachments].forEach(walk);
+    const rows = [];
+    for (const l of doc.lines) {
+      const m = !read.has(l.n) && !l.quoted && l.text.match(/^\s*(?:\{[^{}]*\}\s*)?(стаття\s*)?(\d+(?:\s*[-‐-―]\s*\d+)?)\s*([.)])(?!\d)/iu);
+      if (m) rows.push({ n: l.n, text: l.text, num: normalizeNum(m[2]), article: Boolean(m[1]), mark: m[3] });
+    }
+    unreadCache.set(doc, { rows, read });
+  }
+  return unreadCache.get(doc);
+}
+
+const unreadText = (step, row) => `${upFirst(stepLabel(step))}: не вдалося прочитати — у тексті є рядок «${snippetOf(row.text)}», але окремим елементом сервер його не виділив; перевірте за офіційним текстом.`;
+
 /**
- * «Пункт 1.1 статті 43», а в статті — «1.1) …» чи «1.1- …»: рядок із цим номером є, але елементом розбір його не виділив (нумерація незвична).
- * «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком. Елемент знайдено чи такого рядка немає — null. Для check_references.
+ * Те саме перед вставкою («доповнити пунктом 4», «пунктом 3¹»), коли місце at уже відоме, а елемента type num серед його елементів немає: рядок
+ * з цим номером там є — отже, елемент може вже бути. Повертає пояснення або null.
  */
-export function dottedUnread(doc, ref, { title = null } = {}) {
+export function unreadChild(doc, at, type, num) {
+  const { rows, read } = unreadRows(doc);
+  const want = normalizeNum(num);
+  const to = at.type === 'body' ? (doc.attachments[0]?.lineStart ?? Infinity) - 1 : at.lineEnd;
+  const here = (n) => n >= at.lineStart && n <= to;
+  const dotted = /\d\.\d/.test(want);
+  if (!dotted && !UNREAD_TYPES.includes(type)) return null; // «4) …» — не глава 4
+  const row = dotted
+    ? doc.lines.find((l) => here(l.n) && !l.quoted && !read.has(l.n) && normalizeNum(l.text.match(DOTTED_HEAD)?.[1] || '') === want)
+    : rows.find((x) => here(x.n) && x.num === want && x.article === (type === 'article') && (type !== 'para' || x.mark === '.'));
+  return row ? unreadText({ type, num }, row) : null;
+}
+
+/**
+ * Елемента не знайдено, а рядок із його номером у тому самому місці тексту є — розбір лише не виділив його («4. Витяг …» у незакритій примітці,
+ * «7.» окремою клітинкою таблиці, «1.1) …» у статті з крапковою нумерацією). «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком.
+ * Елемент знайдено, місце неоднозначне чи такого рядка немає — null.
+ */
+export function unreadRow(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
-  const r = parsed.ok && parsed.steps.some((x) => /\d\.\d/.test(x.num)) ? locateParsed(doc, parsed, title) : null;
-  if (!r || r.found || r.ambiguous || r.unverifiable || !r.at || !/\d\.\d/.test(r.want?.num || '')) return null;
+  const r = parsed.ok ? locateParsed(doc, parsed, title) : null;
+  if (!r || r.found || r.ambiguous || r.unverifiable || !r.at || !/^\d/.test(r.want?.num || '')) return null;
   const want = normalizeNum(r.want.num);
+  if (!/\d\.\d/.test(r.want.num)) {
+    if (!UNREAD_TYPES.includes(r.want.type)) return null;
+    // Основний текст: до першого затвердженого документа, якщо його названо («пункт 7 постанови»), інакше — весь текст, як і locate.
+    const body = r.at.type === 'body';
+    const from = body ? 0 : r.at.lineStart;
+    const to = !body ? r.at.lineEnd : parsed.steps[0].type === 'body' && doc.attachments.length ? doc.attachments[0].lineStart : Infinity;
+    const row = unreadRows(doc).rows.find((x) => x.n >= from && x.n <= to && x.num === want && x.article === (r.want.type === 'article') && (r.want.type !== 'para' || x.mark === '.'));
+    return row ? unreadText(r.want, row) : null;
+  }
   // Портал пише маленьку цифру й злито: «141.2)» — це 14¹.2. Навпаки («14.1.1-1.» для «14.1.11») — інший номер.
   const isIt = (head) => head === want || (!/-/.test(head) && head === want.replace(/-/g, ''));
   const whole = r.at.type === 'body'; // документа не названо — дивимося весь текст, як і locate

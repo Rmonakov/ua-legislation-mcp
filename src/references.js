@@ -2074,6 +2074,11 @@ const NUMBER_DUE = /(?:^|[^\p{L}])(?:(?:(?:під)?пункт|(?:під)?роз�
  * самого рядка («1 частини сьомої статті 4 Закону»). Число поруч із порожнім рядком — номер сторінки. «1.», «1)» — нумерація тексту.
  */
 export function tornDigits(srcLines, from, to = from) {
+  return [...new Set(tornList(srcLines, from, to))];
+}
+
+/** Те саме з повторами: «1 1» перед рядком — дві загублені цифри, а не одна. */
+export function tornList(srcLines, from, to = from) {
   const line = (n) => String(srcLines[n - 1] ?? '').replace(/[\u00a0\u2007\u202f]/g, ' ');
   // «… до частини» / «2 статті 5 Закону»: перенесений номер самої частини — не маленька цифра. «… до частини» / «1» / «сьомої статті 4» — вона.
   const wrapped = (before, rest) => NUMBER_DUE.test(before.trimEnd()) && !/^\d/.test(rest.trim()) && !ordinalValue(rest.trim().match(/^\p{L}[\p{L}'’ʼ]*/u)?.[0] ?? '');
@@ -2084,7 +2089,7 @@ export function tornDigits(srcLines, from, to = from) {
     const lead = line(n).match(/^\s*(\d{1,2}(?:\s+\d{1,2})*)\s+(?=[\p{L}«„“"(])(\p{L}*)/u);
     if (lead && !MONTHS[lead[2].toLowerCase()] && !wrapped(line(n - 1), line(n).slice(lead[0].length - lead[2].length))) out.push(...lead[1].split(/\s+/));
   }
-  return [...new Set(out)].filter((d) => !d.startsWith('0'));
+  return out.filter((d) => !d.startsWith('0'));
 }
 
 // ─── Головна функція ───────────────────────────────────────────────────────

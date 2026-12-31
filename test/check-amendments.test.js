@@ -211,6 +211,20 @@ test('check_amendments: акт цілий чи реквізити в загол�
   }
 });
 
+test('check_amendments: документ назвала сама постанова, а в акті назва лише схожа — «перевірте, чи це той документ» з обома назвами (#175)', async () => {
+  const check = async (...l) => reportView(await checkAmendments({ text: l.join('\n'), client: stubClient(), index: makeIndex(), dicts: DICTS }));
+  for (const head of [[`Внести до ${SHORT_376}${BY_376}, такі зміни:`, '1. Пункт 17 виключити.'], [`Внести до ${SHORT_376}${BY_376}, зміни, що додаються.`, `ЗМІНИ, що вносяться до ${SHORT_376}`, '1. Пункт 17 виключити.']]) {
+    const v = await check(...head);
+    assert.deepEqual(v.items.map((x) => [x.status, x.label, x.eId]), [['check_element', 'перевірте, чи це той документ', 'att_1__point_17']], head.join(' / '));
+    assert.deepEqual([v.ok, v.docWarnings], [0, 1]);
+    const t = reportText(v);
+    assert.match(t, /сервер не певен, що проєкт називає саме його\):\n• у проєкті — «Порядку [^»]+», в офіційному тексті акта — «[^»]+»: зміна № 1 /u);
+    assert.doesNotMatch(t, /у заголовку документа змін —/u);
+    const same = await check(...head.map((l) => l.replaceAll(SHORT_376, FULL_376)));
+    assert.deepEqual([same.items.map((x) => x.status), same.docWarnings], [['ok'], 0]);
+  }
+});
+
 test('check_amendments: назву в заголовку змін з реквізитами прочитано не повністю — так і сказано; пари назв з постанови й з акта разом — загальніший заголовок', async () => {
   const run = async (...l) => reportView(await checkAmendments({ text: l.join('\n'), client: stubClient(), index: makeIndex(), dicts: DICTS }));
   const DOC_376 = 'Порядок ведення Єдиного державного реєстру нормативно-правових актів та користування ним';

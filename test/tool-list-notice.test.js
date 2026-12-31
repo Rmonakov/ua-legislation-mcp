@@ -11,7 +11,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { startFakeRada } from './fake-rada.js';
-import { startHttp } from './http-server.js';
+import { logLines, logged, startHttp, waitFor } from './http-server.js';
 import { addKey, setKeyReport, sha256Hex } from '../src/keys.js';
 import { VERSION } from '../src/config.js';
 import { createMcpServer } from '../src/server.js';
@@ -41,6 +41,8 @@ after(async () => {
 });
 
 const newDir = () => fs.mkdtempSync(path.join(tmp, 'd-'));
+/** Запущені сервери з журналом звернень: адреса → сервер. */
+const servers = new Map();
 
 /** Тека сервера, його ключі й методики. start() — запуск (і перезапуск) із тими самими файлами. */
 function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
@@ -73,7 +75,12 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
     keys: keys.map((label) => addKey(keysFile, label).key),
     stateFile: path.join(cache, TOOL_LIST_FILE),
     state: () => JSON.parse(fs.readFileSync(path.join(cache, TOOL_LIST_FILE), 'utf8')),
-    start: () => startHttp({ env }),
+    start: async () => {
+      const r = await startHttp({ env });
+      servers.delete(r.base); // порт міг лишитися від зупиненого сервера
+      if (keys.length && env.RADA_ACCESS_LOG !== 'off') servers.set(r.base, r);
+      return r;
+    },
     later: (ms) => fs.writeFileSync(clock, String(Number(fs.readFileSync(clock, 'utf8')) + ms)),
     /** Змінює перелік: нова тема в get_guide і рядок в інструкції. */
     addGuide: (topic, description = 'Вигадана методика') => {
@@ -87,9 +94,16 @@ function site({ keys = ['Підпис Першого'], extra = {} } = {}) {
 async function connect(url, name, { list = false } = {}) {
   const c = new Client({ name, version: '1.0.0' });
   await c.connect(new StreamableHTTPClientTransport(new URL(url)));
-  if (list) await c.listTools();
+  if (list) await takeList(c, url);
   return c;
 }
+
+/** Виконує запит і чекає, доки сервер про нього запише. Журналу в сервера немає — чекати нема на що. */
+const settled = (url, own, fn) => {
+  const r = servers.get(new URL(url).origin);
+  return r ? logged(r, own, fn) : fn();
+};
+const takeList = (c, url) => settled(url, (l) => l.method === 'tools/list', () => c.listTools());
 
 const noticesOf = (r) => r.content.map((c) => c.text).filter((t) => t.includes('переліку його інструментів'));
 
@@ -97,20 +111,11 @@ const noticesOf = (r) => r.content.map((c) => c.text).filter((t) => t.includes('
 async function ask(url, name, { list = false, tool = 'service_status', args = {} } = {}) {
   const c = await connect(url, name, { list });
   try {
-    const found = noticesOf(await c.callTool({ name: tool, arguments: args }));
+    const found = noticesOf(await settled(url, (l) => l.tool === tool, () => c.callTool({ name: tool, arguments: args })));
     assert.ok(found.length <= 1, 'не більше одного рядка у відповіді');
     return found[0] ?? null;
   } finally {
     await c.close();
-  }
-}
-
-/** Журнал і стан сервер дописує одразу після відповіді — за мить після того, як її отримав асистент. */
-async function until(fn, what, ms = 5000) {
-  const end = performance.now() + ms;
-  while (!fn()) {
-    assert.ok(performance.now() < end, `не дочекалися: ${what}`);
-    await new Promise((ok) => setTimeout(ok, 20));
   }
 }
 
@@ -330,8 +335,9 @@ test('HTTP: перелік змінився — рядок раз на день,
     await refresh(url, CHATGPT);
     assert.equal(await ask(url, CHATGPT), null, 'перелік оновлено');
 
-    const lines = () => r.out.stdout.trim().split('\n').map((l) => JSON.parse(l)).filter((l) => l.tool);
-    await until(() => lines().length === 5, 'п’ять викликів у журналі');
+    const lines = () => logLines(r).filter((l) => l.tool);
+    // Журнал і стан сервер дописує одразу після відповіді — за мить після того, як її отримав асистент.
+    await waitFor(() => lines().length === 5, 'п’ять викликів у журналі');
     assert.deepEqual(lines().map((l) => l.reminded), [undefined, true, undefined, true, undefined]);
     const kept = fs.readFileSync(s.stateFile, 'utf8') + fs.readFileSync(path.join(s.cache, 'access-log.jsonl'), 'utf8');
     for (const secret of [s.keys[0], sha256Hex(s.keys[0]), 'Підпис', 'forma', 'переліку його', CHATGPT + '"}}']) assert.ok(!kept.includes(secret), `є «${secret}»`);
@@ -359,7 +365,7 @@ test('HTTP: у пам’яті сервера — саме той перелік
       await t.start();
     } }));
     // Чекаємо на журнал, а не на сам файл: Windows не дає серверові замінити файл, поки його читають.
-    await until(() => r.out.stdout.includes('"method":"tools/list"'), 'tools/list у журналі');
+    await waitFor(() => r.out.stdout.includes('"method":"tools/list"'), 'tools/list у журналі');
     assert.equal(s.state().keys.k1.seen.chatgpt.list, same);
   } finally {
     await r.stop();
@@ -373,12 +379,12 @@ test('HTTP: змінилася лише інструкція — теж нага
   const url = `${r.base}/mcp/${s.keys[0]}`;
   try {
     const a = await connect(url, CHATGPT);
-    const before = [JSON.stringify((await a.listTools()).tools), a.getInstructions()];
+    const before = [JSON.stringify((await takeList(a, url)).tools), a.getInstructions()];
     await a.close();
     s.addGuide('forma', 'Зовсім інший опис');
     s.later(10 * MIN);
     const third = await connect(url, 'cursor'); // інший асистент: перелік ChatGPT від цього не оновлюється
-    assert.equal(JSON.stringify((await third.listTools()).tools), before[0], 'перелік той самий');
+    assert.equal(JSON.stringify((await takeList(third, url)).tools), before[0], 'перелік той самий');
     assert.notEqual(third.getInstructions(), before[1]);
     await third.close();
     s.later(10 * MIN);
@@ -526,16 +532,19 @@ test('HTTP: одночасні виклики — рядок лише в одн�
 });
 
 test('HTTP: асистент не дочекався відповіді — нагадування дістане наступна', async () => {
-  const s = site({ extra: { RADA_PACE_SECONDS: '1' } });
+  const s = site();
   const r = await s.start();
   const url = `${r.base}/mcp/${s.keys[0]}`;
+  const slow = '/laws/show/1315-18/ed20250828.txt';
+  let answer;
+  fake.state.hold[slow] = new Promise((ok) => (answer = ok));
   try {
     s.addGuide('forma');
     await (await connect(url, CHATGPT)).close();
-    // Картка — одразу, текст — за секунду: з'єднання рвемо між ними, а інструмент допрацьовує.
+    // Портал тримає текст, доки сервер не помітить обриву: з'єднання рвемо посеред роботи, а інструмент допрацьовує вже після нього.
     const gone = new AbortController();
-    setTimeout(() => gone.abort(), 300);
-    await assert.rejects(
+    const asked = fake.requests.length;
+    const lost = assert.rejects(
       fetch(url, {
         method: 'POST',
         signal: gone.signal,
@@ -543,9 +552,13 @@ test('HTTP: асистент не дочекався відповіді — на
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get_act_text', arguments: { nreg: '1315-18', article: '23' } } }),
       }),
     );
-    await until(() => fs.readdirSync(s.cache, { recursive: true }).some((f) => String(f).endsWith('.txt')), 'інструмент допрацював після обриву', 10_000);
+    await waitFor(() => fake.requests.slice(asked).some((x) => x.path === slow), 'запит тексту');
+    gone.abort();
+    await lost;
+    await waitFor(() => r.out.stdout.includes('"result":"aborted"'), 'обрив у журналі');
+    answer();
+    await waitFor(() => fs.readdirSync(s.cache, { recursive: true }).some((f) => String(f).endsWith('.txt')), 'інструмент допрацював після обриву');
     await new Promise((ok) => setTimeout(ok, 300));
-    await until(() => r.out.stdout.includes('"result":"aborted"'), 'обрив у журналі');
     assert.doesNotMatch(r.out.stdout, /"reminded"/);
     assert.equal(await ask(url, CHATGPT), noticeText('chatgpt'));
   } finally {
@@ -584,7 +597,7 @@ test('HTTP: файл стану недоступний чи пошкоджени
       assert.ok(!(await c.callTool({ name: 'service_status', arguments: {} })).isError);
       await c.close();
       assert.equal(await ask(url, CHATGPT), null);
-      assert.match(r.out.stderr, reason);
+      await waitFor(() => reason.test(r.out.stderr), 'причина в журналі сервера');
       assert.ok(!r.out.stderr.includes(s.keys[0]));
     } finally {
       await r.stop();

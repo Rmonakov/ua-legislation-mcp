@@ -11,7 +11,7 @@ import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
 import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText } from './saved-copy.js';
-import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
+import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading, unreadRow } from './structure.js';
 
 const FUTURE_MAX = 3;
 const SHOW_TEXT = 700;
@@ -269,7 +269,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
         const fut = locate(fdoc, r.eId);
         // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є, або його місце неоднозначне: «не вдалося перевірити», а не
         // «немає» (правило 8).
-        if (countDiffers(now, fut) || (!fut.found && (fut.ambiguous || fut.unverifiable || unparsedHeading(doc, fdoc, r.eId)))) f.unparsed.push(r.eId);
+        if (countDiffers(now, fut) || (!fut.found && (fut.ambiguous || fut.unverifiable || unparsedHeading(doc, fdoc, r.eId) || unreadRow(fdoc, r.eId)))) f.unparsed.push(r.eId);
         else if (!fut.found) f.missing.push(r.eId);
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }
@@ -516,13 +516,13 @@ export function reportText(v) {
     const inAct = [...docPairs.values()].map((p) => Boolean(p.u.inAct));
     const where = !inAct.includes(false) ? 'в документі з офіційного тексту акта'
       : !inAct.includes(true) ? 'в документі, названому в постанові' : 'в документі, названому в постанові чи знайденому в офіційному тексті акта';
-    out.push('', `Перевірте, чи це той документ (зміни виконуються ${where}, але сервер не певен, що заголовок документа змін називає саме його):`);
+    out.push('', `Перевірте, чи це той документ (зміни виконуються ${where}, але сервер не певен, що ${[...docPairs.values()].every((p) => p.u.said) ? 'проєкт' : 'заголовок документа змін'} називає саме його):`);
     for (const { u, list } of docPairs.values()) {
       const names = u.truncated && u.inAct
         ? `назву прочитано не повністю: у заголовку документа змін сервер прочитав лише «${short(u.head, 300)}», в офіційному тексті акта — «${short(u.doc, 300)}»`
         : u.truncated
           ? `назву прочитано не повністю: у заголовку документа змін — «${short(u.head, 300)}», у постанові сервер прочитав лише «${short(u.doc, 300)}»`
-          : `у заголовку документа змін — «${short(u.head, 300)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${short(u.doc, 300)}»`;
+          : `${u.said ? 'у проєкті' : 'у заголовку документа змін'} — «${short(u.head, 300)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${short(u.doc, 300)}»`;
       const lines = [...new Set(list.map((x) => x.line))];
       out.push(`• ${names}: ${list.length === 1 ? 'зміна' : 'зміни'} № ${list.map((x) => x.n).join(', ')} (${lines.length === 1 ? 'рядок' : 'рядки'} ${lines.join(', ')}).`);
     }

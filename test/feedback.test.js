@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { startFakeRada } from './fake-rada.js';
-import { startHttp as startHttpServer } from './http-server.js';
+import { logLines, startHttp as startHttpServer, waitFor } from './http-server.js';
 import { addKey } from '../src/keys.js';
 import { COMMENT_MAX, feedbackRecord, readFeedback, sanitizeComment, writeFeedback } from '../src/feedback.js';
 import { statsOf } from '../src/usage-stats.js';
@@ -45,20 +45,11 @@ function runCli(args, { input = null, extraEnv = {} } = {}) {
     let stderr = '';
     p.stdout.on('data', (d) => (stdout += d));
     p.stderr.on('data', (d) => (stderr += d));
-    p.on('exit', (code) => resolve({ code, stdout, stderr }));
+    p.on('close', (code) => resolve({ code, stdout, stderr })); // не 'exit': тоді вивід ще не дочитано
     if (input !== null) p.stdin.end(input);
     else p.stdin.end();
   });
 }
-
-const waitFor = async (fn, ms = 5000) => {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    if (fn()) return true;
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  return fn();
-};
 
 test('sanitizeComment: довгі цитати прибрано, короткі лишаються, довжина обмежена', () => {
   assert.equal(sanitizeComment('  не той   пункт\nу «Порядку»  '), 'не той пункт у «Порядку»');
@@ -288,8 +279,10 @@ test('HTTP: відгук записується з номером ключа; ж
     assert.equal(readFeedback(feedbackFile).length, 1);
     await client.close();
 
-    await waitFor(() => r.out.stdout.includes('"tool":"send_feedback"'));
-    const log = r.out.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    // Рядок сервер пише після відповіді, тож порядок рядків не гарантовано: чекаємо на всі, про які йдеться нижче.
+    const kinds = () => logLines(r).map((l) => l.tool || l.method).filter((k) => ['initialize', 'check_references', 'send_feedback'].includes(k));
+    await waitFor(() => kinds().length === 4, 'підключення, перевірка й два відгуки в журналі');
+    const log = logLines(r);
     const init = log.find((l) => l.method === 'initialize');
     assert.equal(init.client, 'test-feedback');
     const crLine = log.find((l) => l.tool === 'check_references');
@@ -344,8 +337,7 @@ test('HTTP: відгук не вдалося записати — зрозумі
     assert.match(text(res), /^Відгук не записано: помилка запису на сервері\. Скажіть про це адміністраторові сервера\.$/);
     assert.ok(!text(res).includes('feedback-dir'), 'шляху на сервері у відповіді немає');
     await client.close();
-    await waitFor(() => r.out.stderr.includes('feedback not written'));
-    assert.match(r.out.stderr, /feedback not written/, 'подробиці — у журналі сервера');
+    await waitFor(() => r.out.stderr.includes('feedback not written'), 'подробиці — у журналі сервера');
   } finally {
     await r.stop();
   }
@@ -470,7 +462,7 @@ test('HTTP: журнал зберігається у файл поруч із к
   const keys = path.join(newDir(), 'keys.json');
   const a = addKey(keys, 'Підпис Працівника');
   const file = path.join(cache, USAGE_LOG_FILE);
-  const session = async (extra) => {
+  const session = async (extra, written = (out) => out.stdout.includes('"tool":"get_act_card"')) => {
     const r = await startHttpServer({ env: env(cache, { RADA_KEYS_FILE: keys, ...extra }) });
     try {
       const c = new Client({ name: 't', version: '1.0.0' });
@@ -478,7 +470,7 @@ test('HTTP: журнал зберігається у файл поруч із к
       const res = await c.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } });
       assert.ok(!res.isError);
       await c.close();
-      await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"'));
+      await waitFor(() => written(r.out), 'виклик у журналі');
       return r.out;
     } finally {
       await r.stop();
@@ -486,14 +478,14 @@ test('HTTP: журнал зберігається у файл поруч із к
   };
   await session({});
   assert.equal(fs.existsSync(file), false, 'типово файлу немає');
-  const first = await session({ RADA_ACCESS_LOG_SAVE: 'on' });
-  const human = () => linesOf(file).filter((l) => 'result' in l);
+  const human = () => (fs.existsSync(file) ? linesOf(file).filter((l) => 'result' in l) : []);
+  // Рядок іде спершу в stdout, тоді у файл: чекаємо на обидва, бо сервер далі зупиняють.
+  const first = await session({ RADA_ACCESS_LOG_SAVE: 'on' }, (out) => human().some((l) => l.tool === 'get_act_card') && human().length === logLines({ out }).length);
   assert.deepEqual(human(), first.stdout.trim().split('\n').map((l) => JSON.parse(l)), 'у файлі ті самі рядки, що в stdout');
   const n = human().length;
   // Журнал у stdout вимкнено — файл пишеться й далі.
-  const second = await session({ RADA_ACCESS_LOG_SAVE: 'on', RADA_ACCESS_LOG: 'off' }).catch((e) => e);
-  assert.ok(second);
-  assert.ok(human().length > n, 'після перезапуску — дописано');
+  const second = await session({ RADA_ACCESS_LOG_SAVE: 'on', RADA_ACCESS_LOG: 'off' }, () => human().slice(n).some((l) => l.tool === 'get_act_card')); // після перезапуску — дописано
+  assert.equal(second.stdout, '');
   const raw = fs.readFileSync(file, 'utf8');
   for (const s of [a.key, 'Підпис', '1315', '/mcp', '127.0.0.1']) assert.ok(!raw.includes(s), `у файлі є «${s}»`);
   // Файл читає і команда report.
@@ -513,8 +505,8 @@ test('HTTP: файл журналу недоступний — людина от
     await c.connect(new StreamableHTTPClientTransport(new URL(`${r.base}/mcp/${a.key}`)));
     assert.ok(!(await c.callTool({ name: 'get_act_card', arguments: { nreg: '1315-18' } })).isError);
     await c.close();
-    assert.ok(await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"')));
-    assert.match(r.out.stderr, /журнал звернень не записано/i);
+    await waitFor(() => r.out.stdout.includes('"tool":"get_act_card"'), 'виклик у журналі');
+    await waitFor(() => /журнал звернень не записано/i.test(r.out.stderr), 'причина в журналі сервера');
   } finally {
     await r.stop();
   }

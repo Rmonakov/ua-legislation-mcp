@@ -13,7 +13,7 @@ import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
 import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, firstSentence, fromSaved, fullCopies, refusalMessage, takeText } from './saved-copy.js';
-import { childrenNamed, lawType, locate, locateScoped, normalizeNum, parseReference, parseStructure } from './structure.js';
+import { childrenNamed, lawType, locate, locateScoped, normalizeNum, ordinalValue, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
 export const PER_ACT_LIMIT = 15;
@@ -59,6 +59,8 @@ export async function checkAmendmentEffects({
     if (!e.targets.length) continue;
     // Посилання в самому акті: текст уже є, запитів до порталу немає.
     for (const h of internalHits(a.structure, e.targets)) h.target.hits.push(h);
+    // Відносні («пункті 3 цього розділу») — окремо від доведених: лише привід перевірити.
+    e.relative = relativeHits(a.structure, e.targets).filter((h) => !h.target.hits.some((x) => x.where === h.where && x.snippet === h.snippet));
   }
 
   // Пов'язані акти за links.csv: спершу з кешу, далі чинні (новіші першими), ще не чинні; нечинні лише рахуємо.
@@ -373,6 +375,13 @@ const namesDocument = (ref) => {
   return /^\p{Lu}/u.test(last) && !/^[IVXLCІХ]+$/u.test(last);
 };
 
+/** Документ, у якому стоїть елемент: затверджений (додаток) чи сам акт. */
+const scopeOf = (doc, node) => {
+  let x = node;
+  while (x && x.type !== 'attachment' && x.type !== 'body') x = x.parent;
+  return x || doc.root;
+};
+
 const SELF_SCAN = /(?<![\p{L}'’])(?:цього|цієї|цим|цією|цьому|цій|даного|даної|даним|даною)\s+(?:Порядк|Положенн|Закон|Кодекс|Інструкці|Правил|Методик|Регламент|Статут|Перелік|Вимог|Умов|Програм|Стратегі|Концепці|постанов|наказ|указ|розпорядженн|рішенн)\p{L}*/gu;
 const CHAIN_SCAN = /(?<![\p{L}'’])(?:підпункт|пункт|абзац|стат|частин|розділ|підрозділ|глав)\p{L}*\s+(?:\d+(?:[.\-–—]\d+)*[¹²³⁴⁵⁶⁷⁸⁹⁰]*|[IVXLC]+|[а-яієїґ]+(?:ому|ого|ій|ої|им|ою|ий|а|у|і))(?=[\s,;.)]|$)/giu;
 const NEXT_ELEM = /^\s*(?:,\s*|і\s+|та\s+|й\s+|або\s+|[–—-]\s*)?(?:підпункт|пункт|абзац|стат|частин|розділ|підрозділ|глав|\d)/iu;
@@ -381,18 +390,13 @@ const NEXT_OTHER = /^\s*(?:цього|цієї|цим|цією|цьому|цій
 /**
  * Посилання в самому змінюваному акті: «пунктом 5 цього Порядку», «пункту 5 Порядку, затвердженого цією постановою» і
  * «відповідно до пункту 5» без назви документа (тоді — у межах того самого затвердженого документа). Відносні посилання
- * («абзацом другим цього пункту», «частиною першою цієї статті») не розбираються.
+ * («абзацом другим цього пункту», «частиною першою цієї статті») шукає relativeHits.
  */
 export function internalHits(doc, targets) {
   const text = doc.lines.map((l) => l.text).join('\n');
   const lineAt = lineIndex(text);
   const owners = lineOwners(doc);
   const meta = noteLines(doc);
-  const scopeOf = (node) => {
-    let x = node;
-    while (x && x.type !== 'attachment' && x.type !== 'body') x = x.parent;
-    return x || doc.root;
-  };
   const hits = [];
   const seen = new Set();
   const consider = (pos, refs, start, scoped) => {
@@ -400,7 +404,7 @@ export function internalHits(doc, targets) {
     if (meta.has(line)) return;
     const owner = owners.get(line);
     for (const ref of refs) {
-      const loc = scoped ? locateScoped(doc, scopeOf(owner), ref) : locate(doc, ref);
+      const loc = scoped ? locateScoped(doc, scopeOf(doc, owner), ref) : locate(doc, ref);
       for (const t of matchTargets(loc, targets, owner?.eId ?? null)) {
         const key = `${t.eId}|${start}`;
         if (seen.has(key)) continue;
@@ -431,20 +435,63 @@ export function internalHits(doc, targets) {
 
 const TYPE_BY_STEM = { підпункт: 'subpoint', пункт: 'point', абзац: 'subpara', стат: 'article', частин: 'para', підрозділ: 'subsection', розділ: 'section', глав: 'chapter', параграф: 'paragraph' };
 const NUMBERED = new Set(['point', 'subpoint', 'item']);
-const CONTAINER_SCAN = /(?<![\p{L}'’])(?:цього|цієї|цим|цією|цьому|цій|даного|даної|даним|даною)\s+(підпункт|пункт|стат|частин|підрозділ|розділ|глав|параграф)\p{L}*/giu;
-const NEIGHBOUR_SCAN = /(?<![\p{L}'’])(попередн|наступн)(\p{L}*)\s+(підпункт|пункт|абзац|стат|частин)\p{L}*/giu;
+const TITLED = new Set(['section', 'subsection', 'chapter', 'paragraph']);
+/** Рядок від початку до посилання — ще не закрита цитата: так портал подає слова іншого закону, до якого вносять зміни. */
+const OPEN_QUOTE = /^\s*(?:"[^"]*|[“„«][^”»“]*)$/u;
+const CONTAINER_SCAN = /(?<![\p{L}'’])(?:цього|цієї|цим|цією|цьому|цій|даного|даної|даним|даною)\s+(підпункт|пункт|стат(?=т|ей)|частин|підрозділ|розділ|глав|параграф)\p{L}*/giu;
+const NEIGHBOUR_SCAN = /(?<![\p{L}'’])(попередн|наступн)(\p{L}*)\s+(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*/giu;
+/** Решта переліку чи проміжку після першого номера: «абзацах другому - шостому підпункту 1», «пунктів 1, 2 та 3 частини першої». */
+const LIST_SEP = "\\s*(?:,|[-–—]|(?:та\\s*/\\s*або|і|й|та|або|чи)(?!\\p{L}))\\s*";
+const LIST_NUM = "(?:\\d+(?:[.-]\\d+)*(?!\\p{L})|(?:(?:двадцять|тридцять|сорок|п['’]ятдесят)\\s+)?(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|одинадцят|сороков|[\\p{L}'’]+(?:надцят|дцят|сят))(?:ому|ьому|ого|ього|ій|ої|ьої|им|ім|ою|ьою|ий|а|я|у|ю|і|их|іх|ими|іми)(?!\\p{L}))";
+const LIST_SPAN = new RegExp(`(${LIST_NUM})\\s*[-–—]\\s*(?=(${LIST_NUM}))`, 'giu');
+const LIST_TAIL = new RegExp(`^(?:${LIST_SEP}${LIST_NUM})+`, 'iu');
 /** Перед «цього пункту» є назва елемента, але розібрати її не вдалося: «підпунктами, зазначеними вище, цього пункту». */
-const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
+/** Злите посилання сумнівного переліку — за видами: «частини другої», «пунктів 1-2, 4, 5», «частини третьої». */
+const KIND_GROUP = /(?<!\p{L})(підпункт|пункт|абзац|стат(?=т|ей)|частин|підрозділ|розділ|глав|параграф)\p{L}*\s+(.*?)(?=\s+(?:підпункт|пункт|абзац|стат(?:т|ей)|частин|підрозділ|розділ|глав|параграф)\p{L}*\s|$)/giu;
+const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
+
+const RANGE_REF = /^(.*?)(\S+) (\S+) – (\S+)(?=\s|$)/u;
+/** Місце номера в переліку: 5¹ — між 5 і 6, «б» — між «а» і «в»; римський чи складний — null. */
+const orderOf = (num) => {
+  const [, n, sup] = normalizeNum(num).match(/^(\d+|\p{Ll})(?:-(\d+))?$/u) || [];
+  if (!n) return null;
+  return (/\d/.test(n) ? Number(n) : 1e6 + 'абвгґдеєжзиіїйклмнопрстуфхцчшщьюя'.indexOf(n)) * 1000 + Number(sup || 0);
+};
+const lastNum = (ref) => normalizeNum(parseReference(ref).steps?.at(-1)?.num);
+/** Посилання переліку el, що можуть бути про номер num: сам перелік і num у його проміжку («підпунктів «а» – «в»» — і «б», «4-6» — і 5¹). */
+function askedFor(el, num) {
+  const at = orderOf(num);
+  const out = el.refs.flatMap((ref) => {
+    const m = ref.match(RANGE_REF);
+    if (!m) return [ref];
+    const one = (n) => `${m[1]}${m[2]} ${n}${ref.slice(m[0].length)}`;
+    const [from, to] = [m[3], m[4]].map((n) => orderOf(lastNum(`${m[2]} ${n}`)));
+    return [m[3], m[4], ...(at !== null && from <= at && at <= to ? [/^\d/.test(num) ? num : `«${num}»`] : [])].map(one);
+  });
+  // «4-6», «другій – четвертій» elementsBefore уже розгорнув: 4, 5, 6 — а 5¹ бачить лише той, хто знає акт.
+  const base = Number(num.match(/^(\d+)-\d+$/)?.[1]);
+  const low = base && el.raw && out.find((ref) => lastNum(ref) === String(base));
+  const spans = low ? [...el.raw.replace(/(\d)[-–—](?=\d)/gu, '$1 – ').matchAll(LIST_SPAN)].map((m) => m.slice(1).map((n) => Number(lastNum(`абзац ${n}`)))) : [];
+  if (spans.some(([a, b]) => a <= base && base < b)) out.push(low.replace(/(?<=^\S+ )\S+/u, num));
+  return out;
+}
 
 /**
  * Відносні посилання в самому акті, яких internalHits не розбирає: «абзацом другим цього пункту», «частиною третьою цієї
- * статті», «підпункту 2» без назви пункту, «попереднього абзацу». Лише для check_project: такий збіг — привід перевірити, а не
- * доведена помилка. Посилання, що зникає чи переміщується разом зі змінюваним елементом («цього пункту» в самому пункті), не рахуємо.
+ * статті», «підпункту 2» без назви пункту, «попереднього абзацу». Такий збіг — привід перевірити, а не доведена помилка, тож у відповіді
+ * він окремо від hits (e.relative; його ж бере check_project). Посилання, що зникає чи переміщується разом зі змінюваним елементом
+ * («цього пункту» в самому пункті), не рахуємо.
  */
 export function relativeHits(doc, targets) {
+  /** Елемент і все, у чому він стоїть, — від найближчого; без самого документа. */
+  const up = (node) => {
+    const out = [];
+    for (let x = node; x && x.type !== 'body' && x.type !== 'attachment'; x = x.parent) out.push(x);
+    return out;
+  };
   const list = targets.filter((t) => t.eId).map((t) => {
     const node = locate(doc, t.eId).node;
-    return node ? { t, node, lines: new Set(nodeLines(node)), num: normalizeNum(node.num), parent: node.parent?.eId ?? null } : null;
+    return node ? { t, node, lines: new Set(nodeLines(node)), num: normalizeNum(node.num), parent: node.parent?.eId ?? null, up: up(node).slice(1) } : null;
   }).filter(Boolean);
   if (!list.length) return [];
   const text = doc.lines.map((l) => l.text).join('\n');
@@ -452,79 +499,128 @@ export function relativeHits(doc, targets) {
   const owners = lineOwners(doc);
   const meta = noteLines(doc);
   const named = (node, type) => node.type === type || lawType(node) === type || (type === 'subpoint' && node.type === 'item');
-  const up = (node) => {
-    const out = [];
-    for (let x = node; x && x.type !== 'body' && x.type !== 'attachment'; x = x.parent) out.push(x);
-    return out;
-  };
+  /** Пункт і підпункт у посиланнях плутають: «підпунктом 1 цієї частини», а в розборі це пункт 1. */
+  const sameKind = (node, type) => named(node, type) || (NUMBERED.has(type) && NUMBERED.has(node.type));
   const hits = [];
   const seen = new Set();
   const put = (x, owner, start, end, ref) => {
     // Рядок самого виключеного чи викладеного наново елемента зникає разом із ним.
     if (x.t.kind !== 'renumber' && x.lines.has(lineAt(start))) return;
-    const key = `${x.t.eId}|${start}`;
+    // Той самий уривок двічі («пункту 3 цього розділу … пункту 3 цього розділу») — одне місце для людини.
+    const hit = { target: x.t, self: true, where: nodePathOf(owner), ref, snippet: snippet(text, start, end) };
+    const key = `${x.t.eId}|${hit.where}|${hit.snippet}`;
     if (seen.has(key)) return;
     seen.add(key);
-    hits.push({ target: x.t, self: true, where: nodePathOf(owner), ref, snippet: snippet(text, start, end) });
+    hits.push(hit);
   };
-  const inside = (node) => list.filter((x) => x.t.eId !== node.eId && within(x.t.eId, node.eId));
+  // За предками, а не за eId: в eId статті немає ні глави, ні розділу.
+  const isDoc = (node) => node.type === 'body' || node.type === 'attachment';
+  const inside = (node) => list.filter((x) => (isDoc(node) ? scopeOf(doc, x.node) === node : x.up.some((y) => y.eId === node.eId)));
   const at = (m) => {
     const line = lineAt(m.index);
     return meta.has(line) ? null : owners.get(line) || null;
   };
-  const resolve = (refs, box, owner, start, end) => {
-    for (const ref of refs) {
-      const loc = locateScoped(doc, box, ref);
-      // «підпунктом 1 цієї частини», а в розборі це пункт 1: вид названо інакше — збіг номера теж привід перевірити.
-      const last = loc.found ? null : parseReference(ref).steps?.at(-1);
-      const loose = last && NUMBERED.has(last.type);
-      for (const x of inside(box)) {
-        if (loc.found ? loc.eId && within(loc.eId, x.t.eId) : loose && NUMBERED.has(x.node.type) && normalizeNum(last.num) === x.num) put(x, owner, start, end, ref);
+  /** Ціль стоїть просто в одному з елементів, у яких стоїть і рядок. */
+  const beside = (owner) => {
+    const around = new Set(up(owner).map((y) => y.eId));
+    return (x) => around.has(x.parent);
+  };
+  /**
+   * «підпунктом 1 цієї частини», а в розборі це пункт 1; «пунктом 1 цієї статті», а таких у статті кілька: точного елемента немає, але
+   * збігаються номери — і самої цілі, і названого вище («підпунктом «а» пункту 1» — і про сам пункт 1, «пунктом 2 статті 5» — і про статтю). Пункти статей за «пунктом 3 цього розділу» не рахуємо.
+   */
+  const alike = (x, steps, box) => {
+    const to = x.up.findIndex((y) => y.eId === box.eId);
+    // «Пункт 2 цього розділу» — не пункт 2 якоїсь статті в розділі; інша річ, коли статтю названо («пункт 2 статті 5 цього розділу»).
+    return (steps.some((s) => s.type === 'article') || !x.up.slice(0, to < 0 ? undefined : to).some((y) => y.type === 'article'))
+      && steps.some((step, i) => sameKind(x.node, step.type) && normalizeNum(step.num) === x.num
+        && steps.slice(0, i).every((s) => x.up.some((y) => normalizeNum(y.num) === normalizeNum(s.num))));
+  };
+  const resolve = (el, box, owner, end) => {
+    for (const x of inside(box)) {
+      for (const ref of askedFor(el, x.num)) {
+        const loc = locateScoped(doc, box, ref);
+        const steps = loc.found ? [] : parseReference(ref).steps || [];
+        if (loc.found ? loc.eId && within(loc.eId, x.t.eId) : steps.length && alike(x, steps, box)) put(x, owner, el.start, end, ref);
       }
     }
+  };
+  // Відносне посилання — лише привід перевірити, тож читаємо й те, що без unsure лишається непрочитаним («пунктом 1.1»), а також
+  // «1 та/або 5» і «абзаці сорок третьому». Довжину рядка бережемо: за місцями в ньому беремо уривок зі справжнього тексту.
+  const simple = text.replace(/та\s?\/\s?або/giu, (s) => 'або'.padEnd(s.length))
+    .replace(/(?<!\p{L})(сорок|п['’ʼ]ятдесят|шістдесят)\s+(\p{L}+)/giu, (s, tens, word) => (ordinalValue(word) < 10 && ordinalValue(word) ? String({ с: 40, п: 50, ш: 60 }[tens[0].toLowerCase()] + ordinalValue(word)).padEnd(s.length) : s));
+  const read = (pos) => {
+    const el = elementsBefore(simple, pos, { limit: Infinity, unsure: true });
+    if (!el.refs.length || el.start == null) return null;
+    if (!el.uncertain) return el;
+    // Сумнівний перелік («підпунктів 1-2, 4 – 5») приходить одним злитим посиланням, якого в акті не знайти. Додаємо те, що читається
+    // без здогадів, і кожен названий номер окремо: «1-2» — і 1, і 2.
+    const each = [...el.refs[0].matchAll(KIND_GROUP)].flatMap(([whole, , nums]) => [...nums.matchAll(/(?<![\d.-])(\d+)(?:-(\d+))?(?![\d.-])/gu)]
+      .flatMap(([, a, b = a]) => Array.from({ length: Math.min(Math.max(b - a, 0), 99) + 1 }, (_, i) => whole.replace(nums, String(Number(a) + i)))));
+    return { ...el, refs: [...new Set([...el.refs, ...elementsBefore(simple, pos, { limit: Infinity }).refs, ...each])] };
+  };
+  /**
+   * «підпунктів 1-2, 4 – 5»: 1² чи від 1 до 2, не видно, — показуємо всі елементи цього виду, а не мовчимо. Поруч може бути названо й інший вид із
+   * чітким номером («… частини першої»): його — лише з цим номером.
+   */
+  const doubtful = (el, pool, owner, end) => {
+    const groups = [...el.refs[0].matchAll(KIND_GROUP)].map(([, stem, nums]) => {
+      const list = nums.trim().split(', ').map((n) => (/[\s–-]/u.test(n) ? '' : lastNum(`пункт ${n}`)));
+      return { type: TYPE_BY_STEM[stem.toLowerCase()], nums: list.every(Boolean) ? list : null };
+    });
+    const clear = groups.some((g) => !g.nums);
+    for (const x of pool) if (groups.some((g) => sameKind(x.node, g.type) && (!clear || !g.nums || g.nums.includes(x.num)))) put(x, owner, el.start, end, el.refs[0]);
   };
   for (const m of text.matchAll(CONTAINER_SCAN)) {
     const owner = at(m);
     if (!owner) continue;
     const type = TYPE_BY_STEM[m[1].toLowerCase()];
     const end = m.index + m[0].length;
-    const box = up(owner).find((x) => named(x, type));
-    if (box && !inside(box).length) continue;
-    const el = elementsBefore(text, m.index, { limit: Infinity });
-    if (el.refs.length && el.start != null) {
+    // Розділи, що мають лише назву без номера, розбір елементами не вважає: «пунктом 4 цього розділу» шукаємо в усьому документі.
+    // «Цей пункт» у рядку пункту 1.2 — він сам або пункт 1, у якому він стоїть: дивимося в обох.
+    const boxes = [
+      type === 'point' && up(owner).find((x) => x.dotted && /^[^.]+\.[^.]+$/.test(x.num)),
+      up(owner).find((x) => named(x, type)) || (TITLED.has(type) && scopeOf(doc, owner)),
+    ].filter((x, i, all) => x && all.indexOf(x) === i);
+    if (boxes.length && !boxes.some((box) => inside(box).length)) continue;
+    if (OPEN_QUOTE.test(text.slice(text.lastIndexOf('\n', m.index) + 1, m.index))) continue;
+    const el = read(m.index);
+    if (el) {
       if (inAmendment(text, el.start, end)) continue;
-      if (box) resolve(el.refs, box, owner, el.start, end);
-      else {
-        // Розбір не виділив цього пункту чи статті: збіг виду й номера — уже привід перевірити.
-        for (const x of list) {
-          const hit = el.refs.find((ref) => parseReference(ref).steps?.some((s) => named(x.node, s.type) && normalizeNum(s.num) === x.num));
-          if (hit) put(x, owner, el.start, end, hit);
-        }
+      for (const box of boxes) resolve(el, box, owner, end);
+      // Розбір не виділив цього пункту чи статті: збіг виду й номера поруч (у тому самому елементі) — уже привід перевірити. Деінде — ні:
+      // «частиною першою цієї статті» в прикінцевих положеннях — здебільшого слова іншого закону, до якого вносять зміни.
+      for (const x of boxes.length ? [] : list.filter(beside(owner))) {
+        const hit = askedFor(el, x.num).find((ref) => parseReference(ref).steps?.some((s) => named(x.node, s.type) && normalizeNum(s.num) === x.num));
+        if (hit) put(x, owner, el.start, end, hit);
       }
+      if (el.uncertain) doubtful(el, boxes.length ? boxes.flatMap(inside) : list.filter(beside(owner)), owner, end);
       continue;
     }
     const from = text.lastIndexOf('\n', m.index) + 1;
     const near = text.slice(Math.max(from, m.index - 90), m.index).match(ELEMENT_NEAR);
-    if (!near || !box || inAmendment(text, m.index, end)) continue;
+    if (!near || inAmendment(text, m.index, end)) continue;
     const want = TYPE_BY_STEM[near[1].toLowerCase()];
-    for (const x of inside(box)) if (named(x.node, want)) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
+    for (const box of boxes) if (!isDoc(box)) for (const x of inside(box)) if (named(x.node, want)) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
   }
   // «відповідно до підпункту 2» усередині пункту, «частиною першою» усередині статті: у межах усього документа таких кілька.
   for (const m of text.matchAll(CHAIN_SCAN)) {
     const owner = at(m);
     if (!owner) continue;
     const end = m.index + m[0].length;
-    const rest = text.slice(end, end + 60);
-    if (NEXT_ELEM.test(rest) || NEXT_OTHER.test(rest)) continue;
-    const boxes = up(owner);
+    const rest = text.slice(end, end + 160);
+    if ([rest, rest.replace(LIST_TAIL, '')].some((x) => NEXT_ELEM.test(x) || NEXT_OTHER.test(x))) continue;
+    // Не далі своєї статті: «пункт 2 частини другої» без назви статті — не про сусідню статтю тієї самої глави.
+    const all = up(owner);
+    const boxes = all.slice(0, all.findIndex((x) => x.type === 'article') + 1 || undefined);
     if (!boxes.some((x) => inside(x).length)) continue;
-    const el = elementsBefore(text, end, { limit: Infinity });
-    if (!el.refs.length || el.start == null || inAmendment(text, el.start, end)) continue;
-    const root = boxes[boxes.length - 1].parent || doc.root;
+    const el = read(end);
+    if (!el || inAmendment(text, el.start, end)) continue;
+    const root = scopeOf(doc, owner);
     for (const ref of el.refs) {
-      if (locateScoped(doc, root, ref).found) continue; // таке знаходить internalHits
+      if (locateScoped(doc, root, ref).found) continue; // таке знаходить internalHits (крапкові номери — ще ні: NEXT.md)
       const box = boxes.find((x) => locateScoped(doc, x, ref).found);
-      if (box) resolve([ref], box, owner, el.start, end);
+      if (box) resolve({ ...el, refs: [ref] }, box, owner, end);
     }
   }
   for (const m of text.matchAll(NEIGHBOUR_SCAN)) {
@@ -632,6 +728,8 @@ export function effectsView(res) {
         snippet: h.snippet,
         ...(h.twin && { twin: true }),
       })),
+      // Можливі відносні посилання в самому акті — привід перевірити, а не доведені: до hits не входять.
+      relative: (e.relative || []).filter((h) => h.target === t).map((h) => ({ nreg: e.nreg, edition: e.edition, link: siteLink(e.nreg, e.edition), where: h.where || null, snippet: h.snippet })),
     }));
     const linked = l
       ? {
@@ -686,6 +784,7 @@ export function effectsView(res) {
     targets: all.length,
     hits: hits.length,
     selfHits: hits.filter((h) => h.self).length,
+    relativeHits: all.reduce((n, t) => n + t.relative.length, 0),
     acts,
     instructions: res.rep.results.length,
     notChecked: res.rep.results.filter((x) => x.r.status === 'not_checked').length,
@@ -720,6 +819,8 @@ function unverifiedNote(v) {
 /** Посилання лише за назвою, а законів із нею кілька (#229): чи на змінюваний воно, з тексту не видно. */
 export const twinNote = (h) => (h.twin ? ' (законів із такою назвою кілька — перевірте, чи про цей закон мова)' : '');
 const hitLine = (h) => `${h.where ? `${h.where}: ` : ''}«${h.snippet}»${twinNote(h)}`;
+/** «пункт 5 ВИКЛЮЧАЄТЬСЯ (зміна № 1, рядок 2)». */
+const changeHead = (t) => `${t.element} ${t.kind === 'renumber' ? `СТАЄ: ${t.newLabel}` : KIND_TEXT[t.kind].head} (зміна № ${t.instruction}, рядок ${t.line})`;
 
 /** stopKind — вид зупинки з checkAmendmentEffects (у effectsView його немає): від нього залежить порада в рядку «після зупинки». */
 export function effectsText(v, { stopKind = null } = {}) {
@@ -746,7 +847,7 @@ export function effectsText(v, { stopKind = null } = {}) {
   const counts = v.acts.flatMap((a) => a.targets).reduce((s, t) => ({ ...s, [t.kind]: (s[t.kind] || 0) + 1 }), {});
   const sev = (counts.delete || 0) + (counts.renumber || 0);
   out.push('', `Підсумок: виключаються чи перенумеровуються елементів — ${sev}; викладаються в новій редакції — ${counts.restate || 0}.`);
-  out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).`);
+  out.push(`Знайдено посилань на них: ${v.hits} (в інших актах — ${v.hits - v.selfHits}, у самому акті — ${v.selfHits}).${v.relativeHits ? ` Крім того, можливих відносних посилань у самому акті — ${v.relativeHits}: перевірте їх (нижче).` : ''}`);
   for (const a of v.acts.filter((x) => x.targets.length)) out.push(`Повнота (${a.nreg}): ${completeness(a, v.copies)}`);
   out.push(...annexedNote, ...unverifiedNote(v));
 
@@ -757,9 +858,7 @@ export function effectsText(v, { stopKind = null } = {}) {
     for (const t of a.targets) {
       if (!t.hits.length) continue;
       k++;
-      const kt = KIND_TEXT[t.kind];
-      const what = t.kind === 'renumber' ? `${t.element} СТАЄ: ${t.newLabel}` : `${t.element} ${kt.head}`;
-      out.push(`${k}. ${what} (зміна № ${t.instruction}, рядок ${t.line}) — ${kt.tail}:`);
+      out.push(`${k}. ${changeHead(t)} — ${KIND_TEXT[t.kind].tail}:`);
       const byAct = new Map();
       for (const h of t.hits) {
         const key = h.self ? '' : h.nreg;
@@ -776,7 +875,12 @@ export function effectsText(v, { stopKind = null } = {}) {
         for (const h of hs) out.push(`     ${hitLine(h)}${t.kind === 'renumber' ? ` → після змін: ${t.newLabel}` : ''}`);
       }
     }
-    const none = a.targets.filter((t) => !t.hits.length);
+    const related = a.targets.filter((t) => t.relative.length);
+    if (related.length) {
+      out.push('Можливі відносні посилання в самому акті, як-от «у пункті 3 цього розділу» чи «попередній пункт» (не доведено, що вони саме про ці елементи — перевірте):');
+      for (const t of related) out.push(`• ${changeHead(t)}:`, ...t.relative.map((h) => `   • ${hitLine(h)}`));
+    }
+    const none = a.targets.filter((t) => !t.hits.length && !t.relative.length);
     if (none.length) {
       const list = shortList(none);
       const n = a.linked?.reviewed.length ?? 0;
@@ -795,7 +899,8 @@ export function effectsText(v, { stopKind = null } = {}) {
   out.push(
     '',
     'Сервер шукає згадки з назвою чи реквізитами змінюваного акта, а в самому акті — «цього Порядку (Закону …)» і посилання без назви документа.',
-    'Згадки, записані інакше (наприклад, «зазначеного Порядку» далеко від назви, «цього пункту», «цієї статті»), можуть лишитися непоміченими. Посилання в інструкціях змін («… виключити», «… викласти») не враховуються.',
+    'Відносні посилання в самому акті («пункті 3 цього розділу», «попередній пункт») сервер показує окремо, як привід перевірити, і може помітити не всі.',
+    'Згадки, записані інакше (наприклад, «зазначеного Порядку» далеко від назви), можуть лишитися непоміченими. Посилання в інструкціях змін («… виключити», «… викласти») не враховуються.',
     'Враховано лише зміни, які сервер зміг застосувати; виклад усього акта чи документа в новій редакції тут не аналізується — перевірте вручну.',
   );
   return out.join('\n');

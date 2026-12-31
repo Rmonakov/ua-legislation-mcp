@@ -8,6 +8,7 @@ import { loadConfig } from '../src/config.js';
 import { RadaClient, RadaError } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
 import { startFakeRada, R_TSV, DOC_TXT } from './fake-rada.js';
+import { askedToWait } from './clock.js';
 
 let fake;
 let tmp;
@@ -111,7 +112,7 @@ test('пауза рахується від запиту іншого проце�
   n = fake.requests.length;
   const t1 = Date.now();
   fs.writeFileSync(lockFile, '');
-  setTimeout(() => fs.unlinkSync(lockFile), 600);
+  setTimeout(() => fs.rmSync(lockFile, { force: true }), 600); // комп'ютер стояв кілька секунд — замок уже прибрано як застарілий
   await client.getCard('1315-18', { fresh: true });
   assert.ok(fake.requests[n].at - t1 >= 590, `чекали на замок ${fake.requests[n].at - t1} мс`);
 
@@ -120,10 +121,9 @@ test('пауза рахується від запиту іншого проце�
   fs.writeFileSync(lockFile, '');
   const minuteAgo = new Date(Date.now() - 60_000);
   fs.utimesSync(lockFile, minuteAgo, minuteAgo);
-  const t2 = Date.now();
-  await client.getCard('1315-18', { fresh: true });
+  const stale = await askedToWait(() => client.getCard('1315-18', { fresh: true }));
   assert.equal(fake.requests.length - n, 1);
-  assert.ok(Date.now() - t2 < 3000, `застарілий замок затримав на ${Date.now() - t2} мс`);
+  assert.ok(stale < 3000, `застарілий замок затримав на ${stale} мс`);
   assert.ok(!fs.existsSync(lockFile));
 
   // Час «з майбутнього» (годинник перевели назад) — чекаємо одну паузу, а не годину.
@@ -131,9 +131,9 @@ test('пауза рахується від запиту іншого проце�
   n = fake.requests.length;
   fs.writeFileSync(paceFile, JSON.stringify({ lastStart: Date.now() + 3_600_000 }));
   const t3 = Date.now();
-  await client.getCard('1315-18', { fresh: true });
+  const asked = await askedToWait(() => client.getCard('1315-18', { fresh: true }));
   const waited = fake.requests[n].at - t3;
-  assert.ok(waited >= 280 && waited < 3000, `чекали ${waited} мс`);
+  assert.ok(waited >= 280 && asked < 3000, `чекали ${waited} мс, з них попросили ${asked}`);
   assert.ok(lastOnDisk() <= Date.now());
 });
 
