@@ -3253,7 +3253,10 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         grp.split = true;
         const parents = grp.group.map((g) => JSON.stringify(g.target.slice(0, -1)));
         const parentStep = new Set(parents).size === 1 ? grp.group[0].target[grp.group[0].target.length - 2] : null;
-        const parts = splitByNumbers(grp.contentRaw[0], grp.group.map((g) => g.target[g.target.length - 1]?.num), parentStep?.num ?? null);
+        const nums = grp.group.map((g) => g.target[g.target.length - 1]?.num);
+        const parts = splitByNumbers(grp.contentRaw[0], nums, parentStep?.num ?? null) || splitByMarks(grp.contentRaw[0], grp.group.map((g) => g.target.at(-1)));
+        // Текст не ділиться: який абзац до якого елемента належить, не видно (#289).
+        if (!parts && !sameForEach(grp.group, grp.contentRaw[0])) grp.shared = grp.group.map((g) => g.target);
         if (parts) {
           grp.contentRaw = parts;
           if (parts.intro) grp.group[0].contentIntro = parts.intro;
@@ -3267,6 +3270,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         ins.reason = texts.length ? `текстів нового змісту (${texts.length}) не стільки, скільки елементів (${grp.group.length})` : 'немає тексту нової редакції';
       }
       if (grp.endUnsure) ins.endUnsure = true;
+      if (grp.shared) ins.sharedText = grp.shared;
       if (grp.hidden) Object.assign(ins, { hidden: grp.hidden, hiddenMore: grp.hiddenMore });
       delete ins.contentGroup;
       delete ins.contentRaw;
@@ -3580,6 +3584,46 @@ function splitByNumbers(text, nums, parentNum = null, marks = '.)', noIntro = fa
   const parts = at.map((k, i) => lines.slice(k, at[i + 1] ?? lines.length).join('\n'));
   if (intro) parts.intro = lines.slice(0, at[0]).join('\n');
   return parts;
+}
+
+const SUP_OF = (d) => String(d).replace(/\d/g, (x) => SUP_DIGITS[x]);
+/**
+ * Те саме для номерів, яких splitByNumbers не читає: «6¹» («Стаття 6¹.», «6-1.», «61.»), літери («а)»), розділи й глави («Розділ II»). Кожен елемент
+ * має починатися зі свого номера на початку рядка, перший — з першого рядка; інакше null.
+ */
+function splitByMarks(text, steps) {
+  const lines = text.split('\n');
+  const at = [];
+  for (const s of steps) {
+    const num = String(s?.num ?? '');
+    const letter = /^[а-щьюяєіїґ](?:-\d+)?$/u.test(num);
+    if (!s || s.type === 'subpara' || !(letter || /^\d+(?:-\d+)*$/.test(num) || /^[IVXLC]+(?:-\d+)?$/.test(num))) return null;
+    const own = num.replace(/-(\d+)/g, (_, d) => `(?:[-‐‑–]?${d}|⁻?${SUP_OF(d)})`);
+    const re = new RegExp(`^(?:(?:Стаття|Розділ|Підрозділ|Глава|Параграф|§)\\s*${own}(?:[.)]|\\s|$)|${own}[.)]\\s)`, 'iu');
+    const k = lines.findIndex((l, i) => i >= (at.length ? at.at(-1) + 1 : 0) && re.test(letter ? cyrillicLook(l.trim()) : l.trim()));
+    if (k < 0 || (!at.length && k !== 0)) return null;
+    at.push(k);
+  }
+  return at.map((k, i) => lines.slice(k, at[i + 1] ?? lines.length).join('\n'));
+}
+
+/**
+ * «Абзац другий пункту 3 та абзац другий пункту 5 викласти в такій редакції: «…»» — той самий елемент у різних місцях і один абзац тексту: він для
+ * кожного з них, ділити нічого.
+ */
+function sameForEach(group, text) {
+  const last = new Set(group.map((g) => pathKey(g.target.slice(-1))));
+  const homes = new Set(group.map((g) => pathKey(g.target.slice(0, -1))));
+  return last.size === 1 && homes.size === group.length && String(text).split('\n').filter((x) => x.trim()).length === 1;
+}
+
+/** Чому нового тексту не застосовано: він один на кілька елементів (ins.sharedText), а номерів, за якими його поділити, немає. */
+function sharedNote(ins) {
+  const lasts = ins.sharedText.map((x) => x.at(-1));
+  const one = new Set(ins.sharedText.map((x) => pathKey(x.slice(0, -1)))).size === 1 && new Set(lasts.map((x) => x.type)).size === 1;
+  const types = nomMany(lasts[0].type);
+  const names = one ? `${types} ${lasts.map((x) => displayNum(x.num)).join(', ')}` : ins.sharedText.map(toRef).join('; ');
+  return `один новий текст на кілька елементів (${names}): який рядок до якого з них належить, сервер не знає — перевірте за оригіналом документа й розподіліть текст самі`;
 }
 
 /** Чи може затверджений документ бути документом такого виду («поряд», «догов»): невідома назва — може. */
@@ -4624,7 +4668,8 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     const content = ins.content?.[0] ?? '';
     const want = leadingNum(content);
     const node = loc.node;
-    if (want && node.type !== 'subpara' && !isSpecial) {
+    // Один текст на кілька елементів (sharedText): чий це номер і до чого текст ближчий, не звіряємо — applyAll скаже «перевірте».
+    if (want && node.type !== 'subpara' && !isSpecial && !ins.sharedText) {
       // Після «пункти 5–27 вважати 4–26» нова редакція чинного пункту 5 починається з «4.» — це його новий номер.
       const projLast = ins.projectTarget?.[ins.projectTarget.length - 1];
       // Частина перша статті без слова «Стаття» починається з номера самої статті: «231. Військовослужбовці …».
@@ -4644,14 +4689,14 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
     const words = oldText.split(/\s+/).filter(Boolean).length;
     // Абзац: нова редакція значно ближча до іншого абзацу того самого елемента — імовірно, розробник рахував абзаци інакше
     // (ненумеровані частини статті, виключені абзаци). Мовчки не застосовуємо: людина бачить обидва абзаци.
-    const closer = node.type === 'subpara' && words > SHORT_ELEMENT_WORDS ? closerSibling(node, oldText, content) : null;
+    const closer = node.type === 'subpara' && words > SHORT_ELEMENT_WORDS && !ins.sharedText ? closerSibling(node, oldText, content) : null;
     if (closer) {
       return result(ins, 'check_element', {
         ...base, newText, warning: true, label: 'перевірте, чи це той абзац',
         problems: [`нова редакція значно ближча до абзацу ${closer.num} («${closer.text.slice(0, 90)}${closer.text.length > 90 ? '…' : ''}»), ніж до абзацу ${displayNum(node.num)} — перевірте, чи це той абзац (можливо, абзаци рахували інакше: ненумеровані частини, виключені абзаци)`],
       });
     }
-    if (words > SHORT_ELEMENT_WORDS && similarity(oldText, content) < 0.25) {
+    if (words > SHORT_ELEMENT_WORDS && !ins.sharedText && similarity(oldText, content) < 0.25) {
       return result(ins, 'check_element', { ...base, newText, warning: true, problems: ['нова редакція майже не має спільних слів із чинним текстом — перевірте, чи це той елемент (можливо, проєкт готували до іншої редакції акта)'] });
     }
     const r = ok(newText, { problems: goneTailNote(node, 'нова редакція не зачіпає рядка після цього елемента') });
@@ -6085,6 +6130,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   const renumbersAfter = instructions.filter((x) => x.op === 'renumber' && x.renumber?.after != null).map((x) => x.renumber.after);
   // Вставки, які сервер не застосував: після них номери в тому самому елементі могли змінитися (проєкт рахує з ними).
   const unappliedInserts = [];
+  // Елементи, чийого нового тексту не внесено, бо він один на кілька (sharedText): чинний текст у них уже не той, який має на увазі проєкт.
+  const unappliedTexts = [];
   // Перенумерації, яких не прочитано (unreadRenumber): номери далі в тому самому елементі непевні.
   const unreadRenumbers = [];
   // Номер у тексті змін → номер у чинному тексті (найдовший перейменований префікс). Ключ — з документом: «пункти 5–27
@@ -6322,6 +6369,14 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     } else if (low?.note && ERROR_STATUS.has(r.status)) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), low.note] });
     else if (low?.note || (low?.none && (ERROR_STATUS.has(r.status) || r.status === 'unrecognized'))) r = { ...r, problems: [...(r.problems || []), low.note || low.none] };
     if (ins0.titleNote) r = { ...r, problems: [...(r.problems || []), ins0.titleNote] };
+    // Той самий текст дано кільком елементам: сам елемент є, а його нового тексту сервер не знає (#289). Помилка («немає такого елемента») лишається.
+    if (ins.sharedText && ['ok', 'check_element'].includes(r.status)) {
+      r = result(ins, 'unrecognized', { ref: r.ref, eId: r.eId, path: r.path, oldText: r.oldText, problems: [sharedNote(ins), ...(r.problems || [])] });
+      unappliedTexts.push({ n: ins.n, doc: docOf(ins), target: ins.target });
+    } else if (ins.op !== 'renumber' && ins.target?.length && (ERROR_STATUS.has(r.status) || ['ok', 'check_element'].includes(r.status))) {
+      const was = unappliedTexts.find((p) => p.doc === docOf(ins) && p.target.length <= ins.target.length && pathKey(ins.target.slice(0, p.target.length)) === pathKey(p.target));
+      if (was) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(ERROR_STATUS.has(r.status) ? r.problems || [] : []), `не перевірено: новий текст цього елемента (зміна № ${was.n}) сервер не вніс, а ця зміна може стосуватися вже його — перевірте вручну`] });
+    }
     // Не певен щодо документа: зміна, яка виконується, — «перевірте, чи це той документ» (причина першою); помилка лишається помилкою,
     // з тією самою приміткою в кінці.
     const unsureOk = Boolean(unsure) && r.status === 'ok';
