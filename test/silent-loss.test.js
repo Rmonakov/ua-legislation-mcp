@@ -82,6 +82,8 @@ test('лапку не закрито, а нижче зміна, якої сер�
     const rs = hives('пункт 1 викласти в такій редакції:', '«1. Пасічник веде облік щомісяця.', odd);
     assert.notEqual(rs[0].newText?.includes('щомісяця') && rs[0].newText !== '1. Пасічник веде облік щомісяця.' && rs[0].status, 'ok', `${odd}\n${show(rs)}`);
     if (rs[0].status !== 'ok') assert.match(rs[0].problems.join(' '), /не видно, де закінчується новий текст/, show(rs));
+    // Сама рідкісна зміна зі звіту не зникає: її названо окремо або в поясненні до попередньої.
+    assert.ok(rs.length > 1 || rs[0].problems.join(" ").includes(odd.slice(0, 20)), `${odd}\n${show(rs)}`);
   }
 });
 
@@ -145,6 +147,52 @@ test('той самий розбір змін звіряють з іншою р�
   const moved = parseStructure([...RESOLUTION, 'I. Облік', '1. Облік ведуть.', '3. Облік безоплатний.', 'II. Звітність', '4. Звіт подають.'].join('\n'));
   const [r] = applyAll(moved, instructions, { edition: '20210101' });
   assert.match(r.ref, /розділу «?I(?!I)/u, show([r]));
+});
+
+test('глава за назвою в розділі за назвою чи номером — шукаємо в цьому розділі', () => {
+  const act = parseStructure(['ЗАКОН УКРАЇНИ', 'Про вигадані пасіки', 'Розділ I', 'ПРАВИЛА', 'Глава 1', 'МЕД', 'Стаття 1. Збір', '1. Мед збирають.', 'Глава 2', 'ВІСК', 'Стаття 2. Віск', '1. Віск збирають.',
+    'Розділ II', 'НАГЛЯД', 'Глава 1', 'МЕД', 'Стаття 3. Нагляд', '1. Нагляд ведуть.', '2. Нагляд платний.', 'Глава 2', 'КОНТРОЛЬ', 'Стаття 4. Контроль', '1. Контроль ведуть.'].join('\n'));
+  const at = (place, ...body) => apply(act, [`Внести до ${place} Закону України «Про вигадані пасіки» такі зміни:`, ...body])[0];
+  const fresh = (num) => [`1) доповнити статтею ${num} такого змісту:`, `«Стаття ${num}. Нова`, '1. Текст.».'];
+  for (const place of ['глави «Мед» розділу «Нагляд»', 'глави «Мед» розділу II']) {
+    const r = at(place, ...fresh('3-1'));
+    assert.equal(r.status, 'ok', show([r]));
+    assert.match(r.ref, /глава 1 розділу II$/u, show([r]));
+  }
+  const two = at('глави «Мед»', ...fresh('3-1'));
+  assert.equal(two.status, 'unrecognized', show([two]));
+  assert.match(two.problems.join(' '), /таких у документі 2/u);
+  const away = at('глави «Контроль» розділу «Правила»', ...fresh('4-1'));
+  assert.equal(away.status, 'unrecognized', show([away]));
+  assert.match(away.problems.join(' '), /у названому місці \(розділ I\) немає, а в іншому місці документа — є/u);
+  // Стаття в законі одна: місце видно й без розділу, але що такого розділу немає — сказано.
+  const byArticle = at('розділу «Пилок»', '1) частину другу статті 3 виключити.');
+  assert.equal(byArticle.status, 'ok', show([byArticle]));
+  assert.match(byArticle.problems.join(' '), /розділу «Пилок» в офіційному тексті не знайдено/u);
+});
+
+test('розділ названо в самій зміні, а не в заголовку («пункт 3 розділу «Облік» виключити») — «не розпізнано», а не «можна застосувати»', () => {
+  for (const line of ['пункт 3 розділу «Облік» виключити.', 'назву розділу «Облік» викласти в такій редакції: «Лічба».']) {
+    const rs = sections(IN_DOC, line);
+    assert.deepEqual(statuses(rs), ['unrecognized'], show(rs));
+  }
+});
+
+test('названо і номер, і назву розділу, а в акті це різні розділи — «перевірте», а не вставка за номером', () => {
+  const to = (place) => sections(`1. Внести до ${place} ${DOC} такі зміни:`, ...NEW_POINT)[0];
+  assert.equal(to('розділу II «Облік»').status, 'ok');
+  const r = to('розділу III «Облік»');
+  assert.equal(r.status, 'unrecognized', show([r]));
+  assert.match(r.problems.join(' '), /розділ III в офіційному тексті має назву «Звітність», а не «Облік» \(це розділ II\)/u);
+});
+
+test('поруч із прочитаним місцем названо інше («у назві та пункті 1 постанови …»): зі звіту не зникає жодне', () => {
+  const rs = sections('1. У назві та пункті 1 постанови Кабінету Міністрів України від 1 березня 2001 р. № 376 «Про вигадані вулики» слово «вигаданих» замінити словом «умовних».');
+  assert.deepEqual(rs.map((r) => r.ref), ['назва постанови', 'пункт 1'], show(rs));
+  assert.equal(rs[1].status, 'ok', show(rs));
+  const [lost] = sections('1. У вступній частині та пункті 1 постанови Кабінету Міністрів України від 1 березня 2001 р. № 376 «Про вигадані вулики» слово «Затвердити» замінити словом «Ухвалити».');
+  assert.equal(lost.status, 'unrecognized', show([lost]));
+  assert.match(lost.problems.join(' '), /вступній частині та пункті 1/u);
 });
 
 test('місце перед назвою документа не прочитано («до преамбули Порядку …») — «не розпізнано», а не весь документ', () => {
@@ -244,6 +292,28 @@ test('пункт із підпунктами: «в абзаці другому �
   assert.doesNotMatch(plain[1].problems.join(' '), /зміна № 1/u);
   const other = apply(POINTS, [IN_DOC, 'в абзаці другому підпункту 2 пункту 1 слово «вулики» замінити словом «рої»;', 'у пункті 2 слово «безоплатний» замінити словом «платний».']);
   assert.deepEqual(statuses(other), ['ok', 'ok'], show(other));
+});
+
+test('чи є абзац у підпункті, з тексту акта не видно (рядок після останнього підпункту): «перевірте», а не «можна застосувати» і не «теж не підходить»', () => {
+  const act = parseStructure([...RESOLUTION, '1. Пасічник веде журнал.', 'Журнал зберігають рік у формі:', '1) паперовій;', '2) електронній.', 'Файл підписують.', '2. Облік безоплатний.'].join('\n'));
+  const at = (line) => apply(act, [IN_DOC, 'у пункті 1:', 'в абзаці першому підпункту 2 слово «електронній» замінити словом «цифровій»;', line])[1];
+  const gone = at('абзац другий виключити.');
+  assert.equal(gone.status, 'check_element', show([gone]));
+  assert.match(gone.problems.join(' '), /абзац 2 підпункту 2 пункту 1 \(«Файл підписують\.»\).*абзац 2 усього пункту 1 \(«Журнал зберігають рік у формі:»\)/u);
+  const words = at('в абзаці другому слово «Файл» замінити словом «Запис».');
+  assert.equal(words.status, 'check_element', show([words]));
+  assert.equal(words.newText, 'Запис підписують.', show([words]));
+  assert.doesNotMatch(words.problems.join(' '), /теж не підходить/u);
+});
+
+test('номер попередньої зміни в поясненні — правильний і тоді, коли рядок вище змін виявився не зміною', () => {
+  const rs = apply(LAW, ['Розділ 5. Облік пасік.', `1. ${IN_ARTICLE}`, FIRST, 'абзац третій виключити;', 'абзац четвертий виключити.']);
+  const doubt = rs.filter((r) => r.status === 'check_element');
+  assert.equal(doubt.length, 2, show(rs));
+  const first = rs.find((r) => /^абзац 2 частини 3/u.test(r.ref || ''));
+  const n = parseInstructions(['Розділ 5. Облік пасік.', `1. ${IN_ARTICLE}`, FIRST].join('\n'), { missed: true }).instructions.find((x) => x.op === 'replace_words').n;
+  assert.ok(first, show(rs));
+  for (const r of doubt) assert.match(r.problems.join(' '), new RegExp(`бо там зміна № ${n} перед нею`, 'u'));
 });
 
 test('попередню зміну не прочитано, а підпункт у ній названо: «абзац третій виключити» — «перевірте», а не «можна застосувати»', () => {
