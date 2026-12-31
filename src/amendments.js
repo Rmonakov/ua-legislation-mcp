@@ -1124,24 +1124,19 @@ const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu
  */
 const ANNEX_HEAD = /^(?:\d+\.\s*)?(?:(?:у|в)\s+додатку|додаток)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s+(.+?)\s*$/iu;
 // «До додаткового переліку …», «у примірному договорі …»: прикметник з малої літери — теж частина назви (#175); не порядковий номер («пункту першого Порядку») і не «цього».
-const LEAD_ADJ = /^(?!(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|двадцят|тридцят|сороков|останн|передостанн|нов|так|сам|наступн|\p{L}+надцят|цього|цієї|цих|зазначен|вказан|назван|затверджен|відповідн|дан|згадан|вищ|чинн)\p{L}*$)\p{Ll}{3,}(?:ого|ої|их|ому|ій)$/u;
+const LEAD_ADJ = /^(?!(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|двадцят|тридцят|сороков|шістдесят|сімдесят|вісімдесят|дев['’]яност|сот|останн|передостанн|нов|так|сам|наступн|\p{L}+надцят|цього|цієї|цих|зазначен|вказан|назван|затверджен|відповідн|дан|згадан|вищ|чинн)\p{L}*$)\p{Ll}{3,}(?:ого|ої|их|ому|ій)$/u;
 /**
  * З якого слова (не далі at) починається назва документа: «додаткового переліку», «Єдиних державних вимог», «Державних санітарних норм і правил» —
  * слова перед словом виду (words[at]), що належать до назви.
  */
 function leadStart(words, at) {
-  let k = at;
+  const from = /^(?:та|і|й)$/u.test(words[at - 1] || '') && isDocKind(words[at - 2]) ? at - 2 : at;
+  let k = from;
   while (k > 0 && LEAD_ADJ.test(words[k - 1])) k--;
-  const upper = (w) => /^\p{Lu}\p{Ll}+(?:ого|ої|их|ому|ій)$/u.test(w || '');
-  if (k > 0 && k < at && upper(words[k - 1])) return k - 1;
-  if (/^(?:та|і|й)$/u.test(words[at - 1] || '')) {
-    const from = words.slice(0, at).findLastIndex((w) => /^(?:до|у|в)$/iu.test(w)) + 1;
-    if (from > 0 && at - from <= 6 && upper(words[from]) && words.slice(from, at).every((w) => /^\p{L}[\p{L}'’-]*$/u.test(w))) return from;
-  }
-  return k;
+  return k > 0 && k < at && /^\p{Lu}\p{Ll}+(?:ого|ої|их|ому|ій)$/u.test(words[k - 1]) ? k - 1 : k;
 }
 /** Слова-відсилки перед видом документа: «цього Порядку», «зазначеного Положення» — не частина назви. */
-const POINTING = /^(?:цього|цієї|цих|зазначен\p{L}*|вказан\p{L}*|назван\p{L}*|згадан\p{L}*|вище(?:зазначен|вказан|назван)\p{L}*)\s+/iu;
+const POINTING = /^(?:цього|цієї|цих|зазначен\p{L}*|вказан\p{L}*|назван\p{L}*|згадан\p{L}*|дан(?:ого|ої|их)|вище(?:зазначен|вказан|назван)\p{L}*)\s+/iu;
 /** Назва документа, як її пише проєкт, разом із прикметником з малої літери. */
 const saidTitle = (x) => (x.lead ? `${x.lead} ${x.name}` : x.name);
 const annexOf = (num, of) => ({ annex: num || '', name: `додаток${num ? ` ${num}` : ''} до ${of}`.replace(/\s+/g, ' '), word: 'додаток', of });
@@ -2207,7 +2202,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     const mains = [mainNamed?.act === actKey(act) ? mainNamed.attachment : null, !block || actKey(docAct) === actKey(act) ? docAttachment : null];
     // «До Порядку», «до Ліцензійних умов», «до Програми» — початок назви документа, названого вище повністю.
     const main = mains.find((m) => m?.name && m.annex == null && saidTitle(m).split(/\s+/u).length > n
-      && (sameTitle(of, saidTitle(m).split(/\s+/u).slice(0, n).join(' ')) || (kindOnly(of.toLowerCase().split(/\s+/u)) && sameAttachment(`у ${of}`, m))));
+      && shortTitle(of) && sameTitle(of, saidTitle(m)));
     return main ? { ...x, ofFull: saidTitle(main) } : x;
   };
   const add = (base, extra) => {
@@ -3519,7 +3514,7 @@ function annexOwner(doc, annex) {
   const title = String(host?.fullTitle || host?.titleText || host?.heading || '').replace(/\s+/gu, ' ').replace(SUBTITLE_END, '').trim();
   const words = (s) => s.replace(DOC_NAME_END, '').split(/\s+/u).filter(Boolean);
   const n = Math.min(words(row).length, words(title).length);
-  return n && sameTitle(words(row).slice(0, n).join(' '), words(title).slice(0, n).join(' ')) ? { name: title, more: host.titleMore, host, row, whole: true } : { name: row, row, whole: false };
+  return n && (shortTitle(row) ? sameTitle(row, title) : sameTitle(words(row).slice(0, n).join(' '), words(title).slice(0, n).join(' '))) ? { name: title, more: host.titleMore, host, row, whole: true } : { name: row, row, whole: false };
 }
 
 const GEN_DOC = { положенні: 'положення', правилах: 'правил', статуті: 'статуту', регламенті: 'регламенту', методиці: 'методики', вимогах: 'вимог', умовах: 'умов', критеріях: 'критеріїв', договорі: 'договору' };
@@ -3540,7 +3535,8 @@ function annexDoubt(doc, check) {
   const n = owner.row.split(' ').length;
   if (!owner.whole && n < said.split(' ').length && sameTitle(cut(said, n), owner.row)) return null;
   const label = `додаток${num ? ` ${num}` : ''}`;
-  const gen = said.replace(/^\p{L}+/u, (w) => GEN_DOC[w.toLowerCase()]?.replace(/^./u, (c) => (/^\p{Lu}/u.test(w) ? c.toUpperCase() : c)) || w);
+  const genWord = (w) => GEN_DOC[w.toLowerCase()]?.replace(/^./u, (c) => (/^\p{Lu}/u.test(w) ? c.toUpperCase() : c)) || w.replace(/ому$/u, 'ого').replace(/ій$/u, 'ої');
+  const gen = said.replace(/^(?:\p{L}+(?:ому|ій)\s+)*\p{L}+/u, (m) => m.replace(/\p{L}+/gu, genWord));
   const full = !owner.whole || owner.row.split(' ').length >= owner.name.split(' ').length;
   return { head: `${label} до ${gen}`.replace(/⟦\d+⟧/gu, '«…»'), doc: full ? `${label} до ${owner.row}` : `${label} (${owner.name})`, truncated: false, inAct: true, said: true };
 }
@@ -3548,7 +3544,7 @@ function annexDoubt(doc, check) {
 export function findAttachment(doc, attachment) {
   const near = similarAttachment(doc, attachment);
   const said = saidTitle(attachment);
-  if (!near || attachment.annex != null || kindOnly(said.toLowerCase().split(/\s+/u))) return near;
+  if (!near || attachment.annex != null || shortTitle(said)) return near;
   // Знайдено схожий, а поруч є той, чия назва збігається повністю: «додатковий перелік …» — не «Перелік …» (#175). Не знайдено жодного — «не розпізнано», як і раніше.
   const exact = doc.attachments.filter((a) => a.annex == null && [a.fullTitle, a.titleMore].some((t) => t && sameTitle(said, t)));
   return exact.length === 1 ? exact[0] : near;
@@ -5783,10 +5779,26 @@ function sameHeadAnyCase(head, name) {
 }
 
 /** Лише слова виду документа: «Порядку», «Порядку та умовах» — сама назва документа не звужує. */
-const DOC_KIND = /^(?:програм|стратегі|концепці|політик|план|склад|норм|стандарт|схем|класифікатор|кодекс)\p{L}*$/iu;
-const kindOnly = (all) => {
-  const words = all.length > 1 && /(?:ого|ої|их|ому|ій|им)$/u.test(all[0]) ? all.slice(1) : all; // «Ліцензійних умов», «Типового положення»
-  return (words.length > 0 && words.length <= 3 && words.every((w) => ATTACH_WORD.test(w) || DOC_KIND.test(w) || /^(?:та|і|й)$/u.test(w))) || /^план\p{L}* (?:заходів|дій)$/iu.test(words.join(' '));
+// Слово виду документа: «Порядок», «Програма»; саме слово у відмінках, а не «складання», «планування», «нормативів».
+const DOC_KIND = /^(?:програм(?:а|и|і|у|ою)|(?:стратегі|концепці)(?:я|ї|ю|єю)|політик(?:а|и|у|ою)|політиці|план(?:у|ом|і|и|ів)?|склад(?:у|ом|і)?|норм(?:и|ам|ами|ах)?|стандарт(?:у|ом|і|и|ів)?|схем(?:а|и|і|у|ою)|класифікатор(?:а|у|ом|і)?)$/iu;
+const isDocKind = (w) => ATTACH_WORD.test(w || '') || DOC_KIND.test(w || '');
+/** Початок назви документа: прикметники й слово виду («Типове положення», «Державна цільова програма», «Норми і правила», «План заходів»): {adj, kind, n} або null. */
+function titleKind(words) {
+  let k = 0;
+  while (k < 5 && !isDocKind(words[k]) && /(?:ий|ій|[нквч][аеі]|ого|ої|их|ому|им)$/u.test(words[k] || '')) k++; // не «Форма договору»
+  if (!isDocKind(words[k])) return null;
+  let n = k + 1;
+  while (/^(?:та|і|й)$/u.test(words[n] || '') && isDocKind(words[n + 1])) n += 2;
+  if (/^план/u.test(words[k]) && /^(?:заходів|дій)$/u.test(words[n] || '')) n++;
+  return { adj: words.slice(0, k), kind: words.slice(k, n).filter((w) => !/^(?:та|і|й)$/u.test(w)), n };
+}
+const titleWords = (s) => cyrillicLook(s).toLowerCase().replace(/[’ʼ`´'‘]/gu, '').replace(/проєкт/gu, 'проект').replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
+const withAnd = (s) => String(s || '').replace(/\s*,\s*(?=\p{L})/gu, ' та '); // «Порядок, умови та критерії …»
+/** Уся назва — лише вид документа («Порядку», «Ліцензійних умов», «Програми»): так коротко називають документ, названий раніше повністю. */
+const shortTitle = (s) => {
+  const words = titleWords(withAnd(s));
+  const x = titleKind(words);
+  return x?.n === words.length ? x : null;
 };
 
 /**
@@ -5797,10 +5809,16 @@ function sameTitle(said, name) {
   const bare = (s) => String(s || '').replace(/\s*\(\s*далі\s*[^()]*\)/giu, '').replace(DOC_NAME_END, '').replace(/\s+/gu, ' ');
   let [a, b] = [bare(said), bare(name)];
   if (!FOOTNOTE_END.test(b)) a = a.replace(FOOTNOTE_END, '');
-  const words = (s) => cyrillicLook(s).toLowerCase().replace(/[’ʼ`´'‘]/gu, '').replace(/проєкт/gu, 'проект').replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
-  const x = words(a);
-  const y = words(b);
-  if (kindOnly(x)) return x.every((w, i) => y[i] && sameNameAnyCase(w, y[i])) || (x.length === 1 && y.slice(0, 3).some((w) => sameNameAnyCase(w, x[0])));
+  const x = titleWords(a);
+  const y = titleWords(b);
+  const short = shortTitle(a);
+  const long = short && titleKind(titleWords(withAnd(b)));
+  // «Порядку» — і «Тимчасовий порядок …», «Ліцензійних умов» — «Ліцензійні умови провадження …»; «Програми» — не «Порядок виконання програм».
+  if (long) {
+    const rest = [...long.adj];
+    const adj = short.adj.every((w) => { const i = rest.findIndex((v) => sameNameAnyCase(w, v)); return i >= 0 && rest.splice(0, i + 1); });
+    return adj && (short.kind.length === 1 ? long.kind.some((v) => sameNameAnyCase(short.kind[0], v)) : short.kind.every((w, i) => long.kind[i] && sameNameAnyCase(w, long.kind[i])));
+  }
   // Слово з офіційного тексту в проєкті може складатися з кількох шматків («П оложенн і»), зазвичай — з одного.
   const dead = new Set();
   const fits = (i, j) => {
@@ -5837,7 +5855,7 @@ function docNameDoubt(doc, check, own) {
   if (!name) {
     // Назву в шапці не виділено («Критерії з визначення …» не великими літерами): чи є там сама ця назва.
     const top = att ? doc.lines.filter((l) => l.n >= att.lineStart && l.n < att.lineStart + 25 && l.text.trim()).map((l) => l.text.trim()) : [];
-    const there = !check.truncated && !kindOnly(head.split(/\s+/u)) && top.some((_, i) => [1, 2, 3, 4, 5, 6].some((k) => sameTitle(head, top.slice(i, i + k).join(' '))));
+    const there = !check.truncated && !shortTitle(head) && top.some((_, i) => [1, 2, 3, 4, 5, 6].some((k) => sameTitle(head, top.slice(i, i + k).join(' '))));
     return there ? null : { head, doc: 'без назви', ...doubt };
   }
   const bare = name.replace(SUBTITLE_END, '');
