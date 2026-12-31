@@ -1123,6 +1123,10 @@ const KIND_OF = { постанов: 'resolution', розпорядженн: 'kmu
  * «Внести до пункту 1 Порядку …, затвердженого постановою … такі зміни:», «У Законі України «…»:», «у пункті 9:».
  */
 const ANNEX_HEAD = /^(?:\d+\.\s*)?(?:(?:у|в)\s+додатку|додаток)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s+(.+?)\s*$/iu;
+// «До додаткового переліку …», «у примірному договорі …»: прикметник з малої літери — теж частина назви (#175); не порядковий номер («пункту першого Порядку») і не «цього».
+const LEAD_ADJ = /^(?!(?:перш|друг|трет|четверт|п['’]ят|шост|сьом|восьм|дев['’]ят|десят|двадцят|тридцят|сороков|останн|передостанн|нов|так|сам|наступн|\p{L}+надцят|цього|цієї|цих|зазначен|вказан|назван|затверджен|відповідн)\p{L}*$)\p{Ll}{3,}(?:ого|ої|их|ому|ій)$/u;
+/** Назва документа, як її пише проєкт, разом із прикметником з малої літери. */
+const saidTitle = (x) => (x.lead ? `${x.lead} ${x.name}` : x.name);
 const annexOf = (num, of) => ({ annex: num || '', name: `додаток${num ? ` ${num}` : ''} до ${of}`.replace(/\s+/g, ' '), word: 'додаток', of });
 
 /** «У Порядку», «У Порядку здійснення …» — той самий затверджений документ, що й attachment (перше слово й початок назви). */
@@ -1158,7 +1162,7 @@ function splitOwn(text, act, attachment) {
   const annex = doc.match(/^додат(?:ка|ку)\s*(?:№\s*)?(\d+(?:-\d+)?)?(?:\s+до\s+(.+))?$/iu);
   const host = annex && !annex[2] ? { attachment: main } : docOf(annex ? annex[2] : doc);
   if (!host) return null;
-  return { elements, attachment: annex ? annexOf(annex[1], host.attachment?.name || act.raw) : host.attachment };
+  return { elements, attachment: annex ? { ...annexOf(annex[1], host.attachment?.name || act.raw), ...(!annex[2] && !host.attachment ? { ofImplied: true } : {}) } : host.attachment };
 }
 
 // Римський номер розділу перед назвою документа («до розділу II Порядку …») — не частина назви, хоч і з великої літери (#171).
@@ -1316,7 +1320,9 @@ function parseHeader(head, quotes, codes, ctxAct = null) {
     const at = before.findIndex((w) => ATTACH_WORD.test(w.replace(/[^\p{L}]/gu, '')));
     if (at >= 0) {
       const start = at > 0 && /^\p{Lu}/u.test(before[at - 1]) && !/^(У|В|До)$/.test(before[at - 1]) && !ROMAN_NUM.test(before[at - 1]) ? at - 1 : at;
-      attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase() };
+      let lead = start;
+      while (start === at && lead > 0 && LEAD_ADJ.test(before[lead - 1])) lead--;
+      attachment = { name: before.slice(start).join(' '), word: before[at].replace(/[^\p{L}']/gu, '').toLowerCase(), ...(lead < start ? { lead: before.slice(lead, start).join(' ') } : {}) };
       scopeText = before.slice(0, start).join(' ');
       // «Внести у Додаток до Порядку …, затвердженого постановою …» — зміни в додатку до Порядку, а не в самому Порядку.
       const annexOfDoc = scopeText.match(/(?:^|\s)додат(?:ок|ку|ка)\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до$/iu);
@@ -2177,9 +2183,10 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   };
   const ownerNamed = (x, act) => {
     keepMain();
-    const main = mainNamed && mainNamed.act === actKey(act) ? mainNamed.attachment : block ? null : docAttachment;
-    if (x?.annex == null || x.ofFull || !main?.name || main.annex != null || !kindOnly(String(x.of || '').toLowerCase().split(/\s+/u)) || !sameAttachment(`у ${x.of}`, main)) return x;
-    return String(main.name).split(/\s+/u).length > String(x.of).split(/\s+/u).length ? { ...x, ofFull: main.name } : x;
+    if (x?.annex == null || x.ofFull || !kindOnly(String(x.of || '').toLowerCase().split(/\s+/u))) return x;
+    const mains = [mainNamed?.act === actKey(act) ? mainNamed.attachment : null, !block || actKey(docAct) === actKey(act) ? docAttachment : null];
+    const main = mains.find((m) => m?.name && m.annex == null && sameAttachment(`у ${x.of}`, m) && String(m.name).split(/\s+/u).length > String(x.of).split(/\s+/u).length);
+    return main ? { ...x, ofFull: saidTitle(main) } : x;
   };
   const add = (base, extra) => {
     if (base.attachment?.annex != null) base = { ...base, attachment: ownerNamed(base.attachment, base.act) };
@@ -2198,7 +2205,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   const paraHost = (base, scope) => {
     const holds = (s) => RANK[s.type] >= RANK.paragraph && RANK[s.type] < RANK.subpara; // не розділ і не глава
     // Рік «Відомостей» (gazette) пишуть здебільшого лише першого разу — акт від цього не інший.
-    const id = (x) => JSON.stringify([x.act && { ...x.act, gazette: undefined }, x.attachment]);
+    const id = (x) => JSON.stringify([x.act && { ...x.act, gazette: undefined }, ownerNamed(x.attachment, x.act)]);
     const same = (x) => id(x) === id(base);
     const prev = out.filter((x) => x.op !== 'renumber' && !homeless.has(x.n)).at(-1);
     if (scope.some(holds) || !prev || !same(prev)) return null;
@@ -2220,7 +2227,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     const names = (y) => withoutQuoted(String(y.raw)).split(/[^\p{L}']+/u).map(elemKind).some((k) => RANK[k] > RANK[scope.at(-1).type] && holds({ type: k }));
     const x = list.findLast((y) => y.op !== 'renumber' && (y.target?.length || (failedIn.get(y.n) === pathKey(scope) && names(y))));
     if (x && !x.target?.length) return { n: x.n, before: lowerHost(base, scope, list.slice(0, list.indexOf(x))) };
-    if (!x || x.act !== base.act && JSON.stringify(x.act) !== JSON.stringify(base.act) || JSON.stringify(x.attachment) !== JSON.stringify(base.attachment)) return null;
+    if (!x || x.act !== base.act && JSON.stringify(x.act) !== JSON.stringify(base.act) || JSON.stringify(ownerNamed(x.attachment, x.act)) !== JSON.stringify(ownerNamed(base.attachment, base.act))) return null;
     if (x.target.length < scope.length || pathKey(x.target.slice(0, scope.length)) !== pathKey(scope)) return null;
     const low = x.target.slice(scope.length);
     const at = low.findIndex((s) => !holds(s));
@@ -2805,7 +2812,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       const inDoc = targetText.match(/^(.+?)\s+((\p{Lu}\p{L}+)\s.+?),\s*затверджен\p{L}*\s+(?:цією|зазначеною)\s+(?:постановою|розпорядженням),?$/u);
       if (inDoc && ATTACH_WORD.test(inDoc[3]) && ['resolution', 'kmu_order'].includes(act.kind)) {
         targetText = inDoc[1];
-        base.attachment = { name: inDoc[2], word: inDoc[3].toLowerCase() };
+        base.attachment = { name: inDoc[2].replace(/⟦(\d+)⟧/gu, (m, k) => (quotes[Number(k)] == null ? m : `«${quotes[Number(k)]}»`)), word: inDoc[3].toLowerCase() };
       }
       // «пункт 3 додатку до Порядку доповнити …», «у пункті 2 додатка 1 до Положення» — елемент додатка до документа.
       const inAnnex = targetText.match(/^(.+?)\s+додатк[уа]\s*(?:№\s*)?(\d+(?:-\d+)?)?\s+до\s+(\p{L}+(?:\s+і\s+умов)?)$/iu);
@@ -3490,21 +3497,22 @@ function annexOwner(doc, annex) {
   const title = String(host?.fullTitle || host?.titleText || host?.heading || '').replace(/\s+/gu, ' ').replace(SUBTITLE_END, '').trim();
   const words = (s) => s.replace(DOC_NAME_END, '').split(/\s+/u).filter(Boolean);
   const n = Math.min(words(row).length, words(title).length);
-  return n && sameTitle(words(row).slice(0, n).join(' '), words(title).slice(0, n).join(' ')) ? { name: title, row, whole: true } : { name: row, row, whole: false };
+  return n && sameTitle(words(row).slice(0, n).join(' '), words(title).slice(0, n).join(' ')) ? { name: title, more: host.titleMore, host, row, whole: true } : { name: row, row, whole: false };
 }
 
 const GEN_DOC = { положенні: 'положення', правилах: 'правил', статуті: 'статуту', регламенті: 'регламенту', методиці: 'методики', вимогах: 'вимог', умовах: 'умов', критеріях: 'критеріїв', договорі: 'договору' };
 /** Проєкт називає додаток до одного документа, а додаток із таким номером в офіційному тексті — до іншого (#176): {head, doc, …} або null. */
 function annexDoubt(doc, check) {
-  const { annex: num, of, ofFull } = check.attachment;
+  const { annex: num, of, ofFull, ofImplied } = check.attachment;
   const said = String(ofFull || of || '').replace(DOC_NAME_END, '').replace(/\s+/gu, ' ').trim();
   const annex = findAttachment(doc, check.attachment);
-  // «До постанови», «до зазначеного наказу», «у додатку 1» без документа — немає з чим звіряти.
-  if (!annex?.annexTo || !ATTACH_WORD.test(said.split(' ').find((w) => !/^(?:цього|цієї|цих|зазначен|вказан|назван)/iu.test(w)) || '') && !/^\p{Lu}\p{Ll}+(?:ого|ої|их)\s/u.test(said)) return null;
-  if (/^(?:цього|цієї|цих|зазначен|вказан|назван)/iu.test(said)) return null;
+  // «У додатку 1» без документа — немає з чим звіряти.
+  if (!annex?.annexTo || ofImplied) return null;
   const owner = annexOwner(doc, annex);
-  // annex.fullTitle — «у додатку до Переліку …», а сам цей додаток (до постанови) і зветься «Перелік …».
-  if ([owner.name, annex.fullTitle, ...(check.renamed?.() || [])].some((n) => n && sameTitle(said, n))) return null;
+  const plain = said.replace(/^(?:цього|цієї|цих|зазначен\p{L}*|вказан\p{L}*|назван\p{L}*)\s+/iu, '');
+  // «До додатка 1 до постанови …», а додаток 1 — до Порядку: порівнюємо вид акта; реквізити вже звірено.
+  const kindOf = (s) => s.match(/^(постанов|розпорядженн|наказ|указ|закон|кодекс|рішенн)/iu)?.[1].toLowerCase();
+  if (kindOf(plain) ? kindOf(plain) === kindOf(owner.row) : [owner.name, owner.more, annex.fullTitle, ...(check.renamed?.(owner.host) || [])].some((n) => n && sameTitle(plain, n))) return null;
   // Рядок «до …» обірвано, а документа перед додатком не впізнано: спільний початок назви — розбіжності не видно.
   const cut = (s, n) => s.split(' ').slice(0, n).join(' ');
   const n = owner.row.split(' ').length;
@@ -3516,6 +3524,15 @@ function annexDoubt(doc, check) {
 }
 
 export function findAttachment(doc, attachment) {
+  const near = similarAttachment(doc, attachment);
+  const said = saidTitle(attachment);
+  if (!near || attachment.annex != null || kindOnly(said.toLowerCase().split(/\s+/u))) return near;
+  // Знайдено схожий, а поруч є той, чия назва збігається повністю: «додатковий перелік …» — не «Перелік …» (#175). Не знайдено жодного — «не розпізнано», як і раніше.
+  const exact = doc.attachments.filter((a) => a.annex == null && [a.fullTitle, a.titleMore].some((t) => t && sameTitle(said, t)));
+  return exact.length === 1 ? exact[0] : near;
+}
+
+function similarAttachment(doc, attachment) {
   const list = doc.attachments;
   if (!list.length) return null;
   if (attachment.annex != null) {
@@ -3523,7 +3540,7 @@ export function findAttachment(doc, attachment) {
     const same = list.filter((a) => a.annex === attachment.annex);
     if (same.length <= 1) return same[0] || null;
     // «Додаток 1 до Положення Б», а «додаток 1» є і в Порядку А: той, чий документ названо (#176).
-    const owned = same.filter((a) => sameTitle(attachment.ofFull || attachment.of, annexOwner(doc, a).name));
+    const owned = same.filter((a) => ((x) => [x.name, x.more].some((n) => n && sameTitle(attachment.ofFull || attachment.of, n)))(annexOwner(doc, a)));
     if (owned.length === 1) return owned[0];
     const ofStems = stems(attachment.of || '');
     const key = ofStems[0];
@@ -5747,21 +5764,15 @@ const kindOnly = (words) => words.length > 0 && words.length <= 3 && words.every
 
 /**
  * Назва документа в проєкті (said) і в офіційному тексті (name) — та сама, попри відмінок і набір (#175): «проєкту» / «проекту», апостроф, слово,
- * розірване в PDF («П оложенн і про»), пояснення в дужках, яке є лише з одного боку, текст у лапках, якого розбір у назві не лишив (⟦0⟧).
+ * розірване в PDF («П оложенн і про»), «(далі – Порядок)», схожа латинська літера.
  */
 function sameTitle(said, name) {
-  const bare = (s) => String(s || '').replace(DOC_NAME_END, '').replace(/\s+/gu, ' ');
+  const bare = (s) => String(s || '').replace(/\s*\(\s*далі\s*[^()]*\)/giu, '').replace(DOC_NAME_END, '').replace(/\s+/gu, ' ');
   let [a, b] = [bare(said), bare(name)];
   if (!FOOTNOTE_END.test(b)) a = a.replace(FOOTNOTE_END, '');
-  if (/⟦\d+⟧/u.test(a)) [a, b] = [a.replace(/⟦\d+⟧/gu, ' '), withoutQuoted(b)];
-  const inBrackets = /\([^()]*\)/gu;
-  if (inBrackets.test(a) !== /\([^()]*\)/u.test(b)) [a, b] = [a.replace(inBrackets, ' '), b.replace(inBrackets, ' ')];
-  const words = (s) => s.toLowerCase().replace(/[’ʼ`´'‘]/gu, '').replace(/проєкт/gu, 'проект').replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
+  const words = (s) => cyrillicLook(s).toLowerCase().replace(/[’ʼ`´'‘]/gu, '').replace(/проєкт/gu, 'проект').replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
   const x = words(a);
   const y = words(b);
-  // «У типовому договорі про …»: прикметника з малої літери розбір у назві не лишив — і в офіційній його не порівнюємо.
-  const kind = /^\p{Ll}/u.test(a.trim()) && ATTACH_WORD.test(x[0]) ? y.findIndex((w) => sameNameAnyCase(w, x[0])) : 0;
-  if (kind > 0 && kind <= 2) y.splice(0, kind);
   if (kindOnly(x)) return x.every((w, i) => y[i] && sameNameAnyCase(w, y[i])) || (x.length === 1 && y.slice(0, 3).some((w) => sameNameAnyCase(w, x[0])));
   // Слово з офіційного тексту в проєкті може складатися з кількох шматків («П оложенн і»), зазвичай — з одного.
   const dead = new Set();
@@ -5769,7 +5780,11 @@ function sameTitle(said, name) {
     if (j === y.length) return i === x.length;
     const key = i * 1000 + j;
     if (dead.has(key)) return false;
-    for (let k = 1; k <= 5 && i + k <= x.length; k++) if (sameNameAnyCase(x.slice(i, i + k).join(''), y[j]) && fits(i + k, j + 1)) return true;
+    for (let k = 1; k <= 5 && i + k <= x.length; k++) {
+      const w = x.slice(i, i + k).join('');
+      if (k > 1 && w.length > y[j].length) break; // «майна ЗСУ» — не «майна»
+      if (sameNameAnyCase(w, y[j]) && fits(i + k, j + 1)) return true;
+    }
     dead.add(key);
     return false;
   };
@@ -5785,7 +5800,7 @@ function sameTitle(said, name) {
  * («Додаток 1 / до Порядку …»).
  */
 function docNameDoubt(doc, check, own) {
-  const head = String(check.attachment.name || '').replace(/\s+/gu, ' ').replace(/[\s,.;:]+$/u, '').trim();
+  const head = String((check.said ? saidTitle(check.attachment) : check.attachment.name) || '').replace(/\s+/gu, ' ').replace(/[\s,.;:]+$/u, '').trim();
   const att = findAttachment(doc, check.attachment);
   const annex = !att && own?.annex != null ? findAttachment(doc, own) : null;
   if (!att && !annex) return null;
@@ -5800,7 +5815,8 @@ function docNameDoubt(doc, check, own) {
   }
   const bare = name.replace(SUBTITLE_END, '');
   // Назву, якої документ набуде за цим самим проєктом («у назві Порядку слова … виключити»), проєкт може вживати вже новою.
-  const exact = [name, bare, ...(check.renamed?.() || [])].some((n) => n && (sameDocName(head, n, n) === 'exact' || sameHeadAnyCase(head, n) || sameTitle(head, n)));
+  const same = (n) => Boolean(n) && (sameDocName(head, n, n) === 'exact' || sameHeadAnyCase(head, n) || sameTitle(head, n));
+  const exact = [name, bare, att?.titleMore, ...(check.renamed?.(att) || [])].some(same);
   return exact && !check.truncated ? null : { head: head.replace(/⟦\d+⟧/gu, '«…»'), doc: bare || name, ...doubt };
 }
 
@@ -5864,15 +5880,17 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   // Сумнів щодо назви документа (ins.docNameCheck, #172) — один на документ змін (той самий об'єкт docNameCheck), а якщо документа за
   // назвою не знайдено — на додаток, у якому зміна.
   const nameDoubts = new Map();
-  // Нові назви, які проєкт дає цьому акту чи його документу.
-  const newNames = (of) => () => instructions.filter((x) => x.status === 'parsed' && x.target?.length === 1 && ['title', 'heading'].includes(x.target[0].type) && JSON.stringify(x.act) === JSON.stringify(of.act))
-    .map((x) => applyInstruction(doc, x, { draft: forkDraft(draft) }).newText).filter(Boolean).map((x) => x.replace(/^[\s«“„"]+|[\s»”".;]+$/gu, '').replace(/^(?:Деякі питання|Про затвердження)\s+/u, ''));
+  // Нові назви, які проєкт дає цьому акту чи його документу, — від тексту до змін цього проєкту.
+  const asWas = forkDraft(draft);
+  const newNames = (of) => (att) => instructions.filter((x) => x.status === 'parsed' && x.target?.length === 1 && ['title', 'heading'].includes(x.target[0].type) && JSON.stringify(x.act) === JSON.stringify(of.act)
+    && (!x.attachment || !att || findAttachment(doc, x.attachment) === att))
+    .map((x) => applyInstruction(doc, x, { draft: forkDraft(asWas) }).newText).filter(Boolean).map((x) => x.replace(/^[\s«“„"]+|[\s»”".;]+$/gu, '').replace(/^(?:Деякі питання|Про затвердження)\s+/u, ''));
   const saidChecks = new Map();
   const nameDoubt = (ins) => {
     const byHead = checkDoubt(ins, ins.docNameCheck);
     if (byHead || !excludedCheck || !ins.attachment?.name || ins.docUnsure) return byHead;
     // Документ назвала постанова, блок чи сама зміна («Внести до Порядку …, затвердженого …, такі зміни:») — його назву теж звіряємо з офіційним текстом (#175).
-    const key = JSON.stringify([ins.attachment.name.toLowerCase(), ins.act?.num, ins.act?.date]);
+    const key = JSON.stringify([saidTitle(ins.attachment).toLowerCase(), ins.attachment.ofFull, ins.attachment.of, ins.act?.num, ins.act?.date]);
     if (!saidChecks.has(key)) saidChecks.set(key, { attachment: ins.attachment, said: true, renamed: newNames(ins) });
     const check = saidChecks.get(key);
     if (ins.attachment.annex == null) return checkDoubt(ins, check);
@@ -5919,7 +5937,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   const unreadRenumbers = [];
   // Номер у тексті змін → номер у чинному тексті (найдовший перейменований префікс). Ключ — з документом: «пункти 5–27
   // вважати 4–26» в одній інструкції не стосується пунктів іншої інструкції, затвердженої тим самим наказом.
-  const docOf = (x) => (x.attachment ? `${x.attachment.annex ?? ''}|${String(x.attachment.name || '').toLowerCase().split(/[^\p{L}']+/u).filter(Boolean).map((w) => w.slice(0, 5)).join(' ')}` : '');
+  const docOf = (x) => (x.attachment ? `${x.attachment.annex ?? ''}|${String((x.attachment.ofFull ? `додаток до ${x.attachment.ofFull}` : saidTitle(x.attachment)) || '').toLowerCase().split(/[^\p{L}']+/u).filter(Boolean).map((w) => w.slice(0, 5)).join(' ')}` : '');
   const keyOf = (x, steps) => `${docOf(x)}#${pathKey(steps)}`;
   const translate = (x, target) => {
     for (let k = target.length; k > 0; k--) {

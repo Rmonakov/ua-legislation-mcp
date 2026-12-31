@@ -753,22 +753,30 @@ function articleHasNumberedParts(lines, i) {
 
 /**
  * Назва затвердженого документа цілком (#175): рядки великими (big) і рядки після них (rest) — «ПОРЯДОК» / «ведення вигаданого реєстру» / «боржників».
- * Рядок, що сам є реченням («Цей Порядок визначає …», далі від першого — закінчується крапкою, не «… 1986 р.»), і підзаголовок «ВСТУП», «ЗАГАЛЬНІ ПОЛОЖЕННЯ» — уже не назва. Показуємо, як і
- * раніше, heading; повна назва — щоб звірити її з названою в проєкті.
+ * Рядок, що сам є реченням («Цей Порядок визначає …»), і підзаголовок («ЗАГАЛЬНІ ПОЛОЖЕННЯ», «Вступ») — уже не назва. Рядок з великої літери може бути й
+ * продовженням («суб'єктів» / «Національної системи», «Фонду …»), і підзаголовком чи шапкою таблиці («Основні терміни», «Найменування заходу»): за відмінком видно — у
+ * назві; ні — не в назві, а more — назва разом із ним: якщо проєкт назвав саме так, це той документ.
+ * Показуємо, як і раніше, heading; повна назва — щоб звірити її з названою в проєкті. next — рядок, з якого розбір уже почав текст документа.
  */
-function fullTitle(big, rest) {
+function fullTitle(big, rest, next = null) {
   const sub = big.findIndex((t, i) => i > 0 && /^(?:ВСТУП|ПРЕАМБУЛА|ЗАГАЛЬН[ІА] (?:ПОЛОЖЕННЯ|ЧАСТИНА))\s*$/u.test(t.trim()));
-  if (sub > 0) return big.slice(0, sub).join(' ');
+  if (sub > 0) return { title: big.slice(0, sub).join(' ') };
   const out = [...big];
-  for (const [i, t] of rest.entries()) {
-    const s = t.trim();
-    if (isTitleLine(t) || /^(?:Цей|Ця|Ці|Це)\s/u.test(s) || (i > 0 && (/[.;:]$/u.test(s.replace(/\sрр?\.$/u, '')) || s.length > 400))) break;
-    if (i > 0 && !/^[\p{Ll}\d«“„"(–—-]/u.test(s) && !/[-,«“„]$/u.test(out.at(-1).trim())) break;
-    out.push(s);
-  }
   // Одне слово великими — як у heading: «Порядок ведення …».
+  const one = big.length === 1 && !/\s/u.test(big[0].trim());
   if (big.length === 1) out[0] = big[0].charAt(0) + big[0].slice(1).toLowerCase();
-  return out.join(' ');
+  for (const [i, t] of [...rest, ...(next ? [next] : [])].entries()) {
+    const s = t.trim();
+    if (isTitleLine(t) || /^(?:Цей|Ця|Ці|Це)\s/u.test(s)) break;
+    if (i === 0 && one) {
+      out.push(s);
+      continue;
+    }
+    if (/[.;:]$/u.test(s.replace(/\sрр?\.$/u, '')) || (i > 0 && s.length > 400)) break;
+    if (/^[\p{Ll}\d«“„"(–—-]/u.test(s) || /[-,«“„]$/u.test(out.at(-1).trim()) || /^(?:\p{Lu}\p{L}*(?:ої|ого|их|ому|ій|им|ими)|\p{Lu}\p{L}+[ую]|України)(?!\p{L})/u.test(s)) out.push(s);
+    else return { title: out.join(' '), more: [...out, s].join(' ') };
+  }
+  return { title: out.join(' ') };
 }
 
 /**
@@ -808,7 +816,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
   const bareHere = () => bareArticles?.has(scope === root ? 0 : doc.attachments.indexOf(scope) + 1) && !(scope === root && bareEnd);
   // Назва затвердженого документа з рядків шапки («ПОРЯДОК» + продовження). Шапка без тексту норми («ТИПОВИЙ ДОГОВІР» /
   // «{Текст Типового договору з додатками}») — документ подано на порталі окремим файлом: позначаємо noText.
-  const closeHeader = () => {
+  const closeHeader = (next = null) => {
     const ti = header.findIndex(isTitleLine);
     if (ti >= 0) {
       const comma = /,\s*$/u.test(header[ti]) ? ',' : '';
@@ -820,7 +828,11 @@ export function parseStructure(text, { bareArticles = null } = {}) {
       // (pickByTitle); показуємо, як і раніше, heading, а як назву документа, вибраного серед кількох, — її (inDoc у locate).
       let k = ti + 1;
       while (k < header.length && k <= ti + 3 && isTitleLine(header[k])) k++;
-      scope.fullTitle = fullTitle(header.slice(ti, k), header.slice(k));
+      let n = k;
+      while (n < header.length && n < ti + 10 && isTitleLine(header[n])) n++;
+      const whole = fullTitle(header.slice(ti, n), header.slice(n), next);
+      scope.fullTitle = whole.title;
+      if (whole.more) scope.titleMore = whole.more;
       if (k > ti + 1) scope.titleText = `${header.slice(ti, k).join(' ')}${header[k] && !isTitleLine(header[k]) ? ` ${header[k]}` : ''}`;
     }
     if (scope.annex != null) {
@@ -1454,7 +1466,7 @@ export function parseStructure(text, { bareArticles = null } = {}) {
         headerLines.push(l);
         continue;
       }
-      closeHeader();
+      closeHeader(l.kind === 'text' && !PARA_RE.test(t) && /^\p{Lu}/u.test(t) ? t : null);
     }
 
     if (bareSeen && !bareEnd && scope === root && l.kind === 'text' && (BARE_END.test(t) || t.match(PARA_RE)?.[1] === '1')) {
