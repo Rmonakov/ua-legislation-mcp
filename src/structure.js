@@ -2952,7 +2952,7 @@ function unreadRows(doc) {
       const m = !read.has(l.n) && !l.quoted && l.text.match(/^\s*(?:\{[^{}]*\}\s*)?(стаття\s*)?(\d+(?:\s*[-‐-―]\s*\d+)?)\s*([.)])(?!\d)/iu);
       if (m) rows.push({ n: l.n, text: l.text, num: normalizeNum(m[2]), article: Boolean(m[1]), mark: m[3] });
     }
-    unreadCache.set(doc, rows);
+    unreadCache.set(doc, { rows, read });
   }
   return unreadCache.get(doc);
 }
@@ -2962,6 +2962,23 @@ function unreadRows(doc) {
  * «7.» окремою клітинкою таблиці, «1.1) …» у статті з крапковою нумерацією). «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком.
  * Елемент знайдено, місце неоднозначне чи такого рядка немає — null.
  */
+const unreadText = (step, row) => `${upFirst(stepLabel(step))}: не вдалося прочитати — у тексті є рядок «${snippetOf(row.text)}», але окремим елементом сервер його не виділив; перевірте за офіційним текстом.`;
+
+/**
+ * Те саме перед вставкою («доповнити пунктом 4», «пунктом 3¹»), коли місце at уже відоме, а елемента type num серед його елементів немає: рядок
+ * з цим номером там є — отже, елемент може вже бути. Повертає пояснення або null.
+ */
+export function unreadChild(doc, at, type, num) {
+  const { rows, read } = unreadRows(doc);
+  const want = normalizeNum(num);
+  const to = at.type === 'body' ? (doc.attachments[0]?.lineStart ?? Infinity) - 1 : at.lineEnd;
+  const here = (n) => n >= at.lineStart && n <= to;
+  const row = /\d\.\d/.test(want)
+    ? doc.lines.find((l) => here(l.n) && !l.quoted && !read.has(l.n) && normalizeNum(l.text.match(DOTTED_HEAD)?.[1] || '') === want)
+    : rows.find((x) => here(x.n) && x.num === want && x.article === (type === 'article') && (type !== 'para' || x.mark === '.'));
+  return row ? unreadText({ type, num }, row) : null;
+}
+
 export function unreadRow(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
   const r = parsed.ok ? locateParsed(doc, parsed, title) : null;
@@ -2973,8 +2990,8 @@ export function unreadRow(doc, ref, { title = null } = {}) {
     const body = r.at.type === 'body';
     const from = body ? 0 : r.at.lineStart;
     const to = !body ? r.at.lineEnd : parsed.steps[0].type === 'body' && doc.attachments.length ? doc.attachments[0].lineStart : Infinity;
-    const row = unreadRows(doc).find((x) => x.n >= from && x.n <= to && x.num === want && x.article === (r.want.type === 'article') && (r.want.type !== 'para' || x.mark === '.'));
-    return row ? `${upFirst(stepLabel(r.want))}: не вдалося прочитати — у тексті є рядок «${snippetOf(row.text)}», але окремим елементом сервер його не виділив; перевірте за офіційним текстом.` : null;
+    const row = unreadRows(doc).rows.find((x) => x.n >= from && x.n <= to && x.num === want && x.article === (r.want.type === 'article') && (r.want.type !== 'para' || x.mark === '.'));
+    return row ? unreadText(r.want, row) : null;
   }
   // Портал пише маленьку цифру й злито: «141.2)» — це 14¹.2. Навпаки («14.1.1-1.» для «14.1.11») — інший номер.
   const isIt = (head) => head === want || (!/-/.test(head) && head === want.replace(/-/g, ''));

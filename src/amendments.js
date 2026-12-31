@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits, tornList } from './references.js';
-import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unreadRow, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
+import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unreadChild, unreadRow, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -3615,12 +3615,16 @@ function splitByMarks(text, steps) {
 
 /**
  * «Абзац другий пункту 3 та абзац другий пункту 5 викласти в такій редакції: «…»» — той самий елемент у різних місцях і один абзац тексту: він для
- * кожного з них, ділити нічого.
+ * кожного з них, ділити нічого. Так само один пункт із підпунктами («3) фонд: / а) …; / б) …»): номер «3)» у тексті лише один і стоїть першим.
  */
 function sameForEach(group, text) {
   const last = new Set(group.map((g) => pathKey(g.target.slice(-1))));
   const homes = new Set(group.map((g) => pathKey(g.target.slice(0, -1))));
-  return last.size === 1 && homes.size === group.length && String(text).split('\n').filter((x) => x.trim()).length === 1;
+  if (last.size !== 1 || homes.size !== group.length) return false;
+  const rows = String(text).split('\n').filter((x) => x.trim());
+  const num = group[0].target.at(-1).num;
+  const own = rows.map((x) => leadingNum(x)).map((x) => x != null && normalizeNum(x) === normalizeNum(num));
+  return rows.length === 1 || (own[0] && own.filter(Boolean).length === 1);
 }
 
 /** Чому нового тексту не застосовано: він один на кілька елементів (ins.sharedText), а номерів, за якими його поділити, немає. */
@@ -3916,19 +3920,20 @@ function supNote(doc, ins, { digitsOnly = false } = {}) {
 const lineNums = (s) => new Set([...s.replace(/^\s*(?:\d{1,2}\s+)*\d+[.)]\s/u, ' ').matchAll(/(?<![\d.¹²³⁴⁵⁶⁷⁸⁹⁰]|\d[-–])\d+(?![\d¹²³⁴⁵⁶⁷⁸⁹⁰]|[-–]\d|\.\d)/gu)].map((m) => m[0]));
 const plainQuotes = (s) => String(s).replace(/[«»„“”‟]/gu, '"');
 /**
- * Новий текст закінчується перед лапкою, після якої в тому самому рядку проєкту одразу йде слово чи знак («… проставляють символ » | «–”, про що …»):
+ * Новий текст закінчується перед лапкою, після якої в тексті проєкту одразу йде слово чи знак («… проставляють символ » | «–”, про що …»):
  * це відкрито внутрішню лапку, а не закрито текст, — його обірвано.
  */
 function cutAtQuote(ins, srcLines) {
   const last = [].concat(ins.content).join('\n').split('\n').at(-1);
   if (!/\S[^\S\n]*[\s(]$/u.test(last)) return false;
-  const tail = plainQuotes(last).slice(-40);
-  for (let k = ins.line; k <= srcLines.length && k < ins.line + 400; k++) {
-    const line = plainQuotes(srcLines[k - 1]);
-    const at = line.indexOf(tail);
-    if (at >= 0) return /^"[^\s".,:;)!?…]/u.test(line.slice(at + tail.length));
-  }
-  return false;
+  // Рядки проєкту могли зшити й пробіли змінити: шукаємо останні 40 знаків без огляду на пробіли й межі рядків.
+  const tail = plainQuotes(last).replace(/\s+/gu, '').slice(-40);
+  const text = plainQuotes(srcLines.slice(ins.line - 1, ins.line + 400).join('\n'));
+  const at = text.replace(/\s+/gu, '').indexOf(tail);
+  if (at < 0) return false;
+  let k = 0; // місце в тексті з пробілами, де закінчилися ці знаки
+  for (let left = at + tail.length; left > 0; k++) if (/\S/u.test(text[k])) left--;
+  return /^\s*"[^\s".,:;)!?…]/u.test(text.slice(k, k + 40));
 }
 
 const TEXT_LEAD = /^\s*(?:\d{1,2}\s+)*[«"“„]\s*(?:Стаття\s+|§\s*)?(\d+)(\s+)?(?=[.)])/iu;
@@ -3973,6 +3978,7 @@ function tornNumNote(doc, ins, draft, renumber) {
     if (!steps.length || SPECIAL.has(steps[0].type)) continue;
     // Після перенумерації в проєкті: номер у тексті змін — projectTarget, а шукаємо чинний.
     const saidNum = (s) => String((i === 0 && ins.projectTarget?.[target.indexOf(s)]?.num) ?? s.num);
+    const traces = [];
     for (const { digits: all, nums, gaps, lead } of ins.torn || []) {
       if (lead && ins.insert) continue; // це номер нового елемента
       // «1 доповнити пунктом 5 …» — цифру вже прочитано як частину номера нового пункту 5¹: для елемента, який доповнюють, вона нічого не каже.
@@ -3983,7 +3989,12 @@ function tornNumNote(doc, ins, draft, renumber) {
         if (k >= 0) digits.splice(k, 1);
       }
       if (all.length && !digits.length) continue;
-      const near = steps.filter((s) => /^\d+$/.test(String(s.num)) && (digits.length ? nums : gaps).has(saidNum(s)));
+      if (digits.length) traces.push({ digits, nums });
+      // Проміжок на місці маленької цифри — ознака й сама: цифра поруч могла бути чужа («3 ст. 100), виключивши пункт 5 .»).
+      if (gaps.size) traces.push({ digits: [], nums: gaps });
+    }
+    for (const { digits, nums } of traces) {
+      const near = steps.filter((s) => /^\d+$/.test(String(s.num)) && nums.has(saidNum(s)));
       const { ref } = near.length ? refFor(doc, ins, steps) : {};
       const lost = ref ? lostSup(doc, ref, { digits }) : null;
       if (!lost || (digits.length && !lost.byDigits.length)) continue;
@@ -5182,6 +5193,8 @@ function insertDotted({ doc, ins, parent, type, nums, contents, draft, base }) {
   const problems = [];
   const notes = [];
   let lostSup = null;
+  let unread = null;
+  const missing = (x) => { const note = unreadChild(doc, host, type, `${prefixOfNode(host)}.${x}`); unread ??= note; return !note; };
   parts.forEach(({ last }, k) => {
     const num = `${prefixOfNode(host)}.${last}`;
     const ex = exists(num);
@@ -5197,17 +5210,19 @@ function insertDotted({ doc, ins, parent, type, nums, contents, draft, base }) {
       problems.push(`${name} уже є в «${path}»`);
       return;
     }
+    if (!missing(last)) return;
     const earlier = parts.slice(0, k).map((x) => x.last);
     const sup = String(last).match(/^(\d+(?:-\d+)*)-(\d+)$/);
     if (sup) {
       const prev = Number(sup[2]) > 1 ? `${sup[1]}-${Number(sup[2]) - 1}` : null;
-      if (!known.has(sup[1]) && !earlier.includes(sup[1])) problems.push(`немає ${GEN[type]} ${displayNum(`${prefixOfNode(host)}.${sup[1]}`)}, після якого вставляють ${name}`);
-      else if (prev && !known.has(prev) && !earlier.includes(prev)) problems.push(`немає ${GEN[type]} ${displayNum(`${prefixOfNode(host)}.${prev}`)}`);
+      if (!known.has(sup[1]) && !earlier.includes(sup[1])) {
+        if (missing(sup[1])) problems.push(`немає ${GEN[type]} ${displayNum(`${prefixOfNode(host)}.${sup[1]}`)}, після якого вставляють ${name}`);
+      } else if (prev && !known.has(prev) && !earlier.includes(prev) && missing(prev)) problems.push(`немає ${GEN[type]} ${displayNum(`${prefixOfNode(host)}.${prev}`)}`);
       return;
     }
     if (plainInt(last) == null) return;
     const max = Math.max(0, ...ints, ...earlier.map(plainInt).filter((x) => x != null && x < Number(last)));
-    if (Number(last) === max + 1) return;
+    if (Number(last) === max + 1 || (Number(last) > max && !missing(String(Number(last) - 1)))) return;
     // «14.1.711» при чинному 14.1.71: у тексті без надрядкових номерів це, найпевніше, 14.1.71¹.
     for (let cut = 1; cut < String(last).length && !lostSup; cut++) {
       const a = String(last).slice(0, -cut);
@@ -5220,6 +5235,7 @@ function insertDotted({ doc, ins, parent, type, nums, contents, draft, base }) {
     problems.push(max ? `останній ${NOM[type]} у «${path}» має номер ${displayNum(lastNum)}; новий мав би бути ${displayNum(`${prefixOfNode(host)}.${max + 1}`)}, а не ${displayNum(num)}${pendingLaws}` : `у «${path}» немає ${GEN[type]} ${displayNum(`${prefixOfNode(host)}.1`)}; новий мав би мати номер ${displayNum(`${prefixOfNode(host)}.1`)}, а не ${displayNum(num)}`);
   });
   if (lostSup) return result(ins, 'unrecognized', { ...hostBase, problems: [`можливо, ідеться про ${nameOf(type, lostSup)}: ${LOST_SUP}`] });
+  if (unread) return result(ins, 'unrecognized', { ...hostBase, problems: [...problems, unread] });
   contents.forEach((c, k) => {
     const lead = leadingNum(c);
     // Цифру надрядкового номера PDF виніс на початок рядка («4 “14.1.10 . …» = 14.1.10⁴): у тексті номер без неї.
@@ -5426,7 +5442,11 @@ function applyInsert(doc, ins, draft, renumber = null) {
   const gone = type === 'para' && parent.partsGone;
   if (gone) excluded = new Set([...gone.keys()].map(String));
   const wasExcluded = (num) => (excluded ??= excludedNums(parent, type)).has(String(num));
+  // Рядок із номером нового чи попереднього елемента в тексті є, хоч елементом його не виділено: чи новий він і чи є попередній, не видно (#289).
+  let unread = null;
+  const missing = (num) => { const note = unreadChild(doc, parent, type, num); unread ??= note; return !note; };
   for (const num of nums) {
+    if (!has(num) && !wasExcluded(num) && !missing(num)) continue;
     if (has(num)) {
       problems.push(`${nameOf(type, num)} уже є в «${p.path}»`);
       if (!partsShifted(parent, plainInt(num))) proven = true;
@@ -5435,8 +5455,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
     const sup = String(num).match(/^(\d+)-(\d+)$/);
     if (sup) {
       const prev = Number(sup[2]) > 1 ? `${sup[1]}-${Number(sup[2]) - 1}` : null;
-      if (!has(sup[1]) && !wasExcluded(sup[1])) problems.push(`немає ${GEN[type]} ${sup[1]}, після якого вставляють ${nameOf(type, num)}`);
-      else if (prev && !has(prev) && !nums.includes(prev) && !wasExcluded(prev)) problems.push(`немає ${GEN[type]} ${displayNum(prev)}`);
+      if (!has(sup[1]) && !wasExcluded(sup[1])) {
+        if (missing(sup[1])) problems.push(`немає ${GEN[type]} ${sup[1]}, після якого вставляють ${nameOf(type, num)}`);
+      } else if (prev && !has(prev) && !nums.includes(prev) && !wasExcluded(prev) && missing(prev)) problems.push(`немає ${GEN[type]} ${displayNum(prev)}`);
     } else if (plainInt(num)) {
       // Номер виключеного елемента (лишилася примітка «{Пункт 6 виключено …}»), а далі є чинні: проєкт відновлює
       // елемент на його місці — не помилка нумерації, але варто знати.
@@ -5452,9 +5473,10 @@ function applyInsert(doc, ins, draft, renumber = null) {
       const last = Math.max(0, ...ints, ...earlier);
       // Останні елементи виключено й лишилися лише примітки: новий іде після виключеного.
       const lastEx = () => Math.max(last, ...[...(excluded ??= excludedNums(parent, type))].map(plainInt).filter((x) => x != null));
-      if (Number(num) !== last + 1 && Number(num) !== lastEx() + 1 && !(moved && Number(num) === last + moved + 1)) problems.push(`останній ${NOM[type]} у «${p.path}» має номер ${last}; новий мав би бути ${last + 1}, а не ${num}`);
+      if (Number(num) !== last + 1 && Number(num) !== lastEx() + 1 && !(moved && Number(num) === last + moved + 1) && (Number(num) <= last || missing(String(Number(num) - 1)))) problems.push(`останній ${NOM[type]} у «${p.path}» має номер ${last}; новий мав би бути ${last + 1}, а не ${num}`);
     }
   }
+  if (unread && !proven) return result(ins, 'unrecognized', { ...base, problems: [...problems, unread] });
   // Проєкт міг рахувати лише чинні частини, а номерів у тексті немає: помилку не доведено (#208).
   if (problems.length && gone && !proven) return result(ins, 'unrecognized', { ...base, problems: [...problems, `але частини цієї статті в тексті не пронумеровано, а серед них є виключені («${snippetOf([...gone.values()][0])}») — перевірте нумерацію за офіційним текстом`] });
   // У розділі є «3)», про який не видно, пункт це розділу чи підпункт пункту 2: який номер останній, теж не видно.
