@@ -5678,7 +5678,7 @@ const docUnsureNote = (u) => (u.truncated && u.inAct
   ? `назву прочитано не повністю; перевірте, чи це той документ: у заголовку документа змін сервер прочитав лише «${fullName(u.head)}», в офіційному тексті акта — «${fullName(u.doc)}»`
   : u.truncated
     ? `назву прочитано не повністю; перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», у постанові сервер прочитав лише «${fullName(u.doc)}»`
-    : `перевірте, чи це той документ: у заголовку документа змін — «${fullName(u.head)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${fullName(u.doc)}»`);
+    : `перевірте, чи це той документ: ${u.said ? 'у проєкті' : 'у заголовку документа змін'} — «${fullName(u.head)}», ${u.inAct ? 'в офіційному тексті акта' : 'у постанові'} — «${fullName(u.doc)}»`);
 
 /**
  * Та сама назва в іншому відмінку (#172): у заголовку змін — «до Ліцензійних умов …», «до плану заходів …», у тексті акта — «ЛІЦЕНЗІЙНІ
@@ -5688,6 +5688,40 @@ const docUnsureNote = (u) => (u.truncated && u.inAct
 function sameHeadAnyCase(head, name) {
   const bare = (s) => String(s || '').replace(DOC_NAME_END, '');
   return sameNameAnyCase(FOOTNOTE_END.test(bare(name)) ? bare(head) : bare(head).replace(FOOTNOTE_END, ''), bare(name));
+}
+
+/** Лише слова виду документа: «Порядку», «Порядку та умовах» — сама назва документа не звужує. */
+const kindOnly = (words) => words.length > 0 && words.length <= 3 && words.every((w) => ATTACH_WORD.test(w) || /^(?:та|і|й)$/u.test(w));
+
+/**
+ * Назва документа в проєкті (said) і в офіційному тексті (name) — та сама, попри відмінок і набір (#175): «проєкту» / «проекту», апостроф, слово,
+ * розірване в PDF («П оложенн і про»), пояснення в дужках, яке є лише з одного боку, текст у лапках, якого розбір у назві не лишив (⟦0⟧).
+ */
+function sameTitle(said, name) {
+  const bare = (s) => String(s || '').replace(DOC_NAME_END, '').replace(/\s+/gu, ' ');
+  let [a, b] = [bare(said), bare(name)];
+  if (!FOOTNOTE_END.test(b)) a = a.replace(FOOTNOTE_END, '');
+  if (/⟦\d+⟧/u.test(a)) [a, b] = [a.replace(/⟦\d+⟧/gu, ' '), withoutQuoted(b)];
+  const inBrackets = /\([^()]*\)/gu;
+  if (inBrackets.test(a) !== /\([^()]*\)/u.test(b)) [a, b] = [a.replace(inBrackets, ' '), b.replace(inBrackets, ' ')];
+  const words = (s) => s.toLowerCase().replace(/[’ʼ`´'‘]/gu, '').replace(/проєкт/gu, 'проект').replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
+  const x = words(a);
+  const y = words(b);
+  // «У типовому договорі про …»: прикметника з малої літери розбір у назві не лишив — і в офіційній його не порівнюємо.
+  const kind = /^\p{Ll}/u.test(a.trim()) && ATTACH_WORD.test(x[0]) ? y.findIndex((w) => sameNameAnyCase(w, x[0])) : 0;
+  if (kind > 0 && kind <= 2) y.splice(0, kind);
+  if (kindOnly(x)) return x.every((w, i) => y[i] && sameNameAnyCase(w, y[i])) || (x.length === 1 && y.slice(0, 3).some((w) => sameNameAnyCase(w, x[0])));
+  // Слово з офіційного тексту в проєкті може складатися з кількох шматків («П оложенн і»), зазвичай — з одного.
+  const dead = new Set();
+  const fits = (i, j) => {
+    if (j === y.length) return i === x.length;
+    const key = i * 1000 + j;
+    if (dead.has(key)) return false;
+    for (let k = 1; k <= 5 && i + k <= x.length; k++) if (sameNameAnyCase(x.slice(i, i + k).join(''), y[j]) && fits(i + k, j + 1)) return true;
+    dead.add(key);
+    return false;
+  };
+  return y.length > 0 && fits(0, 0);
 }
 
 /**
@@ -5704,11 +5738,18 @@ function docNameDoubt(doc, check, own) {
   const annex = !att && own?.annex != null ? findAttachment(doc, own) : null;
   if (!att && !annex) return null;
   // Назва, набрана великими в кількох рядках, — повністю (titleText), як і при виборі документа за назвою (pickByTitle).
-  const name = String(att ? att.titleText || att.heading || '' : annex.annexTo || '').replace(/\s+/gu, ' ').trim();
-  if (!name) return { head, doc: 'без назви', truncated: Boolean(check.truncated), inAct: true };
+  const name = String(att ? att.fullTitle || att.titleText || att.heading || '' : annex.annexTo || '').replace(/\s+/gu, ' ').trim();
+  const doubt = { truncated: Boolean(check.truncated), inAct: true, ...(check.said ? { said: true } : {}) };
+  if (!name) {
+    // Назву в шапці не виділено («Критерії з визначення …» не великими літерами): чи є там сама ця назва.
+    const top = att ? doc.lines.filter((l) => l.n >= att.lineStart && l.n < att.lineStart + 25 && l.text.trim()).map((l) => l.text.trim()) : [];
+    const there = !check.truncated && !kindOnly(head.split(/\s+/u)) && top.some((_, i) => [1, 2, 3, 4, 5, 6].some((k) => sameTitle(head, top.slice(i, i + k).join(' '))));
+    return there ? null : { head, doc: 'без назви', ...doubt };
+  }
   const bare = name.replace(SUBTITLE_END, '');
-  const exact = [name, bare].some((n) => n && (sameDocName(head, n, n) === 'exact' || sameHeadAnyCase(head, n)));
-  return exact && !check.truncated ? null : { head, doc: bare || name, truncated: Boolean(check.truncated), inAct: true };
+  // Назву, якої документ набуде за цим самим проєктом («у назві Порядку слова … виключити»), проєкт може вживати вже новою.
+  const exact = [name, bare, ...(check.renamed?.() || [])].some((n) => n && (sameDocName(head, n, n) === 'exact' || sameHeadAnyCase(head, n) || sameTitle(head, n)));
+  return exact && !check.truncated ? null : { head: head.replace(/⟦\d+⟧/gu, '«…»'), doc: bare || name, ...doubt };
 }
 
 /** Копія чернетки з тими самими внесеними змінами й номерами доданих елементів; далі зміни вносяться окремо. */
@@ -5771,8 +5812,19 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   // Сумнів щодо назви документа (ins.docNameCheck, #172) — один на документ змін (той самий об'єкт docNameCheck), а якщо документа за
   // назвою не знайдено — на додаток, у якому зміна.
   const nameDoubts = new Map();
+  // Нові назви, які проєкт дає цьому акту чи його документу.
+  const newNames = (of) => () => instructions.filter((x) => x.status === 'parsed' && x.target?.length === 1 && ['title', 'heading'].includes(x.target[0].type) && JSON.stringify(x.act) === JSON.stringify(of.act))
+    .map((x) => applyInstruction(doc, x, { draft: forkDraft(draft) }).newText).filter(Boolean).map((x) => x.replace(/^[\s«“„"]+|[\s»”".;]+$/gu, '').replace(/^(?:Деякі питання|Про затвердження)\s+/u, ''));
+  const saidChecks = new Map();
   const nameDoubt = (ins) => {
-    const check = ins.docNameCheck;
+    const byHead = checkDoubt(ins, ins.docNameCheck);
+    if (byHead || !excludedCheck || !ins.attachment?.name || ins.attachment.annex != null || ins.docUnsure) return byHead;
+    // Документ назвала постанова, блок чи сама зміна («Внести до Порядку …, затвердженого …, такі зміни:») — його назву теж звіряємо з офіційним текстом (#175).
+    const key = JSON.stringify([ins.attachment.name.toLowerCase(), ins.act?.num, ins.act?.date]);
+    if (!saidChecks.has(key)) saidChecks.set(key, { attachment: ins.attachment, said: true, renamed: newNames(ins) });
+    return checkDoubt(ins, saidChecks.get(key));
+  };
+  const checkDoubt = (ins, check) => {
     if (!check?.attachment) return null;
     if (!nameDoubts.has(check)) nameDoubts.set(check, new Map());
     const byOwn = nameDoubts.get(check);
