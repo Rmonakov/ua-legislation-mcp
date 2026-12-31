@@ -1737,7 +1737,7 @@ const REQUISITES = /^,?\s+(?:затверджен|утворен|схвален|
 const DOC_NAME_END = new RegExp(`${REQUISITES.source.replace(/^\^/u, '')}[\\s\\S]*$`, 'iu');
 // Номер виноски після назви в заголовку документа змін («… вигаданого реєстру 1») — не частина назви, якщо назва з постанови не
 // закінчується числом («… категорії 1» / «… категорії 2» — різні документи).
-const FOOTNOTE_END = /\s+\d{1,2}\s*$/u;
+const FOOTNOTE_END = /(?<!№\s*)\s+\d{1,2}\s*$/u; // «стандарту № 2» — номер документа, а не виноска
 
 /**
  * Назва документа в заголовку документа змін (a) і в постанові (b) — той самий документ? Схожими вважаються: перше слово за основою,
@@ -3515,12 +3515,12 @@ function annexOwner(doc, annex) {
   const words = (s) => s.replace(DOC_NAME_END, '').split(/\s+/u).filter(Boolean);
   const n = Math.min(words(row).length, words(title).length);
   // «Типова форма договору про …», а додаток — «до договору».
-  const form = title.replace(/^(?:\p{L}+\s+)?форма\s+(?=договору\s)/iu, '');
+  const form = title.replace(/^(?:\p{L}+\s+)?форма\s+(?=договору(?:\s|$))/iu, '');
   const fits = (t) => (shortTitle(row) ? sameTitle(row, t) : sameTitle(words(row).slice(0, n).join(' '), words(t).slice(0, n).join(' ')));
   return n && (fits(title) || (form !== title && fits(form))) ? { name: title, names: [title, host.titleMore, form], host, row, whole: true } : { name: row, names: [row], row, whole: false };
 }
 
-const GEN_DOC = { положенні: 'положення', правилах: 'правил', статуті: 'статуту', регламенті: 'регламенту', методиці: 'методики', вимогах: 'вимог', умовах: 'умов', критеріях: 'критеріїв', договорі: 'договору', програмі: 'програми', плані: 'плану', схемі: 'схеми', формі: 'форми', нормах: 'норм', особливостях: 'особливостей', рекомендаціях: 'рекомендацій' };
+const GEN_DOC = { положенні: 'положення', правилах: 'правил', статуті: 'статуту', регламенті: 'регламенту', методиці: 'методики', вимогах: 'вимог', умовах: 'умов', критеріях: 'критеріїв', договорі: 'договору', програмі: 'програми', плані: 'плану', схемі: 'схеми', формі: 'форми', нормах: 'норм', особливостях: 'особливостей', рекомендаціях: 'рекомендацій', тарифах: 'тарифів', нормативах: 'нормативів', розмірах: 'розмірів', показниках: 'показників', ставках: 'ставок' };
 /** Проєкт називає додаток до одного документа, а додаток із таким номером в офіційному тексті — до іншого (#176): {head, doc, …} або null. */
 function annexDoubt(doc, check) {
   const { annex: num, of, ofFull, ofImplied } = check.attachment;
@@ -3532,7 +3532,7 @@ function annexDoubt(doc, check) {
   const plain = said.replace(POINTING, '');
   // «До додатка 1 до постанови …», а додаток 1 — до Порядку: порівнюємо вид акта; реквізити вже звірено.
   const kindOf = (s) => s.match(/^(постанов|розпорядженн|наказ|указ|закон|кодекс|рішенн)/iu)?.[1].toLowerCase();
-  if (kindOf(plain) ? kindOf(plain) === kindOf(owner.row) : [...owner.names, annex.fullTitle, ...(check.renamed?.(owner.host) || [])].some((n) => n && sameTitle(plain, n))) return null;
+  if (kindOf(plain) ? kindOf(plain) === kindOf(owner.row) : [...owner.names, kindOf(owner.row) && annex.fullTitle, ...(check.renamed?.(owner.host) || [])].some((n) => n && sameTitle(plain, n))) return null;
   // Рядок «до …» обірвано, а документа перед додатком не впізнано: спільний початок назви — розбіжності не видно.
   const cut = (s, n) => s.split(' ').slice(0, n).join(' ');
   const n = owner.row.split(' ').length;
@@ -5783,7 +5783,8 @@ function sameHeadAnyCase(head, name) {
 
 /** Лише слова виду документа: «Порядку», «Порядку та умовах» — сама назва документа не звужує. */
 /** Чи слово — прикметник у назві документа («Типове», «Державної», «Технічному»), а не слово виду («Положенні», «Рекомендацій», «Плані»). */
-const isTitleAdj = (w) => /(?:ий|[нвктчшщ]ій|(?:(?<!н)н|ськ|цьк|зьк|[оеє]в)[аеі]|ого|ої|их|ому|им)$/u.test(w) && !/^план/u.test(w);
+const isTitleAdj = (w) => /(?:ий|[нвктчшщ]ій|(?:(?<![аея]н)н|ськ|цьк|зьк|[оеє]в|робоч)[аеі]|(?<!н)ня|ого|ої|[иі]х|ому|им)$/u.test(w)
+  && !/^(?:план(?:у|и|ів|і|ом)?|настанов[аі]|доктрин[аі]|основ[аі]|умов[аі]|цін[аі]|режим)$/u.test(w);
 /** Початок назви документа — прикметники й слово виду («Типове положення», «Методичні рекомендації», «Норми і правила», «План заходів»): {adj, kind, n} або null. */
 function titleKind(words) {
   let k = 0;
@@ -5792,6 +5793,7 @@ function titleKind(words) {
   let n = k + 1;
   while (/^(?:та|і|й)$/u.test(words[n] || '') && words[n + 1]) n += 2;
   if (/^план/u.test(words[k]) && /^(?:заходів|дій)$/u.test(words[n] || '')) n++;
+  if (/^\d+$/u.test(words[n] || '')) n++; // «Національний стандарт № 1»
   return { adj: words.slice(0, k), kind: words.slice(k, n).filter((w) => !/^(?:та|і|й)$/u.test(w)), n };
 }
 const titleWords = (s) => cyrillicLook(s).toLowerCase().replace(/[’ʼ`´'‘]/gu, '').replace(/проєкт/gu, 'проект').replace(/(?<=\p{L})\s*[-‐‑]\s*(?=\p{L})/gu, '').split(/[^\p{L}\d]+/u).filter(Boolean);
