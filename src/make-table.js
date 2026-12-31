@@ -257,9 +257,10 @@ export function buildRows(doc, list, results) {
   // Перші рядки нових статей і пунктів верхнього рівня — з них починаються нові рядки таблиці.
   const newStarts = new Map(); // перший рядок → «стаття 4¹ (нова)»
   results.forEach((r) => {
-    if (!r.ok || !r.info || !['before', 'after'].includes(r.edit?.kind)) return;
+    const add = r.edit?.kind === 'several' ? r.edit.edits.flatMap((e) => e.add) : ['before', 'after'].includes(r.edit?.kind) ? r.edit.add : null;
+    if (!r.ok || !r.info || !add) return;
     if (!UNIT_TYPES.has(r.info.type) || hasUnitAbove(r.info.parent)) return;
-    r.edit.add.forEach((c, k) => {
+    add.forEach((c, k) => {
       const num = r.info.nums?.[k];
       const label = num ? (r.info.type === 'article' ? `стаття ${displayNum(num)} (нова)` : `пункт ${displayNum(num)} (новий)`) : 'нове положення';
       newStarts.set(String(c).split('\n')[0].trim(), label);

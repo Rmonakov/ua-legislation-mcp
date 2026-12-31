@@ -264,9 +264,11 @@ function unverifiedChanges(res) {
       if (r.status === 'not_checked' || ins.annexed || skippedActs.has(nreg)) return false;
       if (r.status === 'ok') return unsearched.has(ins.n);
       // Вставка посередині з документа «перевірте, чи це той документ» (#168, #172): номери наступних зсуваються, а посилань на них не шукали.
-      // Так само — коли непевна лише лічба абзаців (#197) чи частин (#208) або місце нового абзацу після пункту (placeDoubt, #233).
+      // Так само — коли непевна лише лічба абзаців (#197) чи частин (#208) або місце нового абзацу (placeDoubt, #233). Новий пункт чи підпункт із
+      // номером (#294), де б він не став, номерів інших не змінює.
+      const place = r.placeDoubt && !r.info?.nums;
       if (r.status === 'check_element' && (ins.docUnsure || r.docUnsure || r.wholeCount || r.partsCount || r.placeDoubt) && ins.op === 'insert_element') {
-        return Boolean(r.info?.mid || r.wholeCount || r.placeDoubt || (r.info?.type === 'subpara' && r.info.pos < r.info.total)) && !res.rep.results.some((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === ins.n);
+        return Boolean(r.info?.mid || r.wholeCount || place || (r.info?.type === 'subpara' && r.info.pos < r.info.total)) && !res.rep.results.some((x) => x.ins.op === 'renumber' && x.ins.renumber?.after === ins.n);
       }
       if (NOT_REFERENCED.has(ins.target?.at(-1)?.type)) return false;
       return ins.op ? ELEMENT_OPS.has(ins.op) : mayTouchElement(ins.raw);
