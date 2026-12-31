@@ -1947,9 +1947,11 @@ function annexedNotes(out, srcLines, { codes, docAct }) {
   for (const x of out) if (x.renumber?.after != null) x.renumber.after = renum.get(x.renumber.after) ?? null;
   renumLower(out, renum);
 }
-/** Об'єкт lower буває спільним для кількох змін — тому копія. */
+/** Об'єкт lower буває спільним для кількох змін — тому копія. Рядок, що виявився не зміною, із переліку прибрано — сумніву, чи не в ньому ця зміна, вже немає. */
 function renumLower(list, renum) {
-  for (const x of list) if (x.lower) x.lower = { ...x.lower, n: renum.get(x.lower.n) ?? null };
+  for (const x of list) {
+    if (x.lower) x.lower = renum.has(x.lower.n) ? { ...x.lower, n: renum.get(x.lower.n) } : null;
+  }
 }
 
 /**
@@ -2160,7 +2162,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     if (!rest) return;
     ins.endUnsure = true;
     // Її окремо у звіті немає — людина має побачити, про який рядок мова.
-    ins.hidden = rest.split('\n').map((l) => l.replace(/^[\s;.,]+/u, '').trim()).find((l) => /\p{L}{3}/u.test(l));
+    const rows = rest.split('\n').map((l) => l.replace(/^[\s;.,]+/u, '').trim()).filter((l) => /\p{L}{3}/u.test(l));
+    [ins.hidden] = rows;
+    ins.hiddenMore = rows.slice(1).filter((l) => ACTS.test(l) && (ELEMENT_NAMED.test(l) || WORDS_NAMED.test(l))).length;
     if (!HIDDEN_HEAD.test(rest)) return;
     const next = lines.findIndex((l, k) => k > j && (NEXT_MARK.test(l.t.trim()) || BLOCK_HEAD.test(l.t.trim())));
     headTo = next < 0 ? Infinity : lines[next].at;
@@ -2606,7 +2610,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           // «1. Пункт 3 розділу «Облік» Порядку …, виключити» — це сам елемент, а не область: його й називаємо.
           const whole = unnamed && /^(?:виключити|вилучити|викласти)$/iu.test(vm0[1]);
           // «У назві та пункті 1 постанови …»: прочитано лише пункт — місце називаємо цілком, щоб він не зник зі звіту.
-          const lost = [h.lost, h.scope.length ? toRef(h.scope).replace(/^\S+/u, (w) => LOCATIVE[w] || w) : ''].filter(Boolean).join(' ');
+          const lost = h.scopeRaw || [h.lost, h.scope.length ? toRef(h.scope).replace(/^\S+/u, (w) => LOCATIVE[w] || w) : ''].filter(Boolean).join(' ');
           const said = unnamed && place[0].unread && !place[0].annexes ? lost.replace(/^(\p{Lu})(?=\p{Ll})/u, (x) => x.toLowerCase()) : whole ? toRef(place) : null;
           if (named?.list || (unnamed && !said)) ownScope = named?.list ? h.scope : place;
           c = `${ownScope ? '' : said ? `${said} ` : before}${named ? `${named.text} ` : ''}${c.slice(vm0.index)}`;
@@ -3226,7 +3230,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         ins.reason = texts.length ? `текстів нового змісту (${texts.length}) не стільки, скільки елементів (${grp.group.length})` : 'немає тексту нової редакції';
       }
       if (grp.endUnsure) ins.endUnsure = true;
-      if (grp.hidden) ins.hidden = grp.hidden;
+      if (grp.hidden) Object.assign(ins, { hidden: grp.hidden, hiddenMore: grp.hiddenMore });
       delete ins.contentGroup;
       delete ins.contentRaw;
     } else if (ins.contentRaw) {
@@ -3262,7 +3266,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       ins.status = 'unrecognized';
       ins.reason = ins.endUnsure === 'open'
         ? 'не видно, де закінчується новий текст: лапок у ньому відкрито більше, ніж закрито, а нижче є ще рядок — перевірте вручну, чи він належить до цього тексту'
-        : `не видно, де закінчується новий текст: рядок у ньому схожий на наступну зміну${ins.hidden ? ` («${ins.hidden.length > 80 ? `${ins.hidden.slice(0, 79)}…` : ins.hidden}»), окремо її не перевірено` : ''} — перевірте вручну`;
+        : `не видно, де закінчується новий текст: рядок у ньому схожий на наступну зміну${ins.hidden ? ` («${ins.hidden.length > 80 ? `${ins.hidden.slice(0, 79)}…` : ins.hidden}»${ins.hiddenMore ? ` і ще ${ins.hiddenMore} нижче` : ''}), окремо ${ins.hiddenMore ? 'їх' : 'її'} не перевірено` : ''} — перевірте вручну`;
     }
   }
   // PDF ставить надрядковий номер окремим рядком над інструкцією: «1» / «8. В абзаці шостому … пункту 48 …» (пункт 48¹).
@@ -3900,18 +3904,32 @@ function nameSections(doc, instructions) {
     ins.saidAs = { target, targets, insert, renumber, targetRef, lower };
     delete ins.untitled;
     delete ins.titleNote;
+    delete ins.elsewhere;
     const root = ins.attachment ? findAttachment(doc, ins.attachment) : doc.root;
     const found = new Map(); // назва → номер (null — розділу немає, але названо статтю)
     const keyOfStep = (x) => `${x.type}|${x.titled}`;
-    const steps = (list) => list?.flatMap((x) => (!x.titled || !found.has(keyOfStep(x)) ? [x] : found.get(keyOfStep(x)) == null ? [] : [{ type: x.type, num: found.get(keyOfStep(x)) }]));
+    const sure = new Set(); // названо і номер, і точну назву з офіційного тексту
+    // official — номер з офіційного тексту, а не з проєкту: перенумерація в проєкті його не змінює (inProjectNumbers).
+    const steps = (list) => list?.flatMap((x) => (x.named && sure.has(`${x.type}|${x.num}|${x.named}`) ? [{ ...x, official: true }]
+      : !x.titled || !found.has(keyOfStep(x)) ? [x] : found.get(keyOfStep(x)) == null ? [] : [{ type: x.type, num: found.get(keyOfStep(x)), official: true }]));
     // «Розділу III «Облік»», а «Облік» — це розділ II: що саме переплутано, номер чи назву, не видно.
     for (const step of path.filter((x) => x.named)) {
       const at = find(doc, ins, steps(path.slice(0, path.indexOf(step) + 1)));
       const [have, want] = [plain(at.node?.heading), plain(step.named)];
-      if (!at.found || !have || have.startsWith(want) || want.startsWith(have)) continue;
+      if (!at.found || !have) continue;
+      if (have === want) {
+        sure.add(`${step.type}|${step.num}|${step.named}`);
+        continue;
+      }
       const other = descendantsOfType(root, step.type).find((x) => x.num && x !== at.node && plain(x.heading) === want);
+      if (!other && (have.startsWith(want) || want.startsWith(have))) continue;
       const said = `${nameOf(step.type, step.num)} в офіційному тексті має назву «${at.node.heading}», а не «${step.named}»`;
-      if (other && !target?.some((x) => x.type === 'article')) ins.untitled = `${said} (це ${nameOf(other.type, other.num)}). Де саме ця зміна, не визначено — перевірте вручну`;
+      if (other && !target?.some((x) => x.type === 'article')) {
+        ins.untitled = `${said} (це ${nameOf(other.type, other.num)}). Де саме ця зміна, не визначено — перевірте вручну`;
+        // Після «розділ III вважати розділом II» номер із назвою може бути вже новий — тоді вони збігаються (applyAll).
+        const upTo = path.slice(0, path.indexOf(step) + 1);
+        if (!path.some((x) => x.titled)) ins.elsewhere = { said: upTo, real: [...upTo.slice(0, -1), { type: step.type, num: String(other.num) }] };
+      }
       else ins.titleNote = other ? `${said} (це ${nameOf(other.type, other.num)})` : said;
     }
     if (ins.untitled) continue;
@@ -3928,7 +3946,7 @@ function nameSections(doc, instructions) {
       // Номери статей у документі єдині: де саме стаття, видно й без розділу.
       if (!hits.length && root && target?.some((x) => x.type === 'article')) {
         found.set(keyOfStep(step), null);
-        ins.titleNote = `${GEN[step.type]} «${step.titled}» в офіційному тексті не знайдено; місце визначено за номером статті`;
+        ins.titleNote = `${GEN[step.type]} «${step.titled}» ${up?.found && called(root).length ? `у названому місці (${above.map((x) => nameOf(x.type, x.num)).reverse().join(', ')}) немає, а в іншому місці документа — є` : 'в офіційному тексті не знайдено'}; місце визначено за номером статті`;
         continue;
       }
       const name = `${GEN[step.type]} «${step.titled}»`;
@@ -3994,7 +4012,7 @@ function lowerPlace(doc, ins0, ins, translate, draft, renumber) {
   const a = run(near);
   const host = toGen(steps);
   if (!fits(a)) {
-    if (!what) return null;
+    if (!what || (words && b.status === 'ok')) return null;
     if (ERROR_STATUS.has(a.status) && !a.countDoubt) return { none: `перевірено й ${what} ${host}, де зміна № ${n}, — теж не підходить` };
     // «Немає» не доведено: це може бути й те місце.
     return { ask: true, note: `у зміні названо лише ${what}, а зміна № ${n} перед нею — у ${host.replace(/^\S+/u, (w) => LOC_OF_GEN[w] || w)}: чи не там і ця, сервер не визначив (${String(a.problems?.[0] || 'місця не прочитано').replace(/[.\s]+$/u, '')}); перевірте вручну` };
@@ -5826,7 +5844,41 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     const own = `${docOf(x)}#`;
     return [...vacated.keys(), ...renamed.keys()].some((k) => k.startsWith(own) && sameElement(k.slice(own.length).split('/'), pathKey(part).split('/')));
   });
+  /**
+   * Розділ, знайдений за назвою (крок official, nameSections), — у номерах проєкту, як і решта місць: «розділ «Звітність»» — III в офіційному тексті, а після
+   * «розділ III вважати розділом II» — II. {path} або {gone} — номера в проєкті вже немає (розділ виключено) чи не видно, у якому розділі шукати назву.
+   */
+  const inProjectNumbers = (x, path) => {
+    const first = path.findIndex((s) => s.official);
+    if (first < 0) return { path };
+    const last = path.findLastIndex((s) => s.official);
+    const moved = (steps) => steps.length > 0 && (numberMoved(x, steps) || renamed.has(keyOf(x, steps)));
+    if (moved(path.slice(0, first))) return { gone: path.slice(0, first) };
+    const real = path.slice(0, last + 1);
+    const own = `${docOf(x)}#`;
+    const now = [...renamed].find(([k, was]) => k.startsWith(own) && pathKey(was) === pathKey(real) && k.slice(own.length).split('/').length === real.length);
+    if (now) return { path: [...now[0].slice(own.length).split('/').map((s) => ({ type: s.slice(0, s.indexOf(':')), num: s.slice(s.indexOf(':') + 1) })), ...path.slice(last + 1)] };
+    return moved(real) ? { gone: real } : { path };
+  };
   for (const ins0 of instructions) {
+    // Номер розділу разом із назвою: «розділу II «Звітність»», а II — це новий номер розділу III «Звітність».
+    if (ins0.elsewhere && pathKey(translate(ins0, ins0.elsewhere.said)) === pathKey(ins0.elsewhere.real)) delete ins0.untitled;
+    const byTitle = [...(ins0.target || []), ...(ins0.insert?.after || [])].filter((s) => s.official).map((s) => s.type);
+    const realTarget = byTitle.length && ins0.target ? pathKey(ins0.target) : null;
+    if ((renamed.size || vacated.size) && !ins0.untitled) {
+      const conv = (path) => {
+        const c = path ? inProjectNumbers(ins0, path) : { path };
+        if (c.gone) ins0.untitled ||= `${toRef(c.gone)} (за офіційним текстом) змінює номер чи зникає за попередніми змінами проєкту, а розділ названо за назвою. Де саме ця зміна, не визначено — перевірте вручну`;
+        return c.path || path;
+      };
+      if (byTitle.length || [...(ins0.targets || []), ...(ins0.renumber?.from || []), ...(ins0.renumber?.to || [])].some((p) => p?.some((s) => s.official))) {
+        if (ins0.target) ins0.target = conv(ins0.target);
+        if (ins0.targets) ins0.targets = ins0.targets.map(conv);
+        if (ins0.insert?.after) ins0.insert = { ...ins0.insert, after: conv(ins0.insert.after) };
+        if (ins0.renumber) ins0.renumber = { ...ins0.renumber, from: ins0.renumber.from?.map(conv), to: ins0.renumber.to?.map(conv) };
+        if (ins0.lower?.steps) ins0.lower = { ...ins0.lower, steps: conv(ins0.lower.steps) };
+      }
+    }
     let ins = ins0;
     if (renamed.size && ins.target?.length) {
       const t = translate(ins, ins.target);
@@ -5933,7 +5985,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const step = (num) => [...base, { type: r.remap.type, num: String(num) }];
       rename(ins, r.remap.from.map((f, k) => [step(r.remap.to[k]), translate(ins, step(f))]), r.remap.from.map(step));
     }
-    if (translated && r.ref && !freed) r.ref = `${r.ref} (у тексті змін — ${ins0.targets?.length > 1 ? ins0.targets.map(toRef).join('; ') : toRef(ins0.target)}, з урахуванням перенумерації)`;
+    if (translated && r.ref && !freed && !(realTarget && pathKey(ins.target) === realTarget)) r.ref = `${r.ref} (у тексті змін — ${ins0.targets?.length > 1 ? ins0.targets.map(toRef).join('; ') : toRef(ins0.target)}, з урахуванням перенумерації)`;
     // Помилка, яка зникає з надрядковим номером («у статті 115» → у статті 115¹ зміна виконується): у PDF загубився
     // надрядковий номер. Не стверджуємо помилку проєкту.
     if (ERROR_STATUS.has(r.status) && ins.target?.length) {
@@ -5975,7 +6027,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if ((ERROR_STATUS.has(r.status) || (r.status === 'ok' && ins0.op !== 'renumber')) && unreadRenumbers.length) {
       const added = (ins0.insert?.nums || []).map((num) => [...(ins0.target || []), { type: ins0.insert.type, num }]);
       const named = [ins0.target, ins.target, ...(ins0.targets || []), ins0.insert?.after, ...added, ...(ins0.renumber?.from || [])];
-      const above = unreadRenumbers.filter((x) => x.doc === docOf(ins0) && named.some((steps) => renumberTouches(x, steps)));
+      const above = unreadRenumbers.filter((x) => x.doc === docOf(ins0) && !byTitle.includes(x.type) && named.some((steps) => renumberTouches(x, steps)));
       const u = above.find((x) => !x.placed) || above[0]; // хоч одна, після якої номери непевні, — непевний і цей
       const why = u && (u.read ? `перенумерацію вище (зміна № ${u.n}) не звірено` : `не прочитано перенумерацію вище (зміна № ${u.n})`);
       if (u && r.status === 'ok') r = wordsOnlyHere(doc, ins, u.type, work) ? r : { ...r, problems: [...(r.problems || []), translated && u.read ? `номер переведено за перенумерацією вище (зміна № ${u.n}), якої не звірено: перевірте, чи це той елемент`
