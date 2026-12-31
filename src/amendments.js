@@ -5179,14 +5179,15 @@ const ENDS_OPEN = /;\s*$/u;
 const startsLower = (text) => /^[^\p{L}\d]*\p{Ll}/u.test(text);
 const startsUpper = (text) => /^[^\p{L}\d]*\p{Lu}/u.test(text);
 const LISTED = ['point', 'subpoint', 'item'];
-/** «звітує», «оприлюднюють», «здійснюється», «веде», «встановлено», «зобов'язаний», «є», тире — ознака речення; у підрядному («Держвигадці, яка здійснює нагляд») — ні. */
-const VERB = /(?:[аиую]ть|[бвджлнрт]ять|[аіую]є|ться|[аея]но|[ую]вати(?:ся)?|(?<!\p{L})(?:є|веде|може|несе|буде|бере|повин(?:ен|на|ні)|зобов.язан\p{L}*))(?!\p{L})|\s[-–—]\s/iu;
+/** «звітує», «оприлюднюють», «здійснюється», «веде», «встановлено», «зобов'язаний», «є» — ознака речення; у підрядному («Держвигадці, яка здійснює нагляд») — ні. */
+const VERB = /(?:[аиую]ть|[бвджлнрт]ять|[аіую]є|ться|[аея]но|[ую]вати(?:ся)?|(?<!\p{L})(?:є|веде|може|несе|буде|бере|повин(?:ен|на|ні)|зобов.язан\p{L}*))(?!\p{L})/iu;
+const DASHED = /\s[-–—]\s/u; // «Строк — три дні.»; у «заявникові — за три дні; / Держвигадці — щороку.» — ні
 const hasVerb = (text) => VERB.test(text.replace(/,\s*(?:\p{L}+\s+){0,4}?(?:як(?:ий|а|е|і|ого|ої|их|ому|ій|им|ими|у|ою)|що|котр\p{L}*)(?!\p{L})[^,]*(?:,|$)/giu, ' '));
 /**
  * Рядок text закінчує перелік items чи це вже абзац після нього: «заявникові; / Держвигадці.» — ще перелік, «записи; / Держатель звітує щороку.» — речення з
  * великої літери після рядків із малої. Без дієслова — перелік.
  */
-const endsList = (text, items) => Boolean(leadingNum(text)) || !startsUpper(text) || !items.every((x) => startsLower(x.replace(/^\s*\S{1,4}\)\s*/u, ''))) || !hasVerb(text);
+const endsList = (text, items) => Boolean(leadingNum(text)) || !startsUpper(text) || !items.every((x) => startsLower(x.replace(/^\s*\S{1,4}\)\s*/u, ''))) || !(hasVerb(text) || (DASHED.test(text) && !items.some((x) => DASHED.test(x))));
 /** «цього підпункту», «цей пункт», «цієї частини» — рядок сам називає елемент, до якого належить. */
 const THIS_ONE = { point: 'ц(?:ей|ього|ьому|им)\\s+пункт', subpoint: 'ц(?:ей|ього|ьому|им)\\s+підпункт', item: 'ц(?:ей|ього|ьому|им)\\s+підпункт', para: 'ц(?:я|ю|ієї|ій|ією)\\s+частин' };
 const saysThis = (text, node) => {
@@ -5258,10 +5259,11 @@ function placeByNumber({ draft, parent, type, name, want, prev, next, all, end, 
   const other = rows.length && here.row == null ? parent.children.flatMap(function own(c) { return within(prev, c) ? c.children.flatMap(own) : nodeLines(c)[0] === rows[0] ? [c] : []; })[0] : null;
   if (other && (other.rawNum != null || other.type === 'note' || RANK[other.type] < RANK.article) && (other.type !== type || other.dotted)) {
     if (RANK[other.type] >= RANK.article) return { edit: here.edit };
-    const [of, head] = [genOf(type, prev.num), `«${snippetOf(draft.src.get(rows[0]))}»`];
     // «Стаття 2», далі «Розділ II», «Стаття 3»: стаття 2¹ може і закінчувати розділ I, і починати розділ II. «Після статті 2» — місце назвав сам проєкт.
     const same = (num) => after?.type === type && normalizeNum(after.num) === normalizeNum(num);
-    if (next && !same(prev.num) && !draft.parts(here.edit.line).post.some((e) => e.num?.type === type && same(e.num.num))) {
+    const added = draft.parts(here.edit.line).post.some((e) => e.num?.type === type && same(e.num.num)); // «після статті 2¹», яку вже додав проєкт
+    const [of, head] = [genOf(type, added ? after.num : prev.num), `«${snippetOf(draft.src.get(rows[0]))}»`];
+    if (next && !same(prev.num) && !added) {
       return { edit: here.edit, doubt: `після ${of} починається ${head}. З тексту не видно, стояти новому перед цим заголовком чи одразу після нього. ${name.charAt(0).toUpperCase()}${name.slice(1)} сервер ставить перед ним` };
     }
     return { edit: here.edit, note: `${name} сервер ставить одразу після ${of}, перед ${head}; якщо місце — вже там, проєкт мав би це назвати` };
@@ -6802,7 +6804,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       else if (r.placeDoubt && r.info?.nums && again.placeEdit) {
         const kept = r.problems.slice(1).filter((p) => !again.problems.includes(p)); // «номер переведено за перенумерацією вище …»
         r = { ...again, ref: r.ref ?? again.ref, problems: [...again.problems, ...kept] };
-      }
+      } else if (r.placeDoubt && r.info?.nums && again.ok) r = { ...r, newText: again.newText, placeEdit: again.edit }; // «після статті 2¹», місце якої непевне
     }
     // Попередню зміну того самого елемента правило копії не внесло ніде (див. вище), а проєкт рахує з нею: ні «можна застосувати», ні
     // помилки тут не доведено.
