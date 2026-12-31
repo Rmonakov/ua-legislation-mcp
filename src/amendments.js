@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits, tornList } from './references.js';
-import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
+import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unreadRow, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -4172,6 +4172,9 @@ function find(doc, ins, steps) {
   // countDoubt — номер абзацу може бути за лічбою з виключеними (від них лишилися примітки): «немає» не доведено (правило 8). applyAll
   // спершу пробує цю лічбу (excludedRetry), а якщо зміна й так не виконується — каже «не розпізнано».
   if (lastStep?.type === 'subpara' && loc.unverifiable && loc.countNote && countDoubt(loc.at, Number(lastStep.num))) return { found: false, error: loc.countNote, ref: r.label, countDoubt: true };
+  // Рядок із цим номером у тексті є, але елементом його не виділено (незакрита примітка, таблиця): «не вдалося прочитати», а не «немає» (#289).
+  const unread = noArticle ? null : unreadRow(doc, r.ref);
+  if (unread) return { found: false, error: unread, ref: r.label, special: true };
   return { found: false, error: noArticle ? `не названо статтю, у якій ${toRef(steps)} (мабуть, загублено «у статті …:» вище). ${loc.error}` : loc.error, ref: r.label, special: Boolean(loc.ambiguous || loc.noArticles) || noArticle || noKind };
 }
 

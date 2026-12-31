@@ -35,7 +35,8 @@ const TYPE_BY_PREFIX = Object.fromEntries(Object.entries(PREFIX).map(([t, p]) =>
 const isContainer = (t) => t in CONTAINER_RANK;
 
 const DOTTED_HEAD = /^\s*(\d+(?:[-‐-―]\d+)*(?:\.\d+(?:[-‐-―]\d+)*)+)(?!\d)/; // номер із крапкою на початку рядка, хай що далі: «1.1)», «2.1-»
-const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.\s+/;
+// Пробілу після крапки портал зрідка не ставить: «16.Сторінка набору даних …», «2.У разі …» (#289). «1.ІІ.2020» і «357.a.» — не номери пунктів.
+const PARA_RE = /^(\d+(?:\s*[-‐-―]\s*\d+)?)\.(?:\s+|(?=["«“„(]?[А-ЯҐЄІЇ](?![ІІVXХ]*\.)[\p{L}'’ʼ\s]))/u;
 // Крапкова нумерація (Податковий кодекс, накази): «73.1.», «73.3.1.», «14.1.286.1.» — номер сам каже, де елемент.
 // Маленьку цифру портал пише злито («421.2.») або через дефіс («42-1.2.», «14.1.1-1.») — чи це не проміжок «5.3-5.5.», вирішує supFits.
 const DOTTED_RE = /^(\d+(?:[-‐-―]\d+)*(?:\.\d+(?:[-‐-―]\d+)*)+)\.?(?=\s|$)/;
@@ -2935,15 +2936,46 @@ export function locate(doc, ref, { title = null } = {}) {
   return parsed.ok ? locateParsed(doc, parsed, title) : { found: false, error: parsed.error };
 }
 
+const unreadCache = new WeakMap();
+/** Рядки з номером («16. …», «16) …», «Стаття 16. …»), які розбір не зробив елементами: у незакритій примітці, у таблиці, у незвичному оформленні. */
+function unreadRows(doc) {
+  if (!unreadCache.has(doc)) {
+    const read = new Set(); // рядки елементів, а також приміток до статей: «4. …» у примітці — не частина статті
+    const walk = (node) => {
+      read.add(node.lineStart);
+      if (node.type === 'note') for (let n = node.lineStart; n <= node.lineEnd; n++) read.add(n);
+      node.children.forEach(walk);
+    };
+    [doc.root, ...doc.attachments].forEach(walk);
+    const rows = [];
+    for (const l of doc.lines) {
+      const m = !read.has(l.n) && !l.quoted && l.text.match(/^\s*(?:\{[^{}]*\}\s*)?(стаття\s*)?(\d+(?:\s*[-‐-―]\s*\d+)?)\s*([.)])(?!\d)/iu);
+      if (m) rows.push({ n: l.n, text: l.text, num: normalizeNum(m[2]), article: Boolean(m[1]), mark: m[3] });
+    }
+    unreadCache.set(doc, rows);
+  }
+  return unreadCache.get(doc);
+}
+
 /**
- * «Пункт 1.1 статті 43», а в статті — «1.1) …» чи «1.1- …»: рядок із цим номером є, але елементом розбір його не виділив (нумерація незвична).
- * «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком. Елемент знайдено чи такого рядка немає — null. Для check_references.
+ * Елемента не знайдено, а рядок із його номером у тому самому місці тексту є — розбір лише не виділив його («4. Витяг …» у незакритій примітці,
+ * «7.» окремою клітинкою таблиці, «1.1) …» у статті з крапковою нумерацією). «Немає» було б неправдою (правило 8): повертає пояснення з цим рядком.
+ * Елемент знайдено, місце неоднозначне чи такого рядка немає — null.
  */
-export function dottedUnread(doc, ref, { title = null } = {}) {
+export function unreadRow(doc, ref, { title = null } = {}) {
   const parsed = parseReference(ref);
-  const r = parsed.ok && parsed.steps.some((x) => /\d\.\d/.test(x.num)) ? locateParsed(doc, parsed, title) : null;
-  if (!r || r.found || r.ambiguous || r.unverifiable || !r.at || !/\d\.\d/.test(r.want?.num || '')) return null;
+  const r = parsed.ok ? locateParsed(doc, parsed, title) : null;
+  if (!r || r.found || r.ambiguous || r.unverifiable || !r.at || !/^\d/.test(r.want?.num || '')) return null;
   const want = normalizeNum(r.want.num);
+  if (!/\d\.\d/.test(r.want.num)) {
+    if (!['article', 'para', 'point', 'subpoint'].includes(r.want.type)) return null;
+    // Основний текст: до першого затвердженого документа, якщо його названо («пункт 7 постанови»), інакше — весь текст, як і locate.
+    const body = r.at.type === 'body';
+    const from = body ? 0 : r.at.lineStart;
+    const to = !body ? r.at.lineEnd : parsed.steps[0].type === 'body' && doc.attachments.length ? doc.attachments[0].lineStart : Infinity;
+    const row = unreadRows(doc).find((x) => x.n >= from && x.n <= to && x.num === want && x.article === (r.want.type === 'article') && (r.want.type !== 'para' || x.mark === '.'));
+    return row ? `${upFirst(stepLabel(r.want))}: не вдалося прочитати — у тексті є рядок «${snippetOf(row.text)}», але окремим елементом сервер його не виділив; перевірте за офіційним текстом.` : null;
+  }
   // Портал пише маленьку цифру й злито: «141.2)» — це 14¹.2. Навпаки («14.1.1-1.» для «14.1.11») — інший номер.
   const isIt = (head) => head === want || (!/-/.test(head) && head === want.replace(/-/g, ''));
   const whole = r.at.type === 'body'; // документа не названо — дивимося весь текст, як і locate

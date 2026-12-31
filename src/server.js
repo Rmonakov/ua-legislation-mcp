@@ -5,7 +5,7 @@ import { SITE_BASE, VERSION } from './config.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSAL_ASSISTANT, REFUSAL_ASSISTANT_ACT, earlierRefusal, nextTry, refusalsLine, saysRefused } from './portal-pause.js';
 import { basisLabel, cardToText, fmtDate, fmtFutureEdition, futureEditionsText, inBrackets, isUndeterminedDate, normalizeEdition, parseDocRef, siteLink, statusLabel, summarizeCard, todayYmd } from './format.js';
-import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading } from './structure.js';
+import { changedFragment, countDiffers, descendantsOfType, diffLines, findScopes, locate, locateFused, parseStructure, tailDiffers, topLevelSummary, unparsedHeading, unreadRow } from './structure.js';
 import { checkReferences, reportText, reportView } from './check-references.js';
 import * as amend from './check-amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsText, effectsView } from './amendment-effects.js';
@@ -267,7 +267,8 @@ async function elementText(head, text, element, offset, maxChars, future = null,
   const r = locateFused(doc, element);
   if (!r.found) {
     const summary = topLevelSummary(doc);
-    return `${head}\n---\nЕлемент «${element}» не знайдено. ${r.error}${summary ? `\nУ тексті: ${summary}.` : ''}\nПерш ніж стверджувати, що такого елемента немає, перегляньте цілком статтю (article) чи вищий елемент у цій самій редакції; знайти потрібне допоможуть також outline і find.${missed}`;
+    const unread = unreadRow(doc, element);
+    return `${head}\n---\n${unread || `Елемент «${element}» не знайдено. ${r.error}`}${summary ? `\nУ тексті: ${summary}.` : ''}\nПерш ніж стверджувати, що такого елемента немає, перегляньте цілком статтю (article) чи вищий елемент у цій самій редакції; знайти потрібне допоможуть також outline і find.${missed}`;
   }
   const p = page(r.text, offset, maxChars);
   const tail = p.more ? `\n[Показано символи ${p.start}–${p.end} з ${p.total}. Продовження: offset=${p.end}]` : '';
@@ -297,6 +298,8 @@ async function actBody(head, text, { article, element, find, outline: wantOutlin
       const doc = parseStructure(text);
       const viaStructure = locate(doc, `стаття ${article}`);
       if (viaStructure.found) return elementText(head, text, `стаття ${article}`, offset ?? 0, maxChars, future, missed);
+      const unread = unreadRow(doc, `стаття ${article}`);
+      if (unread) return `${head}\n---\n${unread}${missed}`;
       const points = ![doc.root, ...doc.attachments].some((s) => descendantsOfType(s, 'article').length) && !viaStructure.at?.children.some((c) => c.bare);
       const hint = viaStructure.noArticles ? viaStructure.error : a.suggestions.length ? `Схожі статті:\n${a.suggestions.join('\n')}`
         : points ? `В акті немає рядків «Стаття N»: можливо, це пункт — спробуйте element «пункт ${article}» або «пункт ${article} Порядку».` : 'Перевірте номер або скористайтеся outline.';
@@ -363,6 +366,11 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
       if (!f.found && f.unverifiable) {
         // У тій редакції перед ним є виключені (лишилися примітки), тож номер може бути за іншою лічбою, — це не «немає» (правило 8).
         out.push(`• ${label}: не вдалося перевірити. ${f.countNote || f.error} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
+        continue;
+      }
+      const unread = f.found ? null : unreadRow(fdoc, r.eId);
+      if (unread) {
+        out.push(`• ${label}: не вдалося перевірити. ${unread} Офіційний текст: ${siteLink(nreg, String(e.date))}`);
         continue;
       }
       if (tailDiffers(r, f)) {

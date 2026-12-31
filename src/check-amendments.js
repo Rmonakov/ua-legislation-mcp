@@ -11,7 +11,7 @@ import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
 import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText } from './saved-copy.js';
-import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading } from './structure.js';
+import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading, unreadRow } from './structure.js';
 
 const FUTURE_MAX = 3;
 const SHOW_TEXT = 700;
@@ -269,7 +269,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
         const fut = locate(fdoc, r.eId);
         // Розбір редакції не виділив елемента, хоча рядок з ним у тексті є, або його місце неоднозначне: «не вдалося перевірити», а не
         // «немає» (правило 8).
-        if (countDiffers(now, fut) || (!fut.found && (fut.ambiguous || fut.unverifiable || unparsedHeading(doc, fdoc, r.eId)))) f.unparsed.push(r.eId);
+        if (countDiffers(now, fut) || (!fut.found && (fut.ambiguous || fut.unverifiable || unparsedHeading(doc, fdoc, r.eId) || unreadRow(fdoc, r.eId)))) f.unparsed.push(r.eId);
         else if (!fut.found) f.missing.push(r.eId);
         else if (now.found && !diffLines(now.text, fut.text).same) f.changed.push(r.eId);
       }

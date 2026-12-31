@@ -225,22 +225,40 @@ export function splitLeadNotes(raw) {
   return { notes, text: rest, kind: h?.kind ?? 'text', articleId: h?.articleId ?? null };
 }
 
+/** Рядок, яким триває примітка на кількох рядках: «№ 736-VIII від 03.11.2015, …», «від 01.02.2021», «Постановою … № 5 …». */
+const NOTE_GOES_ON = /^(?:№|від\s+\d|(?:Закон|Постанов|Указ|Наказ|Розпорядженн|Рішенн)\p{L}*\s[^{}]*№)/u;
+/**
+ * Примітку в рядку i не закрито: дужку «}» портал загубив — раніше за неї починається наступна «{» або її немає зовсім («{Пункт 3 із змінами … від
+ * 01.02.2021» / «4. Витяг …» / «{Пункт 4 …}»). Тоді далі — вже текст акта (#289).
+ */
+function noteUnclosed(lines, i) {
+  for (let j = i + 1; j < lines.length; j++) {
+    const brace = lines[j].match(/[{}]/)?.[0];
+    if (brace) return brace === '{';
+  }
+  return true;
+}
+
 /** Розбиває текст на рядки з позначками: заголовки статей/розділів і примітки {…}. */
 export function classifyLines(text) {
   const lines = String(text).split(/\r?\n/);
   const out = [];
   let inBrace = false;
+  let unclosed = false; // дужку загублено: примітка — лише до рядка, який її не продовжує
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const t = raw.trim();
     let kind = 'text';
     let articleId = null;
-    if (inBrace) {
+    if (unclosed && t && !NOTE_GOES_ON.test(t)) unclosed = false;
+    if (unclosed && t) kind = 'meta';
+    else if (inBrace) {
       kind = 'meta';
       if (t.includes('}')) inBrace = false;
     } else if (t.startsWith('{')) {
       kind = 'meta';
       inBrace = !t.includes('}');
+      if (inBrace && noteUnclosed(lines, i)) [inBrace, unclosed] = [false, true];
     } else if (t) {
       const h = headingOf(t);
       if (h) ({ kind, articleId } = h);
