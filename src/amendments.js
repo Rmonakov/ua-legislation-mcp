@@ -5,7 +5,7 @@
 
 import { missedChanges } from './missed-changes.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits, tornList } from './references.js';
-import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unreadChild, unreadRow, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
+import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, skippedLetters, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unreadChild, unreadRow, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook, LIST_LETTERS } from './text.js';
 
 // ─── Елементи ──────────────────────────────────────────────────────────────
@@ -5187,14 +5187,21 @@ const saysThis = (text, node) => {
 };
 /**
  * «2) зберігає записи;», а далі, хоч пункт і не закрито крапкою, — «Держатель звітує щороку.»: розбір лишає такий рядок підпункту 2, а може бути й загальним
- * абзацом (#294). Так само «Примітка. …» після останнього пункту. Рядки з першого такого; перелік у самому підпункті («2) …: / …; / ….») — ні.
+ * абзацом (#294). Так само «Примітка. …» після останнього пункту. Рядки з першого такого. Останній рядок переліку в самому підпункті («2) …: / …; / ….») — ні,
+ * хіба що він один із великої літери. Після пункту «5. …» абзац завжди його (чи його підпункту) — новий пункт 6 стає після нього.
  */
 function looseTail(node) {
   if (!LISTED.includes(node.type) || node.dotted) return [];
   // «2) зберігає: / а) записи; / б) витяги; / Держатель …» — такий рядок розбір лишає останньому вкладеному.
   const inner = node.children.at(-1);
+  const bracket = /^[^\s)]+\)/u.test(node.own[0]?.text.trim() ?? ''); // «2) …», а не «5. …»
+  if (inner && !bracket) return [];
   if (inner) return nodeLines(inner).at(-1) === nodeLines(node).at(-1) ? looseTail(inner) : [];
-  const k = node.own.findIndex((l, i) => i > 0 && (/^Примітк[аи][\s.:]/u.test(l.text) || (ENDS_OPEN.test(node.own[i - 1].text) && startsUpper(l.text) && /\.\s*$/u.test(l.text) && !node.own.slice(0, i).some((x) => /:\s*$/u.test(x.text)))));
+  const k = node.own.findIndex((l, i) => {
+    if (!i || /^Примітк[аи][\s.:]/u.test(l.text)) return i > 0;
+    const items = node.own.slice(node.own.slice(0, i).findLastIndex((x) => /:\s*$/u.test(x.text)) + 1, i); // рядки переліку перед ним
+    return bracket && ENDS_OPEN.test(node.own[i - 1].text) && startsUpper(l.text) && /\.\s*$/u.test(l.text) && (items.length === i || items.every((x) => startsLower(x.text)));
+  });
   return k < 0 ? [] : node.own.slice(k).map((l) => l.n);
 }
 
@@ -5205,6 +5212,7 @@ function looseTail(node) {
  * – таких рядків немає або далі починається інший елемент (заголовок розділу, примітка);
  * – рядок сам каже «цей підпункт» або з малої літери продовжує перелік у самому prev («7) відомості: / …; / ….») — він належить prev, новий після нього;
  * – проєкт змінив крапку на «;» у кінці prev (перелік продовжується одразу за ним) чи в кінці самого рядка (тоді рядок — ще prev, новий після нього);
+ *   в обох місцях — не видно. За рядком «Реєстр містить:» чи «а) …» починається інший перелік: «;» і «цей підпункт» у ньому вже не про prev;
  * – проєкт дає цим абзацам нові номери (moved — рядок першого з них): «абзаци шостий – восьмий вважати … восьмим – десятим», тож новий — перед ними.
  */
 function placeByNumber({ draft, parent, type, name, want, prev, next, all, end, moved }) {
@@ -5247,14 +5255,24 @@ function placeByNumber({ draft, parent, type, name, want, prev, next, all, end, 
   const closed = (n) => ENDS_OPEN.test(now(n)) && !ENDS_OPEN.test(draft.src.get(n));
   const shift = rows.indexOf(moved);
   if (here.row == null && shift >= 0) return { edit: shift ? slot('after', rows[shift - 1]).edit : here.edit };
-  const shut = rows.findLastIndex(closed);
+  const says = (n) => saysThis(now(n), prev);
+  const stop = rows.findIndex((n) => (leadingNum(now(n)) || /:\s*$/u.test(now(n))) && !says(n));
+  const near = stop < 0 ? rows : rows.slice(0, stop);
+  const shut = near.findLastIndex(closed);
   const listed = (prev.own || []).some((l, i, list) => i < list.length - 1 && /:\s*$/u.test(l.text));
-  const small = listed ? rows.findIndex((n) => !startsLower(now(n))) : 0;
-  const taken = Math.max(shut, rows.findLastIndex((n) => saysThis(now(n), prev)), (small < 0 ? rows.length : small) - 1);
+  const small = listed ? near.findIndex((n) => !startsLower(now(n))) : 0;
+  let taken = Math.max(shut, near.findLastIndex(says), (small < 0 ? near.length : small) - 1);
+  // «Для цілей цього підпункту враховують: / доходи; / витрати.» — разом із переліком.
+  if (taken > shut && /:\s*$/u.test(now(rows[taken]))) {
+    const last = near.findIndex((n, i) => i > taken && !ENDS_OPEN.test(now(n)));
+    const alone = last > taken + 1 && startsUpper(now(near[last])) && near.slice(taken + 1, last).every((n) => startsLower(now(n))); // далі — звичайний абзац
+    taken = last < 0 ? near.length - 1 : last - (alone ? 1 : 0);
+  }
   const spot = taken < 0 ? here : slot('after', rows[taken]);
   if (spot.greater) return { edit: spot.edit };
   const open = ENDS_OPEN.test(draft.textOf(prev)) && !ENDS_OPEN.test(draft.textOf(prev, new Map()));
-  if ((taken < 0 ? open : shut === taken) || (spot.row == null && taken === rows.length - 1)) return { edit: spot.edit };
+  const both = open && shut >= 0;
+  if (!both && ((taken < 0 ? open : shut === taken) || (spot.row == null && taken === rows.length - 1))) return { edit: spot.edit };
   const row = spot.row ?? now(rows[taken + 1]);
   const list = spot.row == null && Boolean(leadingNum(row)); // «а) номер;» після «2) …» — інший перелік чи вкладений у 2)
   const whose = prev.parent?.rawNum != null ? ` ${genOf(lawType(prev.parent), prev.parent.num)}` : '';
@@ -5310,7 +5328,9 @@ function placesByNumber({ draft, parent, type, nums, contents, sibs, key, want, 
     if (!runs.length) return { w: null, list: sibs };
     const base = w.key.slice(0, -1);
     const before = [[...base, w.key.at(-1) - 1], ...(base.length ? [base] : [])]; // перед 4 — 3, перед 4² — 4¹ чи 4
-    const fit = runs.length > 1 ? runs.filter((r) => r.some((c) => before.some((x) => cmpKey(key(c).key, x) === 0))) : runs;
+    // Перед «д» — «г»: «ґ», «є», «і», «ї», «й» … у переліках часто пропускають.
+    const letter = (c) => w.kind === 'letter' && !base.length && cmpKey(key(c).key, w.key) < 0 && !skippedLetters(c.num, num).length;
+    const fit = runs.length > 1 ? runs.filter((r) => r.some((c) => before.some((x) => cmpKey(key(c).key, x) === 0) || letter(c))) : runs;
     return { w, list: fit.length === 1 ? fit[0] : runs.at(-1), torn: fit.length !== 1 };
   };
   const groups = [];
@@ -6614,6 +6634,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       : `${toRef(free)} після зміни № ${freed.n} і перенумерації вже має інший номер — перевірте вручну`] })
       : ins.op === 'renumber' && ins.status === 'parsed' ? checkRenumber(ins, byN, renumbersAfter) : applyInstruction(doc, ins, { draft: work, renumber });
     let supDoubt = null;
+    let retry = null; // друга спроба («перевірте, чи це той абзац»), яка дала відповідь
     if (supTry.length) {
       const digit = ins.pageNumbers.at(-1);
       const name = nameOf(ins.insert.type, (supFits[0] || supTry[0]).insert.nums.find((x) => x.endsWith(`-${digit}`)));
@@ -6673,7 +6694,14 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       // Цифри поруч («2 10») складаються у два номери («частина 2² статті 166¹⁰»), а сама зміна виконується десь іще (166¹): названо за цифрами.
       const pair = alt && !alt.byDigits && r.status === 'no_element' ? supNote(doc, ins, { digitsOnly: true }) : null;
       if (alt) r = result(ins, 'unrecognized', { ref: r.ref, problems: [...(r.problems || []), pair || `${alt.text}${r.status === 'no_element' ? supOthers(doc, ins, alt.hits) : ''}`] });
-      else r = excludedRetry(doc, ins, work, renumber) || trailingRetry(doc, ins, work, renumber) || r;
+      else {
+        for (const f of [excludedRetry, trailingRetry]) {
+          const found = f(doc, ins, work, renumber);
+          if (!found) continue;
+          [r, retry] = [found, f];
+          break;
+        }
+      }
     }
     // Немає елемента, а з маленькою цифрою номера він є (одна чи кілька можливостей): не помилка проєкту, а «перевірте номер» — нижче, разом з
     // іншими причинами, чому «немає» не доведено.
@@ -6730,7 +6758,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // застосувати» тут не доведено — «не розпізнано». Однакова відповідь — правку для shadow беремо з shadow (shadowEdit).
     let shadowEdit;
     if (!unsure && shadow && !(ins.op === 'renumber' && ins.status === 'parsed') && (ERROR_STATUS.has(r.status) || r.status === 'ok' || r.status === 'check_element')) {
-      const again = applyInstruction(doc, ins, { draft: shadow, renumber });
+      const first = applyInstruction(doc, ins, { draft: shadow, renumber });
+      const again = (retry && ERROR_STATUS.has(first.status) && retry(doc, ins, shadow, renumber)) || first;
       const err = ERROR_STATUS.has(r.status);
       const differs = r.status === 'ok' ? again.status !== 'ok' : err ? !ERROR_STATUS.has(again.status) : ERROR_STATUS.has(again.status);
       if (differs) {
@@ -6739,7 +6768,9 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
         const held = [...byN.values()].filter((v) => (v.unsureOk || v.placed) && sameEl(v.r.eId, eid));
         const deps = held.map((v) => v.ins.n);
         const which = deps.length ? `попередніх змін № ${deps.join(', ')}` : 'попередніх змін';
-        const whyHeld = held.length && held.every((v) => !v.unsureOk) ? 'бо просить перевірити, куди став новий елемент' : 'бо не певен, що вони до того документа';
+        // Жодної в цьому елементі — причина за тими, які в копії є.
+        const inShadow = held.length ? held : [...byN.values()].filter((v) => v.unsureOk || v.placed);
+        const whyHeld = inShadow.length && inShadow.every((v) => !v.unsureOk) ? 'бо просить перевірити, куди став новий елемент' : 'бо не певен, що вони до того документа';
         r = result(ins, 'unrecognized', {
           ref: r.ref,
           problems: [...(err ? r.problems || [] : []), err
@@ -6810,7 +6841,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       r = { ...r, numNote, problems: [...(r.problems || []), numNote] };
     }
     // Для звірки з таблицею людини: які номери в новому тексті могли бути рвані (compareBlock).
-    if (r.status === 'ok' && (restored.length || ins.insert?.supNear)) r = { ...r, tornNums: ins.insert.nums.map((num) => ({ num, restored: restored.includes(num) })) };
+    if ((r.status === 'ok' || placed) && (restored.length || ins.insert?.supNear)) r = { ...r, tornNums: ins.insert.nums.map((num) => ({ num, restored: restored.includes(num) })) };
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
     // виконується, але сервер не певен щодо документа, — лише в shadow.
