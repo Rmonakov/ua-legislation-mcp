@@ -201,7 +201,7 @@ test('абзац названо без частини, а попередня з�
     assert.deepEqual(statuses(rs), ['ok', 'ok'], show(rs));
     assert.equal(rs[1].newText, 'число вуликів.', show(rs));
     assert.match(rs[1].ref, /^абзац 4 частини 3 статті 7/u);
-    assert.match(rs[1].problems.join(' '), /частину 3 статті 7 взято з попередньої зміни \(№ 1\)/u);
+    assert.match(rs[1].problems.join(' '), /частину 3 статті 7 називає зміна № 1/u);
   }
   // Третя зміна — так само: частину названо лише в першій.
   const three = inLaw(FIRST, 'в абзаці третьому слово «адресу» замінити словом «місце»;', 'в абзаці четвертому слово «кількість» замінити словом «число».');
@@ -219,7 +219,7 @@ test('абзац без частини, а де він — з тексту не 
     if (text) assert.equal(r.oldText, text, show([r]));
   }
   const [, both] = inLaw(FIRST, 'абзац третій виключити.');
-  assert.match(both.problems.join(' '), /частин[аи] 3 статті 7, як у попередній зміні \(№ 1\)/u);
+  assert.match(both.problems.join(' '), /частини 3 статті 7 .*зміна № 1/u);
   assert.match(both.problems.join(' '), /усієї статті 7/u);
 });
 
@@ -241,7 +241,7 @@ test('пункт із підпунктами: «в абзаці другому �
   assert.equal(gone[1].status, 'check_element', show(gone));
   // Попередня зміна — в абзаці самого пункту чи в іншому пункті: сумніву немає.
   const plain = at('в абзаці другому слово «рік» замінити словами «два роки»;', 'абзац третій виключити.');
-  assert.doesNotMatch(plain[1].problems.join(' '), /попередн/u);
+  assert.doesNotMatch(plain[1].problems.join(' '), /зміна № 1/u);
   const other = apply(POINTS, [IN_DOC, 'в абзаці другому підпункту 2 пункту 1 слово «вулики» замінити словом «рої»;', 'у пункті 2 слово «безоплатний» замінити словом «платний».']);
   assert.deepEqual(statuses(other), ['ok', 'ok'], show(other));
 });
@@ -251,7 +251,7 @@ test('попередню зміну не прочитано, а підпункт
   const at = (...body) => apply(act, [IN_DOC, 'у пункті 1:', ...body]);
   const lost = at('підпункт 2 якось інакше сформулювати;', 'абзац третій виключити.');
   assert.deepEqual(statuses(lost), ['unrecognized', 'check_element'], show(lost));
-  assert.match(lost[1].problems.join(' '), /попередню зміну \(№ 1\).*не прочитано/u);
+  assert.match(lost[1].problems.join(' '), /зміну № 1 .*не прочитано/u);
   // Слова зміни в цьому абзаці є — місце видно.
   assert.equal(at('підпункт 2 якось інакше сформулювати;', 'в абзаці третьому слово «Звіт» замінити словом «Акт».')[1].status, 'ok');
 });
@@ -259,12 +259,12 @@ test('попередню зміну не прочитано, а підпункт
 test('«після абзацу третього доповнити …» після зміни в частині третій — теж «перевірте»', () => {
   const [, r] = inLaw(FIRST, 'після абзацу третього доповнити новим абзацом такого змісту:', '«площу пасіки;».');
   assert.equal(r.status, 'check_element', show([r]));
-  assert.match(r.problems.join(' '), /як у попередній зміні \(№ 1\)/u);
+  assert.match(r.problems.join(' '), /частини 3 статті 7, бо там зміна № 1/u);
 });
 
 test('частину названо в самій зміні чи нову статтю в заголовку — попередня зміна місця не змінює', () => {
   const rs = apply(LAW, ['Внести до Закону України «Про вигадані пасіки» (Відомості Верховної Ради України, 2001 р., № 7, ст. 40) такі зміни:', '1. У статті 7:', FIRST,
     'в абзаці четвертому частини третьої слово «кількість» замінити словом «число».', '2. У статті 8:', 'абзац перший виключити.']);
   assert.deepEqual(statuses(rs).slice(0, 2), ['ok', 'ok'], show(rs));
-  for (const r of rs) assert.doesNotMatch(r.problems.join(' '), /попередн/u);
+  for (const r of rs) assert.doesNotMatch(r.problems.join(' '), /зміна № 1/u);
 });

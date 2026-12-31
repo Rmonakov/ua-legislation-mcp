@@ -3926,7 +3926,7 @@ function lowerPlace(doc, ins0, ins, translate, draft, renumber) {
   const b = run(ins);
   if (!steps) {
     if (!what || (words && b.status === 'ok')) return null;
-    return { ask: true, note: `у зміні названо лише ${what}, а попередню зміну (№ ${n}), у якій названо нижчий елемент, не прочитано: чи це ${what} усієї ${head}, чи того елемента, не видно; перевірте вручну` };
+    return { ask: true, note: `у зміні названо лише ${what}, а зміну № ${n} перед нею, де названо нижчий елемент, не прочитано: чи це ${what} усієї ${head}, чи того елемента, не видно; перевірте вручну` };
   }
   const place = (to) => {
     const there = (path) => to([...steps, ...own(path)]);
@@ -3941,19 +3941,19 @@ function lowerPlace(doc, ins0, ins, translate, draft, renumber) {
   const fits = (r) => ['ok', 'check_element', 'many_words'].includes(r.status);
   const a = run(near);
   const host = toGen(steps);
-  if (!fits(a)) return what && ERROR_STATUS.has(a.status) ? { none: `перевірено й ${what} ${host}, де попередня зміна (№ ${n}), — теж не підходить` } : null;
+  if (!fits(a)) return what && ERROR_STATUS.has(a.status) ? { none: `перевірено й ${what} ${host}, де зміна № ${n}, — теж не підходить` } : null;
   // «Доповнити абзацом …» без «після абзацу …» — у кінець того, що названо в заголовку.
   if (!what && b.status === 'ok') return null;
   if (b.status === 'ok' && a.eId && a.eId === b.eId) return null;
   const said = place((x) => x);
   if (words && !fits(b)) {
     const from = toRef(steps).replace(/^частина/u, 'частину').replace(/^стаття/u, 'статтю');
-    return { ins: near, said, note: `у зміні названо лише ${what}; ${from} взято з попередньої зміни (№ ${n}): ці слова є там, а в абзаці ${num} усієї ${head} їх немає` };
+    return { ins: near, said, note: `у зміні названо лише ${what}; ${from} називає зміна № ${n} перед нею: ці слова є там, а в абзаці ${num} усієї ${head} їх немає` };
   }
   const row = (r) => (into || !r.oldText ? '' : ` («${snippetOf(String(r.oldText).split('\n')[0].trim())}»)`);
   const count = (b.problems || []).find((x) => /якщо рахувати/u.test(x));
-  const why = what ? `у зміні названо лише ${what}: це може бути ${what} ${host}, як у попередній зміні (№ ${n})${row(a)}, або ${what} усієї ${head}${count ? '' : row(b)}`
-    : `не названо, куди саме додати новий абзац: до ${host}, як у попередній зміні (№ ${n}), чи до всієї ${head}`;
+  const why = what ? `у зміні названо лише ${what}: це може бути ${what} ${host}${row(a)}, бо там зміна № ${n} перед нею, або ${what} усієї ${head}${count ? '' : row(b)}`
+    : `не названо, куди саме додати новий абзац: до ${host}, де зміна № ${n}, чи до всієї ${head}`;
   return { ins: near, said, ask: true, note: `${why}; перевірте, де саме ця зміна${count ? `. За лічбою абзаців усієї ${head}: ${count}` : ''}` };
 }
 
