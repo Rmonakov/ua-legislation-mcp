@@ -531,7 +531,8 @@ export function relativeHits(doc, targets) {
    */
   const alike = (x, steps, box) => {
     const to = x.up.findIndex((y) => y.eId === box.eId);
-    return !x.up.slice(0, to < 0 ? undefined : to).some((y) => y.type === 'article')
+    // «Пункт 2 цього розділу» — не пункт 2 якоїсь статті в розділі; інша річ, коли статтю названо («пункт 2 статті 5 цього розділу»).
+    return (steps.some((s) => s.type === 'article') || !x.up.slice(0, to < 0 ? undefined : to).some((y) => y.type === 'article'))
       && steps.some((step, i) => sameKind(x.node, step.type) && normalizeNum(step.num) === x.num
         && steps.slice(0, i).every((s) => x.up.some((y) => normalizeNum(y.num) === normalizeNum(s.num))));
   };
@@ -550,7 +551,13 @@ export function relativeHits(doc, targets) {
     .replace(/(?<!\p{L})(сорок|п['’ʼ]ятдесят|шістдесят)\s+(\p{L}+)/giu, (s, tens, word) => (ordinalValue(word) < 10 && ordinalValue(word) ? String({ с: 40, п: 50, ш: 60 }[tens[0].toLowerCase()] + ordinalValue(word)).padEnd(s.length) : s));
   const read = (pos) => {
     const el = elementsBefore(simple, pos, { limit: Infinity, unsure: true });
-    return el.refs.length && el.start != null ? el : null;
+    if (!el.refs.length || el.start == null) return null;
+    if (!el.uncertain) return el;
+    // Сумнівний перелік («підпунктів 1-2, 4 – 5») приходить одним злитим посиланням, якого в акті не знайти. Додаємо те, що читається
+    // без здогадів, і кожен названий номер окремо: «1-2» — і 1, і 2.
+    const each = [...el.refs[0].matchAll(KIND_GROUP)].flatMap(([whole, , nums]) => [...nums.matchAll(/(?<![\d.-])(\d+)(?:-(\d+))?(?![\d.-])/gu)]
+      .flatMap(([, a, b = a]) => Array.from({ length: Math.min(Math.max(b - a, 0), 99) + 1 }, (_, i) => whole.replace(nums, String(Number(a) + i)))));
+    return { ...el, refs: [...new Set([...el.refs, ...elementsBefore(simple, pos, { limit: Infinity }).refs, ...each])] };
   };
   /**
    * «підпунктів 1-2, 4 – 5»: 1² чи від 1 до 2, не видно, — показуємо всі елементи цього виду, а не мовчимо. Поруч може бути названо й інший вид із
