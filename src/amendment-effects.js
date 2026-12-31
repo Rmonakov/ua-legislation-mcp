@@ -446,7 +446,7 @@ const LIST_NUM = "(?:\\d+(?:[.-]\\d+)*(?!\\p{L})|(?:(?:двадцять|трид
 const LIST_SPAN = new RegExp(`(${LIST_NUM})\\s*[-–—]\\s*(?=(${LIST_NUM}))`, 'giu');
 const LIST_TAIL = new RegExp(`^(?:${LIST_SEP}${LIST_NUM})+`, 'iu');
 /** Перед «цього пункту» є назва елемента, але розібрати її не вдалося: «підпунктами, зазначеними вище, цього пункту». */
-const NAMED_KIND = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*/giu;
+const LISTED = new RegExp(`^\\p{L}+\\s+${LIST_NUM}(?:${LIST_SEP}${LIST_NUM})*\\s*`, 'iu');
 const ELEMENT_NEAR = /(?<![\p{L}'’])(підпункт|пункт|абзац|стат(?=т|ей)|частин)\p{L}*(?![\p{L}])[^.;:]{0,60}$/iu;
 
 const RANGE_REF = /^(.*?)(\S+) (\S+) – (\S+)(?=\s|$)/u;
@@ -549,40 +549,52 @@ export function relativeHits(doc, targets) {
     const el = elementsBefore(simple, pos, { limit: Infinity, unsure: true });
     return el.refs.length && el.start != null ? el : null;
   };
+  /** «підпунктів 1-2, 4 – 5»: 1² чи від 1 до 2, не видно, — показуємо всі елементи цього виду, а не мовчимо. */
+  const doubtful = (el, boxes, owner, end) => {
+    const [ref] = el.refs;
+    const kind = TYPE_BY_STEM[ref.match(/^(?:підпункт|пункт|абзац|стат|частин)/iu)?.[0].toLowerCase()];
+    if (!kind) return;
+    // «… частини першої цієї статті»: лише в цій частині; і сама вона — теж.
+    const above = ref.replace(LISTED, '');
+    const upper = above !== ref && parseReference(above).ok ? { ...el, refs: [above] } : null;
+    for (const box of boxes) {
+      if (upper) resolve(upper, box, owner, end);
+      const loc = upper && locateScoped(doc, box, above);
+      for (const x of inside(box)) if (named(x.node, kind) && (!loc?.found || x.up.some((y) => y.eId === loc.eId))) put(x, owner, el.start, end, ref);
+    }
+    if (!boxes.length) for (const x of list.filter(beside(owner))) if (named(x.node, kind)) put(x, owner, el.start, end, ref);
+  };
   for (const m of text.matchAll(CONTAINER_SCAN)) {
     const owner = at(m);
     if (!owner) continue;
     const type = TYPE_BY_STEM[m[1].toLowerCase()];
     const end = m.index + m[0].length;
     // Розділи, що мають лише назву без номера, розбір елементами не вважає: «пунктом 4 цього розділу» шукаємо в усьому документі.
-    // «Цей пункт» у рядку пункту 1.2 — він сам, хоч у розборі це підпункт пункту 1.
-    const box = up(owner).find((x) => named(x, type) || (type === 'point' && x.dotted && /^[^.]+\.[^.]+$/.test(x.num))) || (TITLED.has(type) ? scopeOf(doc, owner) : null);
-    if (box && !inside(box).length) continue;
+    // «Цей пункт» у рядку пункту 1.2 — він сам або пункт 1, у якому він стоїть: дивимося в обох.
+    const boxes = [
+      type === 'point' && up(owner).find((x) => x.dotted && /^[^.]+\.[^.]+$/.test(x.num)),
+      up(owner).find((x) => named(x, type)) || (TITLED.has(type) && scopeOf(doc, owner)),
+    ].filter((x, i, all) => x && all.indexOf(x) === i);
+    if (boxes.length && !boxes.some((box) => inside(box).length)) continue;
     if (OPEN_QUOTE.test(text.slice(text.lastIndexOf('\n', m.index) + 1, m.index))) continue;
     const el = read(m.index);
     if (el) {
       if (inAmendment(text, el.start, end)) continue;
-      if (box) resolve(el, box, owner, end);
-      if (!box) {
-        // Розбір не виділив цього пункту чи статті: збіг виду й номера поруч (у тому самому елементі) — уже привід перевірити. Деінде — ні:
-        // «частиною першою цієї статті» в прикінцевих положеннях — здебільшого слова іншого закону, до якого вносять зміни.
-        for (const x of list.filter(beside(owner))) {
-          const hit = askedFor(el, x.num).find((ref) => parseReference(ref).steps?.some((s) => named(x.node, s.type) && normalizeNum(s.num) === x.num));
-          if (hit) put(x, owner, el.start, end, hit);
-        }
+      for (const box of boxes) resolve(el, box, owner, end);
+      // Розбір не виділив цього пункту чи статті: збіг виду й номера поруч (у тому самому елементі) — уже привід перевірити. Деінде — ні:
+      // «частиною першою цієї статті» в прикінцевих положеннях — здебільшого слова іншого закону, до якого вносять зміни.
+      for (const x of boxes.length ? [] : list.filter(beside(owner))) {
+        const hit = askedFor(el, x.num).find((ref) => parseReference(ref).steps?.some((s) => named(x.node, s.type) && normalizeNum(s.num) === x.num));
+        if (hit) put(x, owner, el.start, end, hit);
       }
-      // «підпунктів 1-2, 4 – 5»: 1² чи від 1 до 2, не видно, — показуємо всі елементи названого виду, а не мовчимо.
-      if (!el.uncertain) continue;
-      const said = text.slice(el.start, m.index);
-      const kinds = [...said.matchAll(NAMED_KIND)].map((w) => TYPE_BY_STEM[w[1].toLowerCase()]);
-      for (const x of box ? inside(box) : list.filter(beside(owner))) if (kinds.some((k) => named(x.node, k))) put(x, owner, el.start, end, flatRef(said));
+      if (el.uncertain) doubtful(el, boxes, owner, end);
       continue;
     }
     const from = text.lastIndexOf('\n', m.index) + 1;
     const near = text.slice(Math.max(from, m.index - 90), m.index).match(ELEMENT_NEAR);
-    if (!near || !box || isDoc(box) || inAmendment(text, m.index, end)) continue;
+    if (!near || inAmendment(text, m.index, end)) continue;
     const want = TYPE_BY_STEM[near[1].toLowerCase()];
-    for (const x of inside(box)) if (named(x.node, want)) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
+    for (const box of boxes) if (!isDoc(box)) for (const x of inside(box)) if (named(x.node, want)) put(x, owner, m.index - near[0].length, end, flatRef(near[0]));
   }
   // «відповідно до підпункту 2» усередині пункту, «частиною першою» усередині статті: у межах усього документа таких кілька.
   for (const m of text.matchAll(CHAIN_SCAN)) {
