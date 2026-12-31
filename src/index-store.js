@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { decodeCp1251 } from './cp1251.js';
 import { runInBackground } from './request-context.js';
-import { splitWords, stemCandidates } from './stem.js';
+import { sameWord, splitWords, stemCandidates } from './stem.js';
 import { foldSigns } from './text.js';
-import { aboutName, expandAbbreviations, findAbbreviations, mayNameMinistry, normalizeForSearch } from './abbreviations.js';
+import { aboutName, expandAbbreviations, findAbbreviations, normalizeForSearch } from './abbreviations.js';
 
 export { expandAbbreviations, normalizeForSearch };
 
@@ -78,9 +78,16 @@ const APPROVED_KINDS = new Map([['інструкція', 10], ['положенн
 const CABINET = 2; // Кабінет Міністрів України в довіднику видавців
 
 /** Акт про зміни до іншого акта, про втрату чинності чи про проєкт закону (назва після normalizeForSearch). */
-const ABOUT_CHANGES = /^(?:про )?(?:внесення .{0,40}(?:змін|доповнен)|(?:часткову )?зміну |зміни |доповнення |затвердження змін|визнання так(?:им|ими|ою),? що втрат|втрату чинності|скасування |(?:(?:прийняття|направлення|повернення|зняття|відхилення|доопрацювання|погодження|висновки) .{0,60}?)?проект\p{L}* (?:закон|постанов|кодекс)|прийняття (?:за основу|в цілому|у першому|у другому) )/u;
+const ABOUT_CHANGES = /^(?:про )?(?:внесення .{0,40}(?:змін|доповнен)|(?:часткову )?зміну |зміни |доповнення |затвердження змін|визнання так(?:им|ими|ою),? що втрат|втрату чинності|скасування |(?:рішення|угода) .{0,120} про внесення змін|(?:(?:прийняття|направлення|повернення|зняття|відхилення|доопрацювання|погодження|висновки) .{0,60}?)?проект\p{L}* (?:закон|постанов|кодекс)|прийняття (?:за основу|в цілому|у першому|у другому) )/u;
 /** Запит саме про зміни чи втрату чинності — такі акти не опускаємо. */
-const ASKS_CHANGES = /(?:^| )(?:змін(?:а|и|у|і|ою|ам|ами|ах)?|внесення|доповнен\p{L}*|втрат\p{L}*|чинн\p{L}*|скасуван\p{L}*|визнання|за основу|проект\p{L}* (?:закон|постанов|кодекс)\p{L}*)(?= |$)/u;
+const ASKS_CHANGES = /(?:^| )(?:змін(?:а|и|у|і|ою|ам|ами|ах)?|внесення(?! пропозиц)|доповнен\p{L}*|втрат\p{L}*|чинн\p{L}*|скасуван\p{L}*|визнання|за основу|проект\p{L}* (?:закон|постанов|кодекс)\p{L}*)(?= |$)/u;
+
+/** Рішення про окремий випадок (ратифікація, призначення, виділення коштів …): нижче, якщо про це не питають. Слово в дужках має бути в запиті. */
+const ONE_OFF = /^про (ратиф|приєдн|денонс|призначен|звільнен|виділен|делегац|відрядж|нагород|перейменув|затвердження указ|введення в дію|проведення парламент)/u;
+/** «Під час (дії) воєнного стану», «в умовах …», «на період …» — те саме; у назві може стояти будь-яке з них. */
+const IN_WARTIME = /(?:під час|протягом|в умовах|(?:на|у|в) період|на час)(?: дії)?(?: правового режиму)?(?= воєнн\p{L}* стан)/gu;
+/** Затверджений документ, про який назва «Деякі питання …» може казати й більше, ніж запит («Положення …» — ні: воно про щось одне). */
+const BROAD_KINDS = new Set([10, 13, 25]);
 
 /** Скільки слів запиту шукати й в інших формах (довгий вставлений текст не займе сервер надовго). */
 export const MAX_FORM_WORDS = 12;
@@ -252,6 +259,63 @@ export class IndexStore {
     return mark;
   }
 
+  /**
+   * Як у назвах пишуть сполучення «прикметник + слово» («адміністративн» + «процедуру» → «адміністративну процедуру»); null — такого в назвах немає
+   * або злитим словом (written) пишуть частіше: «електростанція» — і є офіційна назва.
+   */
+  _adjective(adjective, noun, written) {
+    if (this._adj?.docs !== this.docs) this._adj = { docs: this.docs, known: new Map() };
+    const { known } = this._adj;
+    if (known.has(written)) return known.get(written);
+    const { ids, starts, toks } = this._words();
+    const nouns = this._formsOf(noun);
+    if (!nouns.includes(1)) return known.set(written, null).get(written);
+    const merged = this._formsOf(written);
+    const adjectives = new Map();
+    for (const [w, id] of ids) if (w.startsWith(adjective) && w.length <= adjective.length + 3) adjectives.set(id, w);
+    const pairs = new Map(); // «прикметник слово» → скільки разів
+    let full = 0;
+    let short = 0;
+    for (let k = 0; k < this.docs.length; k++) {
+      for (let p = starts[k]; p < starts[k + 1]; p++) {
+        if (merged[toks[p]]) short++;
+        if (p + 1 === starts[k + 1] || !nouns[toks[p + 1]] || !adjectives.has(toks[p])) continue;
+        const key = toks[p] * ids.size + toks[p + 1];
+        pairs.set(key, (pairs.get(key) ?? 0) + 1);
+        full++;
+      }
+    }
+    let phrase = null;
+    if (full > short) {
+      const words = [...ids.keys()];
+      const list = [...pairs].map(([key, n]) => ({ adj: words[Math.floor(key / ids.size)], word: words[key % ids.size], n }));
+      const best = list.sort((a, b) => (b.word === noun) - (a.word === noun) || b.n - a.n)[0];
+      phrase = `${best.adj} ${best.word}`;
+    }
+    known.set(written, phrase);
+    return phrase;
+  }
+
+  /** Що відомо з назв актів для розкриття скорочень (findAbbreviations); рахується, лише коли знадобиться. */
+  _titles() {
+    const store = this;
+    return {
+      get ministries() {
+        return store._ministries();
+      },
+      adjective: (...args) => this._adjective(...args),
+    };
+  }
+
+  /** Найновіша редакція чинного акта мінус три роки: акт, який відтоді змінювали, — у роботі. */
+  _recent() {
+    if (this._rc?.docs !== this.docs) {
+      const newest = this.docs.reduce((max, d) => (d.status === 5 && d.edition > max ? d.edition : max), '');
+      this._rc = { docs: this.docs, since: String(Number(newest) - 30000) };
+    }
+    return this._rc.since;
+  }
+
   /** Слова, що йдуть у назвах актів одразу після «Міністерство» (оборони, культури …) — щоб упізнати «Міноборони» без списку міністерств. */
   _ministries() {
     if (this._mw && this._mw.docs === this.docs) return this._mw.words;
@@ -275,15 +339,17 @@ export class IndexStore {
    * Порядок: акт, чия назва — увесь запит; далі чинні вище за нечинні, а сам акт — вище за акти про зміни до нього (якщо питають не про
    * зміни). Чинного акта з такою назвою немає — першим той, що втратив чинність.
    * Звичні скорочення розкриваються (expandAbbreviations): спершу — знайдене за повною назвою, далі, до limit, — назви, де
-   * скорочення стоїть як є; неповні збіги — лише коли немає ні тих, ні тих. Тоді в результаті є ще expanded — що і як
+   * скорочення стоїть як є (якщо список уже заповнили акти про зміни — до третини місць); неповні збіги — лише коли немає ні тих, ні тих. Тоді в результаті є ще expanded — що і як
    * розкрито, query — запит із повними назвами — і asIsOnly: true, якщо за повною назвою не знайдено нічого. ambiguous — скорочення з кількома значеннями: шукали, як написано.
    * approved (nreg → слово) — акти, у назві яких немає слова «Положення» («Порядок» тощо), але в переліку вони мають цей вид: такий документ
    * в акті є або був. Чи він досі чинний, перелік не каже: вид лишається й тоді, коли положення скасували, а постанова діє.
-   * Рік у запиті — рік прийняття або рік, якого стосується акт («на 2026 рік»).
+   * Рік у запиті — рік прийняття або рік, якого стосується акт («на 2026 рік»); «бюджет 2026» — передусім закон про бюджет на цей рік.
+   * Закон із такою назвою втратив чинність, а назва новішого чинного починається з цих слів («закон про судоустрій») — спершу новіший, старий — за ним;
+   * офіційну назву (у лапках чи з «Про …») так не читаємо. Рішення про окремий випадок (ратифікація, призначення) — нижче, якщо питають не про них.
    * sameNumber — скільки актів мають номер, названий без дати й слів назви (0 — один чи жодного).
    */
   searchEx(query, opts = {}) {
-    const { query: full, expanded, ambiguous } = expandAbbreviations(query, this.docs && mayNameMinistry(query) ? this._ministries() : null);
+    const { query: full, expanded, ambiguous } = expandAbbreviations(query, this.docs ? this._titles() : null);
     const r = expanded.length ? this._searchExpanded(query, full, expanded, opts) : this._search(query, opts);
     return { ...this._exactFirst(query, r, opts), ...(ambiguous ? { ambiguous } : {}) };
   }
@@ -292,14 +358,24 @@ export class IndexStore {
     const { limit = 10, partial = false } = opts;
     const byName = this._search(full, { ...opts, partial: false, names: expanded, byTopic: partial });
     const seen = new Set(byName.docs.map((d) => d.nreg));
+    // Назва, де скорочення стоїть як у запиті, хай і в іншому відмінку: «соціальний захист військовослужбовців» — «… соціального захисту військовослужбовців, які …».
+    const from = expanded.map((e) => splitWords(normalizeForSearch(e.from)));
     const asWritten = (d) => {
-      const inTitle = findAbbreviations(d.title, this._mw?.words).map((h) => h.to);
-      return expanded.every((e) => inTitle.includes(e.to));
+      const inTitle = findAbbreviations(d.title, this._titles()).map((h) => h.to);
+      const words = splitWords(d.norm);
+      return expanded.every((e, i) => inTitle.includes(e.to) || words.some((_, p) => from[i].every((w, j) => words[p + j] && sameWord(words[p + j], w))));
     };
     const rest = limit - byName.docs.length;
-    const asIs = rest > 0 ? this._search(query, { ...opts, limit: rest, partial: false, only: (d) => !seen.has(d.nreg) && asWritten(d) }).docs : [];
+    // Список заповнили акти про зміни — до третини місць у кінці віддаємо чинним актам, де назва стоїть саме так, як у запиті: інакше людина про них не дізнається.
+    const changes = (d) => ABOUT_CHANGES.test(d.norm);
+    const extra = ASKS_CHANGES.test(normalizeForSearch(query)) ? 0 : Math.min(Math.max(0, Math.floor(limit / 3) - rest), byName.docs.filter(changes).length);
+    const own = (d) => d.status === 5 && !changes(d);
+    const only = (d) => !seen.has(d.nreg) && (rest > 0 || own(d)) && asWritten(d);
+    const found = rest + extra > 0 ? this._search(query, { ...opts, limit: rest + extra, partial: false, only }).docs : [];
+    const asIs = found.filter((d, i) => i < rest || own(d));
     const r = partial && !byName.docs.length && !asIs.length ? this._search(full, { ...opts, names: expanded, byTopic: true }) : byName;
-    return { ...r, query: full, docs: [...r.docs, ...asIs], expanded, asIsOnly: !byName.docs.length && asIs.length > 0 };
+    const drop = new Set(asIs.length > rest ? byName.docs.filter(changes).slice(rest - asIs.length) : []);
+    return { ...r, query: full, docs: [...r.docs.filter((d) => !drop.has(d)), ...asIs], expanded, asIsOnly: !byName.docs.length && asIs.length > 0 };
   }
 
   /**
@@ -324,6 +400,8 @@ export class IndexStore {
   /**
    * Пошук за словами запиту, як вони є (без розкриття скорочень); only — додаткова умова на документ. names — розкриті скорочення
    * [{ from, to }]: повна назва в запиті рахується за одне слово, інакше «медичні огляди МОЗ» перетягували б акти, де є лише назва міністерства.
+   * Бали: стан (чинний — вище), вид акта з запиту, чи близько стоять слова й чи з них назва починається; віднімаються — за акт про зміни, рішення про
+   * окремий випадок, інший рік, слово, яке в назві є лише частиною іншого.
    * byTopic — до актів з усіма словами додати й ті, у назві яких немає лише органу.
    */
   _search(query, { limit = 10, inForceOnly = false, includeArchive = false, partial = false, only = null, names = [], byTopic = false } = {}) {
@@ -346,7 +424,8 @@ export class IndexStore {
     const isWord = (t) => !/\d/.test(t) && t.length >= 2 && !STOP.includes(t);
     // «2026 року», «на 2026 рік» — це рік, а не ще одне слово назви («у 2014 році» — лишається: так і пишуть у назвах).
     const ofYear = (t, i) => /^р(?:ік|оку)$/u.test(t) && yearTokens.includes(rawTokens[i - 1]);
-    const wordTokens = rawTokens.filter((t, i) => isWord(t) && !ofYear(t, i));
+    const wartime = new Set([...q.matchAll(IN_WARTIME)].flatMap((m) => m[0].split(' ')));
+    const wordTokens = rawTokens.filter((t, i) => isWord(t) && !ofYear(t, i) && !wartime.has(t));
     const numMatch = (d, t) =>
       d.numsNorm.some((n) => n === t || n.startsWith(`${t}-`) || n.startsWith(`${t}/`)) ||
       d.nreg.toLowerCase() === t ||
@@ -366,7 +445,14 @@ export class IndexStore {
     const known = new Map();
     const formsOf = (w) => known.get(w) ?? known.set(w, this._formsOf(w)).get(w);
     const forms = wordTokens.slice(0, MAX_FORM_WORDS).map((t) => formsOf(t.replace(/[^\p{L}\p{N}'-]/gu, '')));
-    const exact = (d, i) => d.norm.includes(wordTokens[i]);
+    // Частина слова теж збіг («кібербез»), але коротке слово — лише з початку: «ліки» — не «Республіки»; скорочення великими — ціле слово: «АТ».
+    const allCaps = query === query.toUpperCase();
+    const capitals = new Set(allCaps ? [] : splitWords(foldSigns(query)).filter((w) => /\p{Lu}{2}/u.test(w) && w === w.toUpperCase()).map((w) => w.toLowerCase()));
+    const bounded = wordTokens.map((t) => {
+      if (!capitals.has(t) && t.length > 4) return null;
+      return new RegExp(`(?<![\\p{L}\\p{N}])${t.replace(/[^\p{L}\p{N}]/gu, '\\$&')}${capitals.has(t) ? '(?![\\p{L}\\p{N}])' : ''}`, 'u');
+    });
+    const exact = (d, i) => d.norm.includes(wordTokens[i]) && (!bounded[i] || bounded[i].test(d.norm));
     const inForm = (k, i) => {
       if (!forms[i]) return false;
       for (let p = wi.starts[k]; p < wi.starts[k + 1]; p++) if (forms[i][wi.toks[p]]) return true;
@@ -417,17 +503,35 @@ export class IndexStore {
       const intro = ['про', 'деякі', 'питання', 'діяльності'];
       return onlyAfter(title, fs, intro) || (/^міністерств/.test(phraseTokens[2] ?? '') && !!fs[0]?.[title[skip(title, intro)]] && inside(title, fs));
     };
-    /** Слова «Положення» в назві немає, але в переліку акт має цей вид, а назва — «Питання …» про те саме. */
+    /** Назва починається з того, про що питають: «Порядок оренди …» — «Про затвердження Порядку оренди …», «Деякі питання оренди …». */
+    let kindForms = null;
+    const startsWithPhrase = (title) => {
+      let p = Math.max(...['затвердження', 'схвалення'].map((w) => skip(title, ['про', w])), skip(title, ['деякі', 'деяких', 'питання']));
+      const starts = (fs, n) => fs?.length >= n && fits(title, p, fs.slice(0, n));
+      if (approvedKind) return starts(phraseForms, 2) || starts(restForms, 1);
+      // «Про затвердження Положення про атестацію …» — теж починається з атестації.
+      kindForms ??= [...APPROVED_KINDS.keys()].map(formsOf);
+      if (kindForms.some((f) => f[title[p]])) p += title[p + 1] === id('про') ? 2 : 1;
+      return starts(phraseForms, 1);
+    };
+    /**
+     * Слова «Положення» в назві немає, але в переліку акт має цей вид, а назва — «Питання …» про те саме: 1. «Порядок оренди державного майна» — «Деякі
+     * питання оренди державного та комунального майна»: слова запиту — у назві за порядком, але є й інші: менше 1 (частка їх). Інакше 0.
+     */
     const isApproved = (d, k) => {
-      if (!approvedKind || !d.types.includes(approvedKind)) return false;
+      if (!approvedKind || !d.types.includes(approvedKind)) return 0;
       if (restForms === null) restForms = formsOfPhrase(phraseTokens.slice(phraseTokens[1] === 'про' ? 2 : 1));
-      return isIssuesOf(titleWords(k), restForms);
+      const title = titleWords(k);
+      if (isIssuesOf(title, restForms)) return 1;
+      if (!BROAD_KINDS.has(approvedKind)) return 0;
+      // Або назва містить усі ці слова підряд: «Порядок …» затверджує й постанова «Про забезпечення участі громадськості у формуванні …».
+      return /^(?:деякі )?питання /u.test(d.norm) || (restForms.length > 2 && inside(title, restForms)) ? closeness(title, restForms) * 0.99 : 0;
     };
     /** Слово збігається з реквізитом, а не з назвою. */
     const byRequisite = (d, k, i) => {
       if (i === 0 && named) return d.types.includes(kind);
       if (byCabinet && i <= byCabinet) return d.organs.some((o) => o.org === CABINET);
-      return i === 0 && isApproved(d, k);
+      return i === 0 && isApproved(d, k) > 0;
     };
     const wordFits = (d, k, i) => exact(d, i) || inForm(k, i) || byRequisite(d, k, i);
     // Частини запиту: слово або розкрите скорочення (at — перше слово, n — скільки їх, gap — скільки чужих слів може стояти між ними).
@@ -485,6 +589,16 @@ export class IndexStore {
     };
     const YEAR_WORDS = ['на', 'у', 'в', 'за', 'до', 'рік', 'році', 'року', 'роки', 'років'];
     const yearWords = wi ? YEAR_WORDS.map(id) : [];
+    /** «Бюджет 2026»: закон на цей рік — те, що питають, хоч прийнято його роком раніше. */
+    const annual = (d) => d.types.includes(1) && yearTokens.length === 1 && d.norm.endsWith(` на ${yearTokens[0]} рік`);
+    const byWords = wordTokens.length > named + byCabinet; // названо не лише номер і дату
+    /** Стан «не визначено» (давні постанови Кабміну, Угода про асоціацію) не означає, що акт не діє: якщо його змінюють і тепер, він у роботі. */
+    const recent = byWords ? this._recent() : '';
+    const inUse = (d) => d.edition > (d.organs[0]?.date || '9') && d.edition >= recent;
+    const oneOff = (d) => {
+      const m = d.norm.match(ONE_OFF);
+      return !!m && !q.includes(m[1].slice(0, 5));
+    };
     let yearForms = null; // фраза запиту разом із роком, без «на … рік»
 
     // Лише номер (без дати й слів назви) — новіші вище. Названо номер і дату без слів назви — акти про зміни не опускаємо: акт уже визначено.
@@ -492,6 +606,25 @@ export class IndexStore {
     const lowerChanges = !ASKS_CHANGES.test(q) && (onlyNumber || wordTokens.length > 0);
     const approved = new Map();
     const verbatim = (name) => [phrase, `про ${phrase}`].includes(name.split(' ').filter((w) => w !== 'україни').join(' '));
+
+    /**
+     * «Закон про судоустрій»: закон із такою назвою втратив чинність, а питають зазвичай про той, що його заступив, — «Про судоустрій і статус суддів»:
+     * чинний, новіший, і назва починається з цих слів або (коли їх кілька) закінчується ними й коротка: «Про аудит фінансової звітності та аудиторську
+     * діяльність». Лише згадано («Про управління об'єктами державної власності» на «закон про власність») — не наступник. Старий — одразу після нього.
+     * Офіційну назву (в лапках або з «Про …») так не читаємо: акт уже названо.
+     */
+    const official = /["«“„]|^\s*про\s/iu.test(query);
+    const continues = (title) => {
+      const from = skip(title, ['про']);
+      const n = phraseForms.length;
+      return fits(title, from, phraseForms) || (n > 1 && title.length - from <= 3 * n && fits(title, title.length - n, phraseForms));
+    };
+    const successor = (old, list) => {
+      if (official || !old.types.includes(1)) return [];
+      const next = list.find(({ d, k, missing }) => d.status === 5 && d.types.includes(1) && !missing && !ABOUT_CHANGES.test(d.norm) && !oneOff(d)
+        && (d.organs[0]?.date ?? '') > (old.organs[0]?.date ?? '') && continues(titleWords(k)));
+      return next ? [next] : [];
+    };
 
     let searched = 0; // скільки документів переглянуто (без архівних копій і, за потреби, нечинних)
     let isExact = false;
@@ -531,9 +664,11 @@ export class IndexStore {
         let score = 0;
         if (d.status === 5) score += 100;
         else if (d.status === 1) score -= 30;
+        else if (d.status === 0 && byWords && inUse(d)) score += 80;
         if (numHit) score += 200;
         // Рік лише в назві — нижче, якщо назва не весь запит (whole); у назві названо інший рік — теж.
-        if (!yearTokens.every((y) => adopted(d, y)) || otherYear(d)) score -= 100;
+        if (annual(d)) score += 60;
+        else if (!yearTokens.every((y) => adopted(d, y)) || otherYear(d)) score -= 100;
         if (missing) {
           score += 100 * (parts.length - missing.length);
           if (withTopic) score += 50 * missing.filter((part) => part.organ).length; // органу в назві немає — менша втрата, ніж слова теми
@@ -541,9 +676,11 @@ export class IndexStore {
           if (withTopic) score += 100 * parts.length;
           if (withTopic && topics.some((part) => part.n === 1 && !inForm(k, part.at))) score -= 200; // тема — лише частина іншого слова
           for (let i = 0; i < wordTokens.length; i++) if (exact(d, i)) score += 3; // точна форма слова — трохи вище
+          for (const { at, from } of parts) if (!from && forms[at] && exact(d, at) && !inForm(k, at)) score -= 30; // лише частина іншого слова: «план» — «планування»
         }
         const changes = ABOUT_CHANGES.test(d.norm);
-        if (kind && d.types.includes(kind)) score += named ? 200 : 60; // «постанова …» — передусім постанови, а не акти, де це слово лише згадано в назві
+        if (byWords && !changes && oneOff(d)) score -= 100;
+        if (kind && d.types.includes(kind)) score += 200; // «постанова …» — передусім постанови, а не акти, де це слово лише згадано в назві
         if (lowerChanges && changes) score -= 150;
         if (numberTokens.includes(d.nreg.toLowerCase())) score += 50; // названо код акта: «134/2016», а не «134/2016-рп»
         let whole = false;
@@ -555,7 +692,7 @@ export class IndexStore {
             if (phraseForms === null) phraseForms = formsOfPhrase(phraseTokens[0] === 'про' ? phraseTokens.slice(1) : phraseTokens);
             const title = titleWords(k);
             sameName = sameName || onlyAfter(title, phraseForms, ['про']);
-            core = approvedKind > 0 && onlyAfter(title, phraseForms, ['про', 'затвердження']);
+            core = (approvedKind > 0 || lowerChanges) && ['затвердження', 'схвалення'].some((w) => onlyAfter(title, phraseForms, ['про', w]));
             if (yearTokens.length) {
               yearForms ??= formsOfPhrase(phraseWith(yearTokens).filter((t, i) => (i || t !== 'про') && !YEAR_WORDS.includes(t)));
               sameName = sameName || onlyAfter(title.filter((w) => !yearWords.includes(w)), yearForms, ['про']);
@@ -572,9 +709,11 @@ export class IndexStore {
             // Закон чи кодекс — ймовірніше те, що шукають. Між словами запиту в назві є інші («оренда державного та комунального майна») —
             // тим імовірніше, що більшу частку назви вони займають.
             if (!kind && !changes && d.types.includes(1)) score += close === 1 ? 25 : 10 + (70 * Math.min(phraseForms.length, title.length)) / title.length;
-            if (!missing && !exact(d, 0) && !inForm(k, 0) && isApproved(d, k)) {
-              close = 0.3; // нижче за акти, де це слово в самій назві
-              core = true;
+            if (lowerChanges && startsWithPhrase(title)) score += 30;
+            const issues = !missing && !exact(d, 0) && !inForm(k, 0) ? isApproved(d, k) : 0;
+            if (issues) {
+              close = issues === 1 ? 0.3 : 0.5 * issues; // нижче за акти, де це слово в самій назві
+              core = issues === 1;
               approved.set(d.nreg, rawTokens[0]);
             }
           }
@@ -583,7 +722,7 @@ export class IndexStore {
           if (whole) score += 80;
         }
         if (!onlyNumber) score -= Math.min(40, d.norm.length / 25);
-        out.push({ d, score, missing, whole, verbatim: whole && verbatim(d.norm) });
+        out.push({ d, k, score, missing, whole, verbatim: whole && verbatim(d.norm) });
       }
       const date = (d) => d.organs[0]?.date ?? '';
       out.sort((a, b) => b.score - a.score || (onlyNumber ? date(b.d).localeCompare(date(a.d)) : 0) || b.d.edition.localeCompare(a.d.edition));
@@ -594,7 +733,7 @@ export class IndexStore {
       const asked = (d) => Number(d.types.includes(kind));
       const inForce = out.filter((r) => r.whole && r.d.status === 5).sort((a, b) => asked(b.d) - asked(a.d) || date(b.d).localeCompare(date(a.d)));
       const past = !inForce.length && !approvedKind ? out.filter((r) => r.verbatim).slice(0, 1) : [];
-      const top = new Set(inForce.length ? inForce : past);
+      const top = new Set(inForce.length ? inForce : [...past.flatMap((r) => successor(r.d, out)), ...past]);
       isExact = top.size > 0;
       return [...top, ...out.filter((r) => !top.has(r))].slice(0, limit);
     };
