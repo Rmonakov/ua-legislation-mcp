@@ -136,13 +136,18 @@ function wordEdits(oldText, newText) {
   return { edits };
 }
 
+/** Слова трапляються рівно раз і не край проміжку номерів: «5 - 10 днів» пишемо цілим («10» саме́ може бути й частиною номера 5¹⁰, #282). */
+const single = (cur, s) => {
+  const h = findWords(cur, s);
+  return h.length === 1 && !h[0].edge;
+};
+
 /** Однозначний уривок: розширюємо однаковими сусідніми словами, доки уривок не трапиться в тексті рівно раз. */
 function makeUnique(e, cur) {
   const { A, B } = e;
-  const count = (s) => findWords(cur, s).length;
   for (let step = 0; step < MAX_CONTEXT * 2; step++) {
     const x = joinToks(A.slice(e.a0, e.a1));
-    if (A.slice(e.a0, e.a1).some(isWordTok) && count(x) === 1) return true;
+    if (A.slice(e.a0, e.a1).some(isWordTok) && single(cur, x)) return true;
     // Розширюємо почергово ліворуч і праворуч; спершу ліворуч.
     const canL = e.a0 > 0;
     const canR = e.a1 < A.length;
@@ -174,9 +179,9 @@ function instructionsFor(edits, oldText) {
     } else if (!del && e.a0 > 0 && isWordTok(A[e.a0 - 1]) && /^[\p{L}\p{N}]/u.test(add.trim())) {
       // «після слів «P» доповнити словами «Y»»: P — щонайменше одне слово перед вставкою, однозначне.
       let p0 = e.a0 - 1;
-      while (p0 > 0 && findWords(cur, joinToks(A.slice(p0, e.a0))).length !== 1 && e.a0 - p0 < MAX_CONTEXT) p0--;
+      while (p0 > 0 && !single(cur, joinToks(A.slice(p0, e.a0))) && e.a0 - p0 < MAX_CONTEXT) p0--;
       const p = joinToks(A.slice(p0, e.a0));
-      if (findWords(cur, p).length !== 1) return null;
+      if (!single(cur, p)) return null;
       ins = { op: 'after', p, y: add.trim() };
     } else {
       // Заміна чи виключення; вставка, яку не прив'язати до слова перед нею, — заміна з сусіднім словом.

@@ -3472,7 +3472,7 @@ function isRange(m) {
   if (!MANY_ELEMENTS_BEFORE.test(before)) return false;
   // Ще один номер до кінця речення («у пунктах 1-2 частини першої та 3 частини другої», «1-2, а також 5»): множина може бути через нього.
   // Кінець речення — крапка після цілого слова, а не після скорочення («р. N 376», «м. Києва»).
-  const rest = m.input.slice(m.index + whole.length, m.index + whole.length + 600).split(/\n|(?:^\s*|(?<=\p{L}{5}[)»"”]?))[.!?](?=\s+\p{Lu}|\s*$)/u, 1)[0].replace(/\([^()]*\)/gu, ' ').split(')', 1)[0];
+  const rest = m.input.slice(m.index + whole.length, m.index + whole.length + 600).split(/\n|(?:^\s*|(?<=\p{L}{5}[)»"”]?))[.!?](?=\s+\p{Lu}|\s*$)/u, 1)[0].replace(/\((?:[^()]|\([^()]*\))*\)/gu, ' ').split(')', 1)[0];
   return !/(?:[,;/]|(?<!\p{L})(?:і|й|та|або|чи|також))\s*\d/u.test(rest);
 }
 /** Текст, у якому риску безсумнівних проміжків замінено знаком \u0001 (та сама довжина); проміжків немає — null. */
@@ -4738,10 +4738,12 @@ export function applyInstruction(doc, ins, { draft = new Draft(doc), renumber = 
   const twice = loc.sentence ? [] : goneTailNote(loc.node, `слова «${look}» є і в елементі, і в рядку після нього`, look);
   if (twice.length) return result(ins, 'check_element', { ...base, label: 'перевірте, чи це той абзац', newText: wordsEdit(oldText, hits[0], ins.op, w), warning: true, problems: twice });
   // Край проміжку, а поруч — те саме число з маленькою цифрою («310-313, 313-2»): у PDF проєкту «313²» стає «313», тож яке з них, не видно (#282).
-  const twin = hits[0].edge ? indexedTwin(oldText, look) : null;
+  const span = loc.sentence ? sentenceSpans(oldText)[loc.sentence - 1] : null;
+  const near = span ? oldText.slice(span.start, span.end) : oldText;
+  const twin = hits[0].edge ? indexedTwin(near, look) : null;
   if (twin) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» в елементі — край проміжку, але є й «${twin}»: можливо, у проєкті загублено маленьку цифру. Перевірте вручну, яке число змінює проєкт`] });
   // «Статтями 3-10 і 12 … 5 - 10 днів», цифри «10»: перше місце — проміжок чи 3¹⁰, не видно; якщо проміжок, «10» тут двічі.
-  const other = hits[0].edge ? glueOf(splitRanges(oldText) ?? oldText, look) : null;
+  const other = hits[0].edge ? glueOf(splitRanges(near) ?? near, look) : null;
   if (other) return result(ins, 'unrecognized', { ...base, problems: [`«${look}» в елементі — край проміжку, але є й «${other}», і не видно, чи це теж проміжок. Перевірте вручну, яке число змінює проєкт`] });
   const edited = wordsEdit(oldText, hits[0], ins.op, w);
   // «Цифри «167» виключити» у «164 - 167»: лишається «164 -».
