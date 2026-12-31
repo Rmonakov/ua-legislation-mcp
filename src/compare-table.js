@@ -5,7 +5,7 @@
 // Текст з PDF (жодної табуляції чи «|»): клітинки йдуть одна за одною, кожен абзац розірвано на рядки завширшки з колонку —
 // рядки склеюємо в абзаци (до крапки, «;», «:» чи початку нового елемента), колонку визначає звірка.
 
-import { normalizeForMatch, parseActHeading } from './amendments.js';
+import { normalizeForMatch, parseActHeading, wholeNumText } from './amendments.js';
 import { prepareText, stems, stripStamps } from './references.js';
 import { changedFragment, ordinalValue } from './structure.js';
 
@@ -378,8 +378,8 @@ const UNKNOWN_MIN = 0.75;
  * @param {{paras, marks?}} block
  * @param {string} before — офіційний текст (затвердженого документа чи акта)
  * @param {string} after — той самий текст після застосованих інструкцій
- * @param {{unapplied?: boolean, torn?: string[]}} opts — частину змін до цього акта сервер не застосував; рядки нового тексту, як вони в проєкті, —
- *   коли номер у тексті після змін сервер доповнив: «17 . …» у таблиці так само не розбіжність, як і «17¹. …»
+ * @param {{unapplied?: boolean, torn?: Array<{num, restored: boolean}>}} opts — частину змін до цього акта сервер не застосував; номери нових
+ *   елементів, які в тексті змін були рвані (#291): «17 . …» у таблиці з того самого PDF — не розбіжність, якщо в тексті після змін є «17¹. …»
  * @returns {{checked, matched, items: Array<{line, side, status: 'differs'|'not_found'|'not_applied', text, official?, against, fragment?}>,
  *   notes?: Array<{line, note}>}} notes — застереження до написів «Без змін», готовими словами для людини (check_project показує їх як є)
  */
@@ -390,11 +390,6 @@ export function compareBlock(block, before, after, { unapplied = false, torn = [
   };
   const B = prep(before);
   const A = prep(after);
-  if (torn.length) {
-    const own = prep(torn.join('\n'));
-    for (const x of own.set) A.set.add(x);
-    A.joined += ` ${own.joined}`;
-  }
   // Напис не звіряється — крім випадків, коли це може бути абзац самого акта: такий рядок є в тексті, хай і з іншим номером
   // («3) відсутні;» — «2) відсутні;»; «Пункт 3 виключено» — ні: це примітка про вже виключене), або акт сам змінює інші акти, а напис
   // називає елемент («пункт 9 виключити;»). Навпроти звичайного абзацу (не зміни до іншого акта) у лівій клітинці — завжди напис. Де лівої
@@ -435,7 +430,9 @@ export function compareBlock(block, before, after, { unapplied = false, torn = [
   /** Розбіжність абзацу або null, якщо він збігається. */
   const check = (p) => {
     const inB = present(p.text, B.set, B.joined);
-    const inA = present(p.text, A.set, A.joined);
+    // Рваний номер у таблиці: видно проміжок («17 .») або номер склав сервер і вже попросив його звірити. Інакше «17. …» замість «17¹. …» — розбіжність.
+    const wholes = torn.map(({ num, restored }) => wholeNumText(p.text, num, (_, gap) => restored || gap)).filter((x) => x !== p.text);
+    const inA = [p.text, ...wholes].some((x) => present(x, A.set, A.joined));
     const ok = p.side === 'left' ? inB : p.side === 'right' ? inA : inB || inA;
     if (ok || (block.pdf && glued(p.text))) return null;
     // Найближчий абзац: для лівої колонки — у чинному тексті, для правої — у тексті після змін, для невизначеної — де ближче.

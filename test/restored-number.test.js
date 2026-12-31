@@ -6,9 +6,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
-import { applyAll, parseInstructions } from '../src/amendments.js';
+import { applyAll, parseInstructions, wholeNumText } from '../src/amendments.js';
 import { checkAmendments, reportText, reportView } from '../src/check-amendments.js';
 import { checkProject, projectText, projectView } from '../src/check-project.js';
+import { compareBlock } from '../src/compare-table.js';
 import { IndexStore } from '../src/index-store.js';
 import { makeComparisonTable, tableReportText, tableReportView } from '../src/make-table.js';
 import { parseStructure } from '../src/structure.js';
@@ -121,6 +122,18 @@ test('застереження і номер у тексті не розходя
   assert.match(article.newText, /\nСтаття 3¹\. 1\. Журнали/u);
   const [tight] = run(ORDER, '1) доповнити Порядок пунктом 17 такого змісту:', '1 «17 .Копію витягу видають безоплатно.»;');
   assert.match(tight.newText, /\n17¹\.Копію витягу/u);
+  // Глава — з крапкою і без неї (назва окремим рядком).
+  const act = [...LAW.slice(0, 4), 'Глава 2', 'КНИГИ', ...LAW.slice(4)];
+  for (const [lead, whole] of [['Глава 2 . НОВА ГЛАВА', 'Глава 2¹. НОВА ГЛАВА'], ['Глава 2. НОВА ГЛАВА', 'Глава 2¹. НОВА ГЛАВА']]) {
+    const [chapter] = applyAll(parseStructure(act.join('\n')), parseInstructions([LAW_HEAD, '1) розділ I доповнити главою 2 такого змісту:', `1 «${lead}`, 'Стаття 30. Нова', 'Текст нової статті.»;'].join('\n'), { missed: true }).instructions, { edition: '20260101' });
+    assert.equal(chapter.status, 'ok', show(chapter));
+    assert.match(said(chapter), /^номер нової глави прочитано як 2¹: /u);
+    assert.ok(chapter.newText.includes(`\n${whole} `), show(chapter));
+  }
+  assert.equal(wholeNumText('Глава 2\nНОВА ГЛАВА', '2-1', () => true), 'Глава 2¹\nНОВА ГЛАВА');
+  // Чужого й цілого номера не чіпаємо, а без окремої цифри поруч — жодного.
+  for (const text of ['17¹. Копію', '171. Копію', '17.1. Копію', '17 1 . Копію', '18 . Копію', 'Копію 17 . видають']) assert.equal(wholeNumText(text, '17-1', () => true), text);
+  assert.equal(wholeNumText('17 . Копію', '17-1', () => false), '17 . Копію');
 });
 
 test('відновлений номер назвала й відповідь «не розпізнано» чи помилка — застереження є і там, а порада лишається конкретною', async () => {
@@ -132,6 +145,9 @@ test('відновлений номер назвала й відповідь «�
   assert.match(twice.project, /Пункт 17¹ уже є/u);
   assert.match(twice.project, /Дати інший номер або викласти пункт 17¹ в новій редакції/u);
   assert.match(twice.project, /Номер нового пункту прочитано як 17¹: /u);
+  // Застереження — по одному на зміну: і біля помилки, і біля «можна внести».
+  assert.equal(twice.project.match(/прочитано як 17¹/gu).length, 2, twice.project);
+  assert.doesNotMatch(twice.project, /сервер має до цього застереження/u);
 });
 
 test('порівняльна таблиця людини: і «17¹. …», і «17 . …» з того самого PDF — не розбіжність; інший текст — розбіжність', async () => {
@@ -144,6 +160,18 @@ test('порівняльна таблиця людини: і «17¹. …», і �
   assert.match(await compared('17 . Копію витягу видають за плату.'), /розбіжностей: 1/u);
 });
 
+test('рваний номер у таблиці не ховає справжньої розбіжності: інший документ і хибний номер без проміжку', () => {
+  const block = (text) => ({ paras: [{ line: 3, side: 'right', text }] });
+  const before = '17. Витяг видають за день.';
+  const after = `${before}\n17¹. Копію витягу видають безоплатно.`;
+  const matched = (text, doc, restored) => compareBlock(block(text), before, doc, { torn: [{ num: '17-1', restored }] }).matched;
+  assert.equal(matched('17 . Копію витягу видають безоплатно.', after, false), 1);
+  // Пункт додано до іншого документа тієї самої постанови: у цьому його немає.
+  assert.equal(matched('17 . Копію витягу видають безоплатно.', before, true), 0);
+  // У зміні номер цілий (застереження немає), а в таблиці «17.» — помилка таблиці.
+  assert.equal(matched('17. Копію витягу видають безоплатно.', after, false), 0);
+});
+
 test('усі інструменти узгоджені: перевірка змін, перевірка проєкту й порівняльна таблиця називають номер, наслідки — ті самі', async () => {
   const torn = await reports(...POINT, '2) пункт 18 виключити.');
   const whole = await reports(...WHOLE, '2) пункт 18 виключити.');
@@ -151,6 +179,8 @@ test('усі інструменти узгоджені: перевірка зм�
   for (const text of [whole.amendments, whole.project, whole.tableText]) assert.doesNotMatch(text, NOTE);
   assert.match(torn.amendments, /Можна застосувати: 2;/);
   assert.match(torn.project, /виправити — 0/);
+  assert.equal(torn.project.match(/прочитано як 17¹/gu).length, 1, torn.project);
+  assert.doesNotMatch(torn.project, /сервер має до цього застереження/u);
   assert.match(torn.project, /\(доповнити пунктом 17¹\)/u);
   // Таблиця й наслідки — ті самі, що й для проєкту з цілим номером.
   assert.deepEqual(torn.table.blocks, whole.table.blocks);

@@ -5285,14 +5285,19 @@ function noArticle(ins, parent) {
 
 /**
  * Номер на початку нового тексту, маленьку цифру якого PDF поставив окремо («1 «17 . Копію …», «1 17 . Копію …» для пункту 17¹), — повний: «17¹. Копію …»
- * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». Окремої цифри біля тексту немає (near) — це може бути описка проєкту: текст лишається, як є.
+ * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». near(цифра, чи видно перед крапкою проміжок «17 .») каже, чи є окрема цифра біля
+ * тексту: немає — це може бути описка проєкту, і текст лишається, як є.
  */
-function wholeNumText(text, num, near) {
+export function wholeNumText(text, num, near) {
   const [, bare, sup] = String(num ?? '').match(/^(.*\d)-(\d+)$/u) || [];
-  // «Стаття 3 . 1. Журнали …» — стаття 3 і її частина 1; без слова «Стаття» «3 . 1. …» — крапковий номер 3.1.
-  const m = bare && String(text).match(new RegExp(`^(\\s*)(?:(\\d{1,2})\\s+)?(?:(Стаття\\s*)${bare}\\s?\\.(?!\\d)|${bare.replace(/\./gu, '\\s?\\.\\s?')}\\s?([.)])(?!\\d|\\s?\\d+(?:\\s?\\.\\s?\\d+)*\\s?[.)]))`, 'u'));
-  if (!m || (m[2] ? m[2] !== sup : !near(sup))) return text;
-  return `${m[1]}${m[3] || ''}${displayNum(num)}${m[4] || '.'}${String(text).slice(m[0].length)}`;
+  if (!bare) return text;
+  // «Стаття 3 . 1. Журнали …» — стаття 3 і її частина 1; без слова «Стаття» «3 . 1. …» — крапковий номер 3.1. Глава буває й без крапки: «Глава 2» / «НАЗВА».
+  const named = `(?<word>(?:Стаття|Глава|Розділ|§)\\s*)${bare}(?:(?<gap>\\s?)\\.(?!\\d)|(?=\\s*$|\\s*\\n|\\s+\\p{L}))`;
+  const plain = `${bare.replace(/\./gu, '\\s?\\.\\s?')}(?<space>\\s?)(?<mark>[.)])(?!\\d|\\s?\\d+(?:\\s?\\.\\s?\\d+)*\\s?[.)])`;
+  const m = String(text).match(new RegExp(`^(?<start>\\s*)(?:(?<digit>\\d{1,2})\\s+)?(?:${named}|${plain})`, 'iu'));
+  const g = m?.groups;
+  if (!m || (g.digit ? g.digit !== sup : !near(sup, Boolean(g.gap || g.space)))) return text;
+  return `${g.start}${g.word || ''}${displayNum(num)}${g.mark || (g.gap === undefined ? '' : '.')}${String(text).slice(m[0].length)}`;
 }
 const FEMININE = new Set(['para', 'article', 'chapter', 'note']);
 /** Застереження до номера, який сервер відновив з окремої цифри (insert.supRestored): «номер нового пункту прочитано як 17¹ …». */
@@ -6562,6 +6567,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       const numNote = restoredNote(ins.insert);
       r = { ...r, numNote, problems: [...(r.problems || []), numNote] };
     }
+    // Для звірки з таблицею людини: які номери в новому тексті могли бути рвані (compareBlock).
+    if (r.status === 'ok' && (restored.length || ins.insert?.supNear)) r = { ...r, tornNums: ins.insert.nums.map((num) => ({ num, restored: restored.includes(num) })) };
     r.edition = edition;
     // До чернетки — лише застосовні зміни; «перевірте, чи це той елемент» туди не потрапляє (людина ще не вирішила). Зміна, яка
     // виконується, але сервер не певен щодо документа, — лише в shadow.

@@ -192,7 +192,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
           a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
           a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
           // Нові елементи, номер яких сервер доповнив («17 .» → «17¹.», #291): таблицю могли скопіювати з того самого PDF.
-          const torn = a.list.flatMap((ins, k) => (a.results[k]?.status === 'ok' && (ins.insert?.supRestored || ins.insert?.supNear) ? (ins.content || []).join('\n').split('\n') : []));
+          const torn = a.results.flatMap((r) => r.tornNums || []);
           for (const b of a.blocks || []) {
             const scope = b.attachment ? findAttachment(doc, b.attachment) : doc.root;
             if (!scope) {
