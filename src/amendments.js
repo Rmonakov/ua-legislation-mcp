@@ -2169,7 +2169,20 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     headTo = next < 0 ? Infinity : lines[next].at;
   };
   let spot = 0;
+  // «У Порядку обліку вуликів …:» / «у додатку 1 до Порядку:» — повна назва цього Порядку стоїть у заголовку вище (#176).
+  let mainNamed = null; // останній документ, названий у заголовку блока
+  const actKey = (x) => [x?.kind, x?.num, x?.date].join('|');
+  const keepMain = () => {
+    if (block?.attachment?.name && block.attachment.annex == null) mainNamed = { act: actKey(block.act), attachment: block.attachment };
+  };
+  const ownerNamed = (x, act) => {
+    keepMain();
+    const main = mainNamed && mainNamed.act === actKey(act) ? mainNamed.attachment : block ? null : docAttachment;
+    if (x?.annex == null || x.ofFull || !main?.name || main.annex != null || !kindOnly(String(x.of || '').toLowerCase().split(/\s+/u)) || !sameAttachment(`у ${x.of}`, main)) return x;
+    return String(main.name).split(/\s+/u).length > String(x.of).split(/\s+/u).length ? { ...x, ofFull: main.name } : x;
+  };
   const add = (base, extra) => {
+    if (base.attachment?.annex != null) base = { ...base, attachment: ownerNamed(base.attachment, base.act) };
     const ins = { n: out.length + 1, ...base, ...extra, ...(spot <= doubtTo && { inText: true }), ...(spot < headTo && { lostHead: true }) };
     out.push(ins);
     return ins;
@@ -2533,6 +2546,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
             h.scope = [unreadHead(`у ${shown.replace(/^(?:у|в|до)\s+/iu, '')}`, shown) || { type: 'unread', num: '', unread: shown }];
           }
           // Число перед номером блоку («3 2. У Порядку …:») може належати лише елементу, названому в самому заголовку.
+          keepMain();
           block = { ...h, digits: tornDigits(srcLines, line), pages: h.scope?.length ? pages.map((d) => ({ d, scope: h.scope })) : [] };
           if (h.act) lastAct = h.act;
           sub = null;
@@ -3466,6 +3480,41 @@ function kindFits(att, key) {
   return att.nameKey.split(/[\s-]+/u).some((w) => w.startsWith(key));
 }
 
+/**
+ * До якого документа додаток (#176): рядок «до Порядку …» після «Додаток 1» часто обриває назву, тож, якщо затверджений документ перед додатком
+ * зветься так само, — його повна назва. {name, row — сам рядок; whole — назва повна}.
+ */
+function annexOwner(doc, annex) {
+  const row = String(annex.annexTo || '').replace(/\s+/gu, ' ').trim();
+  const host = doc.attachments.slice(0, doc.attachments.indexOf(annex)).findLast((a) => a.annex == null);
+  const title = String(host?.fullTitle || host?.titleText || host?.heading || '').replace(/\s+/gu, ' ').replace(SUBTITLE_END, '').trim();
+  const words = (s) => s.replace(DOC_NAME_END, '').split(/\s+/u).filter(Boolean);
+  const n = Math.min(words(row).length, words(title).length);
+  return n && sameTitle(words(row).slice(0, n).join(' '), words(title).slice(0, n).join(' ')) ? { name: title, row, whole: true } : { name: row, row, whole: false };
+}
+
+const GEN_DOC = { положенні: 'положення', правилах: 'правил', статуті: 'статуту', регламенті: 'регламенту', методиці: 'методики', вимогах: 'вимог', умовах: 'умов', критеріях: 'критеріїв', договорі: 'договору' };
+/** Проєкт називає додаток до одного документа, а додаток із таким номером в офіційному тексті — до іншого (#176): {head, doc, …} або null. */
+function annexDoubt(doc, check) {
+  const { annex: num, of, ofFull } = check.attachment;
+  const said = String(ofFull || of || '').replace(DOC_NAME_END, '').replace(/\s+/gu, ' ').trim();
+  const annex = findAttachment(doc, check.attachment);
+  // «До постанови», «до зазначеного наказу», «у додатку 1» без документа — немає з чим звіряти.
+  if (!annex?.annexTo || !ATTACH_WORD.test(said.split(' ').find((w) => !/^(?:цього|цієї|цих|зазначен|вказан|назван)/iu.test(w)) || '') && !/^\p{Lu}\p{Ll}+(?:ого|ої|их)\s/u.test(said)) return null;
+  if (/^(?:цього|цієї|цих|зазначен|вказан|назван)/iu.test(said)) return null;
+  const owner = annexOwner(doc, annex);
+  // annex.fullTitle — «у додатку до Переліку …», а сам цей додаток (до постанови) і зветься «Перелік …».
+  if ([owner.name, annex.fullTitle, ...(check.renamed?.() || [])].some((n) => n && sameTitle(said, n))) return null;
+  // Рядок «до …» обірвано, а документа перед додатком не впізнано: спільний початок назви — розбіжності не видно.
+  const cut = (s, n) => s.split(' ').slice(0, n).join(' ');
+  const n = owner.row.split(' ').length;
+  if (!owner.whole && n < said.split(' ').length && sameTitle(cut(said, n), owner.row)) return null;
+  const label = `додаток${num ? ` ${num}` : ''}`;
+  const gen = said.replace(/^\p{L}+/u, (w) => GEN_DOC[w.toLowerCase()]?.replace(/^./u, (c) => (/^\p{Lu}/u.test(w) ? c.toUpperCase() : c)) || w);
+  const full = !owner.whole || owner.row.split(' ').length >= owner.name.split(' ').length;
+  return { head: `${label} до ${gen}`.replace(/⟦\d+⟧/gu, '«…»'), doc: full ? `${label} до ${owner.row}` : `${label} (${owner.name})`, truncated: false, inAct: true, said: true };
+}
+
 export function findAttachment(doc, attachment) {
   const list = doc.attachments;
   if (!list.length) return null;
@@ -3473,6 +3522,9 @@ export function findAttachment(doc, attachment) {
     // Додаток до документа: за номером; кілька однакових номерів (додатки до різних документів) — за назвою документа.
     const same = list.filter((a) => a.annex === attachment.annex);
     if (same.length <= 1) return same[0] || null;
+    // «Додаток 1 до Положення Б», а «додаток 1» є і в Порядку А: той, чий документ названо (#176).
+    const owned = same.filter((a) => sameTitle(attachment.ofFull || attachment.of, annexOwner(doc, a).name));
+    if (owned.length === 1) return owned[0];
     const ofStems = stems(attachment.of || '');
     const key = ofStems[0];
     const byOf = same.filter((a) => stems(a.annexTo || '').includes(key));
@@ -5818,11 +5870,14 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
   const saidChecks = new Map();
   const nameDoubt = (ins) => {
     const byHead = checkDoubt(ins, ins.docNameCheck);
-    if (byHead || !excludedCheck || !ins.attachment?.name || ins.attachment.annex != null || ins.docUnsure) return byHead;
+    if (byHead || !excludedCheck || !ins.attachment?.name || ins.docUnsure) return byHead;
     // Документ назвала постанова, блок чи сама зміна («Внести до Порядку …, затвердженого …, такі зміни:») — його назву теж звіряємо з офіційним текстом (#175).
     const key = JSON.stringify([ins.attachment.name.toLowerCase(), ins.act?.num, ins.act?.date]);
     if (!saidChecks.has(key)) saidChecks.set(key, { attachment: ins.attachment, said: true, renamed: newNames(ins) });
-    return checkDoubt(ins, saidChecks.get(key));
+    const check = saidChecks.get(key);
+    if (ins.attachment.annex == null) return checkDoubt(ins, check);
+    if (check.annex === undefined) check.annex = annexDoubt(doc, check);
+    return check.annex;
   };
   const checkDoubt = (ins, check) => {
     if (!check?.attachment) return null;

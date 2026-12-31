@@ -65,3 +65,55 @@ test('помилка в документі зі схожою назвою лиш
   assert.equal(r.status, 'no_element');
   assert.match(r.problems.at(-1), NOTE);
 });
+
+// #176: додаток шукаємо в документі, який названо, а не лише за номером.
+const annexes = ({ order = 'обліку вуликів', both = true, cut = false } = {}) => parseStructure(lines(...HEAD,
+  ...APPROVED, 'ПОРЯДОК', order, '1. Пункт порядку.', 'Додаток 1', cut ? 'до Порядку' : `до Порядку ${order}`, 'ПЕРЕЛІК', 'вуликів', '1. Вулик Порядку.', '2. Рамка Порядку.',
+  ...APPROVED, 'ПОЛОЖЕННЯ', 'про облік пасік', '1. Пункт положення.', ...(both ? ['Додаток 1', cut ? 'до Положення' : 'до Положення про облік пасік', 'ПЕРЕЛІК', 'пасік', '1. Пасіка Положення.', '2. Мед Положення.'] : [])));
+const ORDER = 'Порядку обліку вуликів';
+const RULES = 'Положення про облік пасік';
+const ACT_CHANGES = `Внести до постанови Кабінету Міністрів України ${OF} такі зміни:`;
+const ANNEX_FORMS = {
+  'заголовок змін': (n) => [`Внести до додатка 1 до ${n}, затвердженого ${BY}, зміни, що додаються.`, ...APPROVED.slice(0, 2), `ЗМІНИ, що вносяться до додатка 1 до ${n}`, '1. Пункт 2 виключити.'],
+  'заголовок змін з реквізитами': (n) => [`ЗМІНИ, що вносяться до додатка 1 до ${n}, затвердженого ${BY}`, '1. Пункт 2 виключити.'],
+  блок: (n) => [ACT_CHANGES, `1. У додатку 1 до ${n}:`, '1) пункт 2 виключити.'],
+  'одна зміна': (n) => [`1. Пункт 2 додатка 1 до ${n}, затвердженого ${BY}, виключити.`],
+};
+
+for (const [form, body] of Object.entries(ANNEX_FORMS)) {
+  test(`«додаток 1» є в кожного з двох документів — зміна в додатку того, який названо (#176): ${form}`, () => {
+    for (const doc of [annexes(), annexes({ cut: true })]) {
+      assert.deepEqual(run(doc, ...body(ORDER)).map((r) => [r.status, r.oldText]), [['ok', '2. Рамка Порядку.']]);
+      assert.deepEqual(run(doc, ...body(RULES)).map((r) => [r.status, r.oldText]), [['ok', '2. Мед Положення.']]);
+    }
+    // Додаток 1 в акті один і належить названому документу — як і раніше.
+    assert.deepEqual(run(annexes({ both: false }), ...body(ORDER)).map((r) => [r.status, r.oldText]), [['ok', '2. Рамка Порядку.']]);
+    // Він один, але до іншого документа чи до документа, назва якого лише схожа.
+    for (const [doc, name, official] of [[annexes({ both: false }), RULES, ORDER], [annexes({ both: false, cut: true }), RULES, 'Порядок обліку вуликів'], [annexes({ order: 'обліку вуликів і рамок', both: false }), ORDER, `${ORDER} і рамок`]]) {
+      const [r, ...more] = run(doc, ...body(name));
+      assert.equal(more.length, 0);
+      assert.deepEqual([r.status, r.ok, r.edit, r.label], ['check_element', false, null, 'перевірте, чи це той документ'], name);
+      const [, said, found] = r.problems[0].match(NOTE) || assert.fail(r.problems[0]);
+      assert.equal(said, `додаток 1 до ${name}`);
+      assert.ok(found.startsWith('додаток 1 ') && found.includes(official), found);
+    }
+  });
+}
+
+test('додаток без назви документа: однакових кілька — «не розпізнано», один — як і раніше (#176)', () => {
+  const body = [ACT_CHANGES, '1. У додатку 1:', '1) пункт 2 виключити.'];
+  assert.deepEqual(run(annexes(), ...body).map((r) => r.status), ['unrecognized']);
+  assert.deepEqual(run(annexes({ both: false }), ...body).map((r) => r.status), ['ok']);
+});
+
+test('«у додатку 1 до Порядку» — до того Порядку, який названо повністю в заголовку вище (#176)', () => {
+  const body = [`1. У ${ORDER}, затвердженому ${BY}:`, '1) у додатку 1 до Порядку:', 'пункт 2 виключити.'];
+  assert.deepEqual(run(annexes(), ...body).map((r) => [r.status, r.oldText]), [['ok', '2. Рамка Порядку.']]);
+  const [r] = run(annexes({ order: 'обліку вуликів і рамок' }), ...body);
+  assert.deepEqual([r.status, r.problems[0].match(NOTE)?.[1]], ['check_element', `додаток 1 до ${ORDER}`]);
+});
+
+test('додаток до постанови, що сам зветься «Перелік …»: «у додатку до Переліку …» — той самий документ (#176)', () => {
+  const doc = parseStructure(lines(...HEAD, 'Додаток', 'до постанови Кабінету Міністрів України', 'від 1 березня 2001 р. № 376', 'ПЕРЕЛІК', 'вигаданих вуликів', '1. Вулик.', '2. Рамка.'));
+  assert.deepEqual(run(doc, `1. У додатку до Переліку вигаданих вуликів, затвердженому ${BY}:`, 'пункт 2 виключити.').map((r) => r.status), ['ok']);
+});
