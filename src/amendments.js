@@ -2300,9 +2300,11 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         const k = pending.insert.nums.indexOf(num);
         if (k >= 0) {
           pending.insert.nums[k] = `${num}-${digits[0]}`;
-          pending.insert.supRestored = true;
+          pending.insert.supRestored = [...(pending.insert.supRestored || []), pending.insert.nums[k]];
         }
       }
+      // Цифру запам'ятовуємо (#291): «пунктами 4¹ і 4²» + «1 «4 . …» — номер тексту доповнює wholeNumText.
+      if (pending.op === 'insert_element' && digits.length === 1) pending.insert.supNear = digits[0];
     }
     // Текст нового змісту окремим рядком (або кількома): «…» після «викласти в такій редакції:».
     if (pending && OPEN_RE.test(trimmed[0])) {
@@ -2987,6 +2989,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
             continue;
           }
           r.nums = r.nums.map((x, k) => `${x}-${sup[k]}`);
+          r.supRestored = r.nums;
         } else if (new Set(r.nums).size !== r.nums.length) {
           // «доповнити пунктами 5 та 5» — надрядкові номери загубилися, а цифр на початку рядка немає.
           fail('unrecognized', LOST_SUP);
@@ -3075,7 +3078,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           op: 'insert_element',
           target: parent,
           targetRef: parent.length ? toRef(parent) : null,
-          insert: { type: r.type, nums: r.nums, count: r.count, after: r.after ? compose(parent, r.after) : null, ...(supNums ? { supNums } : {}), ...(supAsk ? { supAsk } : {}), ...(pageAsk ? { pageAsk } : {}) },
+          insert: { type: r.type, nums: r.nums, count: r.count, after: r.after ? compose(parent, r.after) : null, ...(supNums ? { supNums } : {}), ...(supAsk ? { supAsk } : {}), ...(pageAsk ? { pageAsk } : {}), ...(r.supRestored ? { supRestored: [...r.supRestored] } : {}) },
           contentRaw: r.contents.map((i) => quotes[i]),
         });
         if (open) ins.contentRaw.push(stripOuter(open));
@@ -5280,6 +5283,24 @@ function noArticle(ins, parent) {
   return type === 'subpara' ? Boolean(ins.target?.length) || !ownLines(parent).length : !childrenNamed(parent, type).some((c) => c.parent === parent);
 }
 
+/**
+ * Номер на початку нового тексту, маленьку цифру якого PDF поставив окремо («1 «17 . Копію …», «1 17 . Копію …» для пункту 17¹), — повний: «17¹. Копію …»
+ * (#291). Інакше поруч із чинним пунктом 17 стояв би ще один «17». Окремої цифри немає (loose) — це може бути описка проєкту: текст лишається, як є.
+ */
+function wholeNumText(text, num, loose) {
+  const [, bare, sup] = String(num ?? '').match(/^(.*\d)-(\d+)$/u) || [];
+  const m = bare && String(text).match(/^(\s*)(?:(\d{1,2})\s+)?((?:Стаття|Глава|Розділ|§)\s*)?(\d+(?:-\d+)*(?:\s?\.\s?\d+(?:-\d+)*)*)\s?([.)])(?=\s|$)/u);
+  if (!m || (m[2] ? m[2] !== sup : !loose(sup)) || m[4].replace(/\s/gu, '') !== bare) return text;
+  return `${m[1]}${m[3] || ''}${displayNum(num)}${m[5]}${String(text).slice(m[0].length)}`;
+}
+/** Застереження до номера, який сервер відновив з окремої цифри (insert.supRestored): «номер нового пункту прочитано як 17¹ …». */
+function restoredNote({ type, nums, supRestored }) {
+  const list = nums.filter((x) => supRestored.includes(x)).map(displayNum);
+  const one = list.length === 1;
+  const whose = one ? `номер ${['para', 'article', 'chapter'].includes(type) ? 'нової' : 'нового'} ${GEN[type]}` : 'номери нових елементів';
+  return `${whose} прочитано як ${list.join(', ')}: ${one ? 'маленьку цифру' : 'маленькі цифри'} сервер відновив з ${one ? 'окремої цифри' : 'окремих цифр'} у тексті змін, звірте ${one ? 'номер' : 'номери'} з оригіналом`;
+}
+
 /** «доповнити … такого змісту»: батьківський елемент, номери нових елементів, текст. */
 function applyInsert(doc, ins, draft, renumber = null) {
   const p = parentNode(doc, ins);
@@ -5300,8 +5321,9 @@ function applyInsert(doc, ins, draft, renumber = null) {
   // Кілька нових елементів одним текстом у лапках — ділимо за їхніми номерами («197.29. … 197.30. …»), інакше за рядками.
   let given = ins.content || [];
   if (given.length === 1 && count > 1 && nums.length === count) given = splitByNumbers(given[0], nums, null, ['point', 'para'].includes(type) ? '.' : ['subpoint', 'item'].includes(type) ? ')' : '.)') || given;
-  const contents = splitContents(given, count);
+  let contents = splitContents(given, count);
   if (contents.length !== count) return result(ins, 'unrecognized', { ...base, problems: [`нових елементів ${count}, а текстів — ${contents.length}`] });
+  if (nums.length === count) contents = contents.map((x, k) => wholeNumText(x, nums[k], (d) => Boolean(ins.insert.supRestored?.includes(nums[k]) || ins.insert.supNear === d || ins.supDigits?.includes(d))));
 
   const afterNumbered = type === 'subpara' && after && RANK[after.at(-1).type] < RANK.subpara;
   if (ins.insert.afterMoved && !afterNumbered) return result(ins, 'unrecognized', { ...base, problems: [afterMovedText(ins.insert)] });
@@ -6339,7 +6361,7 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     // «4 доповнити пунктом 5 …» після розриву сторінки (#223): «4» — номер сторінки чи маленька цифра (новий пункт 5⁴)? Стає на місце лише один
     // із двох — він і є; обидва (пункт 5 — замість виключеного) чи жоден — «перевірте номер».
     // Текст нового пункту 5⁴ починається з «5.» — цифра одна, на початку рядка (supRestored).
-    const supTry = (ins.insert?.supNums || []).map((nums) => ({ ...ins, insert: { ...ins.insert, nums, supRestored: true } }));
+    const supTry = (ins.insert?.supNums || []).map((nums) => ({ ...ins, insert: { ...ins.insert, nums, supRestored: nums.filter((x, k) => x !== ins.insert.nums[k]) } }));
     const supFits = supTry.filter((x) => applyInstruction(doc, x, { draft: forkDraft(work), renumber }).status === 'ok');
     const free = ins0.op === 'replace_elements' ? ins0.targets.find((x) => vacated.get(keyOf(ins0, x)) != null) : null;
     const freed = free && byN.get(vacated.get(keyOf(ins0, free)))?.ins;
@@ -6415,6 +6437,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     const bareNote = ['ok', 'check_element'].includes(r.status) ? bareSupNote(doc, ins) || supDoubt || pageNumberNote(doc, ins) || tornNumNote(doc, ins, work, renumber) : null;
     // «Перевірте, чи це той елемент» лишається: там людина бачить обидва тексти.
     if (bareNote) r = r.status === 'ok' ? result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), bareNote] }) : { ...r, problems: [...(r.problems || []), bareNote] };
+    // Номер «17¹» сервер склав сам (#291): людина має звірити його з оригіналом. Біля помилки — теж: у проєкті такого номера немає.
+    if (ins.insert?.supRestored?.length && (ERROR_STATUS.has(r.status) || ['ok', 'check_element'].includes(r.status))) r = { ...r, problems: [...(r.problems || []), restoredNote(ins.insert)] };
     // «у графі «Обсяг фінансування»: у пункті 3 цифри «75 000» замінити …» — значення графи в тексті бази часто стоїть
     // окремо від рядка таблиці (або його немає зовсім): відсутність цифр у рядку ще не помилка проєкту.
     if (ins.column && r.status === 'no_words') {

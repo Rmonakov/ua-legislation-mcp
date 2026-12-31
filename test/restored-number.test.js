@@ -1,0 +1,121 @@
+// Маленьку цифру нового номера сервер відновив з окремої цифри (#291): «1» / «1 «17 . Копію …» — новий пункт 17¹. Номер названо в усіх звітах,
+// біля нього — застереження звірити з оригіналом. Без мережі; усі акти вигадані.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { checkAmendmentEffects, effectsText, effectsView } from '../src/amendment-effects.js';
+import { applyAll, parseInstructions } from '../src/amendments.js';
+import { checkAmendments, reportText, reportView } from '../src/check-amendments.js';
+import { checkProject, projectText, projectView } from '../src/check-project.js';
+import { IndexStore } from '../src/index-store.js';
+import { makeComparisonTable, tableReportText, tableReportView } from '../src/make-table.js';
+import { parseStructure } from '../src/structure.js';
+import { DOC_TXT, ORGANS_TXT, TYP_TXT, encodeCp1251 } from './fake-rada.js';
+
+const ORDER = [
+  'КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', 'від 1 лютого 2020 р. № 9210', 'Київ', 'Про затвердження Порядку ведення вигаданого реєстру',
+  'Кабінет Міністрів України постановляє:', '1. Затвердити Порядок ведення вигаданого реєстру, що додається.', "Прем'єр-міністр України", 'І. ПЕТРЕНКО',
+  'ЗАТВЕРДЖЕНО', 'постановою Кабінету Міністрів України', 'від 1 лютого 2020 р. № 9210', 'ПОРЯДОК', 'ведення вигаданого реєстру',
+  '1. Цей Порядок визначає правила.', '2. Реєстр веде рада.', '3. Рада звітує.', '4. Держатель реєстру:', '1) веде реєстр;', '2) зберігає записи.',
+  ...Array.from({ length: 12 }, (_, k) => `${k + 5}. Журнал ${k + 5} веде рада.`), '17. Витяг видають за день.', '18. Реєстр є відкритим.',
+];
+const LAW = [
+  'ЗАКОН УКРАЇНИ', 'Про вигадані сади', 'Розділ I', 'ОБЛІК', 'Стаття 3. Облік', '1. Облік ведуть щодня.', '2. Облік є відкритим.', 'Стаття 4. Книги', 'Книги ведуть щодня.',
+  'Стаття 14. Терміни', '14.1. Терміни:', '14.1.9. сад – насадження;', '14.1.10. ліс – дерева.', '14.2. Інше.',
+  'Розділ XVII', 'ДОГЛЯД', 'Стаття 20. Догляд', '1. Доглядає громада.', 'Розділ XVIII', 'НАГЛЯД', 'Глава IX', 'ПЕРЕВІРКИ', 'Стаття 21. Перевірки', '1. Перевіряє рада.', 'Стаття 22. Звіт', '1. Рада звітує.',
+];
+const HEAD = '1. У Порядку ведення вигаданого реєстру, затвердженому постановою Кабінету Міністрів України від 1 лютого 2020 р. № 9210:';
+const LAW_HEAD = '1. Внести до Закону України «Про вигадані сади» такі зміни:';
+const NOTE = /прочитано як [^:]+: маленьк(?:у цифру|і цифри) сервер відновив/;
+
+const run = (act, ...lines) => applyAll(parseStructure(act.join('\n')), parseInstructions([act === LAW ? LAW_HEAD : HEAD, ...lines].join('\n'), { missed: true }).instructions, { edition: '20260101' });
+const show = (x) => JSON.stringify([x].flat().map((r) => ({ status: r.status, problems: r.problems, newText: r.newText })), null, 1);
+const said = (r) => (r.problems || []).join(' // ');
+
+const dictOf = (txt) => new Map(txt.split(/\r?\n/).filter(Boolean).map((l) => [Number(l.split('\t')[0]), l.split('\t')[1]]));
+const CARD = { nreg: '9210-2020-п', nazva: 'Про затвердження Порядку ведення вигаданого реєстру', status: 5, orgdat: 20200201, orgnum: '9210', poddat: 20200201, types: '2|25', org: 2, eds: [{ datred: 20200201 }] };
+function deps() {
+  const index = new IndexStore(null, { cacheDir: fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-restored-')), indexMaxAgeMs: 7 * 86400000 });
+  index._load(encodeCp1251([DOC_TXT, `9000210\t${CARD.nreg}\t${CARD.nazva}\t5\t2|25\t2:20200201:9210\t\t1\t20200201`].join('\r\n')));
+  const client = { peekCard: () => null, hasText: () => true, getCard: async () => CARD, getText: async (n, ed) => ({ text: ORDER.join('\n'), edition: String(ed), card: CARD }) };
+  return { client, index, dicts: { types: dictOf(TYP_TXT), organs: dictOf(ORGANS_TXT) } };
+}
+const reports = async (...lines) => {
+  const text = [HEAD, ...lines].join('\n');
+  const table = tableReportView(await makeComparisonTable({ text, ...deps() }));
+  return {
+    amendments: reportText(reportView(await checkAmendments({ text, ...deps() }))),
+    project: projectText(projectView(await checkProject({ text, ...deps() }))),
+    table, tableText: tableReportText(table),
+    effects: effectsText(effectsView(await checkAmendmentEffects({ text, ...deps() }))),
+  };
+};
+
+const POINT = ['1', '1) доповнити Порядок пунктом 17 такого змісту:', '1 «17 . Копію витягу видають безоплатно.»;'];
+const WHOLE = ['1) доповнити Порядок пунктом 17¹ такого змісту:', '«17¹. Копію витягу видають безоплатно.»;'];
+
+test('пункт 17¹, «1» окремим рядком і на рядку тексту: «можна застосувати», новий пункт — 17¹, поруч — «звірте номер»', () => {
+  for (const lines of [POINT, POINT.slice(1), ['1 доповнити Порядок пунктом 17 такого змісту:', '«17 . Копію витягу видають безоплатно.»;']]) {
+    const [r] = run(ORDER, ...lines);
+    assert.equal(r.status, 'ok', show(r));
+    assert.equal(said(r), 'номер нового пункту прочитано як 17¹: маленьку цифру сервер відновив з окремої цифри у тексті змін, звірте номер з оригіналом');
+    assert.match(r.newText, /17\. Витяг видають за день\.\n17¹\. Копію витягу видають безоплатно\.\n18\. Реєстр/u);
+  }
+});
+
+test('відновлений номер статті, частини, підпункту, крапкового підпункту — повний у тексті «стане» і в застереженні', () => {
+  for (const [act, lines, note, text] of [
+    [LAW, ['1) доповнити Закон статтею 3 такого змісту:', '1 «Стаття 3 . Журнали', 'Журнали ведуть щодня.»;'], 'номер нової статті прочитано як 3¹', /\nСтаття 3¹\. Журнали/u],
+    [LAW, ['1) статтю 3 доповнити частиною 1 такого змісту:', '1 «1 . Журнали ведуть щодня.»;'], 'номер нової частини прочитано як 1¹', /1\. Облік ведуть щодня\.\n1¹\. Журнали ведуть щодня\.\n2\./u],
+    [ORDER, ['1) пункт 4 доповнити підпунктом 1 такого змісту:', '1 «1 ) видає витяги;»;'], 'номер нового підпункту прочитано як 1¹', /1\) веде реєстр;\n1¹\) видає витяги;\n2\)/u],
+    [LAW, ['1) статтю 14 доповнити підпунктом 14.1.10 такого змісту:', '1 «14.1.10 . гайок – малий гай.»;'], 'номер нового підпункту прочитано як 14.1.10¹', /14\.1\.10\. ліс – дерева\.\n14\.1\.10¹\. гайок/u],
+  ]) {
+    const [r] = run(act, ...lines);
+    assert.equal(r.status, 'ok', show(r));
+    assert.ok(said(r).startsWith(`${note}: `), said(r));
+    assert.match(r.newText, text);
+  }
+});
+
+test('кілька нових елементів: повний номер у кожного, застереження — одне', () => {
+  const [two] = run(ORDER, '1) доповнити Порядок пунктами 17 і 18 такого змісту:', '1 «17 . Копію витягу видають безоплатно.»;', '1 «18 . Реєстр зберігають рік.»;');
+  assert.equal(two.status, 'ok', show(two));
+  assert.equal(said(two), 'номери нових елементів прочитано як 17¹, 18¹: маленькі цифри сервер відновив з окремих цифр у тексті змін, звірте номери з оригіналом');
+  assert.match(two.newText, /17¹\. Копію/u);
+  assert.match(two.newText, /18¹\. Реєстр зберігають/u);
+  // «Пунктами 4¹ і 4²»: номери в самій зміні цілі, рвано лише новий текст — звіряти нема чого, а в тексті «стане» номери повні.
+  const [both] = run(ORDER, '1) доповнити Порядок пунктами 4¹ і 4² такого змісту:', '1 «4 . Копію витягу видають безоплатно.', '2 4 . Витяг зберігають рік.»;');
+  assert.deepEqual([both.status, said(both)], ['ok', '']);
+  assert.match(both.newText, /\n4¹\. Копію витягу видають безоплатно\.\n4²\. Витяг зберігають рік\.\n5\./u);
+});
+
+test('номер у проєкті цілий — відповідь та сама, без застережень; у новому тексті інший номер без окремої цифри поруч — не виправляємо', () => {
+  const [r] = run(ORDER, ...WHOLE);
+  assert.deepEqual([r.status, said(r)], ['ok', '']);
+  // Окремої цифри немає ніде: «17.» замість «17¹.» — це вже текст самого проєкту, людина має його побачити.
+  const [typo] = run(ORDER, '1) доповнити Порядок пунктом 17¹ такого змісту:', '«17. Копію витягу видають безоплатно.»;');
+  assert.match(typo.newText, /\n17\. Копію витягу/u);
+  assert.doesNotMatch(said(typo), NOTE);
+});
+
+test('далі в тому самому проєкті: зміна до відновленого пункту 17¹ і наступний пункт 17² стають на місце', () => {
+  const rs = run(ORDER, ...POINT, '2) доповнити Порядок пунктом 17² такого змісту:', '«17². Витяг зберігають рік.»;');
+  assert.deepEqual(rs.map((r) => r.status), ['ok', 'ok'], show(rs));
+  assert.match(rs[1].newText, /17¹\. Копію витягу видають безоплатно\.\n17²\. Витяг зберігають рік\.\n18\./u);
+});
+
+test('усі інструменти називають той самий номер: перевірка змін, перевірка проєкту, порівняльна таблиця, наслідки', async () => {
+  const torn = await reports(...POINT, '2) пункт 18 виключити.');
+  const whole = await reports(...WHOLE, '2) пункт 18 виключити.');
+  for (const [name, text] of [['перевірка змін', torn.amendments], ['перевірка проєкту', torn.project], ['таблиця', torn.tableText]]) assert.match(text, /номер нового пункту прочитано як 17¹: .* звірте номер з оригіналом/u, name);
+  for (const text of [whole.amendments, whole.project, whole.tableText]) assert.doesNotMatch(text, NOTE);
+  assert.match(torn.amendments, /Можна застосувати: 2;/);
+  assert.match(torn.project, /виправити — 0/);
+  assert.match(torn.project, /\(доповнити пунктом 17¹\)/u);
+  // Таблиця й наслідки — ті самі, що й для проєкту з цілим номером.
+  assert.deepEqual(torn.table.blocks, whole.table.blocks);
+  assert.deepEqual(torn.table.blocks[0].rows[0].right, ['**17¹. Копію витягу видають безоплатно.**']);
+  assert.equal(torn.effects, whole.effects);
+});
