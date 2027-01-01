@@ -35,6 +35,7 @@ const SIGNER_ROW = new RegExp(`^\\s*(?:(?:Підписа(?:в|ла|но)|Під�
 
 // «обліку 1 2 вуликів» — кілька окремих цифр серед слів; рядок «1 2 3 4» цілком — номери граф таблиці.
 const LOOSE = /(?<![\d.,№–—-])(?<=^|[\s\p{L},;)»”])\d(?:\s\d)+(?![\d.)]|,\d)/gu;
+const SHORT = /(?<!\p{L})(?:грн|тис|млн|млрд|шт|кг|см|куб|кв|од|год|хв|р|рр)\.$/u; // «Плата, грн.» — шапка таблиці, а не кінець речення
 const ORDER_ROW = /^\s*1(?:\s+\d{1,2}){2,}\s*$/u;
 // Рядок із колонками: «Назва⇥кількість», «1⇥Вулики». Абзацний відступ і табуляція після номера чи тире («1)⇥веде реєстр;», «Стаття 5.⇥Облік») — не колонки.
 const MARKER = /^[\s«„“"]*(?:(?:(?:Стаття|Розділ|Глава|Додаток|Примітка)\s+)?(?:\d[\d.¹²³⁴⁵⁶⁷⁸⁹⁰-]*|[IVXІХ]+)[.)]|\p{L}\)|[–—•*-])\s*/u;
@@ -64,6 +65,9 @@ export function rowSigns(rows) {
     return -1;
   };
   const apart = (k) => Boolean(rows[k - 1]?.blank || rows[k + 1]?.blank || rows[k].ff || rows[k - 1]?.stamp || rows[k + 1]?.stamp);
+  /** Між рядком k і сусіднім рядком із текстом вище (після) чи нижче (перед) починається нова сторінка, хоч би між ними й порожні рядки. */
+  const after = (k) => rows.slice(near(k, -1) + 1, k + 1).some((r) => r.top);
+  const before = (k) => rows[k + 1] !== undefined && rows.slice(k + 1, near(k, 1) < 0 ? rows.length : near(k, 1) + 1).some((r) => r.top);
   const broken = (k) => Boolean(rows[k].top || rows[k - 1]?.blank || rows[k - 1]?.stamp);
   const nums = [];
   rows.forEach((r, k) => {
@@ -123,9 +127,9 @@ export function rowSigns(rows) {
     const next = rows[near(k, 1)]?.text.trim() || '';
     const gap = apart(k);
     const need = tie(k, n, next);
-    const edge = rows[k].ff || rows[k - 1]?.stamp || rows[k + 1]?.stamp;
+    const edge = rows[k].ff || after(k) || before(k) || rows[k - 1]?.stamp || rows[k + 1]?.stamp;
     const numbered = !counted(k, n) && chain(k, n, !gap) >= (gap ? 1 : 2);
-    if (edge || numbered) return (need && need !== 'weak') || column(k) || (beside(k) && !numbered) ? 'unsure' : 'page';
+    if (edge || numbered) return (need && need !== 'weak') || column(k) || (beside(k) && !(numbered && gap)) ? 'unsure' : 'page';
     if (column(k)) return 'own';
     if (beside(k)) return gap ? 'unsure' : 'own'; // таблицю могла розірвати сторінка: номер це чи клітинка, не видно
     if (gap && torn(k, next) && !need && n > 1 && !crowded(k)) return 'page'; // перша сторінка номера не має
@@ -144,7 +148,7 @@ export function rowSigns(rows) {
     const need = tie(k, n, rest);
     // «протягом» / «12 місяців» — число чекають з обох боків, тож розрив сторінки перед ним нічого не важить.
     const both = need === 'own' && [AWAITS, ELEMENT_WORD].some((r) => r.test(above(k)));
-    if (need === 'own' || column(k) || beside(k)) return numbered || (rows[k].top && !both && !columns(rest)) ? 'unsure' : null;
+    if (need === 'own' || column(k) || beside(k)) return numbered || (after(k) && !both && !columns(rest)) ? 'unsure' : null;
     // Сам розрив сторінки чи обірване речення номером його не роблять: «утримує» / «12 пасік». Лише послідовні номери.
     return numbered && need !== 'clash' ? m[0].length : 'unsure';
   };
@@ -167,10 +171,10 @@ export function rowSigns(rows) {
     return stamp(near(k, -1)) || stamp(near(k, 1)) || (/:\s*$/u.test(rows[k].text) && stamp(near(near(k, 1), 1))); // «Підписав:» / «начальник відділу …»
   };
   /** «1 2 3» окремим рядком — номери граф, якщо не стоїть посеред речення: «за статтями 14, 14, 14» / «1 2 3» / «цього Порядку» — маленькі цифри. */
-  const graphs = (k) => ORDER_ROW.test(rows[k].text) && (beside(k) || (!ENDED.test(above(k)) && [-1, 1].every((d) => !ELEMENT_NUMBER.test(rows[near(k, d)]?.text || '')) && !torn(k, rows[near(k, 1)]?.text.trim() || '')));
+  const graphs = (k) => ORDER_ROW.test(rows[k].text) && (beside(k) || (!ENDED.test(above(k).replace(SHORT, '')) && [-1, 1].every((d) => !ELEMENT_NUMBER.test(rows[near(k, d)]?.text || '')) && !torn(k, rows[near(k, 1)]?.text.trim() || '')));
   /** Число в кінці рядка перед розривом сторінки: «вносять на 12» / «сайті держателя». Номер це чи слово тексту, не видно, хіба що його чекає саме речення. */
   const foot = (k) => {
-    const m = rows[k].ff && rows[k + 1]?.top ? rows[k].text.match(/^(.*\p{L}.*?)\s(\d{1,3})\s*$/u) : null;
+    const m = before(k) ? rows[k].text.match(/^(.*\p{L}.*?)\s(\d{1,3})\s*$/u) : null;
     if (!m || columns(rows[k].text) || [PLACE_WORD, AWAITS].some((r) => r.test(m[1].trimEnd()))) return false;
     const noun = (rows[near(k, 1)]?.text.trim() || '').match(COUNTED)?.[1];
     return !(noun && fits(Number(m[2]), noun));
