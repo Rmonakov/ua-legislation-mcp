@@ -58,7 +58,7 @@ export const REPORT_FIELDS = {
     n: '—', status: 'розділ', ok: 'розділ', label: 'розділ', problems: 'текст пункту', ref: '«у чинному тексті це …»', eId: '—', path: '—', oldText: '«Чинний текст»', newText: '«Після зміни»',
     edit: '—', placeEdit: '—', info: '«номер звільняє сам проєкт»', warning: 'розділ (status check_element)', edition: '«За якими текстами перевірено»', excludedCount: 'текст пункту (problems)', wholeCount: 'текст пункту (problems)', partsCount: 'текст пункту (problems)', placeDoubt: 'текст пункту (problems)', remap: '—',
     docNote: '«не певен, що це той документ» (пункт на документ; у помилках — наприкінці)', docUnsure: '«не певен, що це той документ» (обидві назви)',
-    shadowApplied: '«їх уже змінює попередня зміна»', numNote: 'текст пункту (problems; у помилках — наприкінці)', tornNums: '—',
+    shadowApplied: '«їх уже змінює попередня зміна»', numNote: 'текст пункту (problems; у помилках — наприкінці)', skipNote: 'текст пункту (problems); кілька — одним пунктом', tornNums: '—',
   },
   amendAct: {
     nreg: '—', doc: '—', list: '—', issues: '«Виправити»', blocks: 'таблиця', skipped: '«Не перевірено»', summary: 'стан, назва', edition: '«За якими текстами перевірено»', noEdition: '«Не перевірено»',
@@ -1056,6 +1056,14 @@ export function projectView(res) {
     addSelf({
       kind: 'note', changes: gaps.map((c) => c.n), lines: gaps.map((c) => c.line), acts: uniq(gaps.map((c) => c.nreg)), title: 'Нумерація після виключення',
       text: `номери наступних елементів не змінено: ${listed(gaps, (c) => c.where)}. Перевірте, чи пропуск у нумерації — навмисний`,
+    });
+  }
+  // Номери сторінок і відмітки про підпис у нових текстах (#296): у проєкті з PDF таких змін багато, тож одним пунктом.
+  const skips = noted.filter((c) => !touched.has(c.n) && c.r.skipNote && c.r.problems.length === 1 && changeNotes.get(c.n).length === 1);
+  if (skips.length > 1) {
+    addSelf({
+      kind: 'note', changes: skips.map((c) => c.n), lines: skips.map((c) => c.line), acts: uniq(skips.map((c) => c.nreg)), title: 'Чужі рядки в новому тексті',
+      text: `${listed(skips, (c) => `${c.where} — ${c.r.skipNote.replace(/^у новому тексті /u, '')}`)}. Ці зміни можна внести; перевірте, чи пропущені рядки справді не належать до тексту`,
     });
   }
   for (const c of noted.filter((x) => !touched.has(x.n))) {
