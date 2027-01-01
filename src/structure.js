@@ -547,7 +547,7 @@ function listBases(node) {
 }
 
 /** Літери між from і to, які в переліках зазвичай є: «а» … «г» → б, в (без «ґ», «є», «і», «ї», «й», «ь», «щ», які часто пропускають). */
-const skippedLetters = (from, to) => [...LIST_LETTERS.slice(LIST_LETTERS.indexOf(normalizeNum(from)[0]) + 1, Math.max(LIST_LETTERS.indexOf(normalizeNum(to)[0]), 0))].filter((x) => !'ґєіїйьщ'.includes(x));
+export const skippedLetters = (from, to) => [...LIST_LETTERS.slice(LIST_LETTERS.indexOf(normalizeNum(from)[0]) + 1, Math.max(LIST_LETTERS.indexOf(normalizeNum(to)[0]), 0))].filter((x) => !'ґєіїйьщ'.includes(x));
 
 /**
  * Чи продовжує номер raw перелік, останній елемент якого — node: «б» → «в» (літери бувають пропущені), 4 → 5, 54 → 54-1 → 54-2,

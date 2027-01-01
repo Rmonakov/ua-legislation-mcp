@@ -380,16 +380,17 @@ const UNKNOWN_MIN = 0.75;
  * @param {string} after — той самий текст після застосованих інструкцій
  * @param {{unapplied?: boolean, torn?: Array<{num, restored: boolean}>}} opts — частину змін до цього акта сервер не застосував; номери нових
  *   елементів, які в тексті змін були рвані (#291): «17 . …» у таблиці з того самого PDF — не розбіжність, якщо в тексті після змін є «17¹. …»
+ *   placed — after разом із новими елементами, місце яких перевіряє людина (#294): абзаци звіряємо з ним, а порядок («за цим положенням іде новий абзац») — ні
  * @returns {{checked, matched, items: Array<{line, side, status: 'differs'|'not_found'|'not_applied', text, official?, against, fragment?}>,
  *   notes?: Array<{line, note}>}} notes — застереження до написів «Без змін», готовими словами для людини (check_project показує їх як є)
  */
-export function compareBlock(block, before, after, { unapplied = false, torn = [] } = {}) {
+export function compareBlock(block, before, after, { unapplied = false, torn = [], placed = null } = {}) {
   const prep = (t) => {
     const lines = t.split('\n').map((x) => joinRoman(x.trim())).filter(Boolean);
     return { lines, set: new Set(lines.map((x) => normalizeForMatch(x).t)), joined: normalizeForMatch(lines.join(' ')).t };
   };
   const B = prep(before);
-  const A = prep(after);
+  const A = prep(placed ?? after);
   // Напис не звіряється — крім випадків, коли це може бути абзац самого акта: такий рядок є в тексті, хай і з іншим номером
   // («3) відсутні;» — «2) відсутні;»; «Пункт 3 виключено» — ні: це примітка про вже виключене), або акт сам змінює інші акти, а напис
   // називає елемент («пункт 9 виключити;»). Навпроти звичайного абзацу (не зміни до іншого акта) у лівій клітинці — завжди напис. Де лівої
@@ -481,7 +482,7 @@ export function compareBlock(block, before, after, { unapplied = false, torn = [
   // Майже всі абзаци без колонки (текст таблиці з PDF): звірка лише приблизна — людині варто знати чому.
   const noColumns = Boolean(block.pdf) || (all.length >= 10 && all.filter((p) => p.side === 'unknown').length > 0.8 * all.length);
   const asText = new Set([...own, ...endings.values()]);
-  const notes = sameNotes(block, marks.filter((m) => !asText.has(m)), B, A, unapplied);
+  const notes = sameNotes(block, marks.filter((m) => !asText.has(m)), B, placed == null ? A : prep(after), unapplied);
   return { checked: paras.length + signatures.length, matched, items: [...items, ...signatures], noColumns, ...(notes.length && { notes }) };
 }
 

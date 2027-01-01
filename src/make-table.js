@@ -257,9 +257,10 @@ export function buildRows(doc, list, results) {
   // Перші рядки нових статей і пунктів верхнього рівня — з них починаються нові рядки таблиці.
   const newStarts = new Map(); // перший рядок → «стаття 4¹ (нова)»
   results.forEach((r) => {
-    if (!r.ok || !r.info || !['before', 'after'].includes(r.edit?.kind)) return;
+    const add = r.edit?.kind === 'several' ? r.edit.edits.flatMap((e) => e.add) : ['before', 'after'].includes(r.edit?.kind) ? r.edit.add : null;
+    if (!r.ok || !r.info || !add) return;
     if (!UNIT_TYPES.has(r.info.type) || hasUnitAbove(r.info.parent)) return;
-    r.edit.add.forEach((c, k) => {
+    add.forEach((c, k) => {
       const num = r.info.nums?.[k];
       const label = num ? (r.info.type === 'article' ? `стаття ${displayNum(num)} (нова)` : `пункт ${displayNum(num)} (новий)`) : 'нове положення';
       newStarts.set(String(c).split('\n')[0].trim(), label);
@@ -408,7 +409,10 @@ function notMadeReason(r) {
   if (p && String(p).includes(label)) return p.replace(/\s+/g, ' ').slice(0, 700);
   // Помилка в документі «перевірте, чи це той документ»: застереження — наприкінці (у problems воно останнє).
   if (p && r.docNote && p !== r.docNote) return `${label} (${p.replace(/\s+/g, ' ').slice(0, 200)}); ${r.docNote}`.slice(0, 900);
-  return p && !String(label).includes(p) ? `${label} (${p.replace(/\s+/g, ' ').slice(0, 200)})` : label;
+  const why = String(p ?? '').replace(/\s+/g, ' ');
+  // Чому місце непевне — повністю: за цим поясненням людина й вирішує, куди вписати.
+  if (p && r.placeDoubt) return `${label} (${why})`;
+  return p && !String(label).includes(p) ? `${label} (${why.slice(0, 200)})` : label;
 }
 
 /** Офіційний текст положення для рядка «Не складено автоматично»: довгий — початок і «…». */
@@ -654,7 +658,7 @@ export function tableReportText(v) {
       // Помилка в документі «перевірте, чи це той документ»: застереження (останнє) — повністю, після обрізаної причини.
       const note = !own ? x.problems.find((p) => /^(?:назву прочитано не повністю; )?перевірте, чи це той документ:/u.test(p)) : null;
       const rest = note ? x.problems.filter((p) => p !== note) : x.problems;
-      out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${own ? short(x.problems.join('; '), 700) : `${x.label}${rest.length ? ` — ${short(rest.join('; '), 240)}` : ''}${note ? `; ${short(note, 700)}` : ''}`}${copyMark(x.copy)}`);
+      out.push(`• зміна № ${x.n} (рядок ${x.line}) — ${short(x.element, 90)}: ${own ? short(x.problems.join('; '), 700) : `${x.label}${rest.length ? ` — ${short(rest.join('; '), x.label === 'перевірте місце' ? 700 : 240)}` : ''}${note ? `; ${short(note, 700)}` : ''}`}${copyMark(x.copy)}`);
     }
   }
   if (v.remarks?.length) {
