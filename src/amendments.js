@@ -2254,6 +2254,21 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     return at < 0 && ['delete_element', 'restate', 'replace_elements'].includes(x.op) ? null : { steps: [...scope, ...host], n: x.n };
   };
 
+  /**
+   * «У підпункті 2 пункту 4:» / «доповнити пункт абзацом …» (#296): сама зміна каже «пункт», а рядок вище — його підпункт. Новий абзац чи речення
+   * може йти і в кінець пункту 4, і до підпункту 2: кроки підпункту, інакше null. Пункт має власний заголовок («у пункті 4:» / «у підпункті 2:»), а
+   * зміни до підпункту вже були, — «пункт» називає пункт. inLine — обидва названо в самій зміні.
+   */
+  const lowerNamed = (host, scope, { type, after }, chain, inLine) => {
+    if (!['subpara', 'sentence'].includes(type) || (after && (after.length > 1 || !['subpara', 'sentence'].includes(after[0].type)))) return null;
+    const low = scope.slice(host.length);
+    const end = low.findIndex((s) => !(RANK[s.type] < RANK[type]) || s.type === 'heading');
+    const steps = [...host, ...(end < 0 ? low : low.slice(0, end))];
+    if (steps.length === host.length) return null;
+    const own = chain.some((x) => pathKey(x) === pathKey(host));
+    return own && !inLine && out.some((x) => x.line > sub?.lines.at(-1)) ? null : steps;
+  };
+
   let wholeText = false; // останній заголовок — «у тексті Порядку:»
   const pushSub = (scope, blockMark, mark, line, pages, attachment = null) => {
     const inner = blockMark ? null : sub;
@@ -3003,6 +3018,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
             fail('unrecognized', 'не названо номер елемента, який доповнюють');
             continue;
           }
+        }
+        if (bare || r.parentBare) {
+          const top = sub?.attachment ? [] : compose(block ? block.scope : act === docAct ? docScope : [], null) || [];
+          const chain = [top];
+          for (let x = sub; x; x = x.parent) chain.push(compose(top, x.scope));
+          const lowHost = lowerNamed(parent, bare ? scope : targets[0], r, chain, Boolean(targetText && !bare));
+          if (lowHost) base.twoHosts = lowHost;
         }
         if (!targetText && !r.parent.length && !r.parentBare && !r.wholeAct && !(r.after?.length > 1) && placeHidden(r.type)) continue;
         const rank = RANK[r.type];
@@ -4357,6 +4379,14 @@ function lowerPlace(doc, ins0, ins, translate, draft, renumber) {
   const why = what ? `у зміні названо лише ${what}: це може бути ${what} ${host}${row(a)}, бо там зміна № ${n} перед нею, або ${what} ${whole} ${head}${count ? '' : row(b)}`
     : `не названо, куди саме додати новий абзац: до ${host}, де зміна № ${n}, чи до ${whole.replace('у', 'в')} ${head}`;
   return { ins: near, said, ask: true, note: `${why}; перевірте, де саме ця зміна${count ? `. За лічбою абзаців ${whole} ${head}: ${count}` : ''}` };
+}
+
+/** «У підпункті 2 пункту 4:» / «доповнити пункт абзацом …»: обидва можливі місця (ins.twoHosts, #296). */
+function twoHostsNote(ins) {
+  const what = ins.op === 'insert_sentence' ? 'нове речення' : ins.insert.count > 1 || ins.content?.[0]?.includes('\n') ? 'нові абзаци' : 'новий абзац';
+  const after = ins.op === 'insert_sentence' ? ins.afterSentence && [...ins.target, { type: 'sentence', num: String(ins.afterSentence) }] : ins.insert.after;
+  const [low, high] = [toGen(ins.twoHosts), toGen(ins.target)];
+  return `не видно, куди саме додати ${what}: ${after ? `після ${toGen(after)}` : `у кінець ${high}`}, як каже сама зміна, чи до ${low}, який названо перед нею; перевірте місце`;
 }
 
 /** Батьківський вузол для «доповнити …»: названий елемент, затверджений документ або основний текст. */
@@ -6822,6 +6852,14 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
       r = result(ins, 'check_element', { ...r, status: 'check_element', ok: false, label: PLACE_LABEL, warning: true, edit: null, placeDoubt: true, problems: [low.note, ...(r.problems || [])] });
     } else if (low?.note && ERROR_STATUS.has(r.status)) r = result(ins, 'unrecognized', { ref: r.ref, path: r.path, problems: [...(r.problems || []), low.note] });
     else if (low?.note || (low?.none && (ERROR_STATUS.has(r.status) || r.status === 'unrecognized'))) r = { ...r, problems: [...(r.problems || []), low.note || low.none] };
+    // «В абзаці першому пункту 5:» / «доповнити пункт реченням …», а в пункті один абзац (інакше це не «ok») — місце те саме.
+    const oneHost = ins0.op === 'insert_sentence' && r.status === 'ok' && pathKey(ins0.twoHosts?.slice(-1) || []) === 'subpara:1';
+    if (ins0.twoHosts && !oneHost && ins0.status === 'parsed') {
+      const note = twoHostsNote(ins0);
+      if (['ok', 'check_element'].includes(r.status)) r = result(ins, 'check_element', { ...r, status: 'check_element', ok: false, label: PLACE_LABEL, warning: true, edit: null, placeDoubt: true, problems: [note, ...(r.problems || [])] });
+      // Самого пункту немає — немає і його підпункту; немає абзацу, після якого вставляють, — він може бути в підпункті.
+      else r = result(ins, ERROR_STATUS.has(r.status) && (ins0.insert?.after || ins0.afterSentence) ? 'unrecognized' : r.status, { ...r, problems: [...(r.problems || []), note] });
+    }
     if (ins0.titleNote) r = { ...r, problems: [...(r.problems || []), ins0.titleNote] };
     // Той самий текст дано кільком елементам: сам елемент є, а його нового тексту сервер не знає (#289). Помилка («немає такого елемента») лишається.
     if ((ins.sharedText || ins.cutText) && ['ok', 'check_element'].includes(r.status)) {
