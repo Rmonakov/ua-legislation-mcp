@@ -794,7 +794,10 @@ const PLACE_LEAD = /^(?:\d{1,2}\s+)*(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*|
 // Розпорядчий пункт самого проєкту: «Ця постанова …», «Установити …», «Міністерству … забезпечити …», а не «Держатель реєстру зберігає …» чи «Цей строк …».
 const ORDERS = '(?:[ув]становити|затвердити|доручити|рекомендувати|забезпечити|надати|визнати|внести|погодити|утворити|передати|призначити|звільнити|покласти|продовжити|припинити|зупинити|поновити|схвалити|дозволити|заборонити|зобов.язати|вважати|ввести|віднести|виділити|взяти|прийняти|розробити|привести|подати|здійснити|здійснювати|провести|оприлюднити|направити|включити|створити|визначити|закріпити|уповноважити|довести|вжити|підготувати|розмістити|[\\p{L}-]+увати)(?:ся)?(?!\\p{L})';
 const OWN_CLAUSE = new RegExp(`^(?:(?:Ця|Цей|Це)\\s+(?:постанова|закон|наказ|розпорядження|указ|рішення|акт)(?!\\p{L})|${ORDERS}|Розділ(?!\\p{L})|Додат(?:ок|ки)(?!\\p{L})|Приміт|Контроль\\s+за\\s+виконанням(?!\\p{L}))`, 'iu');
-const ASSIGNED = new RegExp(`^(?:Міністерств(?:у|ам)|Кабінетов?[уі]|Департаменту|Державн(?:ій|ому|им)|Держ(?!ател)\\p{L}+(?:і|у|ам))(?!\\p{L})[^;]*?\\s${ORDERS}`, 'iu');
+// Доручення органові без номера: «Обласним державним адміністраціям забезпечити …», «Національному банку України привести …»; а «Держателю реєстру подають …» — норма.
+const PREDICATE = "(?:(?<!п['’ʼ])\\p{L}*(?:ться|ють|уть|ать|(?<!п['’ʼ])ять|ить|їть|ено|ано|ято|уто)|має|може|можна|слід|треба|необхідно|право|є)(?!\\p{L})";
+const ASSIGNED = new RegExp(`^(?!Що)\\p{Lu}[\\p{L}'’ʼ-]*(?:им|ім|ам|ям|ому|ій|у|ю|і|ові|еві)(?!\\p{L})(?:(?!(?<!\\p{L})${PREDICATE})[^;.])*?\\s${ORDERS}`, 'u');
+const ORDERED = new RegExp(`^${ORDERS}`, 'iu');
 // Дія, якої сервер не читає, над названим елементом: «2) пункт 7 визнати таким, що втратив чинність», «пункт 3 перенести до пункту 6» — окрема зміна, а не рядок тексту.
 const OTHER_ACTS = /(?<!\p{L})(?:визнати|скасувати|відмінити|анулювати|перенести|перемістити|пересунути|переставити|поміняти|об['’ʼ]?єднати|поділити|розділити|виділити|перейменувати|назвати|іменувати|(?:пере|про)?нумерувати|виправити|уточнити|оновити|змінити|додати|вставити|включити|зупинити|призупинити|поновити|відновити|читати)(?!\p{L})/iu;
 const ELEMENT_LEAD = /^(?:\d{1,2}\s+)*(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*|[а-щьюяєіїґ]\)\s+)?(?:(?:під)?(?:пункт|розділ)|абзац|статт|частин|глав|додат|назв|позиці|граф|рядок|рядк)\p{L}*\s+(?:\d|[«„“"]|(?:перш|друг|трет|четверт|п.?ят|шост|сьом|восьм|дев.?ят|десят|останн)\p{L}*)/iu;
@@ -814,9 +817,18 @@ const LIST_MARK = /^(?:(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*|[а-щьюяєіїґ
  * наступної зміни, закрито ще одну лапку, якої ніде не відкрито.
  */
 function rowAfterText(lines, j, first) {
+  /** Рядок із двокрапкою: заголовок змін чи доручень — так; «Держатель реєстру:» / «1) веде реєстр;» — ні, це текст. */
+  const heading = (k, t) => {
+    let n = k + 1;
+    while (n < lines.length && !lines[n].t.trim()) n++;
+    if (n >= lines.length || ELEMENT_LEAD.test(t) || OWN_CLAUSE.test(t) || ACTS.test(t)) return true;
+    const below = lines[n].t.trim();
+    const full = withNext(lines, n, below);
+    return ORDERED.test(below.replace(LIST_MARK, '')) || BLOCK_HEAD.test(below) || (PLACE_LEAD.test(below) && !PLACE_IN_WORDS.test(below)) || WORDS_NAMED.test(below) || otherChange(full) || saysChange(full, '');
+  };
   const other = (k) => {
     const t = k === j ? first : lines[k].t.trim();
-    return BLOCK_HEAD.test(t) || (PLACE_LEAD.test(t) && !PLACE_IN_WORDS.test(t)) || otherChange(withNext(lines, k, t)) || /^[IVXІХ]+\.?$/u.test(t) || DRAFT_END.test(t) || NEXT_ENACTS.test(t) || /^(?:\d{1,2}\s+)*[«“„"]/u.test(t) || /:$/u.test(t) || saysChange(withNext(lines, k, t), '');
+    return BLOCK_HEAD.test(t) || (PLACE_LEAD.test(t) && !PLACE_IN_WORDS.test(t)) || otherChange(withNext(lines, k, t)) || /^[IVXІХ]+\.?$/u.test(t) || DRAFT_END.test(t) || NEXT_ENACTS.test(t) || /^(?:\d{1,2}\s+)*[«“„"]/u.test(t) || (/:$/u.test(t) && heading(k, t)) || saysChange(withNext(lines, k, t), '');
   };
   if (other(j)) return '';
   const rows = [first];
@@ -830,7 +842,7 @@ function rowAfterText(lines, j, first) {
   const row = first.replace(/^(?:\d{1,2}\s+)+(?=\p{Ll})/u, '');
   if (/^\p{Ll}/u.test(row.replace(LIST_MARK, '')) && !ACTS.test(said)) return first;
   // Ціле речення без номера: не підпис (той без крапки), не заголовок і не розпорядчий пункт самого проєкту («Ця постанова …», «Установити …»).
-  if (/^\p{Lu}/u.test(first) && /[.;]$/u.test(first) && /\p{Ll}{2}/u.test(said) && /\S\s+\S/u.test(said) && !ACTS.test(said) && !OWN_CLAUSE.test(first) && !ASSIGNED.test(rows.join(' '))) return first;
+  if (/^\p{Lu}/u.test(first) && /[.;:]$/u.test(first) && /\p{Ll}{2}/u.test(said) && /\S\s+\S/u.test(said) && !ACTS.test(said) && !OWN_CLAUSE.test(first) && !ASSIGNED.test(rows.join(' '))) return first;
   return !ACTS.test(said) && quoteBalance(rows.join('\n'), 1).at >= 0 ? first : '';
 }
 // «Слово … виключити», «… замінити словами …» — зміна слів, хоч елемента й не названо.
