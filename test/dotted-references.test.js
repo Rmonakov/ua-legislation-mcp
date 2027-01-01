@@ -280,14 +280,18 @@ test('підпункт виключено («14.1.3. виключено;») — 
 });
 
 test('check_project: стаття, яку сам проєкт додає до «глави II», — не помилка', async () => {
-  const project = async (ref, chapter = '2') => projectView(await checkProject({
-    text: `Внести до ${CODE} такі зміни:\nГлаву ${chapter} розділу I доповнити статтею 44 такого змісту:\n«Стаття 44. Вигадані човни\nЧовни обліковують щороку.».\nЗвіти подають відповідно до ${ref} ${CODE}.`,
+  const project = async (ref, chapter = '2', lead = 'Установити, що звіти подають') => projectView(await checkProject({
+    text: `Внести до ${CODE} такі зміни:\nГлаву ${chapter} розділу I доповнити статтею 44 такого змісту:\n«Стаття 44. Вигадані човни\nЧовни обліковують щороку.».\n${lead} відповідно до ${ref} ${CODE}.`,
     client, index: makeIndex(), dicts: DICTS, links: null,
   }));
   for (const ref of ['статті 44 глави II розділу I', 'статті 44 глави 2 розділу I']) {
     for (const chapter of ['2', 'II']) assert.doesNotMatch(JSON.stringify((await project(ref, chapter)).fix), /Виправити посилання/u, `${ref}; Главу ${chapter}`);
   }
   assert.match(JSON.stringify((await project('статті 45 глави II розділу I')).fix), /45/u);
+  // Речення одразу за лапкою може належати до нової статті (#296): зміна — «перевірте», але посилання на неї — так само не помилка.
+  const loose = await project('статті 44 глави II розділу I', 'II', 'Звіти подають');
+  assert.doesNotMatch(JSON.stringify(loose.fix), /Виправити посилання/u);
+  assert.match(JSON.stringify(loose.self), /лапку нового тексту закрито, а нижче стоїть рядок «Звіти подають/u);
 });
 
 test('перелік через «та», проміжок і римська частина — без хибного «НЕМАЄ»', async () => {
@@ -310,7 +314,7 @@ test('цитату звіряємо з названим пунктом, а не 
 
 test('check_project: посилання на пункт із крапкою, який додає сам проєкт, — не помилка', async () => {
   const HEAD = `Внести до ${CODE} такі зміни:`;
-  const project = async (change, ref) => projectView(await checkProject({ text: `${HEAD}\n${change}\nЗвіти подають відповідно до ${ref} ${CODE}.`, client, index: makeIndex(), dicts: DICTS, links: null }));
+  const project = async (change, ref) => projectView(await checkProject({ text: `${HEAD}\n${change}\nУстановити, що звіти подають відповідно до ${ref} ${CODE}.`, client, index: makeIndex(), dicts: DICTS, links: null }));
   const NEW = 'Пункт 14.1 статті 14 доповнити підпунктом 14.1.4 такого змісту:\n«14.1.4. вигаданий тин - вигадана огорожа;».';
   const NEW_SHORT = 'Статтю 14 доповнити підпунктом 14.1.4 такого змісту:\n«14.1.4. вигаданий тин - вигадана огорожа;».';
   const NEW_POINT = 'Статтю 42 доповнити пунктом 42.4 такого змісту:\n«42.4. Четверта вигадана норма.».';
@@ -327,7 +331,7 @@ test('check_project: той самий номер підпункту, але в 
   for (const change of ['Пункт 14.1 статті 14 доповнити підпунктом 14.1.4 такого змісту:', 'Статтю 14 доповнити підпунктом 14.1.4 такого змісту:']) {
     for (const ref of ['підпункту 14.1.4 пункту 14.1 статті 14', 'підпункту 14.1.4']) {
       const project = async (act) => projectView(await checkProject({
-        text: `Внести до ${CODE} такі зміни:\n${change}\n«14.1.4. вигаданий тин - вигадана огорожа;».\nЗвіти подають відповідно до ${ref} ${act}.`,
+        text: `Внести до ${CODE} такі зміни:\n${change}\n«14.1.4. вигаданий тин - вигадана огорожа;».\nУстановити, що звіти подають відповідно до ${ref} ${act}.`,
         client, index: makeIndex(MORE.otherCode), dicts: DICTS, links: null,
       }));
       const [other, own] = [await project(OTHER_CODE), await project(CODE)];
@@ -382,7 +386,7 @@ test('абзац виключеного підпункту («14.1.3. виклю
 });
 
 test('check_project: елемент усередині нового пункту з крапкою — не помилка, хоч проміжного кроку не названо', async () => {
-  const project = async (change, ref) => projectView(await checkProject({ text: `Внести до ${CODE} такі зміни:\n${change}\nЗвіти подають відповідно до ${ref} ${CODE}.`, client, index: makeIndex(), dicts: DICTS, links: null }));
+  const project = async (change, ref) => projectView(await checkProject({ text: `Внести до ${CODE} такі зміни:\n${change}\nУстановити, що звіти подають відповідно до ${ref} ${CODE}.`, client, index: makeIndex(), dicts: DICTS, links: null }));
   const POINT = 'Статтю 42 доповнити пунктом 42.4 такого змісту:\n«42.4. Листування ведуть:\n42.4.1. щороку;\n42.4.2. письмово.».';
   const SUB = 'Статтю 14 доповнити підпунктом 14.1.4 такого змісту:\n«14.1.4. вигаданий тин - огорожа:\nа) дерев\'яна;\nб) кам\'яна;».';
   for (const [change, ref] of [
@@ -402,7 +406,7 @@ test('check_project: елемент усередині нового пункту
 });
 
 test('check_project: у новому пункті з крапкою такого елемента немає — «перевірте самостійно», а не «без зауважень»', async () => {
-  const project = async (change, ref) => projectView(await checkProject({ text: `Внести до ${CODE} такі зміни:\n${change}\nЗвіти подають відповідно до ${ref} ${CODE}.`, client, index: makeIndex(), dicts: DICTS, links: null }));
+  const project = async (change, ref) => projectView(await checkProject({ text: `Внести до ${CODE} такі зміни:\n${change}\nУстановити, що звіти подають відповідно до ${ref} ${CODE}.`, client, index: makeIndex(), dicts: DICTS, links: null }));
   const POINT = 'Статтю 42 доповнити пунктом 42.4 такого змісту:\n«42.4. Листування ведуть:\n42.4.1. щороку;\n42.4.2. письмово:\nа) листом;\nб) запискою.».';
   const SUB = 'Статтю 14 доповнити підпунктом 14.1.4 такого змісту:\n«14.1.4. вигаданий тин - огорожа:\nа) дерев\'яна;\nб) кам\'яна;».';
   const TWO = 'Статтю 42 доповнити пунктами 42.4 і 42.5 такого змісту:\n«42.4. Листування ведуть:\n42.4.1. щороку;\n42.4.2. письмово.\n42.5. Записки зберігають:\n42.5.1. у вигаданій скрині.».';
