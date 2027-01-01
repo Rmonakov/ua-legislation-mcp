@@ -674,6 +674,7 @@ function ownNumber(t, text, own) {
 }
 // Після цього новий текст тривати не може: підпис, гриф затвердження, додаток, «Ця постанова набирає чинності …».
 const PAST_TEXT = /^(?:ЗАТВЕРДЖЕНО|ПОГОДЖЕНО)(?!\p{L})|^Додаток(?:\s+(?:№\s*)?\d+)?(?:\s*$|\s+до\s+\p{Lu})|^\p{Lu}[\p{L}'’ʼ-]+(?:\s\S+){0,8}\s{3,}\p{Lu}[\p{L}'’ʼ-]+\s+\p{Lu}{2}[\p{Lu}'’ʼ-]+\s*$|^(?:Міністр|Голова|Директор|Керівник|Начальник|Президент|Прем.?єр|Перш|Заступник|Державний\s+секретар|[ТВ]\.\s*[во]\.)(?:\s\S+){0,10}?\s\p{Lu}[\p{Ll}'’ʼ-]+\s+\p{Lu}{2}[\p{Lu}'’ʼ-]+\s*$|^(?:\d+\.\s*)?(?:Ця|Цей|Це)\s+(?:[Пп]останова|[Зз]акон|[Нн]аказ|[Рр]озпорядження|[Уу]каз|[Рр]ішення)\s(?:[^.]*\s)?набира(?:є|ють)\s+чинності/u;
+const SIGNATURE = /^\p{Lu}[\p{Ll}'’ʼ-]+\s+\p{Lu}{2}[\p{Lu}'’ʼ-]+\s*$/u; // «Тест ТЕСТЕНКО» рядком під посадою
 /** Лапку нового тексту body (з нею) не закрито ніде, а рядок у ньому — мабуть, уже не його: підпис, гриф, номер наступної зміни чи дія. '' — таких немає. */
 function pastEnd(body, own) {
   if (quoteBalance(body, 1, 1).at >= 0) return '';
@@ -3513,7 +3514,7 @@ function parseRows(input, { codes, missed, read }) {
       break;
     }
   }
-  const reread = markForeign(out, { texts, rows, map, lineOf, read });
+  const reread = markForeign(out, { src, texts, rows, map, lineOf, read });
   annexedNotes(out, srcLines, { codes, docAct });
   dropNotChanges(out, srcLines);
   if (missed) missedNotes(out, src);
@@ -3524,7 +3525,7 @@ function parseRows(input, { codes, missed, read }) {
  * Чужі рядки в новому тексті (foreignRows): ins.skipped — що з нього пропущено, ins.foreign — про які рядки не видно, чи вони його. Повертає, як читати
  * рядки наступного разу (prepareText), якщо зараз їх прочитано інакше, або null.
  */
-function markForeign(out, { texts, rows, map, lineOf, read }) {
+function markForeign(out, { src, texts, rows, map, lineOf, read }) {
   const rowAt = (pos) => {
     const p = map[Math.max(0, Math.min(pos, map.length - 1))] ?? 0;
     let lo = 0;
@@ -3555,6 +3556,10 @@ function markForeign(out, { texts, rows, map, lineOf, read }) {
       for (const k of found.own) next.own.add(k);
       for (const [k, n] of found.strip) next.strip.set(k, n);
       if (found.skipped.length) ins.skipped = [...new Set([...(ins.skipped || []), ...found.skipped])];
+      // «… щодня» / «Міністр Тест ТЕСТЕНКО»: без крапки PDF зшив підпис із текстом, а лапку не закрито.
+      const open = !/^[\s.;,]*[»”"“]/u.test(src.slice((map[own.to - 1] ?? 0) + 1, (map[own.to - 1] ?? 0) + 8));
+      const past = open ? rows.slice(from + 1, to + 1).find((r) => PAST_TEXT.test(r.text.trim()) || SIGNATURE.test(r.text.trim())) : null;
+      if (past) found.doubts.push(`лапку не закрито, а рядок «${snippetOf(past.text.trim())}» (рядок ${past.line}) схожий на підпис, гриф чи кінець проєкту`);
       if (found.doubts.length) ins.foreign = [...new Set([...(ins.foreign || []), ...found.doubts])];
     }
   }

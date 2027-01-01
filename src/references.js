@@ -1862,7 +1862,7 @@ export function prepareText(input, { page = new Set(), own = new Set(), strip = 
   for (let i = 0, start = 0, line = 1; i <= src.length; i++) {
     const c = src[i];
     if (i === src.length || c === '\n' || c === '\r' || c === '\f') {
-      lines.push({ s: start, e: i, line, ff: c === '\f' || src[start - 1] === '\f' });
+      lines.push({ s: start, e: i, line, ff: c === '\f' || src[start - 1] === '\f', top: src[start - 1] === '\f' });
       if (c === '\n' || (c === '\r' && src[i + 1] === '\n')) line++;
       if (c === '\r' && src[i + 1] === '\n') i++;
       start = i + 1;
@@ -1873,7 +1873,7 @@ export function prepareText(input, { page = new Set(), own = new Set(), strip = 
   const { keep, stamp } = stampCuts(raws);
   const rows = lines.map((l, k) => {
     const text = raws[k].slice(0, keep[k]);
-    return { text, raw: raws[k], blank: !/\S/u.test(raws[k]), stamp: stamp[k], ff: l.ff, line: l.line, s: l.s,
+    return { text, raw: raws[k], blank: !/\S/u.test(raws[k]), stamp: stamp[k], ff: l.ff, top: l.top, line: l.line, s: l.s,
       rest: stamp[k] && !text && besideStamp(raws[k], raws.slice(Math.max(0, k - 3), k).some((x, i, a) => stamp[k - a.length + i] && /ДОКУМЕНТ\s+СЕД|Вихідний\s+документ/u.test(x))) };
   });
   for (let k = 0; k < lines.length; k++) {
