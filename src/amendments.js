@@ -4,6 +4,7 @@
 // Типові формулювання — docs/DEVELOPMENT.md, розділ 5.3.
 
 import { missedChanges } from './missed-changes.js';
+import { foreignRows, rowSigns } from './foreign-rows.js';
 import { findReferences, prepareText, quoteMatcher, readQuoted, stems, tornDigits, tornList } from './references.js';
 import { bareScope, childrenNamed, containerValue, cutNoteText, descendantsOfType, displayNum, dottedDescendants, dottedLines, goneTail, isDottedStub, lawType, lineText, locate, lostSup, nodePath, normalizeNum, noteText, ordinalValue, rowsLabel, skippedLetters, snippetOf, SUBTITLE_END, sameNameAnyCase, supNumbers, supVariantsLabel, tailLines, unreadChild, unreadRow, unsureLetters, unsureText, excludedRows, wholeLines } from './structure.js';
 import { cyrillicLook, LIST_LETTERS } from './text.js';
@@ -488,6 +489,7 @@ function splitLine(line, quotes) {
       const q = quoted(k);
       if (q) {
         quotes.push(line.slice(k + 1, q.end - 1));
+        (quotes.spans ??= []).push([k + 1, q.end - 1]);
         cur += `⟦${quotes.length - 1}⟧`;
         end.add(`⟦${quotes.length - 1}⟧`);
         k = q.end;
@@ -503,6 +505,7 @@ function splitLine(line, quotes) {
       const shared = WORDS_BEFORE.test(line.slice(Math.max(curStart, k - 24), k)) ? sharedClose(line, k) : -1;
       if (shared > 0) {
         quotes.push(line.slice(k + 1, shared + 1));
+        (quotes.spans ??= []).push([k + 1, shared + 1]);
         (quotes.shared ??= new Set()).add(quotes.length - 1);
         cur += `⟦${quotes.length - 1}⟧`;
         end.add(`⟦${quotes.length - 1}⟧`);
@@ -661,6 +664,36 @@ const NEXT_ENACTS = { test: (t) => NEXT_ENACTS_RE.test(t) && (/^[\d\s.]*Внес
 const VERB_LEAD = /^(?:\d+[-\d¹²³⁴⁵⁶⁷⁸⁹]*[.)]\s*)?(?:Доповнити|Викласти|Виключити|Замінити)\s/u;
 
 /**
+ * Чи має рядок t номер, який мала б наступна зміна (own — номери останньої): «2) позицію 7 виключити» після «1) пункт 5 викласти …». «2)» після «1)» у самому
+ * тексті text — його перелік, а не зміна.
+ */
+function ownNumber(t, text, own) {
+  const [, num, kind] = t.match(/^(?:\d{1,2}\s+){0,3}(\d+)([.)])\s/u) || [];
+  if (!num || Number(num) !== own[kind] + 1) return false;
+  return Number([...text.matchAll(/(?<![^\s:;«„“"])(\d+)([.)])\s/gu)].filter((m) => m[2] === kind).at(-1)?.[1]) !== Number(num) - 1;
+}
+// Після цього новий текст тривати не може: підпис, гриф затвердження, додаток, «Ця постанова набирає чинності …».
+const PAST_TEXT = /^(?:ЗАТВЕРДЖЕНО|ПОГОДЖЕНО)(?!\p{L})|^Додаток(?:\s+(?:№\s*)?\d+)?(?:\s*$|\s+до\s+\p{Lu})|^\p{Lu}[\p{L}'’ʼ-]+(?:\s\S+){0,8}\s{3,}\p{Lu}[\p{L}'’ʼ-]+\s+\p{Lu}{2}[\p{Lu}'’ʼ-]+\s*$|^(?:Міністр|Голова|Директор|Керівник|Начальник|Президент|Прем.?єр|Перш|Заступник|Державний\s+секретар|[ТВ]\.\s*[во]\.)(?:\s\S+){0,10}?\s\p{Lu}[\p{Ll}'’ʼ-]+\s+\p{Lu}{2}[\p{Lu}'’ʼ-]+\s*$|^(?:\d+\.\s*)?(?:Ця|Цей|Це)\s+(?:[Пп]останова|[Зз]акон|[Нн]аказ|[Рр]озпорядження|[Уу]каз|[Рр]ішення)\s(?:[^.]*\s)?набира(?:є|ють)\s+чинності/u;
+/** Лапку нового тексту body (з нею) не закрито ніде, а рядок у ньому — мабуть, уже не його: підпис, гриф, номер наступної зміни чи дія. '' — таких немає. */
+function pastEnd(body, own) {
+  if (quoteBalance(body, 1, 1).at >= 0) return '';
+  // «… щодня. позицію 7 виключити.» — рядок із малої літери PDF зшив із попереднім.
+  const rows = body.split(/\n|(?<=[.;])[^\S\n]+(?=\p{Ll}|\d+[.)]\s)/u);
+  for (let k = 1; k < rows.length; k++) {
+    const t = rows[k].trim();
+    const before = rows.slice(0, k).join('\n');
+    if (t && (PAST_TEXT.test(t) || DRAFT_END.test(t) || ownNumber(t, before, own) || (commands(t) && !OWN_CHANGES.test(before)))) return t;
+  }
+  return '';
+}
+/** Чи сказано в рядку t, що зробити, хоч який елемент у ньому названо: «2) позицію 7 виключити». */
+function commands(t) {
+  const said = withoutQuoted(t.slice(0, 3000)).replace(NEXT_MARK, '').split(/;|\.\s+(?=\p{Lu})/u)[0];
+  const act = said.search(ACTS);
+  return act >= 0 && !NOT_COMMAND.test(said.slice(0, act));
+}
+
+/**
  * Рядок j — уже наступна зміна, а не продовження нового тексту text: null — ні; {} — так; {until} — схоже, але лапку далі (until) закрито, тож це може
  * бути й рядок самого тексту. Заголовок «у пункті 9:» — якщо зміна одразу під ним. depth — скільки лапок відкрито (0 — закривної немає), own —
  * номери останньої зміни: «2) …» після «1) …» — наступна зміна, якщо цей номер не продовжує переліку в самому тексті.
@@ -671,6 +704,11 @@ function nextChangeAt(lines, j, text, depth = 0, own = {}) {
   const enacts = NEXT_ENACTS.test(t);
   // «… працівника:» / «Доповнити підпункт 1 абзацами в такій редакції:» — новий текст абзацу кінчається двокрапкою, а далі вже зміна (#279).
   const ended = endsBefore(text, t) || (/:\s*$/u.test(text.slice(-8)) && VERB_LEAD.test(t));
+  // Елемент названо незвично («2) позицію 7 виключити.»), але номер — саме наступної зміни (#296).
+  if (ended && !NEXT_CHANGE.test(t) && ownNumber(t, text, own) && commands(withNext(lines, j, t)) && !OWN_CHANGES.test(text) && !COMMAND.test(text)) {
+    const end = depth > 0 ? closesAt(lines, j, depth) : null;
+    return end ? { until: end.at } : {};
+  }
   if ((!NEXT_CHANGE.test(t) && !renumber && !enacts) || !ended || (!renumber && !enacts && namelessPlace(t))) return null;
   const head = /^(?:\d+[.)]\s*|[а-щьюяєіїґ]\)\s+)?[ув]\s[^;]*:$/iu.test(t) ? lines.slice(j + 1, j + 4).find((l) => l.t.trim()) : null;
   if ((!enacts && !saysChange(withNext(lines, j, t), text) && !(head && saysChange(head.t.trim(), t))) || OWN_CHANGES.test(text)) return null;
@@ -2110,9 +2148,21 @@ function missedNotes(out, src) {
  * @param {boolean} [o.missed] — додати рядки, схожі на зміни, яких розбір не показав (missedNotes): так робить check_amendments
  */
 export function parseInstructions(input, { codes = [], missed = false } = {}) {
+  // Які рядки — новий текст, видно лише після розбору: чужі в ньому (номер сторінки посеред речення) пропускаємо, свої (число в рядку таблиці) повертаємо
+  // і розбираємо ще раз. Двох повторів досить: далі рядки читаються так само.
+  let read = {};
+  for (let pass = 0; ; pass++) {
+    const { reread, ...parsed } = parseRows(input, { codes, missed, read });
+    if (!reread || pass > 1) return parsed;
+    read = reread;
+  }
+}
+
+/** Один прохід parseInstructions. read — як читати рядки нового тексту (prepareText); reread — те саме, якщо після розбору видно, що інакше; або null. */
+function parseRows(input, { codes, missed, read }) {
   const src = String(input ?? '');
   const srcLines = src.split('\n');
-  const { text: ready, map } = prepareText(src);
+  const { text: ready, map, rows } = prepareText(src, read);
   const text = joinRequisites(ready.replace(/ˮ/gu, '”')); // «“…ˮ»: закривна лапка знаком-двійником (#272)
   const starts = [0];
   for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
@@ -2129,6 +2179,11 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
   };
 
   const out = [];
+  const texts = []; // нові тексти в лапках: {text, from, to} — місце в text
+  const keepText = (s, from, to) => {
+    texts.push({ text: s, from, to });
+    return s;
+  };
   let docAct = null;
   let docAttachment = null; // затверджений документ, до якого «зміни, що додаються»
   // «Внести до пункту 3 постанови … зміни, що додаються», «ЗМІНИ, що вносяться до пункту 3 постанови …» — усі зміни в
@@ -2221,9 +2276,16 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     if (!rest) {
       const row = closedInside(body);
       if (row) ins.rowAfter ||= row;
+      const past = row ? '' : pastEnd(body, marks);
+      if (past) Object.assign(ins, { endUnsure: true, pastRow: past });
+      // Лапки немає до кінця проєкту, а рядків кілька: де скінчився текст, не видно. Зупинила наступна зміна — видно.
+      else if (!row && quoteBalance(body, 1, 1).at < 0 && body.includes('\n') && !/[»”"“][\s.;,]*$/u.test(body) && !lines.slice(j + 1).some((l) => l.t.trim())) {
+        Object.assign(ins, { endUnsure: 'never', pastRow: body.slice(body.indexOf('\n')).trim().split('\n')[0] });
+      }
       return;
     }
     ins.endUnsure = true;
+    if (quoteBalance(body, 1, 1).at >= 0 && !ACTS.test(rest)) ins.noAct = true; // лапку закрито, а далі — рядок без дії
     // Її окремо у звіті немає — людина має побачити, про який рядок мова.
     const rows = rest.split('\n').map((l) => l.replace(/^[\s;.,]+/u, '').trim()).filter((l) => /\p{L}{3}/u.test(l));
     [ins.hidden] = rows;
@@ -2381,7 +2443,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       const q = readQuoted(trimmed, 0, 1000000);
       const after = q ? trimmed.slice(q.end).replace(/^[\s.;,]+/, '') : '';
       if (q && after) {
-        pending.contentRaw.push(trimmed.slice(1, q.end - 1));
+        pending.contentRaw.push(keepText(trimmed.slice(1, q.end - 1), at0 + lead + 1, at0 + lead + q.end - 1));
         if (/[\s.;,]/u.test(trimmed[q.end])) afterText(li, after); // «пишуть:“–”, а …» — cutAtQuote
         at0 += lead + (trimmed.length - after.length);
         t0 = after;
@@ -2392,6 +2454,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     if (pending && OPEN_RE.test(trimmed[0])) {
       let body = trimmed;
       let j = li;
+      let bodyEnd = at0 + t0.trimEnd().length;
       let seen = { depth: 1, to: 1 }; // лапки в body, полічені досі
       // Заголовок нового блоку («2. У Порядку …, затвердженому зазначеною постановою:») — лапку загублено, далі не ковтаємо.
       const stops = (k) => {
@@ -2410,6 +2473,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         const from = changeAfterClose(lines, k, body, seen.depth);
         const line = lines[k];
         body += `\n${(from < 0 ? line.t : line.t.slice(0, from)).trim()}`;
+        bodyEnd = line.at + (from < 0 ? line.t.trimEnd().length : from);
         if (from < 0) j = k;
         else lines[k] = { ...line, t: line.t.slice(from), at: line.at + from };
         return from >= 0;
@@ -2442,14 +2506,16 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         const rest = shut < 0 ? '' : line.t.slice(shut + 1).replace(/^[\s.;,]+/u, '');
         if (rest.trim()) {
           body += `\n${line.t.slice(0, shut + 1).trim()}`;
+          bodyEnd = line.at + shut + 1;
           lines[j + 1] = { ...line, t: rest, at: line.at + line.t.length - rest.length };
           break;
         }
         body += `\n${line.t.trim()}`;
+        bodyEnd = line.at + line.t.trimEnd().length;
         j++;
       }
       doubt(pending, body, j);
-      pending.contentRaw.push(cutText(body.slice(1)));
+      pending.contentRaw.push(keepText(cutText(body.slice(1)), at0, bodyEnd));
       li = j;
       continue;
     }
@@ -2556,6 +2622,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     }
     const quotes = [];
     const clauses = splitLine(t, quotes);
+    quotes.forEach((s, i) => keepText(s, at + quotes.spans[i][0], at + quotes.spans[i][1]));
     for (let ci = 0; ci < clauses.length; ci++) {
       const clauseAt = at + clauses[ci].start + (clauses[ci].text.length - clauses[ci].text.trimStart().length);
       if (ci) afterText(li, t.slice(clauses[ci].start).trim());
@@ -3279,6 +3346,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
     // Спершу — за балансом лапок: рядок, де закривається лапка нового змісту (вкладені «Про …» не рахуються).
     // Так текст забирається й тоді, коли саму інструкцію не розпізнано: інакше кожен його рядок став би «інструкцією».
     const close = last?.open ? findClose(lines, li, last.open, marks) : null;
+    const openAt = last?.open ? at + t.length - last.open.length : 0;
+    const endOf = (k) => lines[k].at + lines[k].t.trimEnd().length;
+    if (last?.open) keepText(stripOuter(last.open), openAt, at + t.length);
     if (close) {
       const target = pending || { contentRaw: [] };
       const first = target.contentRaw.pop() ?? stripOuter(last.open);
@@ -3291,13 +3361,13 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
           doubtTo = Math.max(doubtTo, close.until);
         }
         doubt(target, `«${body}`, close.line - 1);
-        target.contentRaw.push(cutText(body));
+        target.contentRaw.push(keepText(cutText(body), openAt, close.line - 1 > li ? endOf(close.line - 1) : at + t.length));
         li = close.line - 1;
         continue;
       }
       const lead = cl.t.length - cl.t.trimStart().length;
       body += `\n${cl.t.trim().slice(0, close.col)}`;
-      target.contentRaw.push(body.replace(/\s+$/u, ''));
+      target.contentRaw.push(keepText(body.replace(/\s+$/u, ''), openAt, cl.at + lead + close.col));
       // Після закривної лапки в тому самому рядку може йти наступна інструкція («…». 2) пункт 5 виключити;).
       const rest = cl.t.trim().slice(close.col + 1);
       const restTrim = rest.replace(/^[\s.;,]+/u, '');
@@ -3319,7 +3389,7 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         if (j + 1 < lines.length && !stops(j + 1)) body += `\n${stripOuter(lines[++j].t.trim())}`;
       }
       doubt(target, [`«${last.open}`, ...lines.slice(from + 1, j + 1).map((l) => l.t.trim())].join('\n'), j);
-      target.contentRaw.push(body);
+      target.contentRaw.push(keepText(body, openAt, j > li ? endOf(j) : at + t.length));
       li = j;
     }
   }
@@ -3359,8 +3429,10 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
         ins.status = 'unrecognized';
         ins.reason = texts.length ? `текстів нового змісту (${texts.length}) не стільки, скільки елементів (${grp.group.length})` : 'немає тексту нової редакції';
       }
-      if (grp.endUnsure) ins.endUnsure = true;
+      if (grp.endUnsure) ins.endUnsure = grp.endUnsure === 'never' ? 'never' : true;
       if (grp.rowAfter) ins.rowAfter = grp.rowAfter;
+      if (grp.noAct) ins.noAct = true;
+      if (grp.pastRow) ins.pastRow = grp.pastRow;
       if (grp.shared) ins.sharedText = grp.shared;
       if (grp.hidden) Object.assign(ins, { hidden: grp.hidden, hiddenMore: grp.hiddenMore });
       delete ins.contentGroup;
@@ -3398,7 +3470,9 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       ins.status = 'unrecognized';
       ins.reason = ins.endUnsure === 'open'
         ? 'не видно, де закінчується новий текст: лапок у ньому відкрито більше, ніж закрито, а нижче є ще рядок — перевірте вручну, чи він належить до цього тексту'
-        : ins.hidden && !ACTS.test(ins.hidden) ? `не видно, де закінчується новий текст: лапку закрито, а нижче стоїть ще рядок «${snippetOf(ins.hidden)}», який на окрему зміну не схожий — перевірте вручну`
+        : ins.endUnsure === 'never' ? `не видно, де закінчується новий текст: лапку не закрито до кінця проєкту, тож чи належать до нього рядки від «${snippetOf(ins.pastRow)}» і далі — перевірте вручну`
+        : ins.pastRow ? `не видно, де закінчується новий текст: лапку не закрито, а нижче стоїть рядок «${snippetOf(ins.pastRow)}», який до нього, мабуть, не належить — перевірте вручну`
+        : ins.noAct && ins.hidden ? `не видно, де закінчується новий текст: лапку закрито, а нижче стоїть ще рядок «${snippetOf(ins.hidden)}», який на окрему зміну не схожий — перевірте вручну`
         : `не видно, де закінчується новий текст: рядок у ньому схожий на наступну зміну${ins.hidden ? ` («${ins.hidden.length > 80 ? `${ins.hidden.slice(0, 79)}…` : ins.hidden}»${ins.hiddenMore ? ` і ще ${ins.hiddenMore} нижче` : ''}), окремо ${ins.hiddenMore ? 'їх' : 'її'} не перевірено` : ''} — перевірте вручну`;
     }
   }
@@ -3424,10 +3498,62 @@ export function parseInstructions(input, { codes = [], missed = false } = {}) {
       break;
     }
   }
+  const reread = markForeign(out, { texts, rows, map, lineOf, read });
   annexedNotes(out, srcLines, { codes, docAct });
   dropNotChanges(out, srcLines);
   if (missed) missedNotes(out, src);
-  return { instructions: out, docAct: actView(docAct) };
+  return { instructions: out, docAct: actView(docAct), reread };
+}
+
+/**
+ * Чужі рядки в новому тексті (foreignRows): ins.skipped — що з нього пропущено, ins.foreign — про які рядки не видно, чи вони його. Повертає, як читати
+ * рядки наступного разу (prepareText), якщо зараз їх прочитано інакше, або null.
+ */
+function markForeign(out, { texts, rows, map, lineOf, read }) {
+  const rowAt = (pos) => {
+    const p = map[Math.max(0, Math.min(pos, map.length - 1))] ?? 0;
+    let lo = 0;
+    for (let hi = rows.length - 1; lo < hi;) {
+      const mid = (lo + hi + 1) >> 1;
+      if (rows[mid].s <= p) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo;
+  };
+  const next = { page: new Set(read.page), own: new Set(read.own), strip: new Map(read.strip) };
+  texts.sort((a, b) => a.from - b.from || a.to - b.to);
+  let signs = null;
+  let changed = false;
+  for (const ins of out) {
+    const fresh = ins.content?.length ? ins.content : [ins.words?.new].filter(Boolean);
+    if (ins.status !== 'parsed' || !fresh.length) continue;
+    const near = texts.slice(firstFrom(texts, lineOf, ins.line)).slice(0, 24 + fresh.length);
+    for (const c of fresh) {
+      const own = near.find((x) => x.text === c) || near.find((x) => x.text.includes(c));
+      if (!own) continue;
+      const [from, to] = [rowAt(own.from), rowAt(own.to - 1)];
+      signs ||= rowSigns(rows);
+      const found = foreignRows(rows, signs, from, to, map[own.from] ?? 0, (map[own.to - 1] ?? 0) + 1, (ins.insert?.nums || []).map(String));
+      // Ще раз розбираємо, лише якщо рядок зараз прочитано інакше (rows[k].gone — його вже пропущено).
+      changed ||= found.page.some((k) => !rows[k].gone) || found.own.some((k) => rows[k].gone) || [...found.strip.keys()].some((k) => !next.strip.has(k));
+      for (const k of found.page) next.page.add(k);
+      for (const k of found.own) next.own.add(k);
+      for (const [k, n] of found.strip) next.strip.set(k, n);
+      if (found.skipped.length) ins.skipped = [...new Set([...(ins.skipped || []), ...found.skipped])];
+      if (found.doubts.length) ins.foreign = [...new Set([...(ins.foreign || []), ...found.doubts])];
+    }
+  }
+  return changed ? next : null;
+}
+/** Перший новий текст не вище рядка line (texts — за порядком у проєкті). */
+function firstFrom(texts, lineOf, line) {
+  let lo = 0;
+  for (let hi = texts.length; lo < hi;) {
+    const mid = (lo + hi) >> 1;
+    if (lineOf(texts[mid].from) < line) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 export const OP_LABEL = {
@@ -3731,6 +3857,9 @@ function sharedNote(ins) {
 
 const cutNote = (ins) => (ins.rowAfter ? `лапку нового тексту закрито, а нижче стоїть рядок «${snippetOf(ins.rowAfter)}», який на окрему зміну не схожий: можливо, він теж належить до нового тексту — перевірте за оригіналом документа`
   : `новий текст прочитано лише до слів «${snippetOf([].concat(ins.content).join('\n').trim().split(/\s+/u).slice(-6).join(' '))}»: далі в ньому є свої лапки, і де він закінчується, сервер не бачить — перевірте за оригіналом документа`);
+
+/** Рядки нового тексту, про які не видно, чи вони його (foreignRows, #296). */
+const foreignNote = (ins) => `у новому тексті можуть бути чужі рядки: ${ins.foreign.slice(0, 3).join('; ')}${ins.foreign.length > 3 ? `; і ще ${ins.foreign.length - 3}` : ''} — перевірте за оригіналом документа`;
 
 /** Чи може затверджений документ бути документом такого виду («поряд», «догов»): невідома назва — може. */
 function kindFits(att, key) {
@@ -6930,8 +7059,8 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     }
     if (ins0.titleNote) r = { ...r, problems: [...(r.problems || []), ins0.titleNote] };
     // Той самий текст дано кільком елементам: сам елемент є, а його нового тексту сервер не знає (#289). Помилка («немає такого елемента») лишається.
-    if ((ins.sharedText || ins.cutText) && ['ok', 'check_element'].includes(r.status)) {
-      r = result(ins, 'unrecognized', { ref: r.ref, eId: r.eId, path: r.path, oldText: r.oldText, problems: [ins.sharedText ? sharedNote(ins) : cutNote(ins), ...(r.problems || [])] });
+    if ((ins.sharedText || ins.cutText || ins.foreign) && ['ok', 'check_element'].includes(r.status)) {
+      r = result(ins, 'unrecognized', { ref: r.ref, eId: r.eId, path: r.path, oldText: r.oldText, problems: [ins.sharedText ? sharedNote(ins) : ins.cutText ? cutNote(ins) : foreignNote(ins), ...(r.problems || [])] });
       // Доповнення: чинний текст елемента не змінюється, тож інші зміни до нього сервер перевіряє, як і раніше.
       if (!ins.insert) unappliedTexts.push({ n: ins.n, doc: docOf(ins), target: ins.target });
     } else if (ins.op !== 'renumber' && ins.target?.length && (ERROR_STATUS.has(r.status) || ['ok', 'check_element'].includes(r.status))) {
@@ -6968,6 +7097,11 @@ export function applyAll(doc, instructions, { edition = null, draft = new Draft(
     if (restored.length && (['ok', 'check_element'].includes(r.status) || ERROR_STATUS.has(r.status) || restored.some((num) => (r.problems || []).some((p) => p.includes(displayNum(num)))))) {
       const numNote = restoredNote(ins.insert);
       r = { ...r, numNote, problems: [...(r.problems || []), numNote] };
+    }
+    // Чужі рядки (номер сторінки, відмітка про підпис), яких у готовому новому тексті вже немає (#296): людина має знати, що пропущено. skipNote — сама примітка.
+    if (ins.skipped && ['ok', 'check_element'].includes(r.status)) {
+      const skipNote = `у новому тексті пропущено ${ins.skipped.slice(0, 4).join(', ')}${ins.skipped.length > 4 ? ` і ще ${ins.skipped.length - 4}` : ''}`;
+      r = { ...r, skipNote, problems: [...(r.problems || []), skipNote] };
     }
     // Для звірки з таблицею людини: які номери в новому тексті могли бути рвані (compareBlock).
     if ((r.status === 'ok' || placed) && (restored.length || ins.insert?.supNear)) r = { ...r, tornNums: ins.insert.nums.map((num) => ({ num, restored: restored.includes(num) })) };

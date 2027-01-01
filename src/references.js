@@ -1749,15 +1749,20 @@ const OUTGOING = /Вихідний\s+документ(?=\s|$)/u;
 const STAMP_ANCHOR = new RegExp(
   [
     STAMP_START.source,
-    'Сертифікат:?\\s*(?:[0-9A-F]{20,}|#Certificate#)',
+    'Сертифікат:?\\s*(?:(?=[A-F]*\\d)[0-9A-F]{16,}|#Certificate#)',
     "Підписувач:?\\s+(?:#Signer#|\\p{Lu}[\\p{Ll}'’-]+\\s+\\p{Lu}[\\p{Ll}'’-]+)",
-    'Дійсний\\s+з\\s+(?:\\d{2}\\.\\d{2}\\.\\d{4}|#ValidFrom#)',
+    'Дійсний:?\\s+з\\s+(?:\\d{2}\\.\\d{2}\\.\\d{4}|#ValidFrom#)',
     'Дата\\s+підписання\\s+\\d{2}\\.\\d{2}\\.\\d{4}',
   ].join('|'),
   'u',
 );
-// Рядки, що трапляються лише поруч зі штампом: реєстраційний номер, номер сертифіката, «підписом )», назва органу.
-const STAMP_NEAR = /^(?:[\p{L}\d/.№-]*\d[\p{L}\d/.№-]*\s+від\s+\d{2}\.\d{2}\.\d{4}|[0-9A-F\s]{20,}|(?:електронним\s+)?підписом\s*\)|Сертифікат:?|Підписувач:?|Вихідний\s+документ)$/u;
+// Рядки, що трапляються лише поруч зі штампом: реєстраційний номер, «Підписав: Тестенко Тест …», номер сертифіката, «підписом )», назва органу.
+const STAMP_NEAR = /^(?:[\p{L}\d/.№-]*\d[\p{L}\d/.№-]*\s+від\s+\d{2}\.\d{2}\.\d{4}|(?:[\p{Lu}\d-]{2,15}\s+)?(?:№\s*)?[\p{L}\d/.№-]*\d[\p{L}\d/.№-]*\s+від\s+\d{2}\.\d{2}\.\d{4}\s+\(\d{5,}\)|(?=[0-9A-F]{6})[0-9A-F\s]{16,}|(?:Підписа(?:в|ла)|Підписувач):?\s+\p{Lu}(?:[\p{L}'’ʼ-]+|\.)(?:\s*\p{Lu}(?:[\p{L}'’ʼ-]+|\.)){1,3}|(?:електронним\s+)?підписом\s*\)|Сертифікат:?|Підписувач:?|Вихідний\s+документ)$/u;
+// «Підписав:» / «Тестенко Тест Тестович» — ім'я рядком нижче, а далі сама відмітка.
+const SIGNED_ALONE = /^(?:Підписа(?:в|ла)|Підписувач):$/u;
+const SIGNER_NAME = /^\p{Lu}(?:[\p{L}'’ʼ-]+|\.)(?:\s*\p{Lu}(?:[\p{L}'’ʼ-]+|\.)){1,3}$/u;
+
+const REG_TAIL = /\s(?:[\p{Lu}\d-]{2,15}\s+)?№\s*[\p{L}\d/.-]*\d[\p{L}\d/.-]*\s+від\s+\d{2}\.\d{2}\.\d{4}\s+\(\d{5,}\)\s*$/u;
 
 /**
  * Скільки символів кожного рядка лишити, щоб прибрати штамп: 0 — рядок цілком штамп; довжина рядка — штампа немає.
@@ -1807,8 +1812,23 @@ export function stampCuts(lines) {
       if (near(-1) || near(1)) cut(k, 0);
     }
   }
+  for (let k = 0; k + 2 < lines.length; k++) {
+    if (!SIGNED_ALONE.test(lines[k].trim()) || stamp[k + 1] || !SIGNER_NAME.test(lines[k + 1].trim()) || !stamp[k + 2] || keep[k + 2]) continue;
+    cut(k, 0);
+    cut(k + 1, 0);
+  }
+  // Реєстраційний номер, зшитий з останнім рядком тексту над штампом: «… вносять щодня. ААА № 15/02-26 від 03.02.2026 (1234567)».
+  for (let k = 0; k + 1 < lines.length; k++) {
+    const at = stamp[k] || !stamp[k + 1] || keep[k + 1] ? -1 : lines[k].search(REG_TAIL);
+    if (at > 0) cut(k, at);
+  }
   return { keep, stamp };
 }
+
+// Складники штампа: що лишиться в рядку без них — текст, який PDF зшив зі штампом.
+const STAMP_PARTS = /(?:ДОКУМЕНТ\s+СЕД|Вихідний\s+документ).*|\(?\s*Підписано\s+кваліфікованим.*|(?:Підписа(?:в|ла)|Підписувач):?\s+\p{Lu}(?:[\p{L}'’ʼ-]+|\.)(?:\s*\p{Lu}(?:[\p{L}'’ʼ-]+|\.)){0,2}|Сертифікат:?\s*[0-9A-F]*|Дійсний:?\s+з\s+[\d.:\s]+(?:(?:по|до)\s+[\d.:\s]+)?|Дата\s+підписання\s+[\d.:\s]+|(?:[\p{Lu}\d-]{2,15}\s+)?(?:№\s*)?[\p{L}\d/.-]*\d[\p{L}\d/.-]*\s+від\s+\d{2}\.\d{2}\.\d{4}(?:\s+\(\d+\))?|#\p{L}+#|[0-9A-F]{16,}/gu;
+/** Чи є в рядку штампа ще й текст. Після «ДОКУМЕНТ СЕД» (above — вище в цьому штампі) це назва органу. */
+const besideStamp = (line, above) => !above && !SIGNED_ALONE.test(line.trim()) && !SIGNER_NAME.test(line.trim()) && /\p{L}{2}/u.test(line.replace(STAMP_PARTS, ' '));
 
 /** Текст без штампів (рядки зі штампом стають порожніми, тож номери рядків не зсуваються). */
 export function stripStamps(text) {
@@ -1825,9 +1845,11 @@ export function stripStamps(text) {
  * - розрив рядка всередині речення (PDF ламає рядки за шириною сторінки) стає пробілом, якщо рядок не закінчується
  *   «.», «;», «:», «!», «?» і наступний не починається як пункт переліку. Абзаци після крапки лишаються абзацами;
  * - дієприкметник «за твердженого» і римський номер «розділу І V», розірвані пробілом, зшиваються (joinTorn).
- * @returns {{text: string, map: number[]}} map[i] — позиція i-го символу у вихідному тексті
+ * @param {object} [o] — як читати рядки, про які краще видно з самого тексту (foreignRows): page — номер сторінки, own — число тексту, strip — скільки
+ *   знаків номера сторінки зняти з початку рядка; ключ — номер рядка в rows
+ * @returns {{text: string, map: number[], rows: object[]}} map[i] — позиція i-го символу у вихідному тексті; rows — рядки вихідного тексту (rowSigns)
  */
-export function prepareText(input) {
+export function prepareText(input, { page = new Set(), own = new Set(), strip = new Map() } = {}) {
   const src = String(input ?? '');
   const out = [];
   const map = [];
@@ -1837,24 +1859,35 @@ export function prepareText(input) {
   };
   const lines = [];
   // Рядки з позиціями; \r\n, \r і розрив сторінки \f — межі рядків.
-  for (let i = 0, start = 0; i <= src.length; i++) {
+  for (let i = 0, start = 0, line = 1; i <= src.length; i++) {
     const c = src[i];
     if (i === src.length || c === '\n' || c === '\r' || c === '\f') {
-      lines.push({ s: start, e: i });
+      lines.push({ s: start, e: i, line, ff: c === '\f' || src[start - 1] === '\f' });
+      if (c === '\n' || (c === '\r' && src[i + 1] === '\n')) line++;
       if (c === '\r' && src[i + 1] === '\n') i++;
       start = i + 1;
     }
   }
   // Штамп електронного підпису — геть (рядок цілком або хвіст рядка після «ДОКУМЕНТ СЕД»).
-  const { keep, stamp } = stampCuts(lines.map((l) => src.slice(l.s, l.e)));
-  for (let k = 0; k < lines.length; k++) lines[k].e = lines[k].s + keep[k];
+  const raws = lines.map((l) => src.slice(l.s, l.e));
+  const { keep, stamp } = stampCuts(raws);
+  const rows = lines.map((l, k) => {
+    const text = raws[k].slice(0, keep[k]);
+    return { text, raw: raws[k], blank: !/\S/u.test(raws[k]), stamp: stamp[k], ff: l.ff, line: l.line, s: l.s,
+      rest: stamp[k] && !text && besideStamp(raws[k], raws.slice(Math.max(0, k - 3), k).some((x, i, a) => stamp[k - a.length + i] && /ДОКУМЕНТ\s+СЕД|Вихідний\s+документ/u.test(x))) };
+  });
+  for (let k = 0; k < lines.length; k++) {
+    lines[k].e = lines[k].s + keep[k];
+    lines[k].s += strip.get(k) || 0;
+  }
   const textOf = (k) => src.slice(lines[k].s, lines[k].e);
   const blank = lines.map((_, k) => /^\s*$/.test(textOf(k)));
   // Номер сторінки: рядок лише з числом поруч із порожнім рядком (чи зі штампом). Рядок цілком зі штампу — як номер сторінки:
   // через нього текст зшивається так само, як через розрив сторінки.
   const pageNum = lines.map(
-    (_, k) => (stamp[k] && blank[k]) || (/^\s*\d{1,3}\s*$/.test(textOf(k)) && ((k > 0 && (blank[k - 1] || stamp[k - 1])) || (k < lines.length - 1 && (blank[k + 1] || stamp[k + 1])))),
+    (_, k) => (stamp[k] && blank[k]) || page.has(k) || (!own.has(k) && /^\s*\d{1,3}\s*$/.test(textOf(k)) && ((k > 0 && (blank[k - 1] || stamp[k - 1])) || (k < lines.length - 1 && (blank[k + 1] || stamp[k + 1])))),
   );
+  rows.forEach((r, k) => { r.gone = pageNum[k]; });
   const skip = (k) => blank[k] || pageNum[k];
   for (let k = 0; k < lines.length; k++) {
     if (!pageNum[k]) {
@@ -1884,7 +1917,7 @@ export function prepareText(input) {
     }
     const nextFirst = next.trimStart()[0] || '';
     const gap = n > k + 1;
-    const pageGap = gap && lines.slice(k + 1, n).some((_, x) => pageNum[k + 1 + x]);
+    const pageGap = gap && (strip.has(n) || lines.slice(k + 1, n).some((_, x) => pageNum[k + 1 + x]));
     // «від 23 квітня 2001 р.» + новий рядок «№ 376»: крапка скорочення «р.», а не кінець речення — реквізити тривають.
     const yearAbbr = lastChar === '.' && /\d\s*р$/u.test(out.slice(Math.max(0, j - 6), j).join('')) && /^(?:№|N\s*\d)/u.test(next.trimStart());
     const terminal = /[.;:!?]/.test(lastChar) && !yearAbbr;
@@ -1924,9 +1957,9 @@ export function prepareText(input) {
     }
   }
   if (keepCh.includes(false)) {
-    return joinTorn(out.filter((_, i) => keepCh[i]).join(''), map.filter((_, i) => keepCh[i]), src);
+    return { ...joinTorn(out.filter((_, i) => keepCh[i]).join(''), map.filter((_, i) => keepCh[i]), src), rows };
   }
-  return joinTorn(out.join(''), map, src);
+  return { ...joinTorn(out.join(''), map, src), rows };
 }
 
 // Дієприкметник «затвердженого», розірваний пробілом («Порядку …, за твердженого постановою», «затвердже ному»): за ним упізнають документ,
