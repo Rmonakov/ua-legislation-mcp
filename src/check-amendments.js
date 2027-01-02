@@ -10,7 +10,7 @@ import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, s
 import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText } from './saved-copy.js';
+import { Copies, DOWN_WHY, WHEN_UP, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText, withLate } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading, unreadRow } from './structure.js';
 
 const FUTURE_MAX = 3;
@@ -30,29 +30,47 @@ const firstSentence = (message) => String(message).split(/\.\s+(?=\p{Lu})/u)[0].
 /** Коротка причина біля акта: від «Портал Ради не відповідає (чи: тимчасово не віддає …, вичерпано …), а збережена копія застаріла: …» (saved-copy.js) — без подробиць після двокрапки. */
 const briefReason = (message) => firstSentence(message).replace(/^((?:Портал|Вичерпано) [^:]+, а [^:]+):.*$/su, '$1');
 
-/** Чому акт пропущено, словами. Повторити виклик радимо, лише коли не вистачило часу: після відмови порталу, ліміту чи квоти це нічого не дасть. */
-const skippedWhy = (skipped) =>
-  skipped === 'time' ? 'не перевірено в цьому виклику — повторіть виклик' : `не перевірено: ${saysRefused(String(skipped)) ? REFUSED_SHORT : firstSentence(skipped)}`;
+/**
+ * Чому акт пропущено, словами. Повторити виклик радимо, лише коли не вистачило часу: після відмови порталу, ліміту чи квоти це нічого не дасть, а коли
+ * портал не відповідає (outage) — дасть те саме.
+ */
+const skippedWhy = (skipped, outage) =>
+  skipped === 'time' ? (outage ? `не перевірено: ${DOWN_WHY}` : 'не перевірено в цьому виклику — повторіть виклик') : `не перевірено: ${saysRefused(String(skipped)) ? REFUSED_SHORT : firstSentence(skipped)}`;
 
 /**
  * Чому тексту акта немає, коротко — для переліку актів; null — текст отримано. Ознака — застосовані зміни (a.results), а не a.edition чи a.error:
  * дату редакції відомо ще до того, як портал віддасть або не віддасть текст (правило 8 CLAUDE.md).
  */
-export function noTextReason(a) {
+export function noTextReason(a, outage = false) {
   if (a.results) return null;
-  if (a.skipped) return a.skipped === 'time' ? 'не перевірено в цьому виклику' : `не перевірено: ${firstSentence(a.skipped)}`;
+  if (a.skipped) return a.skipped === 'time' ? (outage ? skippedWhy('time', outage) : 'не перевірено в цьому виклику') : `не перевірено: ${firstSentence(a.skipped)}`;
   return a.error ? briefReason(a.error) : 'редакції на дату немає';
 }
 
 /**
+ * Чому решту змін не перевірено, — за останньою відповіддю порталу в усьому виклику (outage): поки перевірка йшла, він міг і перестати відповідати, і
+ * запрацювати. check_project викликає ще раз наприкінці своїх трьох перевірок.
+ */
+export function settleOutage(rep, outage) {
+  rep.outage = Boolean(outage);
+  for (const { r, nreg } of rep.results) if (r.status === 'not_checked' && rep.acts.get(nreg)?.skipped === 'time') r.problems = [skippedWhy('time', rep.outage)];
+  return rep;
+}
+
+const LATE_FUTURE = 'не перевірено в цьому виклику (час)';
+/** Чому майбутньої редакції не порівняно — для звіту: f — запис futureCheck. */
+export const futureError = (f, outage) => (outage && f.error === LATE_FUTURE ? skippedWhy('time', outage) : f.error);
+
+/**
  * Кінець обох звітів, коли частини актів не взято. Викликати ще раз радимо лише про акти, на які не вистачило часу (late): після відмови, ліміту
- * чи квоти повтор нічого не дасть, а причину вже названо біля акта. done — «перевірено» чи «опрацьовано»; said — звіт до цього місця, без рядка про
+ * чи квоти повтор нічого не дасть, а причину вже названо біля акта. Портал не відповідає (outage) — скільки таких актів, причина й «пізніше». done — «перевірено» чи «опрацьовано»; said — звіт до цього місця, без рядка про
  * збережені копії: відмова, названа лише в ньому, не означає, що чогось не взято.
  */
-export function unreadTail(acts, { done, tool, said }) {
+export function unreadTail(acts, { done, tool, said, outage = false }) {
   if (saysRefused(said)) return ['', `Частину актів не ${done}: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`];
   const late = acts.filter((a) => a.late);
   if (!late.length) return [];
+  if (outage) return ['', `Не ${done} актів: ${late.length} (${late.map((a) => a.nreg).join(', ')}) — ${DOWN_WHY}. Повторіть виклик ${WHEN_UP}: уже отримане збережено в кеші.`];
   const which = acts.some((a) => a.noText && !a.late) ? ` (${late.map((a) => a.nreg).join(', ')})` : ''; // є й такі, яким повтор не допоможе
   return ['', `Частину актів${which} не ${done} в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте ${tool} ще раз з тим самим текстом — уже отримане береться з кешу.`];
 }
@@ -67,8 +85,9 @@ export function unreadTail(acts, { done, tool, said }) {
  * @param {object|null} p.dicts — довідники typ, organs
  * @param {number} p.budgetMs — скільки часу можна чекати на нові запити до порталу
  * @param {Copies} [p.copies] — збої порталу в цьому виклику (saved-copy.js); для check_project — спільні з іншими перевірками
+ * @param {boolean} [p.savedOnly] — портал не відповідає, і питати його вже не будемо: що збережено — перевіряємо, решта — «не вистачило часу»
  */
-export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, copies = new Copies({ listed: !date }), onProgress = () => {}, now = () => Date.now() }) {
+export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, copies = new Copies({ listed: !date }), savedOnly = false, onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   // missed — і рядки, схожі на зміни, яких розбір не показав: «не розібрано», а не мовчки (правило 8 CLAUDE.md).
   const { instructions } = parseInstructions(text, { codes: index.codes(), missed: true });
@@ -169,12 +188,12 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // (перший акт виклику — завжди). Потрібні запити: картка, якщо її немає в кеші, і текст редакції.
   const wouldOverrun = (a) => now() - started + (client.estimateWaitMs?.((client.peekCard(a.nreg) ? 0 : 1) + 1) ?? 0) > budgetMs;
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
-  for (const { a, cached: inCache } of order) {
+  for (const { a, cached: inCache, late = savedOnly } of withLate(order, acts.values(), copies)) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
     // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
     const cached = inCache || (stopReason && isCached(a)) || fromSaved(client, a.nreg, copies, (card) => editionOf(summarizeCard(card)), () => wouldOverrun(a)); // портал не відповідає чи відмовив — копія запиту не потребує
     stopReason ??= copies.refused?.message ?? null;
-    if (!cached && (stopReason || (fetched > 0 && wouldOverrun(a)))) {
+    if (!cached && (stopReason || late || (fetched > 0 && wouldOverrun(a)))) {
       a.skipped = stopReason || 'time';
     } else {
       if (!cached) fetched++;
@@ -190,7 +209,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
           a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
-          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
+          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || late || copies.rescued.has(a.nreg) || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
           // Нові елементи, номер яких сервер доповнив («17 .» → «17¹.», #291): таблицю могли скопіювати з того самого PDF.
           const torn = a.results.flatMap((r) => r.tornNums || []);
           // Новий елемент, місце якого перевіряє людина (#294): текст його відомий, а місця звірка таблиці не порівнює — тож звіряємо й ці абзаци.
@@ -243,7 +262,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
   // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
   const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
-  return { date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason };
+  return settleOutage({ date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason }, copies.silent);
 }
 
 /**
@@ -259,9 +278,11 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
     const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], unparsed: [], error: null };
     out.push(f);
     if (!withEid.length) continue;
-    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
+    const late = overBudget();
+    if (late === true) copies?.late();
+    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date), copies?.downTexts) && late; // true — час, рядок — чому портал більше не питаємо
     if (over) {
-      f.error = over === true ? 'не перевірено в цьому виклику (час)' : saysRefused(over) ? REFUSED_SHORT : `не перевірено: ${firstSentence(over)}`;
+      f.error = over === true ? LATE_FUTURE : saysRefused(over) ? REFUSED_SHORT : `не перевірено: ${firstSentence(over)}`;
       continue;
     }
     try {
@@ -337,7 +358,7 @@ export function reportView(rep) {
       // Стаття указу чи статуту, де в тексті «2. …»: людина має знайти її без слова «Стаття».
       written: bareWritten(r.path),
       status: r.status,
-      label: `${r.label || (noText ? NO_TEXT : a?.skipped && a.skipped !== 'time' ? 'не перевірено' : LABEL[r.status]) || r.status}${copyMark(copy)}`,
+      label: `${r.label || (noText ? NO_TEXT : a?.skipped && (a.skipped !== 'time' || rep.outage) ? 'не перевірено' : LABEL[r.status]) || r.status}${copyMark(copy)}`,
       ...(noText && { noText }),
       problems: r.problems || [],
       edition: r.edition || a?.edition || null,
@@ -366,14 +387,15 @@ export function reportView(rep) {
     skipped: Boolean(a.skipped),
     ...(a.skipped === 'time' && { late: true }),
     error: a.error || null,
-    ...(!a.results && { noText: noTextReason(a) }),
-    future: (a.future || []).map((f) => (f.more ? { more: f.more } : { edition: f.label, changed: f.changed.length, missing: f.missing.length, error: f.error })),
+    ...(!a.results && { noText: noTextReason(a, rep.outage) }),
+    future: (a.future || []).map((f) => (f.more ? { more: f.more } : { edition: f.label, changed: f.changed.length, missing: f.missing.length, error: futureError(f, rep.outage) })),
     ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
   }));
   const copied = [...rep.acts.values()].map((a) => copiedAct(a.summary, a.edition, { cardOnly: !a.results, noEdition: a.noEdition })).filter(Boolean);
   const count = (st) => rep.results.filter((x) => x.r.status === st).length;
   return {
     date: rep.date,
+    ...(rep.outage && { outage: true }),
     ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: fullCopies(copied), items: items.filter((x) => x.copy).length } }),
     total: rep.results.length,
     ok: count('ok'),
@@ -424,7 +446,7 @@ function tableView(rep) {
         implicitUnsure: Boolean(b.unsure),
         ...(b.twin && { twin: b.twin }),
         ...(a?.summary?.copy && { copy: copyView(a.summary.copy) }),
-        error: b.error || (a?.skipped ? skippedWhy(a.skipped) : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
+        error: b.error || (a?.skipped ? skippedWhy(a.skipped, rep.outage) : a?.error ? `не вдалося перевірити: ${a.error}` : a?.noEdition ? 'редакції на дату немає' : null),
       };
     }),
     unresolved: t.unresolved,
@@ -492,7 +514,7 @@ export function reportText(v) {
   const noText = v.unrecognized.filter((x) => x.noText);
   const notRead = v.unrecognized.filter((x) => !x.noText);
   const pending = (v.notChecked || 0) - noText.length;
-  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${noText.length ? `; не перевірено, бо немає тексту акта: ${noText.length}` : ''}${pending ? `; не перевірено${v.acts.some((a) => a.late) ? ' в цьому виклику' : ''}: ${pending}` : ''}${copyCount(v.copies?.items, v.copies)}.`);
+  out.push(`Інструкцій: ${v.total}. Можна застосувати: ${v.ok}; перевірте, чи це той елемент: ${v.warnings - docWarnings - placeWarnings}${placeWarnings ? `; перевірте місце: ${placeWarnings}` : ''}${docWarnings ? `; перевірте, чи це той документ: ${docWarnings}` : ''}; з помилками: ${v.errors}; не розпізнано або не перевіряється автоматично: ${v.unrecognizedCount}${noText.length ? `; не перевірено, бо немає тексту акта: ${noText.length}` : ''}${pending ? `; не перевірено${v.acts.some((a) => a.late) && !v.outage ? ' в цьому виклику' : ''}: ${pending}` : ''}${copyCount(v.copies?.items, v.copies)}.`);
   if (v.acts.length) {
     out.push('', 'Змінювані акти:');
     for (const a of v.acts) {
@@ -575,7 +597,7 @@ export function reportText(v) {
   if (v.effects) {
     out.push('', `Проєкт виключає, перенумеровує чи викладає в новій редакції елементи (${v.effects}). Щоб побачити, які акти посилаються саме на них, виклич check_amendment_effects з тим самим текстом${v.date ? ' і датою' : ''}.`);
   }
-  if (pending) out.push(...unreadTail(v.acts, { done: 'перевірено', tool: 'check_amendments', said: out.slice(v.copies ? 1 : 0).join('\n') }));
+  if (pending) out.push(...unreadTail(v.acts, { done: 'перевірено', tool: 'check_amendments', said: out.slice(v.copies ? 1 : 0).join('\n'), outage: v.outage }));
   out.push('', 'Перевірено автоматично: чи є елемент у редакції, чи трапляються слова рівно один раз, нумерація нових і перенумерованих елементів, номер на початку нової редакції. Зміст змін і правильність формулювань сервер не оцінює.');
   return out.join('\n');
 }
