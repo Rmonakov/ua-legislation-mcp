@@ -269,6 +269,40 @@ test("акт, узятий зі збереженого вже без часу, �
     noRetryNow(r);
     assert.deepEqual(paths(), [textPath(other(21)), textPath(other(21))], tool);
   }
+  // Те саме, коли портал не віддав картки, а не тексту.
+  for (const tool of ['check_amendments', 'check_project']) {
+    fake.state.down = 0;
+    const w = await world({ saved: [other(RENEWED)], fresh: [other(RENEWED)], budgetMs: 5000, next: true });
+    fake.state.down = 504;
+    const r = await TOOLS[tool]({ ...w, text: changesTo([21, RENEWED]) });
+    noRetryNow(r);
+    assert.deepEqual(paths(), [cardOf(other(21))], tool);
+  }
+});
+
+test('check_project: свіжий текст не вдалося записати на диск, а портал замовк уже на посиланнях — перевірене лишається', async () => {
+  const w = await world({ ...SHORT, saved: [other(22)], cards: [other(21)] });
+  w.client._writeCached = () => false;
+  fake.state.fail[cardOf(other(22))] = [504];
+  const table = 'Зміст положення акта законодавства\tЗміст відповідного положення проєкту акта\nПостанова Кабінету Міністрів України від 5 березня 2021 р. № 21 «Вигадане питання 21»\n2. Записи зберігають рік.\tПоложення виключено';
+  const res = await checkProject({ ...w, text: changesTo([21, 22]), table });
+  assert.deepEqual(res.rep.results.map((x) => x.r.status), ['ok', 'ok'], JSON.stringify(statuses(res.rep)));
+  assert.equal(res.rep.table.blocks[0].result.matched, res.rep.table.blocks[0].result.checked);
+  assert.ok(res.rep.table.blocks[0].result.checked > 0);
+});
+
+test('check_project: збережений текст застарів, а свіжого портал не дав — це теж «через збій»', async () => {
+  for (const [saved, line] of [
+    [[], /^Перевірку не завершено: перевірено 0 з 2 актів; портал Ради зараз не відповідає, тож решту \(2\) не перевірено — повторіть перевірку пізніше, коли портал запрацює; /mu],
+    [[other(21)], /^Перевірку не завершено: перевірено 1 з 2 актів; портал Ради зараз не відповідає, тож решту \(1\) не перевірено — повторіть перевірку пізніше, коли портал запрацює; /mu],
+  ]) {
+    fake.state.down = 0;
+    const w = await world({ saved: [other(RENEWED), ...saved], fresh: [other(RENEWED)], changed: true });
+    fake.state.down = 504;
+    const r = await TOOLS.check_project({ ...w, text: [21, RENEWED].map(PIN).join('\n') });
+    noRetryNow(r);
+    assert.match(r.text, line, r.text);
+  }
 });
 
 /** Збій порталу: 504 приходить за хвилину, а тайм-аут — через відведені 120 с. */
@@ -360,6 +394,14 @@ for (const tool of ['check_project', 'check_amendments', 'check_references', 'ma
     assert.deepEqual(paths(), [textPath(other(21)), textPath(other(22))]);
     assert.match(r.text, NOW, r.text);
     assert.doesNotMatch(r.text, /коли портал запрацює/u);
+  });
+
+  test(`одна швидка помилка 500 наприкінці виклику, а решту актів збережено: ${tool} теж радить повторити й не каже, що портал не відповідає`, async () => {
+    const w = await world({ cards: [21, 22].map(other), saved: [other(23)], budgetMs: 7000 });
+    fake.state.fail[textPath(other(22))] = [500];
+    const r = await TOOLS[tool]({ ...w, text: tool === 'check_references' ? mentions([21, 22, 23]) : changesTo([21, 22, 23]) });
+    assert.match(r.text, NOW, r.text);
+    assert.doesNotMatch(r.text, /зараз не відповідає|коли портал запрацює/u);
   });
 }
 

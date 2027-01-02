@@ -163,7 +163,7 @@ export async function checkAmendmentEffects({
     else e.linked.stopped++;
   }
   // Так само, коли портал перестав відповідати (#299); чого немає в збереженому, на те й далі «не вистачило часу».
-  else if (copies.outage) for (const { e, d } of late) {
+  else if (copies.silent) for (const { e, d } of late) {
     if (!fromSaved(client, d.nreg, copies, (card) => currentEdition(card, d), () => true)) continue;
     e.linked.skipped--;
     await review(e, d);

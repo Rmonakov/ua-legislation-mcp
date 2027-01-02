@@ -124,12 +124,12 @@ export class Copies {
 
   /**
    * Часу питати портал у цьому виклику вже немає, а щойно він не відповів: решту — з копій, а не «повторіть перевірку» щоразу. Не віддав він картки чи
-   * тексту, однаково (#299): збій на тексті теж забирає весь час.
+   * тексту, однаково (#299): збій на тексті теж забирає весь час. Одна швидка помилка 500–503 на тексті — ще не збій (silent).
    */
   late() {
     if (this._streak) this._streak = 2;
-    else if (this.outage) this._over = true;
-    if (this.outage) this._last = this.outage;
+    else if (this.silent) this._over = true;
+    if (this.silent) this._last = this.outage;
   }
 
   /**
@@ -155,10 +155,11 @@ export class Copies {
  */
 export function fromCopy(client, nreg, copies, late = () => false, edition = null) {
   if (!copies.active) return false;
-  if (late()) copies.late();
+  const over = late();
+  if (over) copies.late();
   const card = client.peekCard(nreg, copies);
   const saved = Boolean(card?.savedCopy || (card && edition && copies.down && client.hasText(nreg, edition(card), copies.down)));
-  if (saved && copies._over) copies.rescued.add(nreg);
+  if (saved && (copies._over || (over && !card.savedCopy))) copies.rescued.add(nreg); // акт із простроченою карткою після збою на картці брали й раніше — його запитів не більшає
   return saved;
 }
 
@@ -186,7 +187,7 @@ export function fromSaved(client, nreg, copies, edition, late) {
  */
 export function* withLate(order, acts, copies) {
   yield* order;
-  const left = copies.outage ? [...acts].filter((x) => x.skipped === 'time') : [];
+  const left = copies.silent ? [...acts].filter((x) => x.skipped === 'time') : [];
   if (left.length) copies.late(); // пропущених немає — час, може, ще є: попередні редакції для цитат питаємо, як завжди
   for (const a of left) {
     const again = { a: Object.assign(a, { skipped: null }), cached: false, late: true };

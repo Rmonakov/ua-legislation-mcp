@@ -172,7 +172,7 @@ export async function checkProject({
   const copies = new Copies({ listed: !date });
   const common = { date, client: portal.client, index, dicts, copies, now };
   let rep = await checkAmendments({ ...common, text, table, budgetMs, onProgress: stage(0) });
-  const { textsRefused, outage: wasDown } = copies;
+  const { textsRefused, silent: wasDown } = copies;
   copies.resume(); // портал не віддає лише текстів — стан і назви згаданих актів звіряємо за свіжими картками, як і без змін
   const refs = await checkReferences({ ...common, text, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(1) });
   const refusal = copies.refused ?? textsRefused;
@@ -180,7 +180,7 @@ export async function checkProject({
   // Зміни до акта перевірено за збереженою карткою, а свіжа вже є: у ній може бути новіша редакція чи інший статус. Або на зміни до акта не вистачило часу,
   // а тепер портал відмовив чи перестав відповідати (#299): чекати його марно. Перевіряємо зміни ще раз — лише з диска. Чого на диску немає, після збою
   // лишається «не вистачило часу»: помилка, яку портал дав на інший акт, — не про цей.
-  const nowDown = !refusal && !wasDown && copies.outage;
+  const nowDown = !refusal && !wasDown && copies.silent;
   if ((refusal || nowDown) && [...rep.acts.values()].some((a) => a.skipped === 'time' || (refusal && cardCopy(a.summary?.copy) && client.peekCard(a.nreg)))) {
     const first = rep;
     if (nowDown) {
@@ -189,8 +189,9 @@ export async function checkProject({
     }
     rep = await checkAmendments({ ...common, ...(nowDown ? { savedOnly: true } : { client: portal.offline(refusal) }), text, table, budgetMs: Infinity });
     // Чого немає на диску, на те вдруге відповідь одна — відмова. Причину, відому з першого разу (404, на дату акта ще не було), лишаємо.
-    const known = (nreg) => rep.acts.get(nreg)?.skipped && (first.acts.get(nreg)?.error || first.acts.get(nreg)?.noEdition);
+    const known = (nreg) => rep.acts.get(nreg)?.skipped && (first.acts.get(nreg)?.error || first.acts.get(nreg)?.noEdition || (nowDown && first.acts.get(nreg)?.results));
     rep.results = rep.results.map((x) => (known(x.nreg) && first.results.find((y) => y.ins.n === x.ins.n)) || x);
+    if (nowDown && rep.table) rep.table.blocks = rep.table.blocks.map((b, k) => (known(b.nreg) ? first.table.blocks[k] : b)); // щойно прочитаного могло й не записатися на диск
     for (const [nreg, a] of first.acts) if (known(nreg)) rep.acts.set(nreg, a);
     // Майбутні редакції так само: чому не порівняно з першого разу, знаємо точніше.
     if (nowDown) for (const a of rep.acts.values()) a.future = a.future?.map((f) => (LATE.test(f.error || '') && first.acts.get(a.nreg)?.future?.find((x) => x.label === f.label)) || f);
@@ -1853,10 +1854,11 @@ export function projectView(res) {
   const incomplete = [];
   const count = progress.done < progress.all ? `перевірено ${progress.done} з ${ofActs(progress.all)}` : 'не всі редакції переглянуто';
   const failed = uniq([...rep.acts.values(), ...refs.acts.values()].filter((a) => a.error && !(res.stop && a.error === res.stop.message)).map((a) => a.nreg).concat(linkedErrors.filter((x) => !(res.stop && x.message === res.stop.message)).map((x) => x.nreg)));
-  // Скільки актів не перевірено через збій: часу не лишилося або портал не віддав, а збереженого немає.
-  const unheard = (a) => a?.skipped === 'time' || isOutage(res.errors.get(a?.error));
+  // Скільки актів не перевірено через збій: часу не лишилося або портал не віддав, а збереженого немає чи воно вже застаріло.
+  const notGiven = (message) => isOutage(res.errors.get(message)) || Boolean(res.errors.get(message)?.outdated?.lost);
+  const unheard = (a) => a?.skipped === 'time' || notGiven(a?.error);
   const down = [...wanted].filter(([n, ok]) => !ok && (unheard(rep.acts.get(n)) || unheard(refs.acts.get(n)))).length
-    + linked.reduce((n, l) => n + l.notReviewedTime + l.errors.filter((x) => isOutage(res.errors.get(x.message))).length, 0);
+    + linked.reduce((n, l) => n + l.notReviewedTime + l.errors.filter((x) => notGiven(x.message)).length, 0);
   if (res.stop) incomplete.push(`${count}; ${portalReason(res.stop.message)}`);
   else if (res.outage && (timeLeft || down)) {
     // На решту портал міг і відповісти («немає такої редакції»): їх збоєм не пояснюємо, причина — у самому пункті.
