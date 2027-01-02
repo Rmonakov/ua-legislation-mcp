@@ -625,7 +625,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const ref = parseDocRef(nreg);
         const copies = new Copies();
         const card = await client.getCard(ref.nreg, { copies });
-        const dicts = await client.getDicts({ onDisk: Boolean(copies.refused) }); // портал відмовив (403 тощо) — довідників у нього теж не просимо
+        const dicts = await client.getDicts({ onDisk: Boolean(copies.refused ?? copies.slow) }); // портал відмовив (403 тощо) чи промовчав — довідників у нього теж не просимо
         return ok(cardToText(summarizeCard(card, { dicts })));
       } catch (err) {
         return fail(err);
@@ -895,7 +895,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
-        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал не відповідає: ${failed}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
+        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал ${copies.slow ? 'не відповів за 20 секунд' : 'не відповідає'}: ${failed}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
         return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - [...refusals.values()].reduce((s, n) => s + n, 0)}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
       } catch (err) {
         return fail(err);

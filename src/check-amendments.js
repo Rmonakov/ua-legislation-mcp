@@ -10,7 +10,7 @@ import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, s
 import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
-import { Copies, DOWN_WHY, WHEN_UP, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText, withLate } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, downWhy, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText, whenUp, withLate } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading, unreadRow } from './structure.js';
 
 const FUTURE_MAX = 3;
@@ -35,7 +35,7 @@ const briefReason = (message) => firstSentence(message).replace(/^((?:Порта
  * портал не відповідає (outage) — дасть те саме.
  */
 const skippedWhy = (skipped, outage) =>
-  skipped === 'time' ? (outage ? `не перевірено: ${DOWN_WHY}` : 'не перевірено в цьому виклику — повторіть виклик') : `не перевірено: ${saysRefused(String(skipped)) ? REFUSED_SHORT : firstSentence(skipped)}`;
+  skipped === 'time' ? (outage ? `не перевірено: ${downWhy(outage)}` : 'не перевірено в цьому виклику — повторіть виклик') : `не перевірено: ${saysRefused(String(skipped)) ? REFUSED_SHORT : firstSentence(skipped)}`;
 
 /**
  * Чому тексту акта немає, коротко — для переліку актів; null — текст отримано. Ознака — застосовані зміни (a.results), а не a.edition чи a.error:
@@ -52,7 +52,7 @@ export function noTextReason(a, outage = false) {
  * запрацювати. check_project викликає ще раз наприкінці своїх трьох перевірок.
  */
 export function settleOutage(rep, outage) {
-  rep.outage = Boolean(outage);
+  rep.outage = outage;
   for (const { r, nreg } of rep.results) if (r.status === 'not_checked' && rep.acts.get(nreg)?.skipped === 'time') r.problems = [skippedWhy('time', rep.outage)];
   return rep;
 }
@@ -70,7 +70,7 @@ export function unreadTail(acts, { done, tool, said, outage = false }) {
   if (saysRefused(said)) return ['', `Частину актів не ${done}: ${REFUSED_SHORT}. Уже отримане збережено в кеші.`];
   const late = acts.filter((a) => a.late);
   if (!late.length) return [];
-  if (outage) return ['', `Не ${done} актів: ${late.length} (${late.map((a) => a.nreg).join(', ')}) — ${DOWN_WHY}. Повторіть виклик ${WHEN_UP}: уже отримане збережено в кеші.`];
+  if (outage) return ['', `Не ${done} актів: ${late.length} (${late.map((a) => a.nreg).join(', ')}) — ${downWhy(outage)}. Повторіть виклик ${whenUp(outage)}: уже отримане збережено в кеші.`];
   const which = acts.some((a) => a.noText && !a.late) ? ` (${late.map((a) => a.nreg).join(', ')})` : ''; // є й такі, яким повтор не допоможе
   return ['', `Частину актів${which} не ${done} в цьому виклику, щоб не перевищити час відповіді (портал віддає не більше одного документа на кілька секунд). Викличте ${tool} ще раз з тим самим текстом — уже отримане береться з кешу.`];
 }
@@ -182,11 +182,11 @@ export async function checkAmendments({ text, table = null, date = null, client,
   const order = [...acts.values()].map((a) => ({ a, cached: isCached(a) })).sort((x, y) => Number(y.cached) - Number(x.cached));
   let stopReason = null;
   let done = 0;
-  const overBudget = () => now() - started > budgetMs;
+  const overBudget = () => Boolean(copies.slow) || now() - started > budgetMs; // портал промовчав — нових запитів у цьому виклику вже не робимо
   let fetched = 0;
   // Як у check_references: акт, якому ще чекати порталу довше, ніж лишилося бюджету, — у наступний виклик
   // (перший акт виклику — завжди). Потрібні запити: картка, якщо її немає в кеші, і текст редакції.
-  const wouldOverrun = (a) => now() - started + (client.estimateWaitMs?.((client.peekCard(a.nreg) ? 0 : 1) + 1) ?? 0) > budgetMs;
+  const wouldOverrun = (a) => Boolean(copies.slow) || now() - started + (client.estimateWaitMs?.((client.peekCard(a.nreg) ? 0 : 1) + 1) ?? 0) > budgetMs;
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
   for (const { a, cached: inCache, late = savedOnly } of withLate(order, acts.values(), copies)) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
@@ -198,7 +198,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
     } else {
       if (!cached) fetched++;
       try {
-        const s = summarizeCard(await client.getCard(a.nreg, { mayRetry: mayRetry(1), copies }));
+        const s = summarizeCard(await client.getCard(a.nreg, { mayRetry: mayRetry(1), copies, edition: (card) => editionOf(summarizeCard(card)) }));
         a.summary = s;
         a.edition = editionOf(s);
         if (!a.edition) a.noEdition = true;
@@ -262,7 +262,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
   // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
   const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
-  return settleOutage({ date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason }, copies.silent);
+  return settleOutage({ date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason }, copies.state);
 }
 
 /**
@@ -395,7 +395,7 @@ export function reportView(rep) {
   const count = (st) => rep.results.filter((x) => x.r.status === st).length;
   return {
     date: rep.date,
-    ...(rep.outage && { outage: true }),
+    ...(rep.outage && { outage: rep.outage }),
     ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: fullCopies(copied), items: items.filter((x) => x.copy).length } }),
     total: rep.results.length,
     ok: count('ok'),

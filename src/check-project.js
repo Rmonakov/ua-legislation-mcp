@@ -13,7 +13,7 @@ import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { stopOf } from './rada-client.js';
 import { refusalReason } from './portal-pause.js';
-import { Copies, DOWN_ADVICE, DOWN_WHY, WHEN_UP, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, refusalShort, savedWord, staleMark } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyMark, copyWords, downAdvice, downWhy, fullCopies, isOutage, refusalShort, savedWord, staleMark, whenUp } from './saved-copy.js';
 import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
@@ -210,7 +210,7 @@ export async function checkProject({
   // Після відмови «повторіть перевірку» не радимо й для актів, на які не вистачило часу ще до неї.
   if (stopOf(stop)) for (const a of acts) if (a.skipped === 'time') a.skipped = stopOf(stop).message;
   // Портал міг перестати відповідати чи запрацювати вже після першої з трьох перевірок: порада в усьому звіті — за останньою його відповіддю (#299).
-  const outage = copies.silent && !stopOf(stop);
+  const outage = stopOf(stop) ? false : copies.state;
   settleOutage(rep, outage);
   refs.outage = outage;
   eff.outage = outage;
@@ -707,14 +707,15 @@ export function projectView(res) {
    * Порада повторити зараз — лише поки портал не відмовив: після ліміту, квоти, 403 чи 429 причину й «завтра» чи «пізніше» сказано в portalReason.
    * Портал не відповідає — замість поради причина; «пізніше, коли запрацює» — у першому рядку.
    */
-  const again = (advice) => (stopOf(res.stop) ? '' : res.outage ? ', бо портал Ради не відповідає' : advice);
+  const silent = (slow) => (slow ? downWhy('slow') : 'портал Ради не відповідає');
+  const again = (advice) => (stopOf(res.stop) ? '' : res.outage ? `, бо ${silent(res.outage === 'slow')}` : advice);
   /** Причина помилки порталу — словами для людини. */
   const portalReason = (message) => {
     const err = res.errors.get(String(message)) || (res.stop && res.stop.message === message ? res.stop : null);
     // Збережена копія є, але відомо, що вона застаріла (чи звірити її нема з чим), — причина вже названа словами, з посиланням.
     if (err?.conflict || err?.noCopy === 'unchecked' || err?.outdated) return low(noDot(message));
-    if (isOutage(err) && err.noCopy === 'text') return 'портал Ради не відповідає, а збереженого тексту цієї редакції на сервері немає; повторіть перевірку пізніше';
-    if (isOutage(err) && err.noCopy === 'card') return 'портал Ради не відповідає, а збереженої копії на сервері немає; повторіть перевірку пізніше';
+    if (isOutage(err) && err.noCopy === 'text') return `${silent(err.slow)}, а збереженого тексту цієї редакції на сервері немає; повторіть перевірку пізніше`;
+    if (isOutage(err) && err.noCopy === 'card') return `${silent(err.slow)}, а збереженої копії на сервері немає; повторіть перевірку пізніше`;
     if (err?.kind === 'daily_limit') return 'на сьогодні вичерпано ліміт запитів до порталу Ради; повторіть перевірку завтра';
     if (err?.kind === 'key_quota') return 'вичерпано вашу добову квоту звернень до порталу Ради; повторіть перевірку завтра або зверніться до адміністратора сервера';
     if (err?.kind === 'rate_limited') return refusalReason(err.pause ?? {});
@@ -1004,7 +1005,7 @@ export function projectView(res) {
   };
   const lostReason = (a) => {
     if (!a) return null;
-    if (a.skipped === 'time') return ['time', res.outage ? DOWN_ADVICE : 'сервер не встиг отримати. Повторіть перевірку з тим самим текстом — вона продовжиться'];
+    if (a.skipped === 'time') return ['time', res.outage ? downAdvice(res.outage) : 'сервер не встиг отримати. Повторіть перевірку з тим самим текстом — вона продовжиться'];
     const failed = a.skipped || a.error;
     if (failed) return [`error:${portalReason(failed)}`, portalReason(failed)];
     if (a.noEdition || a.noEditionAtDate) return ['date', `на ${fmtDate(date)} такого тексту ще не було`];
@@ -1867,7 +1868,7 @@ export function projectView(res) {
   else if (res.outage && (timeLeft || down)) {
     // На решту портал міг і відповісти («немає такої редакції»): їх збоєм не пояснюємо, причина — у самому пункті.
     const rest = down === progress.all - progress.done ? `, тож решту (${down}) не перевірено` : `, через це не перевірено: ${down}`;
-    incomplete.push(`${count}; ${DOWN_WHY}${down ? rest : ''} — повторіть перевірку ${WHEN_UP}`);
+    incomplete.push(`${count}; ${downWhy(res.outage)}${down ? rest : ''} — повторіть перевірку ${whenUp(res.outage)}`);
   } else if (timeLeft) incomplete.push(`${count}. Портал Ради віддає не більше одного документа на кілька секунд — повторіть перевірку з тим самим текстом, і вона продовжиться`);
   if (failed.length) incomplete.push(`не вдалося отримати: ${firstOf(failed.map((n) => actIn(n, 0, 70)), 3, ', ')}`);
   if (effActs.some((e) => e.targets.length && e.linked?.state === 'building')) incomplete.push("перелік зв'язків між актами ще завантажується — повторіть перевірку за хвилину");

@@ -10,6 +10,11 @@ export const SITE_BASE = 'https://zakon.rada.gov.ua';
 export const USER_AGENT = 'OpenData';
 /** Нижня межа паузи між запитами до офіційного порталу (секунди). */
 export const MIN_PACE_SECONDS = 5;
+/**
+ * Портал мовчить стільки від миті, коли запит справді пішов, — людина дістає збережену копію, а запит доходить у фоні (рішення власника 02.01.2027).
+ * Це число стоїть і в словах для людини (SLOW у saved-copy.js). Змінної середовища для нього немає.
+ */
+export const SILENCE_MS = 20_000;
 
 export const PACKAGE_NAME = 'ua-legislation-mcp';
 /** Версія — лише в package.json (manifest.json оновлює scripts/sync-version.mjs). */

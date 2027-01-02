@@ -495,7 +495,7 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
   const started = now();
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — у межах бюджету
   const copies = new Copies({ listed: !date }); // портал не відповідає чи відмовив — картка й текст зі збереженої копії
-  const card = await client.getCard(nreg, { mayRetry: mayRetry(1), copies });
+  const card = await client.getCard(nreg, { mayRetry: mayRetry(1), copies, edition: (c) => (date ? editionAt(summarizeCard(c).editions, date) : summarizeCard(c).currentEdition) });
   const s = summarizeCard(card, { dicts });
   const edition = date ? editionAt(s.editions, date) : s.currentEdition;
   const rep = { nreg, title: s.title, status: s.status?.label || null, date, edition, link: edition ? siteLink(nreg, edition) : null, items: [], groups: [], text: '', rows: [], future: [], ...(s.copy && { copy: s.copy, currentEdition: s.currentEdition }) };
@@ -598,7 +598,7 @@ export async function draftAmendments({ nreg, changes, date = null, client, inde
     rep.rows = rows.map((r) => ({ element: r.element, left: r.left.map((p) => p.md), right: r.right.map((p) => p.md), notMade: Boolean(r.notMade) || r.ins.length > 0 }));
     const a = { nreg, summary: s, edition, results: res.results };
     let stop = null;
-    rep.future = (await futureCheck({ client, a, doc, overBudget: () => stop || now() - started > budgetMs, mayRetry: mayRetry(), copies, onStop: (why) => (stop = why) })).filter((f) => !f.more).map((f) => {
+    rep.future = (await futureCheck({ client, a, doc, overBudget: () => stop || Boolean(copies.slow) || now() - started > budgetMs, mayRetry: mayRetry(), copies, onStop: (why) => (stop = why) })).filter((f) => !f.more).map((f) => {
       const ids = new Set(rep.items.filter((x) => x.verified).map((x) => x.eId));
       return { edition: f.label, changed: f.changed.filter((e) => ids.has(e)), missing: f.missing.filter((e) => ids.has(e)), error: f.error };
     });
