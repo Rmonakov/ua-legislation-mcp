@@ -95,6 +95,8 @@ export function loadConfig(env = process.env) {
     accessLogSave: flag(env.RADA_ACCESS_LOG_SAVE),
     // HTTP-режим: проба порталу раз на годину, якщо за цю годину не було справжнього запиту (PortalProbe у rada-client.js); типово вимкнено.
     portalProbe: flag(env.RADA_PORTAL_PROBE),
+    // HTTP-режим: щовечора потроху зберігати тексти найуживаніших актів (Preloader у preload.js); типово вимкнено.
+    preload: flag(env.RADA_PRELOAD),
     timeoutMs: Math.max(10, num(env.RADA_TIMEOUT_SECONDS, 120)) * 1000,
     // check_references: скільки секунд один виклик може чекати на нові запити до порталу (решта — у наступному виклику).
     checkBudgetMs: Math.max(10, Math.min(num(env.RADA_CHECK_BUDGET_SECONDS, 40), 600)) * 1000,

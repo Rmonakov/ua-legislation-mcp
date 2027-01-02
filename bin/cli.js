@@ -8,6 +8,7 @@ import { loadConfig, VERSION } from '../src/config.js';
 import { PortalProbe, RadaClient } from '../src/rada-client.js';
 import { IndexStore } from '../src/index-store.js';
 import { LinksStore } from '../src/links.js';
+import { Preloader } from '../src/preload.js';
 import { createMcpServer } from '../src/server.js';
 import { fmtDate, statusLabel } from '../src/format.js';
 import { createAccess } from '../src/access.js';
@@ -48,6 +49,7 @@ RADA_REQUIRE_SECRET=1 (HTTP-режим без секрету чи ключів �
 RADA_ACCESS_LOG (on|off — журнал звернень у stdout; типово on, якщо задано RADA_KEYS_FILE),
 RADA_ACCESS_LOG_SAVE=on (зберігати журнал звернень 35 днів у файлі поруч із кешем; типово вимкнено),
 RADA_PORTAL_PROBE=on (раз на годину перевіряти, чи відповідає портал Ради; типово вимкнено),
+RADA_PRELOAD=on (HTTP-режим: щовечора потроху зберігати тексти найуживаніших актів; типово вимкнено),
 RADA_KEY_DAILY_LIMIT (типова добова квота запитів до порталу на особистий ключ; 0 — без квоти),
 RADA_GUIDES_DIR (тека методик органу для get_guide: <тема>/SKILL.md),
 RADA_FEEDBACK_FILE (файл відгуків людей — вмикає інструмент send_feedback; типово вимкнено), RADA_DEBUG=1.`;
@@ -318,11 +320,14 @@ async function runHttp() {
     tick();
     setInterval(tick, 60_000).unref();
   }
+  // Запас текстів найуживаніших актів: час, темп і зупинки — у самому Preloader; тут лише щосекунди питаємо, чи не час.
+  const preload = cfg.preload ? new Preloader(client, { index, links, log }) : null;
+  if (preload) setInterval(() => preload.tick(), 1000).unref();
   const usageReport = ({ days, tools }) => usageText({ log: usageLog, saved: cfg.accessLogSave, probe: cfg.portalProbe, feedbackFile: cfg.feedbackFile, days, tools });
 
   // Зведення роботи сервера — лише ключу з позначкою; перевіряється на кожне звернення.
   const serverFor = (key, hooks = {}) =>
-    createMcpServer({ client, index, links, compat, usageReport: access.mayReport(key) ? usageReport : null, ...hooks });
+    createMcpServer({ client, index, links, compat, usageReport: access.mayReport(key) ? usageReport : null, preloadStatus: preload && (() => preload.status()), ...hooks });
   // Нагадування оновити перелік інструментів в асистенті — лише для особистих ключів. Перелік рахуємо для самого ключа: usage_report бачать не всі.
   const toolList = access.keys ? new ToolListNotice(path.join(client.dir, TOOL_LIST_FILE), { log: (m) => process.stderr.write(`[ua-legislation-mcp] ${m}\n`) }) : null;
   const listFor = async (key) => {
@@ -497,6 +502,7 @@ async function runHttp() {
         (cfg.guidesDir ? `  Методики органу (get_guide) з теки ${cfg.guidesDir}: ${guidesAtStart || 'немає'}; файли читаються без перезапуску.\n` : '') +
         (cfg.accessLogSave ? `  Журнал звернень зберігається 35 днів у файлі ${path.join(client.dir, USAGE_LOG_FILE)}.\n` : '') +
         (cfg.portalProbe ? '  Проба порталу Ради: раз на годину, якщо за цю годину не було запиту картки чи тексту акта.\n' : '') +
+        (preload ? '  Запас текстів найуживаніших актів: збирається потроху щовечора, 21:00–24:00 за Києвом; стан — у service_status.\n' : '') +
         `  Стан: ${base}/health\n` +
         (access.open ? '  Порада: для публічної адреси (тунель, сервер) задайте --secret, щоб ніхто інший не користувався вашим підключенням.\n' : ''),
     );

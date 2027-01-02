@@ -322,7 +322,7 @@ export function startFakeRada({ gzip = true } = {}) {
       res.write(body.subarray(0, 2000), () => setTimeout(() => res.destroy(), 20));
       return;
     }
-    if (fail) return send(fail.status ?? fail, '<html><body>Error</body></html>', 'text/html; charset=utf-8', fail.headers);
+    if (fail) return send(fail.status ?? fail, fail.body ?? '<html><body>Error</body></html>', 'text/html; charset=utf-8', fail.headers);
 
     if (p === '/laws/card/1315-18.json') return send(200, JSON.stringify(CARD_1315), 'application/json');
     if (p === '/laws/card/254к/96-вр.json') return send(200, JSON.stringify(CARD_CONST), 'application/json');

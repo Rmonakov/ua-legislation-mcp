@@ -228,8 +228,9 @@ const TRIM_RETRY_MS = 10 * 60_000;
 /**
  * Журнал запитів до порталу поруч із кешем — щоб з'ясувати причину відмов за фактами. Рядок на запит: time, what (card, text, other), code
  * (HTTP або 'none' — немає відповіді), bytes, а якщо портал їх надіслав — retryAfter і limits (RateLimit-*). Назв і номерів актів, адрес, ключів
- * та IP тут немає. Файл можуть дописувати кілька процесів. Жоден метод не кидає винятку: журнал не має ламати відповіді людині; поки
- * запис неможливий, останні рядки — у пам'яті.
+ * та IP тут немає. preload: true — запит збирання запасу (src/preload.js), а не людини; code 'cancelled' — сервер сам розірвав зв'язок, бо чекала
+ * людина. Файл можуть дописувати кілька процесів. Жоден метод не кидає винятку: журнал не має ламати відповіді людині; поки запис неможливий,
+ * останні рядки — у пам'яті.
  */
 export class PortalLog {
   constructor(file, { log = () => {}, maxBytes = LOG_MAX_BYTES } = {}) {
@@ -241,13 +242,14 @@ export class PortalLog {
     this._trimAfter = 0;
   }
 
-  add({ kind, code = null, bytes = 0, headers = {} }) {
+  add({ kind, code = null, bytes = 0, headers = {}, preload = false }) {
     const limits = Object.entries(headers).filter(([k]) => LIMIT_HEADER.test(k)).slice(0, LIMIT_HEADERS_MAX).map(([k, v]) => [cleanHeader(k).slice(0, 40), cleanHeader(v)]);
     const line = JSON.stringify({
       time: new Date(Date.now()).toISOString(),
       what: kind ?? 'other',
       code: code ?? 'none',
       bytes,
+      ...(preload && { preload: true }),
       ...(headers['retry-after'] !== undefined && { retryAfter: cleanHeader(headers['retry-after']) }),
       ...(limits.length && { limits: Object.fromEntries(limits) }),
     });
@@ -287,7 +289,7 @@ export class PortalLog {
 
   /**
    * Відмови порталу за сьогодні (за Києвом): { total, named, by: { text: { 429: 2 } } }. Відмова — код від 400, крім 404: «такого документа
-   * немає» — це відповідь. named — скільки разів портал назвав, скільки чекати.
+   * немає» — це відповідь. named — скільки разів портал назвав, скільки чекати. Відмов збиранню запасу тут немає: про них каже його власний рядок.
    */
   today() {
     const now = Date.now();
@@ -303,7 +305,7 @@ export class PortalLog {
       if (!/"code":[45]\d\d\b/.test(line)) continue; // звичайних відповідей — тисячі, їх не розбираємо
       const x = parseJson(line);
       const t = Date.parse(x.time);
-      if (!(x.code >= 400 && x.code !== 404) || !(Math.abs(now - t) < DAY_MS * 1.1) || todayYmd(new Date(t)) !== today) continue;
+      if (x.preload || !(x.code >= 400 && x.code !== 404) || !(Math.abs(now - t) < DAY_MS * 1.1) || todayYmd(new Date(t)) !== today) continue;
       const what = Object.hasOwn(WHAT, x.what) ? x.what : 'other';
       out.total++;
       if (parseRetryAfter(x.retryAfter, t) !== null) out.named++;

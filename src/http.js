@@ -9,10 +9,12 @@ const agents = {
 
 /**
  * Один GET-запит без автоматичного переходу за перенаправленнями.
- * Повертає { status, headers, body: Buffer } з уже розпакованим тілом.
+ * Повертає { status, headers, body: Buffer } з уже розпакованим тілом. signal (AbortSignal) — розірвати зв'язок достроково: помилка з полем received
+ * (скільки байтів уже надійшло).
  */
-export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 * 1024 * 1024 } = {}) {
+export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 * 1024 * 1024, signal = null } = {}) {
   return new Promise((resolve, reject) => {
+    let size = 0;
     const u = new URL(url);
     const lib = u.protocol === 'http:' ? http : https;
     const req = lib.request(
@@ -24,7 +26,6 @@ export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 
       },
       (res) => {
         const chunks = [];
-        let size = 0;
         const enc = String(res.headers['content-encoding'] || '').toLowerCase();
         let stream = res;
         if (enc.includes('gzip')) stream = res.pipe(zlib.createGunzip());
@@ -49,6 +50,7 @@ export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 
     );
     req.setTimeout(timeoutMs, () => req.destroy(new Error(`Тайм-аут ${Math.round(timeoutMs / 1000)} с`)));
     req.on('error', reject);
+    signal?.addEventListener('abort', () => req.destroy(Object.assign(new Error('Запит скасовано'), { received: size })), { once: true });
     req.end();
   });
 }
