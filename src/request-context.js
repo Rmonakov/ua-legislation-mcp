@@ -23,6 +23,19 @@ export function runInBackground(fn) {
   return store.run({ key: null, background: true, portalErrors: currentPortalErrors() }, fn);
 }
 
+/**
+ * Виконує fn як збирання запасу текстів (src/preload.js): без ключа, тож і без квоти. gate — хто дозволяє кожен запит і рахує їх: RadaClient питає його
+ * перед надсиланням, а запитам людей завжди поступається.
+ */
+export function runAsPreload(gate, fn) {
+  return store.run({ key: null, background: true, preload: gate, portalErrors: null }, fn);
+}
+
+/** Збирання запасу, від якого йде цей запит, або null. */
+export function currentPreload() {
+  return store.getStore()?.preload ?? null;
+}
+
 /** Поточний ключ або null. */
 export function currentKey() {
   return store.getStore()?.key ?? null;

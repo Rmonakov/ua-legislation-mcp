@@ -441,10 +441,11 @@ export function composeInstructions(extraGuides, { feedback = false } = {}) {
  * stats — лише лічильники (src/usage-stats.js), без аргументів і тексту відповіді.
  * usageReport({ days, tools }) → текст зведення роботи сервера. bin/cli.js передає його лише для ключа з позначкою; без нього інструмента
  * usage_report немає зовсім — ні в переліку, ні за назвою.
+ * preloadStatus() → рядки service_status про запас текстів (src/preload.js); null — збирання вимкнено, і відповідь та сама, що й без нього.
  * notice() → рядок для людини (src/tool-list-notice.js), який треба додати до цієї відповіді, або null. Питаємо лише тоді, коли інструмент
  * уже відповів і без помилки: помилка рядка не показує й денної спроби не витрачає.
  */
-export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null, usageReport = null, notice = null }) {
+export function createMcpServer({ client, index, links = null, compat = false, onToolResult = null, usageReport = null, preloadStatus = null, notice = null }) {
   const linkStore = links || linksFor(client);
   // Методики органу (RADA_GUIDES_DIR) читаються під час створення сервера: у HTTP-режимі — на кожне звернення,
   // тож новий чи змінений файл діє без перезапуску.
@@ -1302,6 +1303,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
           `Пауза між запитами: ${u.paceSeconds} с`,
           `Локальний перелік документів: ${docs}${lastError(index)}`,
           `Набір зв'язків links.csv: ${linkStore.table ? `${linkStore.table.count} зв'язків${linkStore.dataDate() ? ` (оновлено ${linkStore.dataDate().toISOString().slice(0, 10)})` : ''}` : linkStore.building ? 'завантажується' : 'ще не завантажено'}${lastError(linkStore)}`,
+          ...(preloadStatus ? await preloadStatus() : []),
           ...(extraGuides.length ? [`Методики органу (get_guide): ${extraGuides.map((g) => g.topic).join(', ')}`] : []),
           `Кеш: ${client.cfg.cacheDir}${client.cacheWarning ? ` (${client.cacheWarning})` : ''}`,
         ].join('\n'),

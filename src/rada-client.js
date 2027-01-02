@@ -8,7 +8,7 @@ import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, statusLabel, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
 import { PORTAL_LOG_FILE, PORTAL_PAUSE_FILE, PortalLog, PortalPause, nextText, refusalMessage } from './portal-pause.js';
-import { currentKey, currentPortalErrors, runInBackground } from './request-context.js';
+import { currentKey, currentPortalErrors, currentPreload, runInBackground } from './request-context.js';
 import { NO_COPY, conflictMessage, copyAllowed, copyConflict, dayOf, downReason, firstSentence, isOutage, lostForce, outdatedMessage, refusalOf, uncheckedMessage } from './saved-copy.js';
 import { BUSY_CODES, SharedFile, removeStalePaceTmp, writeFileAtomic } from './shared-file.js';
 
@@ -98,6 +98,15 @@ export function retryInBudget({ client, started, budgetMs, now = () => Date.now(
 const portalKind = (pathname) => (pathname.startsWith('/laws/card/') ? 'card' : pathname.startsWith('/laws/show/') ? 'text' : null);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Стільки після останнього чужого запиту збирання запасу (src/preload.js) мовчить: людина, найімовірніше, ще працює, і наступний запит — за нею. */
+const QUIET_MS = 30_000;
+/** Збиранню запасу зараз просити не час: запиту не надіслано або сервер сам його обірвав (cancelled) — портал ні в чому не відмовляв. */
+const preloadHeld = (gate, { cancelled = false } = {}) => {
+  gate.yielded = true;
+  gate.cancelled ||= cancelled;
+  return Object.assign(new RadaError('preload', 'Запас текстів: зараз портал не питаємо.'), { held: true });
+};
 
 /**
  * Замок pace.lock тримають кілька мілісекунд (прочитати й записати pace.json).
@@ -229,6 +238,10 @@ export class RadaClient {
     this._state = {};
     // Чи відповідав портал на запит картки або тексту: { kind, ok, code } — для зведення збоїв (UsageLog.note). Ставить bin/cli.js.
     this.onPortal = null;
+    // Портал відмовив або не відповів: { code, preload } — на будь-чий запит; code — HTTP або null. Ставить Preloader (src/preload.js).
+    this.onTrouble = null;
+    this._othersAt = -Infinity; // коли востаннє починався чи закінчувався запит не збирання
+    this._preloading = null; // запит збирання, на який портал ще не відповів: { started, abort, timer }
   }
 
   /** Під'єднує перелік документів: { known(nreg) } — що він знає про акт, без запитів до порталу. */
@@ -354,6 +367,21 @@ export class RadaClient {
     return n;
   }
 
+  /** Чи вільна черга для збирання запасу: чужого запиту немає ні в черзі, ні в дорозі, і людина не просила щойно. */
+  idleForPreload() {
+    return !this._pumping && !this._lanes.size && Math.abs(Date.now() - this._othersAt) >= QUIET_MS;
+  }
+
+  /**
+   * Прийшла людина, а портал ще не відповів на запит збирання: даємо йому лише до кінця звичайної паузи (раніше людина однаково не почала б) і розриваємо
+   * зв'язок. Інакше завислий запит тримав би її до межі очікування (cfg.timeoutMs).
+   */
+  _hurryPreload() {
+    const p = this._preloading;
+    if (!p || p.timer) return;
+    p.timer = setTimeout(() => p.abort.abort(), Math.min(Math.max(0, p.started + this.cfg.paceMs - Date.now()), this.cfg.paceMs));
+  }
+
   usageInfo() {
     this._syncUsage();
     return {
@@ -468,12 +496,14 @@ export class RadaClient {
    * міг почати свій запит). Якщо минула — записуємо свій час і лише тоді йдемо на портал:
    * не записалося — пробуємо ще, а потім пишемо в запасний файл (SharedFile), який читають усі копії.
    * Замок тримаємо лише на одну спробу: довше за PACE_LOCK_STALE_MS його вважали б покинутим.
+   * go — чи запит ще потрібен (збирання запасу): ні — повертаємо false, і черга одразу береться за наступний.
    */
-  async _waitTurn() {
+  async _waitTurn(go = null) {
     let unknownSince = null;
     let tries = 0;
     for (;;) {
       const wait = await this._withPaceLock((locked) => {
+        if (go && !go()) return null;
         const now = Date.now();
         const { raws, busy } = this._pace.read();
         const unreadable = busy && locked; // без замка тека недоступна зовсім: пауза — лише в межах цього процесу, чекати нема на що
@@ -490,7 +520,8 @@ export class RadaClient {
         this._lastStart = now;
         return 0;
       });
-      if (wait <= 0) return;
+      if (wait === null) return false;
+      if (wait <= 0) return true;
       await sleep(wait);
     }
   }
@@ -542,30 +573,53 @@ export class RadaClient {
     // Ключ і лічильник відмов беремо тут, у контексті запиту: функцію з черги виконує той, хто саме обслуговує чергу.
     const key = currentKey();
     const portalErrors = currentPortalErrors();
-    return this._enqueue(async () => {
+    // Запит збирання запасу в черзі не стоїть: зайнято — відходить ні з чим і пробує пізніше; прийшов хтось, поки він чекав паузи, — поступається.
+    const preload = currentPreload();
+    if (preload && !(this.idleForPreload() && preload.may(kind))) throw preloadHeld(preload);
+    if (!preload) this._othersAt = Date.now();
+    const answer = this._enqueue(async () => {
       await this._checkLimits(key, kind);
-      await this._waitTurn();
+      if ((await this._waitTurn(preload && (() => !this._lanes.size && preload.may(kind)))) === false) throw preloadHeld(preload);
       // Поки ми чекали, інші процеси могли вичерпати спільний добовий ліміт або дістати від порталу 429.
       await this._checkLimits(key, kind);
+      if (preload && !preload.start(kind)) throw preloadHeld(preload);
       if (key && (Number(this.quotaFor(key)) || 0) > 0) this._addKeyUsage(key);
 
       const url = this.cfg.baseUrl + pathname;
       this.log(`GET ${url}`);
+      if (preload) this._preloading = { started: this._lastStart, abort: new AbortController(), timer: null };
+      const signal = this._preloading?.abort.signal;
+      if (this._lanes.size) this._hurryPreload(); // людина прийшла саме цієї миті
       let res;
       try {
-        res = await httpGet(url, { headers: { ...headers, 'User-Agent': USER_AGENT }, timeoutMs: this.cfg.timeoutMs });
+        res = await httpGet(url, { headers: { ...headers, 'User-Agent': USER_AGENT }, timeoutMs: this.cfg.timeoutMs, signal });
       } catch (err) {
+        if (signal?.aborted) {
+          this._addUsage(1, err.received);
+          this.portalLog.add({ kind, code: 'cancelled', bytes: err.received, preload: true });
+          preload.got(kind, null, err.received);
+          throw preloadHeld(preload, { cancelled: true });
+        }
         this._addUsage(1);
-        this.portalLog.add({ kind });
+        this.portalLog.add({ kind, preload: Boolean(preload) });
+        this.onTrouble?.({ code: null, preload: Boolean(preload) });
         this._notePortal(kind, `немає відповіді: ${err.code || err.message}`, 'none');
         throw new RadaError(
           'network',
           `Сервер ${new URL(this.cfg.baseUrl).host} не відповів (${err.code || err.message}). ` +
             'Сервер Ради може не приймати з\'єднань з-за кордону: запускайте цей MCP-сервер на комп\'ютері або сервері з українською IP-адресою.',
         );
+      } finally {
+        if (preload) {
+          clearTimeout(this._preloading.timer);
+          this._preloading = null;
+        }
       }
-      this._addUsage(1, res.wireBytes || res.body.length);
-      this.portalLog.add({ kind, code: res.status, bytes: res.wireBytes || res.body.length, headers: res.headers });
+      const bytes = res.wireBytes || res.body.length;
+      this._addUsage(1, bytes);
+      this.portalLog.add({ kind, code: res.status, bytes, headers: res.headers, preload: Boolean(preload) });
+      preload?.got(kind, res.status, bytes);
+      if (res.status === 429 || res.status === 403 || res.status >= 500) this.onTrouble?.({ code: res.status, preload: Boolean(preload) });
       // Для журналу звернень — лише код. 404 тут не рахуємо: здебільшого це «такого документа немає», а не відмова (виняток — textError).
       if (res.status >= 400 && res.status !== 404) countPortalError(portalErrors, res.status);
       if (res.status >= 400 && res.status !== 404) this._notePortal(kind, `HTTP ${res.status}`, res.status >= 500 || res.status === 403 ? res.status : null);
@@ -575,7 +629,7 @@ export class RadaClient {
         throw this._refusal(kind);
       }
       if (res.status === 403) {
-        this._refreshFailed.set('', { at: Date.now(), reason: 'Портал повернув 403 (доступ заборонено)', lost: true }); // збережені тексти теж не оновлюємо
+        if (!preload) this._refreshFailed.set('', { at: Date.now(), reason: 'Портал повернув 403 (доступ заборонено)', lost: true }); // збережені тексти теж не оновлюємо
         throw new RadaError(
           'forbidden',
           'Портал повернув 403 (доступ заборонено). Можливі причини: тимчасове блокування IP захистом від DDoS або змінені вимоги порталу. Спробуйте пізніше; якщо не минає — напишіть адміністратору lawup@rada.gov.ua (вкажіть IP і адресу запиту).',
@@ -595,6 +649,9 @@ export class RadaClient {
       if (res.status >= 400) throw new RadaError('http', `Портал повернув помилку HTTP ${res.status}.`, res.status);
       return res;
     }, key ?? '');
+    if (preload) return answer;
+    this._hurryPreload();
+    return answer.finally(() => (this._othersAt = Date.now()));
   }
 
   /**
@@ -791,6 +848,32 @@ export class RadaClient {
     } catch {
       return []; // теки ще немає
     }
+  }
+
+  /** Те саме для всіх актів одним читанням теки: назва файлу до «@» (safeName) → дати. */
+  async savedEditions() {
+    const out = new Map();
+    for (const f of await fs.promises.readdir(this._cachePath('texts')).catch(() => [])) {
+      const m = f.match(/^(.+)@(\d{8})\.txt$/);
+      if (m) out.set(m[1], [...(out.get(m[1]) ?? []), m[2]]);
+    }
+    return out;
+  }
+
+  /**
+   * Чи є в кеші текст поточної редакції акта: редакції edition (з переліку документів) або новішої, що вже набрала чинності, — такий, якого getText заново не
+   * проситиме (_textAge). editions — дати збережених текстів, якщо їх уже прочитано.
+   */
+  hasCurrentText(nreg, edition, editions = this._savedEditions(nreg)) {
+    const today = todayYmd();
+    return editions.some((ed) => ed >= edition && ed <= today && !this._textAge(this._textFile(nreg, ed), ed, () => this.peekCard(nreg)));
+  }
+
+  /** Обсяг тексту редакції за карткою, яка є в кеші (поле size); 0 — невідомо. */
+  sizeInCard(nreg) {
+    const card = this._readCard(nreg)?.card;
+    const own = (Array.isArray(card?.eds) ? card.eds : []).find((e) => String(e?.datred) === String(card.poddat));
+    return Number(own?.size) || 0;
   }
 
   /**
@@ -1079,6 +1162,7 @@ export class RadaClient {
       const got = await going;
       if (got.stop?.kind !== 'key_quota') return got;
     }
+    if (currentPreload()) return this._refreshText(file, ...args); // людина, якій потрібен той самий текст, на збирання не чекає: її запит — попереду
     const own = this._refreshText(file, ...args).finally(() => this._refreshing.delete(file));
     this._refreshing.set(file, own);
     return own;
@@ -1094,7 +1178,7 @@ export class RadaClient {
       if (!(err instanceof RadaError)) throw err;
       const e = this._textError(err, nreg, ed, listed);
       const reason = firstSentence(e.reason ?? e.message);
-      if (['not_found', 'parse'].includes(e.kind)) this._refreshFailed.set(file, { at: Date.now(), reason, lost: false }); // вада цієї редакції, а не порталу
+      if (!currentPreload() && ['not_found', 'parse'].includes(e.kind)) this._refreshFailed.set(file, { at: Date.now(), reason, lost: false }); // вада цієї редакції, а не порталу
       return { reason, stop: stopsPortal(e) ? e : null, lost: copyAllowed(e), error: e };
     }
   }
@@ -1109,6 +1193,8 @@ export class RadaClient {
       this._notePortal('text', 'сторінка сайту замість тексту', 'format');
       throw new RadaError('parse', 'Портал повернув HTML-сторінку замість тексту документа.');
     }
+    // Збирання запасу ніхто не читає очима: порожнього чи з чужої адреси воно не зберігає, інакше такий «текст» лишився б у кеші як справжній.
+    if (currentPreload() && (res.status !== 200 || !text.trim())) throw new RadaError('parse', 'Портал повернув порожню відповідь замість тексту документа.');
     this._notePortal('text', '');
     this._refreshFailed.delete('');
     return text;
@@ -1120,7 +1206,8 @@ export class RadaClient {
     if (e?.doc?.editionListed) this._notePortal('text', 'HTTP 404');
     if (isOutage(e)) Object.assign(e, { noCopy: 'text', reason: e.message, message: `${e.message} ${NO_COPY.text}` });
     // Портал відмовив: пів години свіжих текстів замість збережених не просимо. Ліміт, квота й чинна пауза минають самі — їх видно й без запису.
-    if (e instanceof RadaError && !e.held && !['not_found', 'parse', 'daily_limit', 'key_quota'].includes(e.kind)) {
+    // Відмова збиранню запасу людей не стосується: їхній запит — окремий.
+    if (e instanceof RadaError && !e.held && !currentPreload() && !['not_found', 'parse', 'daily_limit', 'key_quota'].includes(e.kind)) {
       this._refreshFailed.set('', { at: Date.now(), reason: firstSentence(e.reason ?? e.message), lost: copyAllowed(e) });
     }
     return e;
