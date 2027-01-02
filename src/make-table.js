@@ -4,7 +4,7 @@
 // і позначкою «Не складено автоматично». Колонки — як в офіційній формі (COLUMN_OLD / COLUMN_NEW з compare-table.js).
 
 import { findAttachment, nodeLines, toRef } from './amendments.js';
-import { checkAmendments, noTextReason, unreadTail } from './check-amendments.js';
+import { checkAmendments, futureError, noTextReason, unreadTail } from './check-amendments.js';
 import { COLUMN_NEW, COLUMN_OLD } from './compare-table.js';
 import { fmtDate, siteLink } from './format.js';
 import { KIND_LABEL } from './references.js';
@@ -582,13 +582,13 @@ export function tableReportView(rep) {
       ...(a.skipped === 'time' && { late: true }),
       error: a.error || null,
       noEdition: Boolean(a.noEdition),
-      ...(!a.results && { noText: noTextReason(a) }),
+      ...(!a.results && { noText: noTextReason(a, rep.outage) }),
       future: (a.future || []).filter((f) => !f.more).map((f) => ({
         edition: f.label,
         changed: f.changed.filter((e) => ids.has(e) || touched.has(e)).length,
         // Положення з таблиці, якого в майбутній редакції вже немає (виключено, перенумеровано).
         missing: (f.missing || []).filter((e) => ids.has(e) || touched.has(e)).length,
-        error: f.error,
+        error: futureError(f, rep.outage),
       })),
       moreFuture: (a.future || []).some((f) => f.more),
       ...(a.summary?.copy && { copy: copyView(a.summary.copy) }),
@@ -598,6 +598,7 @@ export function tableReportView(rep) {
   return {
     title: rep.title || null,
     date: rep.date,
+    ...(rep.outage && { outage: true }),
     ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: fullCopies(copied), applied: rep.results.filter((x) => x.r.status === 'ok' && rep.acts.get(x.nreg)?.summary?.copy).length } }),
     total: rep.results.length,
     // Застосовано — зокрема «вважати відповідно …» (у таблиці — новий номер).
@@ -684,7 +685,7 @@ export function tableReportText(v) {
   if (futErr.length || v.acts.some((a) => a.moreFuture)) {
     out.push('', `Майбутні редакції, які не перевірено: ${[...futErr, ...v.acts.filter((a) => a.moreFuture).map((a) => `${a.nreg}: є ще пізніші редакції — дивіться get_act_card`)].join('; ')}.`);
   }
-  if (v.acts.some((a) => a.skipped)) out.push(...unreadTail(v.acts, { done: 'опрацьовано', tool: 'make_comparison_table', said: out.slice(v.copies ? 1 : 0).join('\n') }));
+  if (v.acts.some((a) => a.skipped)) out.push(...unreadTail(v.acts, { done: 'опрацьовано', tool: 'make_comparison_table', said: out.slice(v.copies ? 1 : 0).join('\n'), outage: v.outage }));
   out.push(
     '',
     `Ліва колонка — офіційний текст зазначеної редакції; права — той самий текст після змін, які сервер застосував. Змінені слова виділено жирним, незмінені абзаци замінено «…»; «${NOT_PRESENT}» — нове положення, «${EXCLUDED}» — виключене. Зміст і формулювання змін сервер не оцінює.`,

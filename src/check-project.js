@@ -5,7 +5,7 @@
 
 import { findWords } from './amendments.js';
 import { PER_ACT_LIMIT, TOTAL_LIMIT, checkAmendmentEffects, effectsView, twinNote } from './amendment-effects.js';
-import { checkAmendments, reportView as amendmentsView } from './check-amendments.js';
+import { checkAmendments, reportView as amendmentsView, settleOutage } from './check-amendments.js';
 import { checkReferences, coverageOf, resolveMention, reportView as referencesView } from './check-references.js';
 import { fmtDate, siteLink } from './format.js';
 import { titleKey } from './index-store.js';
@@ -13,7 +13,7 @@ import { missedChanges } from './missed-changes.js';
 import { closestDiff, quoteParts, tokenize } from './quotes.js';
 import { stopOf } from './rada-client.js';
 import { refusalReason } from './portal-pause.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, refusalShort, savedWord, staleMark } from './saved-copy.js';
+import { Copies, DOWN_ADVICE, DOWN_WHY, WHEN_UP, cardCopy, copiedAct, copiesLine, copyMark, copyWords, fullCopies, isOutage, refusalShort, savedWord, staleMark } from './saved-copy.js';
 import { childrenNamed, containerValue, displayNum, locate, nodeLabel, normalizeNum, ordinalValue, parseReference, plainPath } from './structure.js';
 
 /** Скільки показувати в тексті відповіді; решту пораховано в тексті й повністю наведено в structuredContent. */
@@ -69,22 +69,22 @@ export const REPORT_FIELDS = {
   tableItem: { line: 'рядок', side: 'колонка', text: 'приклад', against: '«Після змін» / «Офіційно»', status: '«не збігаються», «не зіставлено», «не звірено»', official: 'приклад', fragment: 'приклад' },
   // Верхній рівень трьох відповідей — як їх повертає перевірка і як бачать програми (reportView).
   references: {
-    date: 'дата редакцій', rows: 'згадки', acts: 'акти', quotes: 'цитати', selfRefs: '«посилання на сам проєкт»', drafts: '«згадки інших проєктів»', euActs: '«Акти ЄС»', indexDate: '«станом на …»', coverage: '«Отримано текст»',
+    date: 'дата редакцій', rows: 'згадки', acts: 'акти', quotes: 'цитати', selfRefs: '«посилання на сам проєкт»', drafts: '«згадки інших проєктів»', euActs: '«Акти ЄС»', indexDate: '«станом на …»', coverage: '«Отримано текст»', outage: '«портал Ради зараз не відповідає»',
   },
   referencesView: {
     summaryText: '— (довідка окремого інструмента)', date: 'дата редакцій', mentions: '—', acts: '—', checkedActs: '—', items: 'згадки', unresolved: '«не розпізнав»', selfRefs: '«посилання на сам проєкт»', drafts: '«згадки інших проєктів»',
-    euActs: '«Акти ЄС»', future: '«Майбутня редакція»', quotes: 'цитати', skipped: '«Не перевірено»', indexDate: '«станом на …»', summary: '— (лічильники тих самих записів)',
+    euActs: '«Акти ЄС»', future: '«Майбутня редакція»', quotes: 'цитати', skipped: '«Не перевірено»', indexDate: '«станом на …»', summary: '— (лічильники тих самих записів)', outage: '«портал Ради зараз не відповідає»',
   },
-  amendments: { stopReason: '«ліміт порталу»', date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
+  amendments: { stopReason: '«ліміт порталу»', outage: '«портал Ради зараз не відповідає»', date: 'дата редакцій', table: 'таблиця', instructions: '—', results: 'зміни', acts: 'акти', unresolvedActs: '«акт не визначено»', indexDate: '«станом на …»' },
   amendmentsView: {
     date: 'дата редакцій', total: 'підсумок', ok: '—', warnings: '—', docWarnings: '«не певен, що це той документ» (зміни)', placeWarnings: '«не певен, що це те місце» (зміни)', errors: '—', notChecked: '—', unrecognizedCount: '—', effects: '—', acts: 'акти', items: 'зміни', unrecognized: 'нерозібрані зміни',
-    unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', copies: 'перший рядок і позначки «за збереженою копією»',
+    unresolvedActs: '«акт не визначено»', table: 'таблиця', indexDate: '«станом на …»', outage: '«портал Ради зараз не відповідає»', copies: 'перший рядок і позначки «за збереженою копією»',
   },
   table: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»', orphanParas: '«до першої назви акта»', orphanMarks: '— («Виключити», «Рядок відсутній»: звіряти нічого)', pdfLike: '«скопійована з PDF»' },
   tableView: { blocks: 'таблиця', unresolved: '«не визначив акт»', wide: '«з кількома колонками»', orphans: '«до першої назви акта»' },
-  effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', stopKind: '«ліміт порталу»', limits: '—' },
+  effects: { date: 'дата редакцій', rep: 'зміни', acts: 'акти', stopReason: '«ліміт порталу»', stopKind: '«ліміт порталу»', outage: '«портал Ради зараз не відповідає»', limits: '—' },
   effectsView: {
-    date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', relativeHits: '«схоже, посилається»', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', limits: '—', copies: 'перший рядок і позначки «за збереженою копією»',
+    date: 'дата редакцій', targets: '—', hits: '—', selfHits: '—', relativeHits: '«схоже, посилається»', acts: 'акти', instructions: '—', notChecked: 'зміни', annexed: 'зміни (annexed)', unverified: '«чи посилаються… теж не перевірено»', stopReason: '«ліміт порталу»', outage: '«портал Ради зараз не відповідає»', limits: '—', copies: 'перший рядок і позначки «за збереженою копією»',
   },
   effectAct: {
     nreg: '—', title: '—', status: '—', edition: '«За якими текстами перевірено»', link: '—', notChecked: '«Не перевірено»', targets: 'посилання на елементи', linked: '«Посилання з інших актів»', complete: '«без зауважень» лише коли так', copy: 'позначки «за збереженою копією»',
@@ -198,7 +198,12 @@ export async function checkProject({
   const stop = portal.stop ?? (copies.refused && undone ? copies.refused : portal.paused);
   // Після відмови «повторіть перевірку» не радимо й для актів, на які не вистачило часу ще до неї.
   if (stopOf(stop)) for (const a of acts) if (a.skipped === 'time') a.skipped = stopOf(stop).message;
-  return { text, table, date, rep, refs, eff, stop, errors: portal.errors, index, dicts };
+  // Портал міг перестати відповідати чи запрацювати вже після першої з трьох перевірок: порада в усьому звіті — за останньою його відповіддю (#299).
+  const outage = Boolean(copies.outage) && !stopOf(stop);
+  settleOutage(rep, outage);
+  refs.outage = outage;
+  eff.outage = outage;
+  return { text, table, date, rep, refs, eff, stop, outage, errors: portal.errors, index, dicts };
 }
 
 // ─── Слова: відмінки елементів і документів ────────────────────────────────
@@ -687,8 +692,11 @@ export function projectView(res) {
   };
   /** Збережений текст застарів за карткою: причину, годину й посилання вже названо в самому повідомленні. */
   const outdated = (message) => Boolean(res.errors.get(String(message))?.outdated);
-  /** Порада повторити зараз — лише поки портал не відмовив: після ліміту, квоти, 403 чи 429 причину й «завтра» чи «пізніше» сказано в portalReason. */
-  const again = (advice) => (stopOf(res.stop) ? '' : advice);
+  /**
+   * Порада повторити зараз — лише поки портал не відмовив: після ліміту, квоти, 403 чи 429 причину й «завтра» чи «пізніше» сказано в portalReason.
+   * Портал не відповідає — замість поради причина; «пізніше, коли запрацює» — у першому рядку.
+   */
+  const again = (advice) => (stopOf(res.stop) ? '' : res.outage ? ', бо портал Ради не відповідає' : advice);
   /** Причина помилки порталу — словами для людини. */
   const portalReason = (message) => {
     const err = res.errors.get(String(message)) || (res.stop && res.stop.message === message ? res.stop : null);
@@ -985,7 +993,7 @@ export function projectView(res) {
   };
   const lostReason = (a) => {
     if (!a) return null;
-    if (a.skipped === 'time') return ['time', 'сервер не встиг отримати. Повторіть перевірку з тим самим текстом — вона продовжиться'];
+    if (a.skipped === 'time') return ['time', res.outage ? DOWN_ADVICE : 'сервер не встиг отримати. Повторіть перевірку з тим самим текстом — вона продовжиться'];
     const failed = a.skipped || a.error;
     if (failed) return [`error:${portalReason(failed)}`, portalReason(failed)];
     if (a.noEdition || a.noEditionAtDate) return ['date', `на ${fmtDate(date)} такого тексту ще не було`];
@@ -1100,7 +1108,7 @@ export function projectView(res) {
         if (f.stale) {
           put(mine.filter((c) => f.unparsed.includes(c.r.eId) || !c.r.eId), 'не вдалося порівняти');
           put(mine.filter((c) => !hit.has(c.n)), 'у збереженому тексті така сама, а свіжого сервер не отримав');
-        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && LATE.test(f.error) ? `не встигли порівняти${again(' (повторіть перевірку)')}` : 'не вдалося порівняти');
+        } else put(mine.filter((c) => (bad ? !hit.has(c.n) && (c.r.eId || c.r.status === 'ok') : f.unparsed.includes(c.r.eId) || (!c.r.eId && c.r.status === 'ok'))), f.outdated ? `не порівняно: ${low(noDot(f.outdated))}` : bad && LATE.test(f.error) ? `${res.outage ? 'не порівняно' : 'не встигли порівняти'}${again(' (повторіть перевірку)')}` : 'не вдалося порівняти');
         put(rest, 'не порівняно, бо сервер не розібрав зміни або не знайшов елемента');
       }
       const unknown = unknownNote('future', f);
@@ -1157,7 +1165,7 @@ export function projectView(res) {
       if (old) details.push(`за збереженими копіями — ${old}, їхніх новіших редакцій сервер не бачив`);
       const oldTexts = l.reviewed.filter((r) => r.copy && !cardCopy(r.copy)).length;
       if (oldTexts) details.push(`за збереженим раніше текстом — ${oldTexts}, свіжого сервер не отримав`);
-      if (l.notReviewedTime) details.push(`не встигли — ${l.notReviewedTime}${again(', повторіть перевірку')}`);
+      if (l.notReviewedTime) details.push(`${res.outage ? 'не переглянуто' : 'не встигли'} — ${l.notReviewedTime}${again(', повторіть перевірку')}`);
       const limited = l.errors.filter((x) => x.message === res.stop?.message);
       if (l.notReviewedStopped + limited.length) details.push(`${(res.stop?.kind !== 'rate_limited' && refusalShort(res.stop)) || 'портал не віддав'} — ${l.notReviewedStopped + limited.length}`);
       if (l.overLimit.length) details.push(`понад межу перегляду — ${l.overLimit.length}, перевірте їх вручну: ${firstOf(l.overLimit.map((d) => actIn(d.nreg, 0, 60)), 3, ', ')}`);
@@ -1443,7 +1451,7 @@ export function projectView(res) {
     }
     const at = q.targetLabels?.length ? q.targetLabels.map((x) => describe(pathSteps(x).steps, 'loc') || x).join(', ') : '';
     const place = at ? `${at.startsWith('а') ? 'В' : 'У'} ${at}` : 'В акті';
-    const later = r.oldSkipped ? `. Попередніх редакцій ще не переглянуто${again(' — повторіть перевірку')}` : r.oldError ? noOld(r.oldError) : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
+    const later = r.oldSkipped ? `. Попередніх редакцій ${res.outage ? '' : 'ще '}не переглянуто${again(' — повторіть перевірку')}` : r.oldError ? noOld(r.oldError) : r.oldStale && r.status !== 'old' ? `. Попередню редакцію звірено${staleMark(r.oldStale)}` : '';
     const there = describe(pathSteps(r.where).steps) || r.where;
     const forms = ' (там збігаються не всі форми слів)';
     const say = {
@@ -1840,7 +1848,10 @@ export function projectView(res) {
   const count = progress.done < progress.all ? `перевірено ${progress.done} з ${ofActs(progress.all)}` : 'не всі редакції переглянуто';
   const failed = uniq([...rep.acts.values(), ...refs.acts.values()].filter((a) => a.error && !(res.stop && a.error === res.stop.message)).map((a) => a.nreg).concat(linkedErrors.filter((x) => !(res.stop && x.message === res.stop.message)).map((x) => x.nreg)));
   if (res.stop) incomplete.push(`${count}; ${portalReason(res.stop.message)}`);
-  else if (timeLeft) incomplete.push(`${count}. Портал Ради віддає не більше одного документа на кілька секунд — повторіть перевірку з тим самим текстом, і вона продовжиться`);
+  else if (timeLeft && res.outage) {
+    const rest = progress.all - progress.done;
+    incomplete.push(`${count}; ${DOWN_WHY}${rest ? `, тож решту (${rest}) не перевірено` : ''} — повторіть перевірку ${WHEN_UP}`);
+  } else if (timeLeft) incomplete.push(`${count}. Портал Ради віддає не більше одного документа на кілька секунд — повторіть перевірку з тим самим текстом, і вона продовжиться`);
   if (failed.length) incomplete.push(`не вдалося отримати: ${firstOf(failed.map((n) => actIn(n, 0, 70)), 3, ', ')}`);
   if (effActs.some((e) => e.targets.length && e.linked?.state === 'building')) incomplete.push("перелік зв'язків між актами ще завантажується — повторіть перевірку за хвилину");
 

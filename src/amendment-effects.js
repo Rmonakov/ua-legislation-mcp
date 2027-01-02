@@ -12,7 +12,7 @@ import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, firstSentence, fromSaved, fullCopies, refusalMessage, takeText } from './saved-copy.js';
+import { Copies, DOWN_WHY, WHEN_UP, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, firstSentence, fromSaved, fullCopies, refusalMessage, takeText } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, ordinalValue, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -168,7 +168,7 @@ export async function checkAmendmentEffects({
     e.linked.skipped--;
     await review(e, d);
   }
-  return { date, rep, acts, stopReason, stopKind, limits: { perAct: perActLimit, total: totalLimit } };
+  return { date, rep, acts, stopReason, stopKind, outage: Boolean(copies.outage), limits: { perAct: perActLimit, total: totalLimit } };
 }
 
 /** Поточна редакція документа: з картки (якщо є) або з переліку документів. */
@@ -770,7 +770,7 @@ export function effectsView(res) {
       status: e.status,
       edition: e.edition,
       link: e.edition ? siteLink(e.nreg, e.edition) : null,
-      notChecked: e.notChecked || null,
+      notChecked: e.notChecked === 'time' && res.outage ? 'outage' : e.notChecked || null,
       targets,
       linked,
       complete,
@@ -799,6 +799,7 @@ export function effectsView(res) {
     annexed: res.rep.results.filter((x) => x.ins?.annexed).length,
     unverified: unverifiedChanges(res),
     stopReason: res.stopReason || null,
+    ...(res.outage && { outage: true }),
     limits: res.limits,
   };
 }
@@ -960,11 +961,12 @@ const STOP_ADVICE = {
 };
 const stopAdvice = (kind, n) => STOP_ADVICE[kind]?.(n) ?? `після зупинки запитів до порталу: ${n} — чому, сказано в рядку «Перегляд зупинено»; переглянуте збережено в кеші.`;
 
-function notReviewed(a, { limits, stopReason }, stopKind) {
+function notReviewed(a, { limits, stopReason, outage }, stopKind) {
   const l = a.linked;
   if (!l || l.state !== 'ready') return [];
   const out = [];
-  if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}.${stopReason ? '' : ' Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.'}`);
+  if (l.notReviewedTime && outage) out.push(`• ${DOWN_WHY}: ${l.notReviewedTime} — повторіть виклик ${WHEN_UP}: уже переглянуте збережено в кеші.`);
+  else if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}.${stopReason ? '' : ' Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.'}`);
   if (l.notReviewedStopped) out.push(`• ${stopAdvice(stopKind, l.notReviewedStopped)}`);
   if (l.overLimit.length) {
     const shown = l.overLimit.slice(0, 10).map((d) => `${d.nreg} (${d.status.toLowerCase()})`).join(', ');
@@ -980,9 +982,9 @@ function notReviewed(a, { limits, stopReason }, stopKind) {
 function notCheckedActs(v) {
   const out = [];
   for (const a of v.acts.filter((x) => x.notChecked)) {
-    const why = a.notChecked === 'time' ? (v.stopReason ? 'не перевірено: не вистачило часу цього виклику' : 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом') : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
+    const why = a.notChecked === 'outage' ? `не перевірено: ${DOWN_WHY}; повторіть виклик ${WHEN_UP}` : a.notChecked === 'time' ? (v.stopReason ? 'не перевірено: не вистачило часу цього виклику' : 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом') : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
     out.push(`• Змінюваний акт ${a.nreg} — ${why}; його наслідки не перевірено.`);
   }
-  if (v.notChecked && !out.length) out.push(`• Інструкцій, не перевірених у цьому виклику: ${v.notChecked}.`);
+  if (v.notChecked && !out.length) out.push(`• Інструкцій, не перевірених${v.outage ? '' : ' у цьому виклику'}: ${v.notChecked}.`);
   return out.length ? ['', 'Не перевірено:', ...out] : [];
 }

@@ -6,7 +6,7 @@ import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, st
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { KIND_LABEL, MAX_REFS, findReferences, stems } from './references.js';
-import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText, withLate } from './saved-copy.js';
+import { Copies, DOWN_ADVICE, DOWN_WHY, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText, withLate } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { descendantsOfType, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle, rangeRefs, unreadRow } from './structure.js';
 
@@ -642,7 +642,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     q.act = a;
     q.result = {
       status: 'not_checked',
-      reason: a.skipped === 'time' ? 'не перевірено в цьому виклику' : a.skipped ? String(a.skipped) : a.error ? `не вдалося перевірити: ${a.error}` : a.noEditionAtDate ? 'на дату перевірки акта ще не було' : 'не перевірено',
+      reason: a.skipped === 'time' ? LATE_QUOTE : a.skipped ? String(a.skipped) : a.error ? `не вдалося перевірити: ${a.error}` : a.noEditionAtDate ? 'на дату перевірки акта ще не було' : 'не перевірено',
     };
   }
 
@@ -677,6 +677,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     euActs: found.euActs,
     indexDate: index.loadedFrom || null,
     coverage: coverageOf(text),
+    outage: Boolean(copies.outage), // остання відповідь порталу — збій: решту варто перевірити пізніше, а не зараз
   };
 }
 
@@ -788,8 +789,9 @@ export const QUOTE_LABEL = {
 };
 const QUOTE_COUNT = { ...QUOTE_LABEL, old: 'застарілі' };
 const RETRY_OLD = 'попередні редакції в цьому виклику не перевірено — викличте check_references ще раз з тим самим текстом';
+const LATE_QUOTE = 'не перевірено в цьому виклику';
 
-function quoteView(q) {
+function quoteView(q, outage) {
   const r = q.result;
   const a = q.act || null;
   const actOnly = q.mention && !q.mention.elements.length;
@@ -818,10 +820,10 @@ function quoteView(q) {
       notes.push(actOnly ? 'в акті такого тексту немає' : `${inEl} такого ${r.short ? 'виразу' : 'тексту'} немає`);
       break;
     default:
-      notes.push(`не перевірено — ${r.reason}`);
+      notes.push(`не перевірено — ${outage && r.reason === LATE_QUOTE ? DOWN_WHY : r.reason}`);
   }
   if (['diff', 'absent', 'not_checked'].includes(r.status)) {
-    if (r.oldSkipped) notes.push(RETRY_OLD);
+    if (r.oldSkipped) notes.push(outage ? `попередніх редакцій не перевірено: ${DOWN_ADVICE}` : RETRY_OLD);
     else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError.replace(/\.$/, '')}`);
     else if (r.oldStale) notes.push(`попередню редакцію звірено${staleMark(r.oldStale)}`);
   }
@@ -907,6 +909,7 @@ export function reportView(rep) {
     // Готова довідка — і для програм, що бачать лише дані; першою, щоб не загубилася, коли даних багато.
     summaryText: summaryText(summary),
     date: rep.date,
+    ...(rep.outage && { outage: true }),
     mentions: items.length + unresolved.length,
     acts: rep.acts.size,
     checkedActs: [...rep.acts.values()].filter((a) => a.summary).length,
@@ -916,8 +919,8 @@ export function reportView(rep) {
     drafts: rep.drafts.length,
     euActs: rep.euActs,
     future,
-    quotes: (rep.quotes || []).map(quoteView),
-    skipped: skipped.map((a) => ({ nreg: a.nreg, title: a.doc.title, reason: a.skipped === 'time' ? 'time' : a.skipped })),
+    quotes: (rep.quotes || []).map((q) => quoteView(q, rep.outage)),
+    skipped: skipped.map((a) => ({ nreg: a.nreg, title: a.doc.title, reason: a.skipped === 'time' && rep.outage ? 'outage' : a.skipped })),
     indexDate: rep.indexDate ? new Date(rep.indexDate).toISOString().slice(0, 10) : null,
     summary,
   };
@@ -1021,6 +1024,7 @@ function summaryOf(rep, items, unresolved) {
     unresolvedLines: lines(unresolved.map((u) => u.line)),
     eu: (rep.euActs || []).length,
     skippedTime,
+    ...(rep.outage && { outage: true }),
     skippedOther: skippedOther.length,
     skippedReason: skippedOther[0]?.skipped || null,
     selfRefs: rep.selfRefs.length,
@@ -1094,7 +1098,7 @@ export function summaryText(sm) {
   }
   const not = [];
   if (cp.noNewer) not.push(`чи немає новіших редакцій актів, які взято зі збереженої копії: ${cp.noNewer}`);
-  if (sm.skippedTime) not.push(`актів у цьому виклику: ${sm.skippedTime} — викличте check_references ще раз з тим самим текстом`);
+  if (sm.skippedTime) not.push(sm.outage ? `актів: ${sm.skippedTime} — ${DOWN_ADVICE}` : `актів у цьому виклику: ${sm.skippedTime} — викличте check_references ще раз з тим самим текстом`);
   if (sm.skippedOther) not.push(`актів: ${sm.skippedOther} — ${sm.skippedReason}`);
   if (a.unchecked) not.push(`згадок, які не вдалося перевірити: ${a.unchecked}`);
   if (a.indexOnly) not.push(`статус і назву без картки акта (лише за переліком документів): згадок ${a.indexOnly}`);
@@ -1155,14 +1159,17 @@ export function reportText(v) {
   }
   if (v.skipped.length) {
     const time = v.skipped.filter((s) => s.reason === 'time');
-    const other = v.skipped.filter((s) => s.reason !== 'time');
+    const down = v.skipped.filter((s) => s.reason === 'outage');
+    const other = v.skipped.filter((s) => !time.includes(s) && !down.includes(s));
+    const FROM_INDEX = 'Статус і назва цих актів у таблиці — з переліку документів, елементи й цитати не перевірено.';
     if (time.length) {
       out.push(
         '',
         `Не перевірено в цьому виклику (щоб не перевищити час відповіді; портал віддає не більше одного документа на кілька секунд): ${time.map((s) => s.nreg).join(', ')}.`,
-        'Викличте check_references ще раз з тим самим текстом — уже перевірене береться з кешу, і перевірка продовжиться. Статус і назва цих актів у таблиці — з переліку документів, елементи й цитати не перевірено.',
+        `Викличте check_references ще раз з тим самим текстом — уже перевірене береться з кешу, і перевірка продовжиться. ${FROM_INDEX}`,
       );
     }
+    if (down.length) out.push('', `Не перевірено: ${down.map((s) => s.nreg).join(', ')} — ${DOWN_ADVICE}. ${FROM_INDEX}`);
     if (other.length) out.push('', `Не перевірено: ${other.map((s) => s.nreg).join(', ')} — ${other[0].reason}`);
   }
   out.push('', `Знайдено автоматично: реквізити звірено з переліком документів бази${v.indexDate ? ` (станом на ${fmtDate(v.indexDate.replace(/-/g, ''))})` : ''}, статус і назва — з картки акта, елементи — з тексту редакції. Згадки без реквізитів і непрямі посилання («зазначений Закон») перевірте вручну.`);
