@@ -596,8 +596,10 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     for (const e of prev) {
       const key = `${a.nreg}@${e.date}`;
       if (!oldTexts.has(key)) {
+        const over = (fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs;
+        if (over) copies.late();
         const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date, copies.downTexts); // за копією запиту не буде: є текст у кеші або відмова
-        if (!cached && (stopReason || copies.rescued.has(a.nreg) || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
+        if (!cached && (stopReason || copies.rescued.has(a.nreg) || over)) {
           q.result.oldSkipped = true;
           break;
         }

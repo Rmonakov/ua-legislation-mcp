@@ -58,7 +58,8 @@ export class Copies {
     this._streak = 0;
     this._last = null;
     this.outage = null; // збій, яким закінчився останній запит цього виклику — байдуже, картки чи тексту; портал щось відповів — null
-    this._over = false; // час вийшов, поки портал не відповідав на запит тексту: далі — лише збережене (late)
+    this._late = false; // час вийшов, а портал не відповідає (late)
+    this._over = false; // те саме, коли не відповів він саме на запит тексту: далі — лише збережене
     this.rescued = new Set(); // акти (nreg), на які часу вже не було, — узято зі збереженого; нових запитів через них не робимо
     this._fails = 0; // збої поспіль: мовчання, 504 і 500–503 після повтору важать за два
   }
@@ -77,11 +78,11 @@ export class Copies {
   }
 
   /**
-   * Те саме для збереженого тексту, який відтоді міг змінитися: оновити його нема як, лише поки портал не відповідає (silent). Після збою на картці
-   * down тримається, доки портал не віддасть іншої картки, а тексти він міг уже віддавати — тоді свіжий просимо.
+   * Те саме для збереженого тексту, який відтоді міг змінитися: свіжий просимо один раз, коли до нього звернулися (#254), тож без запиту беремо його,
+   * лише коли часу вже немає, а портал усе ще не відповідає (silent): після збою на картці він міг уже віддавати тексти.
    */
   get downTexts() {
-    return this.silent ? this.down : null;
+    return this._late && this.silent ? this._last : null;
   }
 
   /** Помилка, через яку картку цього акта беремо з копії без запиту; null — портал треба питати. */
@@ -97,7 +98,7 @@ export class Copies {
   /** Чим закінчився запит до порталу: err — помилка, без неї — дані отримано. */
   heard(err = null) {
     this.outage = isOutage(err) ? err : null;
-    if (!this.outage) this._over = false;
+    if (!this.outage) this._late = this._over = false;
     this._fails = this.outage ? this._fails + (err.kind === 'network' || err.status === 504 || err.retried ? 2 : 1) : 0;
     if (err) this.refuse(err);
   }
@@ -137,7 +138,9 @@ export class Copies {
   late() {
     if (this._streak) this._streak = 2;
     else if (this.silent) this._over = true;
-    if (this.silent) this._last = this.outage;
+    if (!this.silent) return;
+    this._late = true;
+    this._last = this.outage;
   }
 
   /**

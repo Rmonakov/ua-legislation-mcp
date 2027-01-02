@@ -303,6 +303,21 @@ test('портал не віддав однієї картки, а далі зн
   }
 });
 
+test('портал не віддав картки, а час іще є — свіжого тексту іншого акта просимо один раз, як і раніше (#254); немає часу — беремо збережений', async () => {
+  for (const tool of ['check_amendments', 'check_project']) {
+    for (const [budgetMs, asked] of [[40000, true], [5000, false]]) {
+      fake.state.down = 0;
+      const w = await world({ saved: [other(RENEWED)], fresh: [other(RENEWED)], budgetMs });
+      fake.state.down = 504;
+      const r = await TOOLS[tool]({ ...w, text: changesTo([21, RENEWED]) });
+      noRetryNow(r);
+      assert.match(r.text, /За збереженим раніше текстом перевірено актів: 1 з 2/u);
+      const texts = paths().filter((p) => p.startsWith(`/laws/show/${other(RENEWED)}/`));
+      assert.equal(texts.length, asked ? 1 : 0, `${tool}, межа ${budgetMs}: ${paths().join(' ')}`);
+    }
+  }
+});
+
 test('одна швидка помилка 500 на картці, коли часу вже немає: давнього тексту іншого акта не беремо, порада «повторіть» лишається', async () => {
   for (const tool of ['check_amendments', 'check_project']) {
     const w = await world({ saved: [other(RENEWED)], fresh: [other(RENEWED)], budgetMs: 5000 });
