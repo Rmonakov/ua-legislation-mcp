@@ -6,7 +6,7 @@ import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, st
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { KIND_LABEL, MAX_REFS, findReferences, stems } from './references.js';
-import { Copies, DOWN_ADVICE, DOWN_WHY, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText, withLate } from './saved-copy.js';
+import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, downAdvice, downWhy, editionsLine, fromCopy, fullCopies, staleMark, takeText, withLate } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { descendantsOfType, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle, rangeRefs, unreadRow } from './structure.js';
 
@@ -480,7 +480,8 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   const need = (a) => (client.peekCard(a.nreg) ? 0 : 1) + (a.needsText ? 1 : 0);
   // Бюджет перевіряється з урахуванням того, скільки ще чекати порталу: акт, що не встигне, — у наступний виклик
   // (перший акт виклику — завжди, щоб повторні виклики просувалися навіть при довгій черзі).
-  const overBudget = (a) => now() - started + (client.estimateWaitMs?.(need(a)) ?? 0) > budgetMs;
+  // Портал промовчав 20 секунд — нових запитів у цьому виклику вже не робимо: як і раніше, після тайм-ауту.
+  const overBudget = (a) => Boolean(copies.slow) || now() - started + (client.estimateWaitMs?.(need(a)) ?? 0) > budgetMs;
   // Повтор після помилки порталу (500, 502–504) — теж лише в межах бюджету; не вміщається — «не вдалося перевірити».
   const mayRetry = retryInBudget({ client, started, budgetMs, now });
   for (const { a, cached: inCache, late } of withLate(order, acts.values(), copies)) {
@@ -494,7 +495,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     }
     if (!cached) fetched++;
     try {
-      const card = await client.getCard(a.nreg, { mayRetry: mayRetry(a.needsText ? 1 : 0), copies });
+      const card = await client.getCard(a.nreg, { mayRetry: mayRetry(a.needsText ? 1 : 0), copies, edition: a.needsText ? editionOf : null });
       const s = summarizeCard(card);
       a.summary = s;
       a.edition = date ? editionAt(s.editions, date) : s.currentEdition;
@@ -596,7 +597,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     for (const e of prev) {
       const key = `${a.nreg}@${e.date}`;
       if (!oldTexts.has(key)) {
-        const over = (fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs;
+        const over = Boolean(copies.slow) || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs);
         if (over) copies.late();
         const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date, copies.downTexts); // за копією запиту не буде: є текст у кеші або відмова
         if (!cached && (stopReason || copies.rescued.has(a.nreg) || over)) {
@@ -655,7 +656,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   let names = mayOverrun === null && !stopReason ? NAME_REQUESTS : 0;
   for (const a of toName) {
     if (!client.hasText(a.nreg, a.edition)) {
-      if (a.summary.copy || !names || now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs) continue;
+      if (a.summary.copy || !names || copies.slow || now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs) continue;
       names--;
     }
     try {
@@ -679,7 +680,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     euActs: found.euActs,
     indexDate: index.loadedFrom || null,
     coverage: coverageOf(text),
-    outage: copies.silent, // портал не відповідає: решту варто перевірити пізніше, а не зараз
+    outage: copies.state, // портал не відповідає: решту варто перевірити пізніше, а не зараз
   };
 }
 
@@ -822,10 +823,10 @@ function quoteView(q, outage) {
       notes.push(actOnly ? 'в акті такого тексту немає' : `${inEl} такого ${r.short ? 'виразу' : 'тексту'} немає`);
       break;
     default:
-      notes.push(`не перевірено — ${outage && r.reason === LATE_QUOTE ? DOWN_WHY : r.reason}`);
+      notes.push(`не перевірено — ${outage && r.reason === LATE_QUOTE ? downWhy(outage) : r.reason}`);
   }
   if (['diff', 'absent', 'not_checked'].includes(r.status)) {
-    if (r.oldSkipped) notes.push(outage ? `попередніх редакцій не перевірено: ${DOWN_ADVICE}` : RETRY_OLD);
+    if (r.oldSkipped) notes.push(outage ? `попередніх редакцій не перевірено: ${downAdvice(outage)}` : RETRY_OLD);
     else if (r.oldError) notes.push(`попередню редакцію отримати не вдалося: ${r.oldError.replace(/\.$/, '')}`);
     else if (r.oldStale) notes.push(`попередню редакцію звірено${staleMark(r.oldStale)}`);
   }
@@ -911,7 +912,7 @@ export function reportView(rep) {
     // Готова довідка — і для програм, що бачать лише дані; першою, щоб не загубилася, коли даних багато.
     summaryText: summaryText(summary),
     date: rep.date,
-    ...(rep.outage && { outage: true }),
+    ...(rep.outage && { outage: rep.outage }),
     mentions: items.length + unresolved.length,
     acts: rep.acts.size,
     checkedActs: [...rep.acts.values()].filter((a) => a.summary).length,
@@ -1026,7 +1027,7 @@ function summaryOf(rep, items, unresolved) {
     unresolvedLines: lines(unresolved.map((u) => u.line)),
     eu: (rep.euActs || []).length,
     skippedTime,
-    ...(rep.outage && { outage: true }),
+    ...(rep.outage && { outage: rep.outage }),
     skippedOther: skippedOther.length,
     skippedReason: skippedOther[0]?.skipped || null,
     selfRefs: rep.selfRefs.length,
@@ -1100,7 +1101,7 @@ export function summaryText(sm) {
   }
   const not = [];
   if (cp.noNewer) not.push(`чи немає новіших редакцій актів, які взято зі збереженої копії: ${cp.noNewer}`);
-  if (sm.skippedTime) not.push(sm.outage ? `актів: ${sm.skippedTime} — ${DOWN_ADVICE}` : `актів у цьому виклику: ${sm.skippedTime} — викличте check_references ще раз з тим самим текстом`);
+  if (sm.skippedTime) not.push(sm.outage ? `актів: ${sm.skippedTime} — ${downAdvice(sm.outage)}` : `актів у цьому виклику: ${sm.skippedTime} — викличте check_references ще раз з тим самим текстом`);
   if (sm.skippedOther) not.push(`актів: ${sm.skippedOther} — ${sm.skippedReason}`);
   if (a.unchecked) not.push(`згадок, які не вдалося перевірити: ${a.unchecked}`);
   if (a.indexOnly) not.push(`статус і назву без картки акта (лише за переліком документів): згадок ${a.indexOnly}`);
@@ -1171,7 +1172,7 @@ export function reportText(v) {
         `Викличте check_references ще раз з тим самим текстом — уже перевірене береться з кешу, і перевірка продовжиться. ${FROM_INDEX}`,
       );
     }
-    if (down.length) out.push('', `Не перевірено: ${down.map((s) => s.nreg).join(', ')} — ${DOWN_ADVICE}. ${FROM_INDEX}`);
+    if (down.length) out.push('', `Не перевірено: ${down.map((s) => s.nreg).join(', ')} — ${downAdvice(v.outage)}. ${FROM_INDEX}`);
     if (other.length) out.push('', `Не перевірено: ${other.map((s) => s.nreg).join(', ')} — ${other[0].reason}`);
   }
   out.push('', `Знайдено автоматично: реквізити звірено з переліком документів бази${v.indexDate ? ` (станом на ${fmtDate(v.indexDate.replace(/-/g, ''))})` : ''}, статус і назва — з картки акта, елементи — з тексту редакції. Згадки без реквізитів і непрямі посилання («зазначений Закон») перевірте вручну.`);

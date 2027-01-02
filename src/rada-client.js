@@ -2,14 +2,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { USER_AGENT } from './config.js';
+import { SILENCE_MS, USER_AGENT } from './config.js';
 import { httpGet } from './http.js';
 import { decodeCp1251, decodeText } from './cp1251.js';
 import { encodeNregPath, fmtDate, isUndeterminedDate, safeName, statusLabel, todayYmd } from './format.js';
 import { parseVidnosh } from './links.js';
 import { PORTAL_LOG_FILE, PORTAL_PAUSE_FILE, PortalLog, PortalPause, nextText, refusalMessage } from './portal-pause.js';
 import { currentKey, currentPortalErrors, currentPreload, runInBackground } from './request-context.js';
-import { NO_COPY, conflictMessage, copyAllowed, copyConflict, dayOf, downReason, firstSentence, isOutage, lostForce, outdatedMessage, refusalOf, uncheckedMessage } from './saved-copy.js';
+import { NO_COPY, SLOW, conflictMessage, copyAllowed, copyConflict, dayOf, downReason, firstSentence, isOutage, lostForce, outdatedMessage, refusalOf, uncheckedMessage } from './saved-copy.js';
 import { BUSY_CODES, SharedFile, removeStalePaceTmp, writeFileAtomic } from './shared-file.js';
 
 export class RadaError extends Error {
@@ -20,6 +20,8 @@ export class RadaError extends Error {
     this.status = status;
     /** Чи сервер уже повторив запит після помилки порталу (і повтор теж не вдався). */
     this.retried = false;
+    /** Портал відповів, але замість тексту — порожньо або чужа адреса (_loadText): акт є, лише тексту не віддано. */
+    this.noText = false;
     /** Якого акта стосувався запит: { nreg, edition, … } (див. withDoc) — для офіційного посилання в поясненні людині. */
     this.doc = null;
     /** Портал не відповідає або відмовив, а збережена копія застаріла: що саме новіше (див. copyConflict у saved-copy.js). */
@@ -33,6 +35,8 @@ export class RadaError extends Error {
     this.pause = null;
     /** Запиту не надіслано: ще діє пауза після попередньої відмови 429. */
     this.held = false;
+    /** Запит пішов, а портал мовчить понад SILENCE_MS: відповіді ще немає, але й помилки теж — запит триває (див. _wait). */
+    this.slow = false;
     /**
      * Збережений текст редакції застарів за карткою, а свіжого не отримано: { stop, lost } — відмова порталу, після якої решти не просять (див.
      * stopOf), і чи причина — збій або відмова (copyAllowed).
@@ -99,6 +103,9 @@ const portalKind = (pathname) => (pathname.startsWith('/laws/card/') ? 'card' : 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/** Файл тексту, більший за стільки байтів, порожнім не буває: щоб це знати, його не відкриваємо (_hasFile). */
+const TEXT_SURE = 1024;
+
 /** Стільки після останнього чужого запиту збирання запасу (src/preload.js) мовчить: людина, найімовірніше, ще працює, і наступний запит — за нею. */
 const QUIET_MS = 30_000;
 /** Збиранню запасу зараз просити не час: запиту не надіслано або сервер сам його обірвав (cancelled) — портал ні в чому не відмовляв. */
@@ -107,6 +114,13 @@ const preloadHeld = (gate, { cancelled = false } = {}) => {
   gate.cancelled ||= cancelled;
   return Object.assign(new RadaError('preload', 'Запас текстів: зараз портал не питаємо.'), { held: true });
 };
+
+/** Запит, якого вже ніхто не чекає (людина пішла зі збереженою копією), не надсилаємо або обриваємо — див. _wanted і close. */
+const unasked = () => Object.assign(new RadaError('unasked', 'На відповідь порталу вже ніхто не чекає.'), { held: true });
+/** Ця помилка — не про акт, а про того, хто почав спільний запит: хто до нього приєднався, просить від себе. */
+const notMine = (err) => err?.kind === 'key_quota' || err?.kind === 'unasked';
+/** Кожному, хто чекав на спільний запит, — своя помилка: далі в неї дописують акт і редакцію (withDoc). */
+const ownError = (err) => (err instanceof RadaError ? Object.assign(new RadaError(err.kind, err.message, err.status), err) : err);
 
 /**
  * Замок pace.lock тримають кілька мілісекунд (прочитати й записати pace.json).
@@ -233,7 +247,12 @@ export class RadaClient {
     this._savedFeedMemo = null;
     // Свіжого тексту майбутньої редакції не отримано: файл тексту (404 тощо) або '' (портал не віддає текстів узагалі) → { at, reason }.
     this._refreshFailed = new Map();
-    this._refreshing = new Map(); // файл тексту → запит, який уже триває
+    // Запити, які вже тривають або стоять у черзі (_ask): що просять → { answer, asked, waiting, sent, lanes, item }.
+    this._jobs = new Map();
+    this._flight = null; // запит людини, на який портал ще не відповів: { job, abort, silent, timer } (_watch)
+    this._waiting = new Set(); // хто чекає на портал і має що показати зі збереженого, щойно він замовкне (_wait)
+    this._failing = false; // останній запит закінчився збоєм або відмовою
+    this._closing = false; // сервер закривають (close)
     this._stateFile = path.join(this.dir, 'portal-state.json');
     this._state = {};
     // Чи відповідав портал на запит картки або тексту: { kind, ok, code } — для зведення збоїв (UsageLog.note). Ставить bin/cli.js.
@@ -281,6 +300,108 @@ export class RadaClient {
     } catch {
       /* тека недоступна — стан лише в пам'яті */
     }
+  }
+
+  // ---------- портал мовчить: збережене — людині, а запит доходить у фоні (задача 303) ----------
+
+  /**
+   * Запит людини щойно пішов на портал: від цієї миті рахуємо мовчання — час у черзі сюди не входить. Картка й текст мають надійти цілком; переліки й
+   * довідники (kind null) бувають великі, тож для них мовчання — SILENCE_MS без жодного байта.
+   */
+  _watch(kind, job, abort) {
+    const flight = { job, abort, silent: false, timer: null };
+    const start = () => {
+      clearTimeout(flight.timer);
+      flight.silent = false;
+      flight.timer = setTimeout(() => {
+        flight.silent = true;
+        for (const look of [...this._waiting]) look();
+      }, SILENCE_MS);
+    };
+    flight.heard = () => {
+      if (!kind && this._flight === flight) start();
+    };
+    flight.end = () => {
+      clearTimeout(flight.timer);
+      this._flight = null;
+    };
+    if (job) job.sent = true;
+    this._flight = flight;
+    start();
+    return flight;
+  }
+
+  /**
+   * Спільний запит за карткою, текстом чи довідником: хто просить те саме (key), поки він триває, чекає на нього ж, а не робить нового. Запит іншої людини
+   * ще не пішов — він стає й у чергу того, хто приєднався (_join): чия надійде раніше, з тієї й піде, тож за всіма чужими актами ніхто не чекає. run(opts) —
+   * уся робота разом із записом у кеш: вона доходить кінця, навіть якщо людина вже пішла зі збереженим. mayRetry — чи дозволяє повтор хоч хтось із тих, хто просив.
+   * saved(err) — що показати, коли портал мовчить понад SILENCE_MS (байдуже, на цей запит чи на той, що попереду в черзі); нічого показати — null або
+   * помилка: тоді чекаємо далі, до межі запиту. Повертає { got } — результат run або { copy, err } — збережене й причину.
+   */
+  async _ask(key, run, { mayRetry = () => true, saved = null } = {}) {
+    if (currentPreload()) return { got: await run({ mayRetry }) }; // людина, якій потрібне те саме, на збирання не чекає: її запит — попереду
+    for (;;) {
+      let job = this._jobs.get(key);
+      const own = !job;
+      if (own) this._jobs.set(key, (job = { answer: null, asked: [], waiting: 0, sent: false, lanes: new Set(), item: null }));
+      this._join(job, currentKey() ?? '');
+      job.asked.push(mayRetry);
+      job.waiting++;
+      if (own) {
+        job.answer = run({ job, mayRetry: () => job.asked.some((may) => may()) }).finally(() => this._jobs.delete(key));
+        job.answer.catch((err) => this.log(`${key}: ${err.message}`)); // людини вже може не бути, а помилка без обробника зупинила б сервер
+      }
+      try {
+        const end = await this._wait(job, saved);
+        if (own || !notMine(end.got?.stop)) return end;
+      } catch (err) {
+        if (own || !notMine(err)) throw ownError(err);
+      }
+    }
+  }
+
+  /** Чекає на відповідь порталу або, щойно він замовкне, віддає збережене (див. _ask). Сам запит від цього не змінюється. */
+  _wait(job, saved) {
+    return new Promise((resolve, reject) => {
+      const leave = (done, value) => {
+        if (!this._waiting.delete(look)) return;
+        job.waiting--;
+        this._dropUnasked();
+        done(value);
+      };
+      const look = () => {
+        if (!saved || !this._flight?.silent) return;
+        const err = Object.assign(new RadaError('network', `${SLOW}.`), { slow: true });
+        let copy = null;
+        try {
+          copy = saved(err);
+        } catch (e) {
+          if (!(e instanceof RadaError)) this.log(`saved copy: ${e.message}`); // RadaError — копії показати не можна: чекаємо на портал
+        }
+        if (copy) leave(resolve, { copy, err });
+      };
+      this._waiting.add(look);
+      job.answer.then((got) => leave(resolve, { got }), (err) => leave(reject, err));
+      look();
+    });
+  }
+
+  /**
+   * Чи надсилати запит, коли надійшла його черга. Розпочатий (і його єдиний повтор) іде далі завжди. Людина пішла зі збереженим ще до надсилання — лише якщо
+   * портал тим часом відповів: поки він не працює, покинуті запити по дві хвилини тримали б тих, кому показати нічого.
+   */
+  _wanted(job) {
+    return job.waiting > 0 || (!this._closing && (job.sent || !this._failing));
+  }
+
+  /** Сервер закривають: запит, на який уже ніхто не чекає, не має тримати процес. Ті, на які чекають, доходять, як завжди. */
+  close() {
+    this._closing = true;
+    this._dropUnasked();
+  }
+
+  _dropUnasked() {
+    if (this._closing && this._flight?.job?.waiting === 0) this._flight.abort.abort();
   }
 
   // ---------- черга, паузи, ліміти ----------
@@ -362,9 +483,7 @@ export class RadaClient {
 
   /** Скільки запитів чекає в черзі до порталу (для /health). */
   queueLength() {
-    let n = 0;
-    for (const q of this._lanes.values()) n += q.length;
-    return n;
+    return new Set([...this._lanes.values()].flat()).size; // спільний запит стоїть у кількох підчергах, а піде один раз
   }
 
   /** Чи вільна черга для збирання запасу: чужого запиту немає ні в черзі, ні в дорозі, і людина не просила щойно. */
@@ -398,17 +517,28 @@ export class RadaClient {
    * Ставить запит у чергу: одночасно виконується лише один. Підчерга — на кожен ключ (lane), наступний запит
    * береться по колу між ключами, тож довга перевірка однієї людини затримує іншу на один-два запити,
    * а не на всю перевірку. Для одного ключа порядок — як був (першим прийшов — першим пішов).
+   * job — спільний запит (_ask): він стоїть у підчергах усіх, хто його просив, а виконується один раз.
    */
-  _enqueue(fn, lane = '') {
+  _enqueue(fn, lane = '', job = null) {
     return new Promise((resolve, reject) => {
-      let q = this._lanes.get(lane);
-      if (!q) {
-        q = [];
-        this._lanes.set(lane, q);
-      }
-      q.push({ fn, resolve, reject });
+      const item = { fn, resolve, reject, taken: false };
+      if (job) job.item = item;
+      for (const name of new Set([lane, ...(job?.lanes ?? [])])) this._line(name, item);
       this._pump();
     });
+  }
+
+  _line(lane, item) {
+    const q = this._lanes.get(lane);
+    if (q) q.push(item);
+    else this._lanes.set(lane, [item]);
+  }
+
+  /** До спільного запиту долучився ще хтось: якщо запит досі в черзі, він стає і в його підчергу. */
+  _join(job, lane) {
+    if (job.lanes.has(lane)) return;
+    job.lanes.add(lane);
+    if (job.item && !job.item.taken) this._line(lane, job.item);
   }
 
   async _pump() {
@@ -420,9 +550,15 @@ export class RadaClient {
         if (first.done) break;
         const [lane, q] = first.value;
         const job = q.shift();
+        job.taken = true;
         // Підчерга йде в кінець кола (або зникає, якщо порожня).
         this._lanes.delete(lane);
         if (q.length) this._lanes.set(lane, q);
+        for (const [name, others] of this._lanes) {
+          const rest = others.filter((item) => !item.taken); // спільний запит стояв і в чужих підчергах
+          if (!rest.length) this._lanes.delete(name);
+          else if (rest.length < others.length) this._lanes.set(name, rest);
+        }
         try {
           job.resolve(await job.fn());
         } catch (err) {
@@ -496,7 +632,7 @@ export class RadaClient {
    * міг почати свій запит). Якщо минула — записуємо свій час і лише тоді йдемо на портал:
    * не записалося — пробуємо ще, а потім пишемо в запасний файл (SharedFile), який читають усі копії.
    * Замок тримаємо лише на одну спробу: довше за PACE_LOCK_STALE_MS його вважали б покинутим.
-   * go — чи запит ще потрібен (збирання запасу): ні — повертаємо false, і черга одразу береться за наступний.
+   * go — чи запит ще потрібен (збирання запасу; людина пішла зі збереженим): ні — повертаємо false, і черга одразу береться за наступний.
    */
   async _waitTurn(go = null) {
     let unknownSince = null;
@@ -567,9 +703,9 @@ export class RadaClient {
 
   /**
    * Один запит до порталу. Додаткові заголовки (умовні If-None-Match / If-Modified-Since)
-   * дозволені, але User-Agent завжди рівно «OpenData». kind — що просили спочатку (після перенаправлення адреса вже інша).
+   * дозволені, але User-Agent завжди рівно «OpenData». kind — що просили спочатку (після перенаправлення адреса вже інша). job — див. _ask.
    */
-  async _fetch(pathname, { followRedirects = true, headers = {}, kind = portalKind(pathname) } = {}) {
+  async _fetch(pathname, { followRedirects = true, headers = {}, kind = portalKind(pathname), job = null } = {}) {
     // Ключ і лічильник відмов беремо тут, у контексті запиту: функцію з черги виконує той, хто саме обслуговує чергу.
     const key = currentKey();
     const portalErrors = currentPortalErrors();
@@ -577,9 +713,11 @@ export class RadaClient {
     const preload = currentPreload();
     if (preload && !(this.idleForPreload() && preload.may(kind))) throw preloadHeld(preload);
     if (!preload) this._othersAt = Date.now();
+    const go = preload ? () => !this._lanes.size && preload.may(kind) : job && (() => this._wanted(job));
     const answer = this._enqueue(async () => {
+      if (job && !go()) throw unasked();
       await this._checkLimits(key, kind);
-      if ((await this._waitTurn(preload && (() => !this._lanes.size && preload.may(kind)))) === false) throw preloadHeld(preload);
+      if ((await this._waitTurn(go)) === false) throw preload ? preloadHeld(preload) : unasked();
       // Поки ми чекали, інші процеси могли вичерпати спільний добовий ліміт або дістати від порталу 429.
       await this._checkLimits(key, kind);
       if (preload && !preload.start(kind)) throw preloadHeld(preload);
@@ -587,21 +725,26 @@ export class RadaClient {
 
       const url = this.cfg.baseUrl + pathname;
       this.log(`GET ${url}`);
-      if (preload) this._preloading = { started: this._lastStart, abort: new AbortController(), timer: null };
-      const signal = this._preloading?.abort.signal;
+      const abort = new AbortController();
+      const sentAt = Date.now();
+      const took = () => Math.max(0, Date.now() - sentAt);
+      if (preload) this._preloading = { started: this._lastStart, abort, timer: null };
       if (this._lanes.size) this._hurryPreload(); // людина прийшла саме цієї миті
+      const flight = preload ? null : this._watch(kind, job, abort);
       let res;
       try {
-        res = await httpGet(url, { headers: { ...headers, 'User-Agent': USER_AGENT }, timeoutMs: this.cfg.timeoutMs, signal });
+        res = await httpGet(url, { headers: { ...headers, 'User-Agent': USER_AGENT }, timeoutMs: this.cfg.timeoutMs, signal: abort.signal, onData: flight?.heard });
       } catch (err) {
-        if (signal?.aborted) {
+        if (abort.signal.aborted) {
           this._addUsage(1, err.received);
-          this.portalLog.add({ kind, code: 'cancelled', bytes: err.received, preload: true });
+          this.portalLog.add({ kind, code: 'cancelled', bytes: err.received, ms: took(), preload: Boolean(preload) });
+          if (!preload) throw unasked();
           preload.got(kind, null, err.received);
           throw preloadHeld(preload, { cancelled: true });
         }
+        this._failing = true;
         this._addUsage(1);
-        this.portalLog.add({ kind, preload: Boolean(preload) });
+        this.portalLog.add({ kind, ms: took(), preload: Boolean(preload) });
         this.onTrouble?.({ code: null, preload: Boolean(preload) });
         this._notePortal(kind, `немає відповіді: ${err.code || err.message}`, 'none');
         throw new RadaError(
@@ -610,6 +753,7 @@ export class RadaClient {
             'Сервер Ради може не приймати з\'єднань з-за кордону: запускайте цей MCP-сервер на комп\'ютері або сервері з українською IP-адресою.',
         );
       } finally {
+        flight?.end();
         if (preload) {
           clearTimeout(this._preloading.timer);
           this._preloading = null;
@@ -617,9 +761,10 @@ export class RadaClient {
       }
       const bytes = res.wireBytes || res.body.length;
       this._addUsage(1, bytes);
-      this.portalLog.add({ kind, code: res.status, bytes, headers: res.headers, preload: Boolean(preload) });
+      this.portalLog.add({ kind, code: res.status, bytes, ms: took(), headers: res.headers, preload: Boolean(preload) });
       preload?.got(kind, res.status, bytes);
-      if (res.status === 429 || res.status === 403 || res.status >= 500) this.onTrouble?.({ code: res.status, preload: Boolean(preload) });
+      this._failing = res.status === 429 || res.status === 403 || res.status >= 500;
+      if (this._failing) this.onTrouble?.({ code: res.status, preload: Boolean(preload) });
       // Для журналу звернень — лише код. 404 тут не рахуємо: здебільшого це «такого документа немає», а не відмова (виняток — textError).
       if (res.status >= 400 && res.status !== 404) countPortalError(portalErrors, res.status);
       if (res.status >= 400 && res.status !== 404) this._notePortal(kind, `HTTP ${res.status}`, res.status >= 500 || res.status === 403 ? res.status : null);
@@ -648,7 +793,7 @@ export class RadaClient {
       if (res.status === 404) throw new RadaError('not_found', 'Не знайдено (404).', 404);
       if (res.status >= 400) throw new RadaError('http', `Портал повернув помилку HTTP ${res.status}.`, res.status);
       return res;
-    }, key ?? '');
+    }, key ?? '', job);
     if (preload) return answer;
     this._hurryPreload();
     return answer.finally(() => (this._othersAt = Date.now()));
@@ -719,9 +864,9 @@ export class RadaClient {
    * Файл із кешем і умовним запитом. Поки кеш свіжий (ttlMs) — портал не запитуємо.
    * Коли застарів — запитуємо з If-None-Match / If-Modified-Since (ETag і Last-Modified
    * зберігаються поруч у *.meta.json); на 304 «не змінилося» беремо кеш і подовжуємо його строк.
-   * Так великі файли (doc.txt ~52 МБ, довідники, r.tsv) не завантажуються повторно без потреби.
+   * Так великі файли (doc.txt ~52 МБ, довідники, r.tsv) не завантажуються повторно без потреби. opts — див. _get.
    */
-  async _getConditional(pathname, file, ttlMs) {
+  async _getConditional(pathname, file, ttlMs, opts = {}) {
     const metaFile = `${file}.meta.json`;
     let cached = null;
     let ageMs = Infinity;
@@ -740,7 +885,7 @@ export class RadaClient {
     const headers = {};
     if (cached && meta.etag) headers['If-None-Match'] = meta.etag;
     if (cached && meta.lastModified) headers['If-Modified-Since'] = meta.lastModified;
-    const res = await this._get(pathname, { headers });
+    const res = await this._get(pathname, { ...opts, headers });
     if (res.status === 304) {
       if (!cached) throw new RadaError('http', 'Портал відповів 304 без збереженої копії.', 304);
       try {
@@ -819,6 +964,19 @@ export class RadaClient {
   }
 
   /**
+   * Збережена картка, поки портал мовчить, — те саме, що _savedCard, але чекати ще можна, тож беремо її, лише коли збереженого вистачить на всю відповідь.
+   * edition(card) — редакція, текст якої теж потрібен (null — досить картки, '' — у копії такої редакції немає): її тексту на сервері немає або картка
+   * показує, що його змінено, — null.
+   */
+  _cardWhileSilent(nreg, err, copies, edition) {
+    const card = this._savedCard(nreg, err, copies);
+    const ed = edition?.(card) ?? null;
+    if (ed === null) return card;
+    const file = this._textFile(nreg, ed);
+    return ed && this._hasFile(file) && !this._textAge(file, ed, () => (card.savedCopy.listed ? null : card))?.changed ? card : null;
+  }
+
+  /**
    * Картки акта на сервері немає зовсім, а текст є (задача 266): замість картки — запис переліку документів, лише для copies.listed. Перелік має бути не
    * старший за cfg.indexMaxAgeMs і називати чинною саме ту редакцію, текст якої збережено; стрічка оновлень не каже іншого, а новішого тексту, що вже
    * набрав чинності, у кеші немає. Інакше null — відмова: чи текст ще чинний, не доведено (правило 8). Інших редакцій — ні минулих, ні майбутніх — з
@@ -832,7 +990,7 @@ export class RadaClient {
     const asOf = index ? new Date(index.asOf).getTime() : NaN;
     if (!/^\d{8}$/.test(edition) || edition > today || !(Date.now() - asOf <= this.cfg.indexMaxAgeMs)) return null;
     const saved = this._savedEditions(nreg);
-    if (!saved.includes(edition) || saved.some((ed) => ed > edition && ed <= today)) return null;
+    if (!this._hasFile(this._textFile(nreg, edition)) || saved.some((ed) => ed > edition && ed <= today)) return null;
     const [org] = doc.organs;
     const card = { nreg: doc.nreg, nazva: doc.title, status: doc.status, poddat: edition, eds: [{ datred: edition }], types: doc.types.join('|'), org: org?.org, orgdat: org?.date, orgnum: org?.num };
     const feed = this._savedFeed();
@@ -840,7 +998,7 @@ export class RadaClient {
     return { ...card, savedCopy: { savedAt: null, listed: true, indexDate: asOf, feedDate: feed?.asOf ?? null, noIndex: false, ...refusalOf(err) } };
   }
 
-  /** Дати редакцій акта, тексти яких є в кеші, — новіші першими. */
+  /** Дати редакцій акта, файли текстів яких є в кеші, — новіші першими. Файл може бути й порожній (_hasFile): тексту немає, але редакція така була. */
   _savedEditions(nreg) {
     const head = `${safeName(nreg)}@`;
     try {
@@ -866,7 +1024,7 @@ export class RadaClient {
    */
   hasCurrentText(nreg, edition, editions = this._savedEditions(nreg)) {
     const today = todayYmd();
-    return editions.some((ed) => ed >= edition && ed <= today && !this._textAge(this._textFile(nreg, ed), ed, () => this.peekCard(nreg)));
+    return editions.some((ed) => ed >= edition && ed <= today && this._hasFile(this._textFile(nreg, ed)) && !this._textAge(this._textFile(nreg, ed), ed, () => this.peekCard(nreg)));
   }
 
   /** Обсяг тексту редакції за карткою, яка є в кеші (поле size); 0 — невідомо. */
@@ -883,7 +1041,7 @@ export class RadaClient {
   _outageError(err, nreg, edition, { message = null, conflict = null, noCopy = null, noIndex = false, ...extra } = {}) {
     const reason = err.reason ?? err.message;
     const e = new RadaError(err.kind, message ?? [reason, isOutage(err) && NO_COPY[noCopy]].filter(Boolean).join(' '), err.status);
-    return withDoc(Object.assign(e, { reason: message ?? reason, retried: err.retried, pause: err.pause, held: err.held, portal: err.portal ?? err, conflict, noCopy, noIndex }), nreg, edition, extra);
+    return withDoc(Object.assign(e, { reason: message ?? reason, retried: err.retried, pause: err.pause, held: err.held, slow: err.slow, portal: err.portal ?? err, conflict, noCopy, noIndex }), nreg, edition, extra);
   }
 
   /**
@@ -916,7 +1074,7 @@ export class RadaClient {
     const current = known.filter((x) => isPast(x.edition)).sort((a, b) => b.edition.localeCompare(a.edition))[0]; // сортування стале: за рівних дат — перелік
     if (!current) return null;
     const texts = this._savedEditions(nreg).filter((ed) => ed <= today);
-    if (!err.outdated && texts.some((ed) => (fresh ? ed === current.edition : ed >= current.edition))) return null;
+    if (!err.outdated && texts.some((ed) => (ed === current.edition ? this._hasFile(this._textFile(nreg, ed)) : !fresh && ed > current.edition))) return null;
     const exact = inCard.includes(current.edition);
     for (const edition of texts.filter((ed) => ed < current.edition)) {
       const mine = inCard.includes(edition);
@@ -924,8 +1082,8 @@ export class RadaClient {
       const old = this._textAge(file, edition, () => card);
       // Текст редакції, яка так і не набрала чинності (дату перенесли), лишається в кеші: беремо лише ту, що є в картці, або збережену вже чинною.
       if (old?.changed || (!mine && (exact || old))) continue;
-      const text = this._readCached(file, Infinity)?.toString('utf8');
-      if (text === undefined) continue;
+      const text = this._readText(file);
+      if (text === null) continue;
       return {
         nreg: card?.nreg ?? doc?.nreg ?? nreg,
         title: String(doc?.title ?? card?.nazva ?? rows[0]?.title ?? '').trim(),
@@ -947,8 +1105,12 @@ export class RadaClient {
    * copies (new Copies() із saved-copy.js, один на виклик інструмента) передає той, хто вміє показати позначку «збережена копія»: під час збою
    * порталу або після відмови (copyAllowed) замість помилки — картка з кешу будь-якого віку з полем savedCopy. Без copies — помилка, як завжди:
    * копія без позначки гірша за відмову. Після відмови в тому самому виклику портал більше не питаємо, навіть якщо пауза після 429 тим часом минула.
+   * Портал мовчить понад SILENCE_MS — копію віддаємо, не чекаючи кінця запиту (_ask). edition(card) — редакція, текст якої потрібен разом із карткою (null —
+   * досить картки): без нього копія картки людині нічого не дасть, тож тоді чекаємо, як завжди.
    */
-  async getCard(nreg, { fresh = false, mayRetry, copies = null } = {}) {
+  async getCard(nreg, { fresh = false, mayRetry, copies = null, edition = null } = {}) {
+    const kept = copies?.kept(nreg);
+    if (kept) return kept;
     const file = this._cachePath('cards', `${safeName(nreg)}.json`);
     if (!fresh) {
       const cached = this._readCached(file, this.cfg.cardTtlMs);
@@ -960,11 +1122,11 @@ export class RadaClient {
     const failed = copies?.failure(nreg); // у цьому ж виклику портал уже не відповів — ще раз не питаємо
     if (failed && (copies.refused || copies.has(nreg) || this._readCard(nreg) || (copies.listed && this._listedCard(nreg, failed)))) {
       copies.add(nreg, failed);
-      return this._savedCard(nreg, failed, copies);
+      return copies.keep(nreg, this._savedCard(nreg, failed, copies));
     }
-    let res;
+    let end;
     try {
-      res = await this._get(`/laws/card/${encodeNregPath(nreg)}.json`, { mayRetry });
+      end = await this._ask(file, (opts) => this._loadCard(nreg, file, opts), { mayRetry, saved: copies && ((err) => this._cardWhileSilent(nreg, err, copies, edition)) });
     } catch (err) {
       if (copies && copyAllowed(err)) {
         copies.add(nreg, err, { asked: true });
@@ -976,20 +1138,30 @@ export class RadaClient {
       }
       throw withDoc(err, nreg);
     }
+    if (end.copy) {
+      copies.add(nreg, end.err, { asked: true });
+      return copies.keep(nreg, end.copy);
+    }
+    if (end.got.bad) throw new RadaError(...end.got.bad);
+    copies?.answered();
+    return JSON.parse(end.got.json); // кожному, хто чекав на цей запит, — свій об'єкт
+  }
+
+  /** Картка з порталу — одразу в кеш: { json } або { bad } — портал відповів, але не карткою (вид і текст помилки). opts — див. _get. */
+  async _loadCard(nreg, file, opts) {
+    const res = await this._get(`/laws/card/${encodeNregPath(nreg)}.json`, opts);
     let card;
     try {
       card = JSON.parse(stripBom(res.body.toString('utf8')));
     } catch {
       this._notePortal('card', 'відповідь у неочікуваному форматі', 'format');
-      throw new RadaError('parse', `Портал повернув картку «${nreg}» у неочікуваному форматі.`);
+      return { bad: ['parse', `Портал повернув картку «${nreg}» у неочікуваному форматі.`] };
     }
-    if (!card || typeof card !== 'object' || !card.nreg) {
-      throw new RadaError('not_found', `Документ з кодом «${nreg}» не знайдено в базі.`);
-    }
+    if (!card || typeof card !== 'object' || !card.nreg) return { bad: ['not_found', `Документ з кодом «${nreg}» не знайдено в базі.`] };
     this._notePortal('card', '');
-    copies?.answered();
-    this._writeCached(file, JSON.stringify(card));
-    return card;
+    const json = JSON.stringify(card);
+    this._writeCached(file, json);
+    return { json };
   }
 
   /**
@@ -997,6 +1169,8 @@ export class RadaClient {
    * копія. savedCopy тут позначає лише, що це копія: з переліком і стрічкою її звіряє getCard. Інакше прострочена картка — null.
    */
   peekCard(nreg, copies = null) {
+    const kept = copies?.kept(nreg);
+    if (kept) return kept;
     const cached = this._readCached(this._cachePath('cards', `${safeName(nreg)}.json`), this.cfg.cardTtlMs);
     if (!cached) {
       const failed = copies?.failure(nreg);
@@ -1019,11 +1193,7 @@ export class RadaClient {
   hasText(nreg, edition, down = null) {
     if (!edition) return false;
     const file = this._textFile(nreg, edition);
-    try {
-      if (!fs.statSync(file).isFile()) return false;
-    } catch {
-      return false;
-    }
+    if (!this._hasFile(file)) return false;
     const old = this._textAge(file, edition, () => this.peekCard(nreg));
     return !old || Boolean(this._refreshHeld(file, down));
   }
@@ -1032,6 +1202,22 @@ export class RadaClient {
 
   _textFile(nreg, edition) {
     return this._cachePath('texts', `${safeName(nreg)}@${edition}.txt`);
+  }
+
+  /** Збережений текст або null. Порожній файл — не текст: його лишила давніша версія сервера, коли портал повернув порожню відповідь. */
+  _readText(file) {
+    const text = this._readCached(file, Infinity)?.toString('utf8');
+    return text?.trim() ? text : null;
+  }
+
+  /** Чи є що прочитати _readText. Відкриваємо лише малі файли: збирання запасу питає про тисячі текстів поспіль, а відкрити файл на Windows — кілька мілісекунд. */
+  _hasFile(file) {
+    try {
+      const st = fs.statSync(file);
+      return st.isFile() && (st.size > TEXT_SURE || this._readText(file) !== null);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1094,8 +1280,9 @@ export class RadaClient {
    */
   async getText(nreg, edition = null, { mayRetry, copies = null } = {}) {
     let card;
+    const inCopy = (c) => (edition && c.eds?.length && !c.eds.some((e) => String(e.datred) === edition) ? '' : edition || String(c.poddat || ''));
     try {
-      card = await this.getCard(nreg, { mayRetry, copies });
+      card = await this.getCard(nreg, { mayRetry, copies, edition: inCopy });
     } catch (err) {
       if (err instanceof RadaError && err.conflict) {
         if (edition) err.doc.asked = edition; // акт і новіша редакція в поясненні вже є; посилання — на ту, яку просили
@@ -1115,27 +1302,31 @@ export class RadaClient {
       }
     }
     const file = ed ? this._textFile(nreg, ed) : null;
-    const cached = file && this._readCached(file, Infinity);
+    const cached = file && this._readText(file);
     if (cached) {
-      const saved = { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
+      const saved = { text: cached, edition: ed, card, fromCache: true };
       const old = this._textAge(file, ed, () => (card.savedCopy?.listed ? null : card)); // у записі переліку історії редакції немає
       if (!old) return saved;
       const held = card.savedCopy ? { reason: downReason(card.savedCopy), lost: true } : this._refreshHeld(file, copies?.refused ?? copies?.downTexts);
       if (held) return { ...saved, stale: this._stale(nreg, ed, old, held) };
-      const { text, reason, stop, lost, error } = await this._sharedRefresh(file, nreg, ed, card, listed);
+      // Картка вже показує, що редакцію змінено, — старого тексту показати не можна, тож чекаємо на свіжий, скільки треба.
+      const end = await this._ask(`refresh:${file}`, (opts) => this._refreshText(file, nreg, ed, card, listed, opts), { mayRetry: () => false, saved: () => !old.changed });
+      const { text, reason, stop, lost, error } = end.got ?? { reason: SLOW, lost: true, error: end.err };
       copies?.heard(error);
       if (text !== undefined) return { text, edition: ed, card, fromCache: false };
       return { ...saved, stale: this._stale(nreg, ed, old, { reason, stop, lost, when: this._refreshHeld(file)?.when }) };
     }
     // Редакції не просили — у поясненні посилання на поточну сторінку: дата з копії могла застаріти.
     if (card.savedCopy) throw this._outageError(copies.failure(nreg), nreg, edition, { noCopy: 'text' });
-    if (copies?.refused) throw this._outageError(copies.refused, nreg, ed, { noCopy: 'text' }); // у цьому виклику портал уже відмовив
+    const stopped = copies?.refused ?? copies?.slow;
+    if (stopped) throw this._outageError(stopped, nreg, ed, { noCopy: 'text' }); // у цьому виклику портал уже відмовив чи промовчав
+    const load = async (pathname) => (await this._ask(pathname, async (opts) => ({ text: await this._loadText(pathname, opts) }), { mayRetry })).got.text;
     // Текст завжди запитуємо за датою редакції, щоб дата в відповіді точно відповідала тексту.
     let usedEd = ed;
     let text;
     try {
       if (!ed) throw new RadaError('not_found', 'no edition');
-      text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry });
+      text = await load(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`);
     } catch (err) {
       if (ed) copies?.heard(err); // без дати редакції запиту ще не було
       if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw this._textError(err, nreg, ed, listed);
@@ -1143,7 +1334,7 @@ export class RadaClient {
       card = await this.getCard(nreg, { fresh: true, mayRetry });
       usedEd = card.poddat ? String(card.poddat) : null;
       try {
-        text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}.txt`, { mayRetry });
+        text = await load(`/laws/show/${encodeNregPath(nreg)}.txt`);
       } catch (e) {
         copies?.heard(e);
         throw this._textError(e, nreg, usedEd, listed);
@@ -1154,28 +1345,14 @@ export class RadaClient {
     return { text, edition: usedEd, card, fromCache: false };
   }
 
-  /** Хто просить той самий текст, поки його завантажують, чекає на той самий запит. Він уперся в квоту чужого ключа — просимо від свого. */
-  async _sharedRefresh(file, ...args) {
-    for (;;) {
-      const going = this._refreshing.get(file);
-      if (!going) break;
-      const got = await going;
-      if (got.stop?.kind !== 'key_quota') return got;
-    }
-    if (currentPreload()) return this._refreshText(file, ...args); // людина, якій потрібен той самий текст, на збирання не чекає: її запит — попереду
-    const own = this._refreshText(file, ...args).finally(() => this._refreshing.delete(file));
-    this._refreshing.set(file, own);
-    return own;
-  }
-
-  /** Свіжий текст замість збереженого: { text } або { reason, stop, lost, error }. Рівно один запит, без повтору: показати однаково є що. */
-  async _refreshText(file, nreg, ed, card, listed) {
+  /** Свіжий текст замість збереженого: { text } або { reason, stop, lost, error }. Рівно один запит, без повтору (opts.mayRetry): показати однаково є що. */
+  async _refreshText(file, nreg, ed, card, listed, opts) {
     try {
-      const text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry: () => false });
+      const text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, opts);
       this._saveText(file, ed, text, card);
       return { text };
     } catch (err) {
-      if (!(err instanceof RadaError)) throw err;
+      if (!(err instanceof RadaError) || err.kind === 'unasked') throw err;
       const e = this._textError(err, nreg, ed, listed);
       const reason = firstSentence(e.reason ?? e.message);
       if (!currentPreload() && ['not_found', 'parse'].includes(e.kind)) this._refreshFailed.set(file, { at: Date.now(), reason, lost: false }); // вада цієї редакції, а не порталу
@@ -1183,18 +1360,23 @@ export class RadaClient {
     }
   }
 
-  /** Текст із порталу; сторінка сайту замість тексту — помилка. */
+  /** Текст із порталу; сторінка сайту, порожня відповідь чи перенаправлення на чужу адресу замість тексту — помилка: такого не зберігаємо й не показуємо. */
   async _loadText(pathname, opts) {
     const res = await this._get(pathname, opts);
     const ct = String(res.headers['content-type'] || '');
     let text = stripBom(res.body.toString('utf8'));
     if (/windows-1251|cp1251/i.test(ct)) text = decodeCp1251(res.body);
+    const empty = !text.trim(); // до перевірки на сторінку: чужа адреса часто теж приходить сторінкою
+    if (empty || res.status !== 200) {
+      const moved = res.status >= 300 && res.status < 400;
+      this._notePortal('text', `${empty ? 'порожня відповідь' : moved ? 'чужа адреса' : `HTTP ${res.status}`} замість тексту`, 'format');
+      const message = empty ? 'Портал повернув порожню відповідь замість тексту документа.' : `Портал не віддав тексту документа (${moved ? 'перенаправив на іншу адресу' : `HTTP ${res.status}`}).`;
+      throw Object.assign(new RadaError('parse', message), { noText: true });
+    }
     if (/<html[\s>]/i.test(text.slice(0, 500))) {
       this._notePortal('text', 'сторінка сайту замість тексту', 'format');
       throw new RadaError('parse', 'Портал повернув HTML-сторінку замість тексту документа.');
     }
-    // Збирання запасу ніхто не читає очима: порожнього чи з чужої адреси воно не зберігає, інакше такий «текст» лишився б у кеші як справжній.
-    if (currentPreload() && (res.status !== 200 || !text.trim())) throw new RadaError('parse', 'Портал повернув порожню відповідь замість тексту документа.');
     this._notePortal('text', '');
     this._refreshFailed.delete('');
     return text;
@@ -1241,12 +1423,11 @@ export class RadaClient {
 
   /**
    * Довідник (typ, organs, pubs, stan) як Map id → назва. Кеш 30 днів, далі — умовний запит. onDisk — лише те, що вже є на сервері, хоч би й давнє,
-   * без запиту: портал у цьому виклику вже відмовив (Copies.refused).
+   * без запиту: портал у цьому виклику вже відмовив чи промовчав (Copies.refused, Copies.slow).
    */
   async getDict(name, { onDisk = false } = {}) {
     if (this._memo.has(`dict:${name}`)) return this._memo.get(`dict:${name}`);
-    const file = this._cachePath('dicts', `${name}.txt`);
-    const buf = onDisk ? this._readCached(file, Infinity) : (await this._getConditional(`/ogd/zak/laws/data/csv/${name}.txt`, file, this.cfg.dictTtlMs)).body;
+    const { body: buf, old } = await this._dictFile(name, onDisk);
     if (!buf) throw new RadaError('http', `Довідника ${name} на сервері немає.`);
     const map = new Map();
     for (const line of decodeCp1251(buf).split(/\r?\n/)) {
@@ -1256,8 +1437,17 @@ export class RadaClient {
       const label = line.slice(i + 1).trim();
       if (Number.isFinite(id) && label) map.set(id, label);
     }
-    if (!onDisk) this._memo.set(`dict:${name}`, map); // давній — лише для цієї відповіді
+    if (!old) this._memo.set(`dict:${name}`, map); // давній — лише для цієї відповіді
     return map;
+  }
+
+  /** Файл довідника: { body, old } — old: давній, бо портал не питали (onDisk) або він мовчить понад SILENCE_MS; свіжий тоді візьме наступний виклик. */
+  async _dictFile(name, onDisk = false) {
+    const file = this._cachePath('dicts', `${name}.txt`);
+    const saved = () => this._readCached(file, Infinity);
+    if (onDisk) return { body: saved(), old: true };
+    const { got, copy } = await this._ask(file, (opts) => this._getConditional(`/ogd/zak/laws/data/csv/${name}.txt`, file, this.cfg.dictTtlMs, opts), { saved });
+    return got ? { body: got.body, old: false } : { body: copy, old: true };
   }
 
   /**
@@ -1305,9 +1495,9 @@ export class RadaClient {
   /** Довідник видів відношень vidnosh: Map код → { direct, reverse } (три колонки, тому не getDict). Кеш 30 днів. */
   async getVidnosh() {
     if (this._memo.has('vidnosh')) return this._memo.get('vidnosh');
-    const { body } = await this._getConditional('/ogd/zak/laws/data/csv/vidnosh.txt', this._cachePath('dicts', 'vidnosh.txt'), this.cfg.dictTtlMs);
+    const { body, old } = await this._dictFile('vidnosh');
     const map = parseVidnosh(decodeCp1251(body));
-    this._memo.set('vidnosh', map);
+    if (!old) this._memo.set('vidnosh', map);
     return map;
   }
 

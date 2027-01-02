@@ -12,7 +12,7 @@ import { fmtDate, siteLink, statusLabel, summarizeCard } from './format.js';
 import { parseCardLinks, relationsOf } from './links.js';
 import { RadaError, retryInBudget } from './rada-client.js';
 import { elementsBefore, findReferences } from './references.js';
-import { Copies, DOWN_WHY, WHEN_UP, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, firstSentence, fromSaved, fullCopies, refusalMessage, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, downWhy, editionsLine, firstSentence, fromSaved, fullCopies, refusalMessage, takeText, whenUp } from './saved-copy.js';
 import { childrenNamed, lawType, locate, locateScoped, normalizeNum, ordinalValue, parseReference, parseStructure } from './structure.js';
 
 /** Скільки пов'язаних актів переглядати на один змінюваний акт і на весь текст змін (погоджено власником 10.12.2026). */
@@ -71,8 +71,8 @@ export async function checkAmendmentEffects({
   const kindOf = (err) => (err.status === 403 ? 'forbidden' : err.kind);
   let fetched = 0;
   let total = 0;
-  const overBudget = () => now() - started > budgetMs;
-  const wouldOverrun = (need) => now() - started + (client.estimateWaitMs?.(need) ?? 0) > budgetMs;
+  const overBudget = () => Boolean(copies.slow) || now() - started > budgetMs; // портал промовчав — нових запитів у цьому виклику вже не робимо
+  const wouldOverrun = (need) => overBudget() || now() - started + (client.estimateWaitMs?.(need) ?? 0) > budgetMs;
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
   const cached = (d) => Boolean(client.peekCard(d.nreg)) && client.hasText(d.nreg, currentEdition(client.peekCard(d.nreg), d));
   const noteRefusal = () => {
@@ -83,7 +83,7 @@ export async function checkAmendmentEffects({
   const review = async (e, d) => {
     onProgress(0, 1, `Наслідки змін: ${d.title.slice(0, 80)}`);
     try {
-      const card = await client.getCard(d.nreg, { mayRetry: mayRetry(1), copies });
+      const card = await client.getCard(d.nreg, { mayRetry: mayRetry(1), copies, edition: (c) => currentEdition(c, d) });
       const s = summarizeCard(card);
       const ed = s.currentEdition;
       if (!ed) throw new RadaError('not_found', 'у картці немає поточної редакції');
@@ -168,7 +168,7 @@ export async function checkAmendmentEffects({
     e.linked.skipped--;
     await review(e, d);
   }
-  return { date, rep, acts, stopReason, stopKind, outage: copies.silent, limits: { perAct: perActLimit, total: totalLimit } };
+  return { date, rep, acts, stopReason, stopKind, outage: copies.state, limits: { perAct: perActLimit, total: totalLimit } };
 }
 
 /** Поточна редакція документа: з картки (якщо є) або з переліку документів. */
@@ -799,7 +799,7 @@ export function effectsView(res) {
     annexed: res.rep.results.filter((x) => x.ins?.annexed).length,
     unverified: unverifiedChanges(res),
     stopReason: res.stopReason || null,
-    ...(res.outage && { outage: true }),
+    ...(res.outage && { outage: res.outage }),
     limits: res.limits,
   };
 }
@@ -965,7 +965,7 @@ function notReviewed(a, { limits, stopReason, outage }, stopKind) {
   const l = a.linked;
   if (!l || l.state !== 'ready') return [];
   const out = [];
-  if (l.notReviewedTime && outage) out.push(`• ${DOWN_WHY}: ${l.notReviewedTime} — повторіть виклик ${WHEN_UP}: уже переглянуте збережено в кеші.`);
+  if (l.notReviewedTime && outage) out.push(`• ${downWhy(outage)}: ${l.notReviewedTime} — повторіть виклик ${whenUp(outage)}: уже переглянуте збережено в кеші.`);
   else if (l.notReviewedTime) out.push(`• через ліміт часу цього виклику: ${l.notReviewedTime}.${stopReason ? '' : ' Викличте check_amendment_effects ще раз з тим самим текстом: уже переглянуте береться з кешу.'}`);
   if (l.notReviewedStopped) out.push(`• ${stopAdvice(stopKind, l.notReviewedStopped)}`);
   if (l.overLimit.length) {
@@ -982,7 +982,7 @@ function notReviewed(a, { limits, stopReason, outage }, stopKind) {
 function notCheckedActs(v) {
   const out = [];
   for (const a of v.acts.filter((x) => x.notChecked)) {
-    const why = a.notChecked === 'outage' ? `не перевірено: ${DOWN_WHY}; повторіть виклик ${WHEN_UP}` : a.notChecked === 'time' ? (v.stopReason ? 'не перевірено: не вистачило часу цього виклику' : 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом') : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
+    const why = a.notChecked === 'outage' ? `не перевірено: ${downWhy(v.outage)}; повторіть виклик ${whenUp(v.outage)}` : a.notChecked === 'time' ? (v.stopReason ? 'не перевірено: не вистачило часу цього виклику' : 'не перевірено в цьому виклику — викличте ще раз з тим самим текстом') : a.notChecked === 'no_edition' ? 'редакції на дату немає' : `не вдалося перевірити (${a.notChecked.replace(/^error: /, '')})`;
     out.push(`• Змінюваний акт ${a.nreg} — ${why}; його наслідки не перевірено.`);
   }
   if (v.notChecked && !out.length) out.push(`• Інструкцій, не перевірених${v.outage ? '' : ' у цьому виклику'}: ${v.notChecked}.`);

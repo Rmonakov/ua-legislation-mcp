@@ -227,10 +227,11 @@ const TRIM_RETRY_MS = 10 * 60_000;
 
 /**
  * Журнал запитів до порталу поруч із кешем — щоб з'ясувати причину відмов за фактами. Рядок на запит: time, what (card, text, other), code
- * (HTTP або 'none' — немає відповіді), bytes, а якщо портал їх надіслав — retryAfter і limits (RateLimit-*). Назв і номерів актів, адрес, ключів
+ * (HTTP або 'none' — немає відповіді), bytes, ms — скільки мілісекунд минуло від надсилання запиту до кінця відповіді (чи до відмови чекати; без часу
+ * в черзі; у рядках до #303 цього поля немає), а якщо портал їх надіслав — retryAfter і limits (RateLimit-*). Назв і номерів актів, адрес, ключів
  * та IP тут немає. preload: true — запит збирання запасу (src/preload.js), а не людини; code 'cancelled' — сервер сам розірвав зв'язок, бо чекала
- * людина. Файл можуть дописувати кілька процесів. Жоден метод не кидає винятку: журнал не має ламати відповіді людині; поки запис неможливий,
- * останні рядки — у пам'яті.
+ * людина або локальний сервер закривали. Файл можуть дописувати кілька процесів. Жоден метод не кидає винятку: журнал не має ламати відповіді людині;
+ * поки запис неможливий, останні рядки — у пам'яті.
  */
 export class PortalLog {
   constructor(file, { log = () => {}, maxBytes = LOG_MAX_BYTES } = {}) {
@@ -242,13 +243,14 @@ export class PortalLog {
     this._trimAfter = 0;
   }
 
-  add({ kind, code = null, bytes = 0, headers = {}, preload = false }) {
+  add({ kind, code = null, bytes = 0, ms = null, headers = {}, preload = false }) {
     const limits = Object.entries(headers).filter(([k]) => LIMIT_HEADER.test(k)).slice(0, LIMIT_HEADERS_MAX).map(([k, v]) => [cleanHeader(k).slice(0, 40), cleanHeader(v)]);
     const line = JSON.stringify({
       time: new Date(Date.now()).toISOString(),
       what: kind ?? 'other',
       code: code ?? 'none',
       bytes,
+      ...(ms !== null && { ms }),
       ...(preload && { preload: true }),
       ...(headers['retry-after'] !== undefined && { retryAfter: cleanHeader(headers['retry-after']) }),
       ...(limits.length && { limits: Object.fromEntries(limits) }),

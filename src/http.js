@@ -10,9 +10,9 @@ const agents = {
 /**
  * Один GET-запит без автоматичного переходу за перенаправленнями.
  * Повертає { status, headers, body: Buffer } з уже розпакованим тілом. signal (AbortSignal) — розірвати зв'язок достроково: помилка з полем received
- * (скільки байтів уже надійшло).
+ * (скільки байтів уже надійшло). onData — викликається щоразу, коли від сервера щось надійшло: заголовки чи шматок тіла.
  */
-export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 * 1024 * 1024, signal = null } = {}) {
+export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 * 1024 * 1024, signal = null, onData = () => {} } = {}) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const u = new URL(url);
@@ -25,6 +25,8 @@ export function httpGet(url, { headers = {}, timeoutMs = 120000, maxBytes = 120 
         headers: { 'Accept-Encoding': 'gzip, deflate', ...headers },
       },
       (res) => {
+        onData();
+        res.on('data', onData);
         const chunks = [];
         const enc = String(res.headers['content-encoding'] || '').toLowerCase();
         let stream = res;

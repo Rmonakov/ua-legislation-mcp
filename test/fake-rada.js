@@ -260,14 +260,22 @@ export function startFakeRada({ gzip = true } = {}) {
     lastModified: new Date('2026-07-27T07:57:35Z'),
     // Збої порталу: шлях → що відповісти на наступні запити по черзі: код HTTP (500), { status, headers } — код із заголовками (429 з
     // Retry-After), 'hang' — не відповідати взагалі, 'timeout' — теж не відповідати, а клієнтові (в цьому самому процесі) час вийде, щойно запит
-    // дійшов: за подією, а не за годинником, 'cut' — обірвати зв'язок посеред відповіді; коли вичерпано — звичайна відповідь.
+    // дійшов: за подією, а не за годинником, 'cut' — обірвати зв'язок посеред відповіді; { after, status } — те саме, але через after секунд (за
+    // setTimeout, тож і за підставним годинником), без status — звичайна відповідь із запізненням; { drip } — звичайна відповідь, тіло якої йде
+    // стільки секунд, шматок на секунду; коли вичерпано — звичайна відповідь.
     fail: {},
     acts: {}, // акти, які додає чи змінює сам тест: nreg → { card, texts: { РРРРММДД: текст } }, як в EXTRA_ACTS
     down: 0, // код HTTP на всі картки й тексти (портал не працює, а стрічка оновлень і переліки — так); 0 — портал працює
     hold: {}, // шлях → проміс: відповісти лише тоді, коли він здійсниться
   };
   const sent = new Map(); // останній запит цього процесу на кожну адресу — для 'timeout'
-  const onRequest = ({ request }) => sent.set(`${request.getHeader('host')}${request.path}`, request);
+  let open = 0; // запити цього процесу, на які ще немає повної відповіді
+  let parked = 0; // з них ті, на які імітація відповість лише згодом (after)
+  const onRequest = ({ request }) => {
+    sent.set(`${request.getHeader('host')}${request.path}`, request);
+    open++;
+    request.once('close', () => open--);
+  };
   diagnostics.subscribe('http.client.request.start', onRequest);
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
@@ -282,7 +290,8 @@ export function startFakeRada({ gzip = true } = {}) {
     });
     if (state.hold[p]) await state.hold[p];
 
-    const send = (status, body, type = 'text/plain; charset=utf-8', extra = {}) => {
+    let drip = 0;
+    const send = async (status, body, type = 'text/plain; charset=utf-8', extra = {}) => {
       let buf = Buffer.isBuffer(body) ? body : Buffer.from(body, 'utf8');
       const headers = { 'Content-Type': type, ...extra };
       if (gzip && /gzip/.test(req.headers['accept-encoding'] || '')) {
@@ -291,6 +300,14 @@ export function startFakeRada({ gzip = true } = {}) {
       }
       headers['Content-Length'] = buf.length;
       res.writeHead(status, headers);
+      for (let left = drip; left > 0; left--) {
+        const part = Math.floor(buf.length / (left + 1));
+        await new Promise((r) => res.write(buf.subarray(0, part), r));
+        buf = buf.subarray(part);
+        parked++;
+        await new Promise((r) => setTimeout(r, 1000));
+        parked--;
+      }
       res.end(buf);
     };
 
@@ -313,7 +330,15 @@ export function startFakeRada({ gzip = true } = {}) {
     };
 
     if (req.headers['user-agent'] !== 'OpenData') return send(403, 'Forbidden');
-    const fail = state.fail[p]?.length ? state.fail[p].shift() : /^\/laws\/(?:card|show)\//.test(p) ? state.down : 0;
+    let fail = state.fail[p]?.length ? state.fail[p].shift() : /^\/laws\/(?:card|show)\//.test(p) ? state.down : 0;
+    if (fail?.after !== undefined) {
+      parked++;
+      await Promise.race([new Promise((r) => setTimeout(r, fail.after * 1000)), new Promise((r) => res.once('close', r))]);
+      parked--;
+      if (res.destroyed) return; // клієнт не дочекався
+      fail = fail.status ?? 0;
+    }
+    if (fail?.drip) [drip, fail] = [fail.drip, 0];
     if (fail === 'timeout') sent.get(`${req.headers.host}${req.url}`).emit('timeout');
     if (fail === 'hang' || fail === 'timeout') return;
     if (fail === 'cut') {
@@ -377,7 +402,7 @@ export function startFakeRada({ gzip = true } = {}) {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address();
-      resolve({ url: `http://127.0.0.1:${port}`, requests, state, close });
+      resolve({ url: `http://127.0.0.1:${port}`, requests, state, close, busy: () => open > parked });
     });
   });
 }

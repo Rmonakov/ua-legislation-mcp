@@ -598,7 +598,7 @@ export function tableReportView(rep) {
   return {
     title: rep.title || null,
     date: rep.date,
-    ...(rep.outage && { outage: true }),
+    ...(rep.outage && { outage: rep.outage }),
     ...(copied.length && { copies: { line: copiesLine(copied, rep.acts.size), acts: fullCopies(copied), applied: rep.results.filter((x) => x.r.status === 'ok' && rep.acts.get(x.nreg)?.summary?.copy).length } }),
     total: rep.results.length,
     // Застосовано — зокрема «вважати відповідно …» (у таблиці — новий номер).

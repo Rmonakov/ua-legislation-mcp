@@ -236,6 +236,8 @@ async function runCheck() {
 async function runStdio() {
   const server = createMcpServer({ client, index, links, compat: compatFor('stdio') });
   await server.connect(new StdioServerTransport());
+  // Програма, що запустила сервер, закрилася: запит, який доходить у фоні, вже нікому не потрібен, а без цього тримав би процес ще кілька хвилин.
+  for (const end of ['end', 'close']) process.stdin.once(end, () => client.close());
   log(`stdio server started, cache: ${cfg.cacheDir}`);
 }
 
