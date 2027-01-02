@@ -722,6 +722,7 @@ export function projectView(res) {
     if (err?.status === 403) return 'портал Ради тимчасово не дає доступу; повторіть перевірку пізніше';
     if (err?.kind === 'not_found') return 'на порталі Ради немає картки або тексту цієї редакції';
     if (err?.kind === 'network') return 'портал Ради не відповів; повторіть перевірку пізніше';
+    if (err?.noText) return `${low(noDot(message))}; повторіть перевірку пізніше`;
     if (err?.kind) return 'портал Ради відповів помилкою; повторіть перевірку пізніше';
     return human(message);
   };

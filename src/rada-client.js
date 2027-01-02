@@ -20,6 +20,8 @@ export class RadaError extends Error {
     this.status = status;
     /** Чи сервер уже повторив запит після помилки порталу (і повтор теж не вдався). */
     this.retried = false;
+    /** Портал відповів, але замість тексту — порожньо або чужа адреса (_loadText): акт є, лише тексту не віддано. */
+    this.noText = false;
     /** Якого акта стосувався запит: { nreg, edition, … } (див. withDoc) — для офіційного посилання в поясненні людині. */
     this.doc = null;
     /** Портал не відповідає або відмовив, а збережена копія застаріла: що саме новіше (див. copyConflict у saved-copy.js). */
@@ -100,6 +102,9 @@ export function retryInBudget({ client, started, budgetMs, now = () => Date.now(
 const portalKind = (pathname) => (pathname.startsWith('/laws/card/') ? 'card' : pathname.startsWith('/laws/show/') ? 'text' : null);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Файл тексту, більший за стільки байтів, порожнім не буває: щоб це знати, його не відкриваємо (_hasFile). */
+const TEXT_SURE = 1024;
 
 /** Стільки після останнього чужого запиту збирання запасу (src/preload.js) мовчить: людина, найімовірніше, ще працює, і наступний запит — за нею. */
 const QUIET_MS = 30_000;
@@ -968,7 +973,7 @@ export class RadaClient {
     const ed = edition?.(card) ?? null;
     if (ed === null) return card;
     const file = this._textFile(nreg, ed);
-    return ed && fs.existsSync(file) && !this._textAge(file, ed, () => (card.savedCopy.listed ? null : card))?.changed ? card : null;
+    return ed && this._hasFile(file) && !this._textAge(file, ed, () => (card.savedCopy.listed ? null : card))?.changed ? card : null;
   }
 
   /**
@@ -985,7 +990,7 @@ export class RadaClient {
     const asOf = index ? new Date(index.asOf).getTime() : NaN;
     if (!/^\d{8}$/.test(edition) || edition > today || !(Date.now() - asOf <= this.cfg.indexMaxAgeMs)) return null;
     const saved = this._savedEditions(nreg);
-    if (!saved.includes(edition) || saved.some((ed) => ed > edition && ed <= today)) return null;
+    if (!this._hasFile(this._textFile(nreg, edition)) || saved.some((ed) => ed > edition && ed <= today)) return null;
     const [org] = doc.organs;
     const card = { nreg: doc.nreg, nazva: doc.title, status: doc.status, poddat: edition, eds: [{ datred: edition }], types: doc.types.join('|'), org: org?.org, orgdat: org?.date, orgnum: org?.num };
     const feed = this._savedFeed();
@@ -993,7 +998,7 @@ export class RadaClient {
     return { ...card, savedCopy: { savedAt: null, listed: true, indexDate: asOf, feedDate: feed?.asOf ?? null, noIndex: false, ...refusalOf(err) } };
   }
 
-  /** Дати редакцій акта, тексти яких є в кеші, — новіші першими. */
+  /** Дати редакцій акта, файли текстів яких є в кеші, — новіші першими. Файл може бути й порожній (_hasFile): тексту немає, але редакція така була. */
   _savedEditions(nreg) {
     const head = `${safeName(nreg)}@`;
     try {
@@ -1019,7 +1024,7 @@ export class RadaClient {
    */
   hasCurrentText(nreg, edition, editions = this._savedEditions(nreg)) {
     const today = todayYmd();
-    return editions.some((ed) => ed >= edition && ed <= today && !this._textAge(this._textFile(nreg, ed), ed, () => this.peekCard(nreg)));
+    return editions.some((ed) => ed >= edition && ed <= today && this._hasFile(this._textFile(nreg, ed)) && !this._textAge(this._textFile(nreg, ed), ed, () => this.peekCard(nreg)));
   }
 
   /** Обсяг тексту редакції за карткою, яка є в кеші (поле size); 0 — невідомо. */
@@ -1069,7 +1074,7 @@ export class RadaClient {
     const current = known.filter((x) => isPast(x.edition)).sort((a, b) => b.edition.localeCompare(a.edition))[0]; // сортування стале: за рівних дат — перелік
     if (!current) return null;
     const texts = this._savedEditions(nreg).filter((ed) => ed <= today);
-    if (!err.outdated && texts.some((ed) => (fresh ? ed === current.edition : ed >= current.edition))) return null;
+    if (!err.outdated && texts.some((ed) => (ed === current.edition ? this._hasFile(this._textFile(nreg, ed)) : !fresh && ed > current.edition))) return null;
     const exact = inCard.includes(current.edition);
     for (const edition of texts.filter((ed) => ed < current.edition)) {
       const mine = inCard.includes(edition);
@@ -1077,8 +1082,8 @@ export class RadaClient {
       const old = this._textAge(file, edition, () => card);
       // Текст редакції, яка так і не набрала чинності (дату перенесли), лишається в кеші: беремо лише ту, що є в картці, або збережену вже чинною.
       if (old?.changed || (!mine && (exact || old))) continue;
-      const text = this._readCached(file, Infinity)?.toString('utf8');
-      if (text === undefined) continue;
+      const text = this._readText(file);
+      if (text === null) continue;
       return {
         nreg: card?.nreg ?? doc?.nreg ?? nreg,
         title: String(doc?.title ?? card?.nazva ?? rows[0]?.title ?? '').trim(),
@@ -1188,11 +1193,7 @@ export class RadaClient {
   hasText(nreg, edition, down = null) {
     if (!edition) return false;
     const file = this._textFile(nreg, edition);
-    try {
-      if (!fs.statSync(file).isFile()) return false;
-    } catch {
-      return false;
-    }
+    if (!this._hasFile(file)) return false;
     const old = this._textAge(file, edition, () => this.peekCard(nreg));
     return !old || Boolean(this._refreshHeld(file, down));
   }
@@ -1201,6 +1202,22 @@ export class RadaClient {
 
   _textFile(nreg, edition) {
     return this._cachePath('texts', `${safeName(nreg)}@${edition}.txt`);
+  }
+
+  /** Збережений текст або null. Порожній файл — не текст: його лишила давніша версія сервера, коли портал повернув порожню відповідь. */
+  _readText(file) {
+    const text = this._readCached(file, Infinity)?.toString('utf8');
+    return text?.trim() ? text : null;
+  }
+
+  /** Чи є що прочитати _readText. Відкриваємо лише малі файли: збирання запасу питає про тисячі текстів поспіль, а відкрити файл на Windows — кілька мілісекунд. */
+  _hasFile(file) {
+    try {
+      const st = fs.statSync(file);
+      return st.isFile() && (st.size > TEXT_SURE || this._readText(file) !== null);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1285,9 +1302,9 @@ export class RadaClient {
       }
     }
     const file = ed ? this._textFile(nreg, ed) : null;
-    const cached = file && this._readCached(file, Infinity);
+    const cached = file && this._readText(file);
     if (cached) {
-      const saved = { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
+      const saved = { text: cached, edition: ed, card, fromCache: true };
       const old = this._textAge(file, ed, () => (card.savedCopy?.listed ? null : card)); // у записі переліку історії редакції немає
       if (!old) return saved;
       const held = card.savedCopy ? { reason: downReason(card.savedCopy), lost: true } : this._refreshHeld(file, copies?.refused ?? copies?.downTexts);
@@ -1343,18 +1360,23 @@ export class RadaClient {
     }
   }
 
-  /** Текст із порталу; сторінка сайту замість тексту — помилка. */
+  /** Текст із порталу; сторінка сайту, порожня відповідь чи перенаправлення на чужу адресу замість тексту — помилка: такого не зберігаємо й не показуємо. */
   async _loadText(pathname, opts) {
     const res = await this._get(pathname, opts);
     const ct = String(res.headers['content-type'] || '');
     let text = stripBom(res.body.toString('utf8'));
     if (/windows-1251|cp1251/i.test(ct)) text = decodeCp1251(res.body);
+    const empty = !text.trim(); // до перевірки на сторінку: чужа адреса часто теж приходить сторінкою
+    if (empty || res.status !== 200) {
+      const moved = res.status >= 300 && res.status < 400;
+      this._notePortal('text', `${empty ? 'порожня відповідь' : moved ? 'чужа адреса' : `HTTP ${res.status}`} замість тексту`, 'format');
+      const message = empty ? 'Портал повернув порожню відповідь замість тексту документа.' : `Портал не віддав тексту документа (${moved ? 'перенаправив на іншу адресу' : `HTTP ${res.status}`}).`;
+      throw Object.assign(new RadaError('parse', message), { noText: true });
+    }
     if (/<html[\s>]/i.test(text.slice(0, 500))) {
       this._notePortal('text', 'сторінка сайту замість тексту', 'format');
       throw new RadaError('parse', 'Портал повернув HTML-сторінку замість тексту документа.');
     }
-    // Збирання запасу ніхто не читає очима: порожнього чи з чужої адреси воно не зберігає, інакше такий «текст» лишився б у кеші як справжній.
-    if (currentPreload() && (res.status !== 200 || !text.trim())) throw new RadaError('parse', 'Портал повернув порожню відповідь замість тексту документа.');
     this._notePortal('text', '');
     this._refreshFailed.delete('');
     return text;

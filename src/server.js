@@ -122,9 +122,9 @@ function checked(report, data) {
 
 /**
  * Портал відмовив (HTTP 4xx чи 5xx). 404 — ні: це відповідь «такого документа немає», вона має власне повідомлення. Виняток —
- * 404 на текст редакції, яку картка називає: редакція є, лише тексту не отримано.
+ * 404 на текст редакції, яку картка називає: редакція є, лише тексту не отримано. Так само — порожня відповідь замість тексту (noText).
  */
-const portalRefused = (err) => err instanceof RadaError && err.status >= 400 && (err.status !== 404 || Boolean(err.doc?.editionListed));
+const portalRefused = (err) => err instanceof RadaError && (err.noText || (err.status >= 400 && (err.status !== 404 || Boolean(err.doc?.editionListed))));
 
 /**
  * Пояснення, коли портал відмовив (4xx; збій порталу пояснює outageText у saved-copy.js): що сталося, що це не доводить відсутності акта, що робити далі (правило 8 CLAUDE.md).

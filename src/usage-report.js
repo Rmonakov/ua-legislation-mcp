@@ -194,7 +194,7 @@ function codesOf(codes) {
   const http = codes.filter((c) => /^\d{3}$/.test(String(c))).sort();
   return [
     http.length ? `${http.length > 1 ? 'коди' : 'код'} ${http.join(', ')}` : '',
-    codes.includes('format') ? 'замість даних — інша сторінка' : '',
+    codes.includes('format') ? 'замість даних — сторінка сайту чи порожня відповідь' : '',
     http.length + codes.includes('format') < codes.length ? 'портал не відповів, без коду' : '',
   ]
     .filter(Boolean)

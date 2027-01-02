@@ -384,6 +384,16 @@ for (const [name, row] of Object.entries({ 'є новіша редакція': {
   });
 }
 
+test('картка прострочена, а збережений текст порожній: копією це не є — чекаємо на портал, а не відмовляємо на 20-й секунді', async () => {
+  const s = await world({ saved: [A] });
+  fs.writeFileSync(path.join(s.dir, 'texts', `${safeName(A)}@${ED}.txt`), ' \r\n');
+  fake.state.fail[cardPath(A)] = [late(30)];
+  const got = await s.timed('get_act_text', { nreg: A });
+  assert.equal(got.ms, 30 * SEC, textOf(got.value));
+  assert.match(textOf(got.value), /Записи зберігають рік/u);
+  assert.deepEqual(paths(), [cardPath(A), textPath(A)]);
+});
+
 test('картка свіжа й показує, що редакцію змінено: старого тексту не показуємо, чекаємо на новий', async () => {
   const s = await world({ saved: [ORDER], fresh: [ORDER] });
   const args = { nreg: ORDER, edition: NEXT_ED };
