@@ -162,6 +162,12 @@ export async function checkAmendmentEffects({
     if (cached(d) || fromSaved(client, d.nreg, copies, (card) => currentEdition(card, d))) await review(e, d);
     else e.linked.stopped++;
   }
+  // Так само, коли портал перестав відповідати (#299); чого немає в збереженому, на те й далі «не вистачило часу».
+  else if (copies.outage) for (const { e, d } of late) {
+    if (!fromSaved(client, d.nreg, copies, (card) => currentEdition(card, d), () => true)) continue;
+    e.linked.skipped--;
+    await review(e, d);
+  }
   return { date, rep, acts, stopReason, stopKind, limits: { perAct: perActLimit, total: totalLimit } };
 }
 

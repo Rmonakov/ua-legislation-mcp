@@ -6,7 +6,7 @@ import { basisLabel, fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, st
 import { foldNum, titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { KIND_LABEL, MAX_REFS, findReferences, stems } from './references.js';
-import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText } from './saved-copy.js';
+import { Copies, cardCopy, cardsBy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromCopy, fullCopies, staleMark, takeText, withLate } from './saved-copy.js';
 import { checkQuote, containsQuote, docTokens, findQuotes, plainTokens, tokenize } from './quotes.js';
 import { descendantsOfType, fusedSup, isDottedStub, locate, lostSup, namesNode, nodePath, noteText, parseReference, parseStructure, pickByExactTitle, rangeRefs, unreadRow } from './structure.js';
 
@@ -462,12 +462,13 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     // Елементи, які однаково не шукаємо (неоднозначний номер, елемент додатка), тексту редакції не потребують — зайвий запит.
     if ((row.m.elements.length && !row.m.elementsUncertain) || quotesOf.has(row)) a.needsText = true;
   }
+  const editionOf = (card) => {
+    const s = summarizeCard(card);
+    return date ? editionAt(s.editions, date) : s.currentEdition;
+  };
   const isCached = (a) => {
     const card = client.peekCard(a.nreg);
-    if (!card) return false;
-    if (!a.needsText) return true;
-    const s = summarizeCard(card);
-    return client.hasText(a.nreg, date ? editionAt(s.editions, date) : s.currentEdition);
+    return Boolean(card) && (!a.needsText || client.hasText(a.nreg, editionOf(card)));
   };
   const order = [...acts.values()].map((a) => ({ a, cached: isCached(a) }));
   order.sort((x, y) => Number(y.cached) - Number(x.cached));
@@ -482,12 +483,12 @@ export async function checkReferences({ text, date = null, client, index, dicts 
   const overBudget = (a) => now() - started + (client.estimateWaitMs?.(need(a)) ?? 0) > budgetMs;
   // Повтор після помилки порталу (500, 502–504) — теж лише в межах бюджету; не вміщається — «не вдалося перевірити».
   const mayRetry = retryInBudget({ client, started, budgetMs, now });
-  for (const { a, cached: inCache } of order) {
+  for (const { a, cached: inCache, late } of withLate(order, acts.values(), copies)) {
     onProgress(done, order.length, `Перевірка: ${a.doc.title.slice(0, 80)}`);
     // Портал не відповідає — картка зі збереженої копії теж не потребує запиту.
     // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
-    const cached = inCache || (stopReason && isCached(a)) || fromCopy(client, a.nreg, copies, () => overBudget(a));
-    if (!cached && (stopReason || ((fetched > 0 || mayOverrun === false) && overBudget(a)))) {
+    const cached = inCache || (stopReason && isCached(a)) || fromCopy(client, a.nreg, copies, () => overBudget(a), a.needsText ? editionOf : null);
+    if (!cached && (stopReason || late || ((fetched > 0 || mayOverrun === false) && overBudget(a)))) {
       a.skipped = stopReason || copies.refused?.message || 'time'; // після відмови порталу повторний виклик нічого не дасть
       continue;
     }
@@ -595,7 +596,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     for (const e of prev) {
       const key = `${a.nreg}@${e.date}`;
       if (!oldTexts.has(key)) {
-        const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date); // за копією запиту не буде: є текст у кеші або відмова
+        const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date, copies.down); // за копією запиту не буде: є текст у кеші або відмова
         if (!cached && (stopReason || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
           q.result.oldSkipped = true;
           break;

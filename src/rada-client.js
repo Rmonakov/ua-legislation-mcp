@@ -887,6 +887,7 @@ export class RadaClient {
         copies.add(nreg, err, { asked: true });
         return this._savedCard(nreg, err, copies);
       }
+      copies?.heard(err); // 404 тощо: портал відповідає
       if (err instanceof RadaError && err.kind === 'not_found') {
         throw new RadaError('not_found', `Документ з кодом «${nreg}» не знайдено в базі. Перевірте nreg (див. інструмент search_acts).`, 404);
       }
@@ -928,8 +929,11 @@ export class RadaClient {
     }
   }
 
-  /** Чи віддасть getText цю редакцію без запиту до порталу: текст є в кеші, і його не треба оновити або зараз однаково не можна. */
-  hasText(nreg, edition) {
+  /**
+   * Чи віддасть getText цю редакцію без запиту до порталу: текст є в кеші, і його не треба оновити або зараз однаково не можна. down — збій, після якого
+   * в цьому виклику портал уже не питаємо (Copies.down): оновити текст теж нема як.
+   */
+  hasText(nreg, edition, down = null) {
     if (!edition) return false;
     const file = this._textFile(nreg, edition);
     try {
@@ -938,7 +942,7 @@ export class RadaClient {
       return false;
     }
     const old = this._textAge(file, edition, () => this.peekCard(nreg));
-    return !old || Boolean(this._refreshHeld(file));
+    return !old || Boolean(this._refreshHeld(file, down));
   }
 
   // ---------- збережений текст редакції, яка ще могла змінитися (задача 254) ----------
@@ -971,7 +975,8 @@ export class RadaClient {
 
   /**
    * Чому свіжого тексту замість збереженого зараз не просимо: пауза після 429, ліміт, квота або нещодавня невдача — { reason, when }, де when —
-   * коли сервер спробує знову; null — можна просити. refused — відмова в цьому самому виклику (Copies): діє, навіть якщо пауза після 429 вже минула.
+   * коли сервер спробує знову; null — можна просити. refused — відмова (діє, навіть якщо пауза після 429 вже минула) чи збій у цьому самому виклику, після
+   * якого портал у ньому вже не питаємо (Copies.refused, Copies.down).
    * lost — свіжого тексту не буде через збій або відмову (copyAllowed), а не через ваду самої редакції.
    */
   _refreshHeld(file, refused = null) {
@@ -1031,11 +1036,11 @@ export class RadaClient {
       const saved = { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
       const old = this._textAge(file, ed, () => (card.savedCopy?.listed ? null : card)); // у записі переліку історії редакції немає
       if (!old) return saved;
-      const held = card.savedCopy ? { reason: downReason(card.savedCopy), lost: true } : this._refreshHeld(file, copies?.refused);
+      const held = card.savedCopy ? { reason: downReason(card.savedCopy), lost: true } : this._refreshHeld(file, copies?.refused ?? copies?.down);
       if (held) return { ...saved, stale: this._stale(nreg, ed, old, held) };
-      const { text, reason, stop, lost } = await this._sharedRefresh(file, nreg, ed, card, listed);
+      const { text, reason, stop, lost, error } = await this._sharedRefresh(file, nreg, ed, card, listed);
+      copies?.heard(error);
       if (text !== undefined) return { text, edition: ed, card, fromCache: false };
-      copies?.refuse(stop);
       return { ...saved, stale: this._stale(nreg, ed, old, { reason, stop, lost, when: this._refreshHeld(file)?.when }) };
     }
     // Редакції не просили — у поясненні посилання на поточну сторінку: дата з копії могла застаріти.
@@ -1048,7 +1053,7 @@ export class RadaClient {
       if (!ed) throw new RadaError('not_found', 'no edition');
       text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry });
     } catch (err) {
-      copies?.refuse(err);
+      if (ed) copies?.heard(err); // без дати редакції запиту ще не було
       if (!(err instanceof RadaError && err.kind === 'not_found') || edition) throw this._textError(err, nreg, ed, listed);
       // Резерв: поточний текст без дати — тоді беремо свіжу картку, щоб правильно підписати редакцію (копія тут не годиться: без copies).
       card = await this.getCard(nreg, { fresh: true, mayRetry });
@@ -1056,10 +1061,11 @@ export class RadaClient {
       try {
         text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}.txt`, { mayRetry });
       } catch (e) {
-        copies?.refuse(e);
+        copies?.heard(e);
         throw this._textError(e, nreg, usedEd, listed);
       }
     }
+    copies?.heard();
     if (usedEd) this._saveText(this._textFile(nreg, usedEd), usedEd, text, card);
     return { text, edition: usedEd, card, fromCache: false };
   }
@@ -1077,7 +1083,7 @@ export class RadaClient {
     return own;
   }
 
-  /** Свіжий текст замість збереженого: { text } або { reason, stop, lost }. Рівно один запит, без повтору: показати однаково є що. */
+  /** Свіжий текст замість збереженого: { text } або { reason, stop, lost, error }. Рівно один запит, без повтору: показати однаково є що. */
   async _refreshText(file, nreg, ed, card, listed) {
     try {
       const text = await this._loadText(`/laws/show/${encodeNregPath(nreg)}/ed${ed}.txt`, { mayRetry: () => false });
@@ -1088,7 +1094,7 @@ export class RadaClient {
       const e = this._textError(err, nreg, ed, listed);
       const reason = firstSentence(e.reason ?? e.message);
       if (['not_found', 'parse'].includes(e.kind)) this._refreshFailed.set(file, { at: Date.now(), reason, lost: false }); // вада цієї редакції, а не порталу
-      return { reason, stop: stopsPortal(e) ? e : null, lost: copyAllowed(e) };
+      return { reason, stop: stopsPortal(e) ? e : null, lost: copyAllowed(e), error: e };
     }
   }
 

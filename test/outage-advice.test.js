@@ -1,0 +1,173 @@
+// Портал Ради не відповідає (500–504 або мовчить), а часу виклику вже немає (#299): усе, що є в збереженому, перевірено за ним у тому самому виклику.
+// Без мережі: імітація порталу (test/fake-rada.js) і віртуальний годинник; акти вигадані.
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { checkAmendmentEffects } from '../src/amendment-effects.js';
+import { checkAmendments } from '../src/check-amendments.js';
+import { checkProject } from '../src/check-project.js';
+import { checkReferences } from '../src/check-references.js';
+import { loadConfig } from '../src/config.js';
+import { safeName } from '../src/format.js';
+import { IndexStore } from '../src/index-store.js';
+import { LinksStore } from '../src/links.js';
+import { RadaClient } from '../src/rada-client.js';
+import { startFakeRada } from './fake-rada.js';
+import { stampFiles, startClock, stopClock } from './clock.js';
+import { ACT } from './four-tools.js';
+
+const PACE = 6000;
+const BUDGET = 40000;
+const ED = '20250101';
+const NEXT_ED = '20270601'; // майбутня редакція
+const NEW_ED = '20270101'; // набрала чинності вчора
+const ORDER = '910-2020-п';
+const ORDER_REF = 'Порядку ведення вигаданого реєстру, затвердженого постановою Кабінету Міністрів України від 1 лютого 2020 р. № 10';
+const cardOf = (nreg) => `/laws/card/${nreg}.json`;
+const textPath = (nreg, ed = ED) => `/laws/show/${nreg}/ed${ed}.txt`;
+
+/** Вигадана постанова № k, яка посилається на пункт 3 того самого Порядку. */
+const other = (k) => `${900 + k}-2021-п`;
+const otherText = (k) => ['КАБІНЕТ МІНІСТРІВ УКРАЇНИ', 'ПОСТАНОВА', `від 5 березня 2021 р. № ${k}`, `Вигадане питання ${k}`, `1. Записи вносять відповідно до пункту 3 ${ORDER_REF}.`, '2. Записи зберігають рік.'].join('\n');
+const MANY = [21, 22, 23, 24, 25, 26];
+const RENEWED = 27; // постанова, чинна редакція якої — NEW_ED
+const card = (nreg, title, orgdat, orgnum, eds = [ED]) => ({ nreg, nazva: title, status: 5, orgdat, orgnum, poddat: Number(eds.at(-1)), types: '2', org: 2, eds: eds.map((d) => ({ datred: Number(d) })) });
+const ACTS = {
+  [ORDER]: { card: { ...card(ORDER, 'Про затвердження Порядку ведення вигаданого реєстру', 20200201, '10'), types: '2|25' }, texts: { [ED]: ACT, [NEXT_ED]: ACT.replace('щодня', 'щотижня') } },
+  ...Object.fromEntries(MANY.map((k) => [other(k), { card: card(other(k), `Вигадане питання ${k}`, 20210305, String(k)), texts: { [ED]: otherText(k) } }])),
+  [other(RENEWED)]: { card: card(other(RENEWED), `Вигадане питання ${RENEWED}`, 20210305, String(RENEWED), [ED, NEW_ED]), texts: { [ED]: otherText(RENEWED), [NEW_ED]: otherText(RENEWED) } },
+};
+const DOCS = Object.keys(ACTS).map((nreg, i) => `${i + 1}\t${nreg}\t${ACTS[nreg].card.nazva}\t5\t${ACTS[nreg].card.types}\t2:${ACTS[nreg].card.orgdat}:${ACTS[nreg].card.orgnum}\t\t1\t${ACTS[nreg].card.poddat}`).join('\r\n');
+
+let fake;
+let tmp;
+before(async () => {
+  stopClock('2027-01-02T12:00:00+02:00');
+  fake = await startFakeRada();
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ua-leg-outage-'));
+});
+after(async () => {
+  await fake.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+  startClock();
+});
+beforeEach(() => {
+  Object.assign(fake.state, { fail: {}, down: 0, docTxt: DOCS, acts: ACTS, linksCsv: 'from,to,typ,vid\n' });
+  fake.requests.length = 0;
+});
+
+const paths = () => fake.requests.map((r) => r.path);
+
+/**
+ * Сервер, який уже працював: saved — акти, картку й текст яких збережено (картки застаріли — усі, крім fresh); cards — акти, від яких є лише свіжа картка;
+ * linked — номери постанов, що посилаються на Порядок за links.csv; future — у Порядку є майбутня редакція. Годинник віртуальний: пауза його
+ * пересуває, а невдала відповідь порталу триває cost мс.
+ */
+async function world({ saved = [], fresh = [], cards = [], linked = [], future = false, cost = 0, budgetMs = BUDGET } = {}) {
+  const dir = fs.mkdtempSync(path.join(tmp, 'd-'));
+  const ids = Object.keys(ACTS);
+  fake.state.linksCsv = ['from,to,typ,vid', ...linked.map((k) => `${ids.indexOf(other(k)) + 1},1,p,6`)].join('\n');
+  fake.state.acts = future ? { ...ACTS, [ORDER]: { ...ACTS[ORDER], card: { ...ACTS[ORDER].card, eds: [{ datred: Number(ED) }, { datred: Number(NEXT_ED), pidstava: '1-2027-п' }] } } } : ACTS;
+  const client = new RadaClient(loadConfig({ RADA_BASE_URL: fake.url, RADA_PACE_SECONDS: '0', RADA_CACHE_DIR: dir }));
+  const index = new IndexStore(client, client.cfg);
+  const links = new LinksStore(client, client.cfg);
+  assert.equal(await index.ensure(), 'ready');
+  assert.equal(await links.ensure(), 'ready');
+  const dicts = await client.getDicts();
+  for (const nreg of saved) await client.getText(nreg);
+  for (const nreg of cards) await client.getCard(nreg);
+  stampFiles(dir);
+  // Чинну редакцію збережено ще до того, як вона набрала чинності: відтоді її текст міг змінитися.
+  if (saved.includes(other(RENEWED))) {
+    const meta = path.join(dir, 'texts', `${safeName(other(RENEWED))}@${NEW_ED}.txt.meta.json`);
+    fs.writeFileSync(meta, JSON.stringify({ ...JSON.parse(fs.readFileSync(meta, 'utf8')), savedAt: '2026-12-30T10:00:00.000Z' }));
+  }
+  const old = new Date(Date.now() - 2 * 864e5);
+  for (const nreg of saved) if (!fresh.includes(nreg)) fs.utimesSync(path.join(dir, 'cards', `${safeName(nreg)}.json`), old, old);
+  const clock = { t: 0 };
+  let last = -PACE;
+  client._waitTurn = async () => {
+    clock.t = Math.max(clock.t, last + PACE);
+    last = clock.t;
+  };
+  client.estimateWaitMs = (n = 1) => (n <= 0 ? 0 : Math.max(0, last + PACE - clock.t) + (n - 1) * PACE);
+  const real = client._fetch.bind(client);
+  client._fetch = async (...a) => {
+    try {
+      return await real(...a);
+    } catch (err) {
+      clock.t += cost;
+      throw err;
+    }
+  };
+  fake.requests.length = 0;
+  return { client, index, links, linksState: 'ready', dicts, budgetMs, now: () => clock.t, clock };
+}
+
+const change = (nregRef, n = 1) => `${n}. Внести до ${nregRef} такі зміни:`;
+const PROJECT = [change(ORDER_REF), '1) пункт 3 виключити.'].join('\n');
+const byNumber = (k) => `постанови Кабінету Міністрів України від 5 березня 2021 р. № ${k} «Вигадане питання ${k}»`;
+/** Зміни до кількох постанов: кожна — свій акт. */
+const changesTo = (ks) => ks.map((k, i) => `${i + 1}. Внести до ${byNumber(k)} такі зміни:\n1) пункт 2 виключити.`).join('\n');
+const mentions = (ks) => ks.map((k) => `Відповідно до пункту 1 ${byNumber(k)} ведуть записи.`).join('\n');
+
+const PIN = (k) => `Відповідно до пункту 1 ${byNumber(k)} ведуть записи.`;
+const statuses = (rep) => Object.fromEntries([...rep.acts.values()].map((a) => [a.nreg, a.skipped ?? a.error ?? (a.summary.copy ? 'зі збереженого' : 'із порталу')]));
+
+test('збій на тексті, а не на картці: решту актів перевірено за збереженим у тому самому виклику', async () => {
+  // Порядок свіжий, не отримано лише тексту його майбутньої редакції — і на це пішов увесь час.
+  const w = await world({ saved: [ORDER, other(21), other(22), other(23)], fresh: [ORDER], linked: [21, 22], future: true, cost: 60000 });
+  fake.state.fail[textPath(ORDER, NEXT_ED)] = [504];
+  const res = await checkProject({ ...w, text: `${PROJECT}\n${PIN(23)}` });
+  assert.deepEqual(statuses(res.refs), { [ORDER]: 'із порталу', [other(23)]: 'зі збереженого' });
+  const { linked } = res.eff.acts[0];
+  assert.deepEqual([linked.skipped, linked.reviewed.map((x) => x.nreg).sort()], [0, [other(21), other(22)]]);
+  assert.deepEqual(paths(), [textPath(ORDER, NEXT_ED)]);
+});
+
+test('картка свіжа, а збережений текст міг змінитися: портал не відповідає — акт перевірено за цим текстом, з позначкою', async () => {
+  const w = await world({ saved: [other(RENEWED)], fresh: [other(RENEWED)], cost: 60000 });
+  fake.state.down = 504;
+  const text = [21, RENEWED].map(PIN).join('\n');
+  const rep = await checkReferences({ ...w, text });
+  const a = rep.acts.get(other(RENEWED));
+  assert.deepEqual([a.skipped, a.error, a.rows[0].elements[0].found], [undefined, undefined, true]);
+  assert.match(a.summary.copy.text.reason, /504/u);
+  assert.deepEqual(paths(), [cardOf(other(21))]);
+});
+
+// 21 — портал відповів; 22 потребує двох запитів, і на них часу немає; 23 — одного, і на ньому портал перестав відповідати.
+const SHORT = { budgetMs: 8000, cost: 60000 };
+for (const [tool, run] of Object.entries({
+  check_amendments: (w) => checkAmendments({ ...w, text: changesTo([21, 22, 23, 24]) }),
+  check_references: (w) => checkReferences({ ...w, text: mentions([21, 22, 23, 24]) }),
+})) {
+  test(`${tool}: акт, на який не вистачило часу ще до збою, узято зі збереженого`, async () => {
+    const w = await world({ ...SHORT, saved: [other(22)], cards: [other(21), other(23)] });
+    fake.state.fail[textPath(other(23))] = [504];
+    const s = statuses(await run(w));
+    assert.deepEqual([s[other(21)], s[other(22)], s[other(24)]], ['із порталу', 'зі збереженого', 'time']);
+    assert.match(s[other(23)], /504/u);
+    assert.deepEqual(paths(), [textPath(other(21)), textPath(other(23))], 'запитів не більше, ніж було');
+  });
+}
+
+test('check_amendment_effects: пов\'язаний акт, на який не вистачило часу ще до збою, переглянуто за збереженим', async () => {
+  const w = await world({ ...SHORT, saved: [ORDER, other(25)], fresh: [ORDER], cards: [other(26), other(24)], linked: [23, 24, 25, 26] });
+  fake.state.fail[textPath(other(24))] = [504];
+  const { linked } = (await checkAmendmentEffects({ ...w, text: PROJECT })).acts[0];
+  assert.deepEqual(linked.reviewed.map((x) => [x.nreg, Boolean(x.copy)]), [[other(26), false], [other(25), true]]);
+  assert.deepEqual([linked.errors.map((x) => x.nreg), linked.skipped], [[other(24)], 1]);
+  assert.deepEqual(paths(), [textPath(other(26)), textPath(other(24))]);
+});
+
+test('check_project: портал перестав відповідати вже на посиланнях — зміни, на які не вистачило часу, перевірено за збереженим', async () => {
+  const w = await world({ ...SHORT, saved: [other(22)], cards: [other(21)] });
+  fake.state.fail[cardOf(other(22))] = [504];
+  const res = await checkProject({ ...w, text: changesTo([21, 22]) });
+  assert.deepEqual(statuses(res.rep), { [other(21)]: 'із порталу', [other(22)]: 'зі збереженого' });
+  assert.deepEqual(res.rep.results.map((x) => x.r.status), ['ok', 'ok']);
+  assert.deepEqual(paths(), [textPath(other(21)), cardOf(other(22))]);
+});

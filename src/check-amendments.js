@@ -10,7 +10,7 @@ import { fmtDate, fmtFutureEdition, isUndeterminedDate, siteLink, statusLabel, s
 import { titleKey } from './index-store.js';
 import { RadaError, retryInBudget, stopOf } from './rada-client.js';
 import { REFUSED_SHORT, saysRefused } from './portal-pause.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyCount, copyMark, copyView, editionsLine, fromSaved, fullCopies, markStale, refusalMessage, takeText, withLate } from './saved-copy.js';
 import { bareWritten, countDiffers, diffLines, locate, parseStructure, unparsedHeading, unreadRow } from './structure.js';
 
 const FUTURE_MAX = 3;
@@ -169,12 +169,12 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // (перший акт виклику — завжди). Потрібні запити: картка, якщо її немає в кеші, і текст редакції.
   const wouldOverrun = (a) => now() - started + (client.estimateWaitMs?.((client.peekCard(a.nreg) ? 0 : 1) + 1) ?? 0) > budgetMs;
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
-  for (const { a, cached: inCache } of order) {
+  for (const { a, cached: inCache, late } of withLate(order, acts.values(), copies)) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
     // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
     const cached = inCache || (stopReason && isCached(a)) || fromSaved(client, a.nreg, copies, (card) => editionOf(summarizeCard(card)), () => wouldOverrun(a)); // портал не відповідає чи відмовив — копія запиту не потребує
     stopReason ??= copies.refused?.message ?? null;
-    if (!cached && (stopReason || (fetched > 0 && wouldOverrun(a)))) {
+    if (!cached && (stopReason || late || (fetched > 0 && wouldOverrun(a)))) {
       a.skipped = stopReason || 'time';
     } else {
       if (!cached) fetched++;
@@ -190,7 +190,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
           a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
-          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
+          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || late || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
           // Нові елементи, номер яких сервер доповнив («17 .» → «17¹.», #291): таблицю могли скопіювати з того самого PDF.
           const torn = a.results.flatMap((r) => r.tornNums || []);
           // Новий елемент, місце якого перевіряє людина (#294): текст його відомий, а місця звірка таблиці не порівнює — тож звіряємо й ці абзаци.
@@ -259,7 +259,9 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
     const f = { edition: e, label: fmtFutureEdition(e), changed: [], missing: [], unparsed: [], error: null };
     out.push(f);
     if (!withEid.length) continue;
-    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date)) && overBudget(); // true — час, рядок — чому портал більше не питаємо
+    const late = overBudget();
+    if (late === true) copies?.late();
+    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date), copies?.down) && late; // true — час, рядок — чому портал більше не питаємо
     if (over) {
       f.error = over === true ? 'не перевірено в цьому виклику (час)' : saysRefused(over) ? REFUSED_SHORT : `не перевірено: ${firstSentence(over)}`;
       continue;

@@ -139,10 +139,10 @@ function meter(client) {
   const peek = (nreg, opts) => client.peekCard(nreg, opts?.copies); // зі збереженої копії (портал не відповідає) — теж без запиту
   m.client = {
     peekCard: (nreg, copies) => client.peekCard(nreg, copies),
-    hasText: (nreg, edition) => client.hasText(nreg, edition),
+    hasText: (nreg, edition, down) => client.hasText(nreg, edition, down),
     estimateWaitMs: (requests) => client.estimateWaitMs?.(requests) ?? 0,
     getCard: (nreg, opts) => guard(nreg, Boolean(peek(nreg, opts)), () => client.getCard(nreg, opts)),
-    getText: (nreg, edition, opts) => guard(`${nreg}@${edition}`, Boolean(peek(nreg, opts)) && (client.hasText(nreg, edition) || Boolean(peek(nreg, opts).savedCopy)), () => client.getText(nreg, edition, opts)),
+    getText: (nreg, edition, opts) => guard(`${nreg}@${edition}`, Boolean(peek(nreg, opts)) && (client.hasText(nreg, edition, opts?.copies?.down) || Boolean(peek(nreg, opts).savedCopy)), () => client.getText(nreg, edition, opts)),
   };
   /** Те саме, але лише з диска: чого там немає, на те — помилка, яку портал уже дав у цьому виклику, а не новий запит. */
   const onDisk = (what, cached, call, refusal) => (cached ? call() : Promise.reject(m.failed.get(what) ?? refusal));
@@ -172,16 +172,18 @@ export async function checkProject({
   const copies = new Copies({ listed: !date });
   const common = { date, client: portal.client, index, dicts, copies, now };
   let rep = await checkAmendments({ ...common, text, table, budgetMs, onProgress: stage(0) });
-  const { textsRefused } = copies;
+  const { textsRefused, outage: wasDown } = copies;
   copies.resume(); // портал не віддає лише текстів — стан і назви згаданих актів звіряємо за свіжими картками, як і без змін
   const refs = await checkReferences({ ...common, text, budgetMs: left(), mayOverrun: !portal.fetched, onProgress: stage(1) });
   const refusal = copies.refused ?? textsRefused;
   copies.noTexts(refusal); // наслідки змін — знову зі збереженого: текстів портал не віддає
   // Зміни до акта перевірено за збереженою карткою, а свіжа вже є: у ній може бути новіша редакція чи інший статус. Або на зміни до акта не вистачило часу,
-  // а тепер портал відмовив: чекати його марно. Перевіряємо зміни ще раз — лише з диска.
-  if (refusal && [...rep.acts.values()].some((a) => a.skipped === 'time' || (cardCopy(a.summary?.copy) && client.peekCard(a.nreg)))) {
+  // а тепер портал відмовив чи перестав відповідати (#299): чекати його марно. Перевіряємо зміни ще раз — лише з диска.
+  const nowDown = !refusal && !wasDown && copies.outage;
+  if ((refusal || nowDown) && [...rep.acts.values()].some((a) => a.skipped === 'time' || (refusal && cardCopy(a.summary?.copy) && client.peekCard(a.nreg)))) {
     const first = rep;
-    rep = await checkAmendments({ ...common, client: portal.offline(refusal), text, table, budgetMs: Infinity });
+    if (nowDown) copies.late();
+    rep = await checkAmendments({ ...common, client: portal.offline(refusal || nowDown), text, table, budgetMs: Infinity });
     // Чого немає на диску, на те вдруге відповідь одна — відмова. Причину, відому з першого разу (404, на дату акта ще не було), лишаємо.
     const known = (nreg) => rep.acts.get(nreg)?.skipped && (first.acts.get(nreg)?.error || first.acts.get(nreg)?.noEdition);
     rep.results = rep.results.map((x) => (known(x.nreg) && first.results.find((y) => y.ins.n === x.ins.n)) || x);
