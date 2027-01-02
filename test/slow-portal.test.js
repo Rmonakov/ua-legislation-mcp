@@ -296,6 +296,18 @@ test('час у черзі — не мовчання: портал відпов�
   assert.deepEqual(paths(), [A, B, C].map(cardPath));
 });
 
+test('get_act_text з елементом: тексту майбутньої редакції на сервері немає, а портал мовчить — «не вдалося перевірити» і коли повторити', async () => {
+  const s = await world({ saved: [ORDER] });
+  mute(cardPath(ORDER));
+  const { value, ms } = await s.timed('get_act_text', { nreg: ORDER, element: 'пункт 3' });
+  const text = textOf(value);
+  assert.equal(ms, 20 * SEC, text);
+  assert.match(text, /не вдалося перевірити \(Портал Ради не відповів за 20 секунд\. Збереженого тексту цієї редакції на сервері немає\.?\)\. Не робіть висновку щодо цієї редакції без перевірки: повторіть запит пізніше, за кілька хвилин\./u);
+  assert.doesNotMatch(text, DEAD);
+  await clock.drain();
+  assert.deepEqual(paths(), [cardPath(ORDER)]);
+});
+
 test('великий файл, який портал віддає цілу хвилину, — не мовчання: людина в черзі за ним чекає свіжого', async () => {
   const s = await world({ saved: [A] });
   const file = '/ogd/zak/laws/data/csv/doc.txt';
@@ -305,6 +317,20 @@ test('великий файл, який портал віддає цілу хв�
   assert.equal(ms, 60 * SEC);
   assert.doesNotMatch(textOf(value), /копі|не відповів/iu);
   assert.equal((await big).status, 200);
+});
+
+test('інша людина просить той самий акт, що стоїть у кінці чужої черги: чекає у своїй, а зайвого запиту однаково немає', async () => {
+  const s = await world({ saved: [A] });
+  for (const n of [A, B, C, ORDER]) fake.state.fail[cardPath(n)] = [late(15)];
+  const ask = (key, nreg) => clock.timed(() => runWithKey(key, () => s.client.getCard(nreg, { copies: new Copies() })));
+  const all = [A, B, C, ORDER].map((n) => ask('перший', n)); // остання в черзі першого — ORDER
+  const other = await ask('другий', ORDER);
+  assert.equal(other.ms, 45 * SEC, 'після двох чужих запитів, а не після трьох');
+  const first = await Promise.all(all);
+  assert.deepEqual(first.map((r) => r.value.nreg), [A, B, C, ORDER]);
+  assert.equal(first[3].ms, 45 * SEC, 'відповідь на той самий акт — одна на всіх');
+  await clock.drain();
+  assert.deepEqual(paths(), [A, B, ORDER, C].map(cardPath));
 });
 
 // ─── Копії показати не можна — чекаємо, як і раніше ────────────────────────
@@ -409,7 +435,7 @@ test('check_act_editions: акт без збереженої копії пита
   assert.equal(ms, 120 * SEC);
   assert.deepEqual(paths(), [cardPath(A), cardPath(C)]);
   assert.match(textOf(value), /за збереженою копією[^\n]*: 2\./u);
-  assert.match(textOf(value), /910|923-2021-п — Вигадане питання 23[^]*Змін немає/u);
+  assert.match(textOf(value), /923-2021-п — Вигадане питання 23[^]*Змін немає/u);
 });
 
 test('свіжа картка прийшла посеред виклику: до його кінця — та сама копія, новий виклик бере свіжу', async () => {

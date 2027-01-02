@@ -15,7 +15,7 @@ import { MAX_CHANGES, draftAmendments, draftText, draftView } from './draft-amen
 import { extractArticle, findInText, outline, page } from './text.js';
 import { GUIDES, GUIDE_TOPICS, extraGuidesInstruction, guideText, loadExtraGuides } from './guides.js';
 import { currentKey } from './request-context.js';
-import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, refusalShort, staleNote, statusByCard, takeText } from './saved-copy.js';
+import { Copies, cardCopy, copiedAct, copiesLine, copyHead, copyNote, copyWords, downWhy, whenUp, isOutage, outageText, outdatedText, portalStateLine, previousHead, previousMissed, previousMore, previousStatus, refusalShort, staleNote, statusByCard, takeText } from './saved-copy.js';
 import { statsOf } from './usage-stats.js';
 import { expandAbbreviations, normalizeForSearch } from './index-store.js';
 import { FEEDBACK_FIXES, FEEDBACK_SCENARIOS, FEEDBACK_TIME, FEEDBACK_USEFUL, COMMENT_MAX, feedbackInstruction, feedbackRecord, writeFeedback } from './feedback.js';
@@ -404,7 +404,7 @@ export async function futureEditionsCheck({ client, nreg, editions, mayRetry, co
       out.push(`  Повністю: get_act_text з edition=${e.date} і element=${r.eId}; офіційний текст: ${siteLink(nreg, String(e.date))}`);
     } catch (err) {
       stop ||= stopOf(err);
-      out.push(`• ${label}: не вдалося перевірити ${inBrackets(err?.message || err)}. Не робіть висновку щодо цієї редакції без перевірки.`);
+      out.push(`• ${label}: не вдалося перевірити ${inBrackets(err?.message || err)}. Не робіть висновку щодо цієї редакції без перевірки${err?.slow ? `: повторіть запит ${whenUp('slow')}` : ''}.`);
     }
   }
   if (editions.length > list.length) out.push(`Ще майбутніх редакцій: ${editions.length - list.length} — не перевірено; дивіться get_act_card.`);
@@ -895,7 +895,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
-        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо портал ${copies.slow ? 'не відповів за 20 секунд' : 'не відповідає'}: ${failed}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
+        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо ${copies.slow ? downWhy('slow') : 'портал не відповідає'}: ${failed}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
         return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - [...refusals.values()].reduce((s, n) => s + n, 0)}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
       } catch (err) {
         return fail(err);

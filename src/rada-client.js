@@ -242,7 +242,7 @@ export class RadaClient {
     this._savedFeedMemo = null;
     // Свіжого тексту майбутньої редакції не отримано: файл тексту (404 тощо) або '' (портал не віддає текстів узагалі) → { at, reason }.
     this._refreshFailed = new Map();
-    // Запити, які вже тривають або стоять у черзі (_ask): що просять → { answer, asked, waiting, sent }.
+    // Запити, які вже тривають або стоять у черзі (_ask): що просять → { answer, asked, waiting, sent, lanes, item }.
     this._jobs = new Map();
     this._flight = null; // запит людини, на який портал ще не відповів: { job, abort, silent, timer } (_watch)
     this._waiting = new Set(); // хто чекає на портал і має що показати зі збереженого, щойно він замовкне (_wait)
@@ -327,8 +327,9 @@ export class RadaClient {
   }
 
   /**
-   * Спільний запит за карткою, текстом чи довідником: хто просить те саме (key), поки він триває, чекає на нього ж, а не робить нового. run(opts) — уся робота
-   * разом із записом у кеш: вона доходить кінця, навіть якщо людина вже пішла зі збереженим. mayRetry — чи дозволяє повтор хоч хтось із тих, хто просив.
+   * Спільний запит за карткою, текстом чи довідником: хто просить те саме (key), поки він триває, чекає на нього ж, а не робить нового. Запит іншої людини
+   * ще не пішов — він стає й у чергу того, хто приєднався (_join): чия надійде раніше, з тієї й піде, тож за всіма чужими актами ніхто не чекає. run(opts) —
+   * уся робота разом із записом у кеш: вона доходить кінця, навіть якщо людина вже пішла зі збереженим. mayRetry — чи дозволяє повтор хоч хтось із тих, хто просив.
    * saved(err) — що показати, коли портал мовчить понад SILENCE_MS (байдуже, на цей запит чи на той, що попереду в черзі); нічого показати — null або
    * помилка: тоді чекаємо далі, до межі запиту. Повертає { got } — результат run або { copy, err } — збережене й причину.
    */
@@ -337,7 +338,8 @@ export class RadaClient {
     for (;;) {
       let job = this._jobs.get(key);
       const own = !job;
-      if (own) this._jobs.set(key, (job = { answer: null, asked: [], waiting: 0, sent: false }));
+      if (own) this._jobs.set(key, (job = { answer: null, asked: [], waiting: 0, sent: false, lanes: new Set(), item: null }));
+      this._join(job, currentKey() ?? '');
       job.asked.push(mayRetry);
       job.waiting++;
       if (own) {
@@ -476,9 +478,7 @@ export class RadaClient {
 
   /** Скільки запитів чекає в черзі до порталу (для /health). */
   queueLength() {
-    let n = 0;
-    for (const q of this._lanes.values()) n += q.length;
-    return n;
+    return new Set([...this._lanes.values()].flat()).size; // спільний запит стоїть у кількох підчергах, а піде один раз
   }
 
   /** Чи вільна черга для збирання запасу: чужого запиту немає ні в черзі, ні в дорозі, і людина не просила щойно. */
@@ -512,17 +512,28 @@ export class RadaClient {
    * Ставить запит у чергу: одночасно виконується лише один. Підчерга — на кожен ключ (lane), наступний запит
    * береться по колу між ключами, тож довга перевірка однієї людини затримує іншу на один-два запити,
    * а не на всю перевірку. Для одного ключа порядок — як був (першим прийшов — першим пішов).
+   * job — спільний запит (_ask): він стоїть у підчергах усіх, хто його просив, а виконується один раз.
    */
-  _enqueue(fn, lane = '') {
+  _enqueue(fn, lane = '', job = null) {
     return new Promise((resolve, reject) => {
-      let q = this._lanes.get(lane);
-      if (!q) {
-        q = [];
-        this._lanes.set(lane, q);
-      }
-      q.push({ fn, resolve, reject });
+      const item = { fn, resolve, reject, taken: false };
+      if (job) job.item = item;
+      for (const name of new Set([lane, ...(job?.lanes ?? [])])) this._line(name, item);
       this._pump();
     });
+  }
+
+  _line(lane, item) {
+    const q = this._lanes.get(lane);
+    if (q) q.push(item);
+    else this._lanes.set(lane, [item]);
+  }
+
+  /** До спільного запиту долучився ще хтось: якщо запит досі в черзі, він стає і в його підчергу. */
+  _join(job, lane) {
+    if (job.lanes.has(lane)) return;
+    job.lanes.add(lane);
+    if (job.item && !job.item.taken) this._line(lane, job.item);
   }
 
   async _pump() {
@@ -534,9 +545,15 @@ export class RadaClient {
         if (first.done) break;
         const [lane, q] = first.value;
         const job = q.shift();
+        job.taken = true;
         // Підчерга йде в кінець кола (або зникає, якщо порожня).
         this._lanes.delete(lane);
         if (q.length) this._lanes.set(lane, q);
+        for (const [name, others] of this._lanes) {
+          const rest = others.filter((item) => !item.taken); // спільний запит стояв і в чужих підчергах
+          if (!rest.length) this._lanes.delete(name);
+          else if (rest.length < others.length) this._lanes.set(name, rest);
+        }
         try {
           job.resolve(await job.fn());
         } catch (err) {
@@ -771,7 +788,7 @@ export class RadaClient {
       if (res.status === 404) throw new RadaError('not_found', 'Не знайдено (404).', 404);
       if (res.status >= 400) throw new RadaError('http', `Портал повернув помилку HTTP ${res.status}.`, res.status);
       return res;
-    }, key ?? '');
+    }, key ?? '', job);
     if (preload) return answer;
     this._hurryPreload();
     return answer.finally(() => (this._othersAt = Date.now()));

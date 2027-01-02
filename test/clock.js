@@ -85,8 +85,10 @@ export function virtualClock(at, { busy = () => false } = {}) {
       calm = busy() || process.getActiveResourcesInfo().some((x) => /^(?:FSReq|ZLIB)/i.test(x)) ? 0 : calm + 1;
     }
   };
-  /** Один крок: до найближчого таймера, не далі за until. false — таймерів до того часу немає. */
-  const step = async (until = Infinity) => {
+  /** Один крок: до найближчого таймера, не далі за until. false — таймерів до того часу немає. Кілька timed водночас ходять по черзі (done — уже не треба). */
+  let turn = Promise.resolve();
+  const step = (until = Infinity, done = () => false) => (turn = turn.then(() => done() || walk(until)));
+  const walk = async (until) => {
     const [next] = [...timers.values()].sort((a, b) => a.at - b.at || a.id - b.id);
     if (!next || next.at > until) return false;
     timers.delete(next.id);
@@ -110,7 +112,7 @@ export function virtualClock(at, { busy = () => false } = {}) {
       let out = null;
       Promise.resolve(fn()).then((value) => (out = { value, ms: now - from }), (error) => (out = { error, ms: now - from }));
       await settle();
-      while (!out) if (!(await step())) throw new Error('годинник став: чекати нема на що, а відповіді немає');
+      while (!out) if (!(await step(Infinity, () => Boolean(out)))) throw new Error('годинник став: чекати нема на що, а відповіді немає');
       return out;
     },
     /** Час іде, доки є чого чекати: фонові запити доходять кінця. */

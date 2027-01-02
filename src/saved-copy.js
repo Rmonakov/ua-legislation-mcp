@@ -13,7 +13,7 @@ import { REFUSAL_ASSISTANT_ACT } from './portal-pause.js';
 export const isOutage = (err) => err?.name === 'RadaError' && (err.kind === 'network' || err.status >= 500);
 /**
  * Запит пішов, а портал мовчить понад 20 секунд (#303): людина дістає збережене, а запит доходить у фоні. Чи портал справді не працює, ще невідомо, тож і
- * не кажемо цього: лише те, що було. Помилка з полем slow (RadaClient._silence).
+ * не кажемо цього: лише те, що було. Помилка з полем slow (її створює RadaClient._wait).
  */
 export const SLOW = `Портал Ради не відповів за ${SILENCE_MS / 1000} секунд`;
 const PORTAL_REFUSES = 'Сервер справний: нових даних зараз не віддає портал.';
