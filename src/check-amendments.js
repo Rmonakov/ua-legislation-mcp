@@ -280,7 +280,7 @@ export async function futureCheck({ client, a, doc, overBudget, mayRetry, copies
     if (!withEid.length) continue;
     const late = overBudget();
     if (late === true) copies?.late();
-    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date), copies?.down) && late; // true — час, рядок — чому портал більше не питаємо
+    const over = !cardCopy(a.summary.copy) && !client.hasText(a.nreg, String(e.date), copies?.downTexts) && late; // true — час, рядок — чому портал більше не питаємо
     if (over) {
       f.error = over === true ? LATE_FUTURE : saysRefused(over) ? REFUSED_SHORT : `не перевірено: ${firstSentence(over)}`;
       continue;

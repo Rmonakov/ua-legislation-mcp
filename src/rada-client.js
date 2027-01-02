@@ -931,7 +931,7 @@ export class RadaClient {
 
   /**
    * Чи віддасть getText цю редакцію без запиту до порталу: текст є в кеші, і його не треба оновити або зараз однаково не можна. down — збій, після якого
-   * в цьому виклику портал уже не питаємо (Copies.down): оновити текст теж нема як.
+   * в цьому виклику портал уже не питаємо (Copies.downTexts): оновити текст теж нема як.
    */
   hasText(nreg, edition, down = null) {
     if (!edition) return false;
@@ -976,7 +976,7 @@ export class RadaClient {
   /**
    * Чому свіжого тексту замість збереженого зараз не просимо: пауза після 429, ліміт, квота або нещодавня невдача — { reason, when }, де when —
    * коли сервер спробує знову; null — можна просити. refused — відмова (діє, навіть якщо пауза після 429 вже минула) чи збій у цьому самому виклику, після
-   * якого портал у ньому вже не питаємо (Copies.refused, Copies.down).
+   * якого портал у ньому вже не питаємо (Copies.refused, Copies.downTexts).
    * lost — свіжого тексту не буде через збій або відмову (copyAllowed), а не через ваду самої редакції.
    */
   _refreshHeld(file, refused = null) {
@@ -1037,7 +1037,7 @@ export class RadaClient {
       const saved = { text: cached.toString('utf8'), edition: ed, card, fromCache: true };
       const old = this._textAge(file, ed, () => (card.savedCopy?.listed ? null : card)); // у записі переліку історії редакції немає
       if (!old) return saved;
-      const held = card.savedCopy ? { reason: downReason(card.savedCopy), lost: true } : this._refreshHeld(file, copies?.refused ?? copies?.down);
+      const held = card.savedCopy ? { reason: downReason(card.savedCopy), lost: true } : this._refreshHeld(file, copies?.refused ?? copies?.downTexts);
       if (held) return { ...saved, stale: this._stale(nreg, ed, old, held) };
       const { text, reason, stop, lost, error } = await this._sharedRefresh(file, nreg, ed, card, listed);
       copies?.heard(error);

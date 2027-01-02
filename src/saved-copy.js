@@ -76,6 +76,14 @@ export class Copies {
     return this._streak >= 2 || this._over ? this._last : null;
   }
 
+  /**
+   * Те саме для збереженого тексту, який відтоді міг змінитися: оновити його нема як, лише поки портал не відповідає (silent). Після збою на картці
+   * down тримається, доки портал не віддасть іншої картки, а тексти він міг уже віддавати — тоді свіжий просимо.
+   */
+  get downTexts() {
+    return this.silent ? this.down : null;
+  }
+
   /** Помилка, через яку картку цього акта беремо з копії без запиту; null — портал треба питати. */
   failure(nreg) {
     return this._acts.get(nreg) || this.refused || this.down;
@@ -158,7 +166,7 @@ export function fromCopy(client, nreg, copies, late = () => false, edition = nul
   const over = late();
   if (over) copies.late();
   const card = client.peekCard(nreg, copies);
-  const saved = Boolean(card?.savedCopy || (card && edition && copies.down && client.hasText(nreg, edition(card), copies.down)));
+  const saved = Boolean(card?.savedCopy || (card && edition && copies.downTexts && client.hasText(nreg, edition(card), copies.downTexts)));
   if (saved && (copies._over || (over && !card.savedCopy))) copies.rescued.add(nreg); // акт із простроченою карткою після збою на картці брали й раніше — його запитів не більшає
   return saved;
 }

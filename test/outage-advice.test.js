@@ -291,6 +291,40 @@ test('check_project: свіжий текст не вдалося записат�
   assert.ok(res.rep.table.blocks[0].result.checked > 0);
 });
 
+test('портал не віддав однієї картки, а далі знову віддає тексти — застарілий текст іншого акта просимо свіжий, а не беремо зі збереженого', async () => {
+  for (const changed of [true, false]) {
+    for (const tool of ['check_amendments', 'check_project']) {
+      const w = await world({ saved: [other(RENEWED)], fresh: [other(RENEWED)], cards: [other(23)], changed });
+      fake.state.fail[cardOf(other(21))] = [504, 504];
+      const r = await TOOLS[tool]({ ...w, text: changesTo([21, 23, RENEWED]) });
+      assert.ok(paths().some((p) => p.startsWith(`/laws/show/${other(RENEWED)}/`)), `${tool}: ${paths().join(' ')}`);
+      assert.doesNotMatch(r.text, new RegExp(`${other(RENEWED)}[^\n]*збережено`, 'u'), r.text);
+    }
+  }
+});
+
+test('одна швидка помилка 500 на картці, коли часу вже немає: давнього тексту іншого акта не беремо, порада «повторіть» лишається', async () => {
+  for (const tool of ['check_amendments', 'check_project']) {
+    const w = await world({ saved: [other(RENEWED)], fresh: [other(RENEWED)], budgetMs: 5000 });
+    fake.state.fail[cardOf(other(21))] = [500];
+    const r = await TOOLS[tool]({ ...w, text: changesTo([21, RENEWED]) });
+    assert.match(r.text, NOW, r.text);
+    assert.doesNotMatch(r.text, /коли портал запрацює/u);
+  }
+});
+
+test('check_project: на диску лише давня картка, а щойно отриманого записати не вдалося — перевірене лишається', async () => {
+  const w = await world({ saved: [other(24)], bare: [other(24)], budgetMs: 20000 });
+  w.client._writeCached = () => false;
+  const turn = w.client._waitTurn;
+  w.client._waitTurn = async () => {
+    await turn();
+    if (paths().includes(textPath(other(24)))) fake.state.down = 504; // текст № 24 уже віддав — і замовк на посиланнях
+  };
+  const res = await checkProject({ ...w, text: changesTo([24, 22, 23]) });
+  assert.deepEqual(res.rep.results.map((x) => x.r.status), ['ok', 'not_checked', 'not_checked'], `${JSON.stringify(statuses(res.rep))} ${paths().join(' ')}`);
+});
+
 test('check_project: збережений текст застарів, а свіжого портал не дав — це теж «через збій»', async () => {
   for (const [saved, line] of [
     [[], /^Перевірку не завершено: перевірено 0 з 2 актів; портал Ради зараз не відповідає, тож решту \(2\) не перевірено — повторіть перевірку пізніше, коли портал запрацює; /mu],

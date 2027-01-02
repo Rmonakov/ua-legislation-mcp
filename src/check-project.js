@@ -142,7 +142,7 @@ function meter(client) {
     hasText: (nreg, edition, down) => client.hasText(nreg, edition, down),
     estimateWaitMs: (requests) => client.estimateWaitMs?.(requests) ?? 0,
     getCard: (nreg, opts) => guard(nreg, Boolean(peek(nreg, opts)), () => client.getCard(nreg, opts)),
-    getText: (nreg, edition, opts) => guard(`${nreg}@${edition}`, Boolean(peek(nreg, opts)) && (client.hasText(nreg, edition, opts?.copies?.down) || Boolean(peek(nreg, opts).savedCopy)), () => client.getText(nreg, edition, opts)),
+    getText: (nreg, edition, opts) => guard(`${nreg}@${edition}`, Boolean(peek(nreg, opts)) && (client.hasText(nreg, edition, opts?.copies?.downTexts) || Boolean(peek(nreg, opts).savedCopy)), () => client.getText(nreg, edition, opts)),
   };
   /** Те саме, але лише з диска: чого там немає, на те — помилка, яку портал уже дав у цьому виклику, а не новий запит. */
   const onDisk = (what, cached, call, refusal) => (cached ? call() : Promise.reject(m.failed.get(what) ?? refusal));
@@ -189,9 +189,13 @@ export async function checkProject({
     }
     rep = await checkAmendments({ ...common, ...(nowDown ? { savedOnly: true } : { client: portal.offline(refusal) }), text, table, budgetMs: Infinity });
     // Чого немає на диску, на те вдруге відповідь одна — відмова. Причину, відому з першого разу (404, на дату акта ще не було), лишаємо.
-    const known = (nreg) => rep.acts.get(nreg)?.skipped && (first.acts.get(nreg)?.error || first.acts.get(nreg)?.noEdition || (nowDown && first.acts.get(nreg)?.results));
+    // Після збою те саме й з уже перевіреним: щойно прочитаного могло й не записатися на диск.
+    const known = (nreg) => {
+      const [was, a] = [first.acts.get(nreg), rep.acts.get(nreg)];
+      return (a?.skipped && (was?.error || was?.noEdition)) || (nowDown && was?.results && !a?.results);
+    };
     rep.results = rep.results.map((x) => (known(x.nreg) && first.results.find((y) => y.ins.n === x.ins.n)) || x);
-    if (nowDown && rep.table) rep.table.blocks = rep.table.blocks.map((b, k) => (known(b.nreg) ? first.table.blocks[k] : b)); // щойно прочитаного могло й не записатися на диск
+    if (nowDown && rep.table) rep.table.blocks = rep.table.blocks.map((b, k) => (known(b.nreg) ? first.table.blocks[k] : b));
     for (const [nreg, a] of first.acts) if (known(nreg)) rep.acts.set(nreg, a);
     // Майбутні редакції так само: чому не порівняно з першого разу, знаємо точніше.
     if (nowDown) for (const a of rep.acts.values()) a.future = a.future?.map((f) => (LATE.test(f.error || '') && first.acts.get(a.nreg)?.future?.find((x) => x.label === f.label)) || f);
