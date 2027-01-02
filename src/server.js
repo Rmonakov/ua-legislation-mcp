@@ -849,6 +849,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
         const copies = new Copies();
         const saved = [];
         let failed = 0;
+        let silent = 0; // з них портал лише промовчав 20 секунд: що він не працює, не кажемо
         const refusals = new Map(); // чому портал не віддав картки (refusalShort) → скільки таких актів
         const mayRetry = retryInBudget({ client, started: Date.now(), budgetMs: checkBudget(client) });
         for (const [k, a] of acts.entries()) {
@@ -886,6 +887,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             out.push(lines.join('\n'));
           } catch (err) {
             if (isOutage(err)) failed += 1;
+            if (err?.slow) silent += 1;
             const why = refusalShort(err);
             if (why) refusals.set(why, (refusals.get(why) ?? 0) + 1);
             const again = err?.kind === 'rate_limited' ? '' : `повторіть перевірку ${err?.status === 403 ? 'пізніше' : 'за кілька хвилин'} або `;
@@ -895,7 +897,7 @@ export function createMcpServer({ client, index, links = null, compat = false, o
             out.push(`${a.nreg} — не вдалося перевірити: ${err.message}${refused}`);
           }
         }
-        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', failed ? `не вдалося перевірити, бо ${copies.slow ? downWhy('slow') : 'портал не відповідає'}: ${failed}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
+        const outage = [saved.length ? `за збереженою копією (чи немає новіших редакцій, не перевірено): ${saved.length}` : '', silent ? `не вдалося перевірити, бо ${downWhy('slow')}: ${silent}` : '', failed > silent ? `не вдалося перевірити, бо портал не відповідає: ${failed - silent}` : '', ...[...refusals].map(([why, n]) => `не вдалося перевірити, бо ${why}: ${n}`)].filter(Boolean).map((x) => `; ${x}`).join('');
         return ok([...(saved.length ? [copiesLine(saved, acts.length)] : []), `Перевірено актів: ${acts.length - failed - [...refusals.values()].reduce((s, n) => s + n, 0)}; змінилось: ${changed}${outage}.`, '', ...out].join('\n'));
       } catch (err) {
         return fail(err);

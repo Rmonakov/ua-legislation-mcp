@@ -333,6 +333,20 @@ test('інша людина просить той самий акт, що сто
   assert.deepEqual(paths(), [A, B, ORDER, C].map(cardPath));
 });
 
+test('двоє чекають на той самий акт, а портал віддав 504: повтор один і стоїть у чергах обох; у довжині черги він рахується раз', async () => {
+  const s = await world();
+  fake.state.fail[cardPath(A)] = [late(15, 504)];
+  const ask = (key, nreg) => runWithKey(key, () => s.client.getCard(nreg, { copies: new Copies() }));
+  const all = [...[A, B, C, ORDER].map((n) => ask('перший', n)), ask('другий', A)];
+  await clock.pass(10 * SEC);
+  assert.equal(s.client.queueLength(), 3, 'A — у дорозі, у черзі B, C і ORDER');
+  await clock.pass(6 * SEC); // 504 прийшло, B уже відповів, C чекає паузи
+  assert.equal(s.client.queueLength(), 2, 'ORDER і один повтор A, хоч він у чергах обох');
+  await clock.drain();
+  assert.deepEqual((await Promise.all(all)).map((c) => c.nreg), [A, B, C, ORDER, A]);
+  assert.deepEqual(paths(), [A, B, C, A, ORDER].map(cardPath), 'без черги другого повтор ішов би останнім');
+});
+
 // ─── Копії показати не можна — чекаємо, як і раніше ────────────────────────
 
 test('копії немає: чекаємо відповіді хоч 90 секунд, а тайм-аут — через 120', async () => {
@@ -436,6 +450,20 @@ test('check_act_editions: акт без збереженої копії пита
   assert.deepEqual(paths(), [cardPath(A), cardPath(C)]);
   assert.match(textOf(value), /за збереженою копією[^\n]*: 2\./u);
   assert.match(textOf(value), /923-2021-п — Вигадане питання 23[^]*Змін немає/u);
+});
+
+test('check_act_editions: портал мовчав, а потім відповів — у підсумку справжня причина, а не «портал не відповідає»', async () => {
+  const { acts } = fake.state;
+  const newer = { poddat: 20261201, eds: [{ datred: Number(ED) }, { datred: 20261201, pidstava: '1-2026-п' }] };
+  fake.state.docTxt = docsOf({ ...acts, [B]: { card: { ...acts[B].card, ...newer } } });
+  const s = await world({ saved: [A, B] });
+  mute(cardPath(A));
+  const { value } = await s.timed('check_act_editions', { acts: [A, B, C].map((nreg) => ({ nreg, edition: ED })) });
+  const text = textOf(value);
+  assert.match(text.split('\n').find((l) => l.startsWith('Перевірено актів')), /не вдалося перевірити, бо портал Ради не відповів за 20 секунд: 1/u);
+  assert.doesNotMatch(text, DEAD);
+  await clock.drain();
+  assert.deepEqual(paths(), [cardPath(A), cardPath(C)]);
 });
 
 test('свіжа картка прийшла посеред виклику: до його кінця — та сама копія, новий виклик бере свіжу', async () => {
