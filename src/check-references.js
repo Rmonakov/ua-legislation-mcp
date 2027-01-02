@@ -597,7 +597,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
       const key = `${a.nreg}@${e.date}`;
       if (!oldTexts.has(key)) {
         const cached = cardCopy(a.summary.copy) || client.hasText?.(a.nreg, e.date, copies.down); // за копією запиту не буде: є текст у кеші або відмова
-        if (!cached && (stopReason || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
+        if (!cached && (stopReason || copies.rescued.has(a.nreg) || ((fetched > 0 || mayOverrun !== true) && now() - started + (client.estimateWaitMs?.(1) ?? 0) > budgetMs))) {
           q.result.oldSkipped = true;
           break;
         }
@@ -677,7 +677,7 @@ export async function checkReferences({ text, date = null, client, index, dicts 
     euActs: found.euActs,
     indexDate: index.loadedFrom || null,
     coverage: coverageOf(text),
-    outage: Boolean(copies.outage), // остання відповідь порталу — збій: решту варто перевірити пізніше, а не зараз
+    outage: copies.silent, // портал не відповідає: решту варто перевірити пізніше, а не зараз
   };
 }
 

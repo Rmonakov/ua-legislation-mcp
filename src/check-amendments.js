@@ -85,8 +85,9 @@ export function unreadTail(acts, { done, tool, said, outage = false }) {
  * @param {object|null} p.dicts — довідники typ, organs
  * @param {number} p.budgetMs — скільки часу можна чекати на нові запити до порталу
  * @param {Copies} [p.copies] — збої порталу в цьому виклику (saved-copy.js); для check_project — спільні з іншими перевірками
+ * @param {boolean} [p.savedOnly] — портал не відповідає, і питати його вже не будемо: що збережено — перевіряємо, решта — «не вистачило часу»
  */
-export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, copies = new Copies({ listed: !date }), onProgress = () => {}, now = () => Date.now() }) {
+export async function checkAmendments({ text, table = null, date = null, client, index, dicts = null, budgetMs = 40000, copies = new Copies({ listed: !date }), savedOnly = false, onProgress = () => {}, now = () => Date.now() }) {
   const started = now();
   // missed — і рядки, схожі на зміни, яких розбір не показав: «не розібрано», а не мовчки (правило 8 CLAUDE.md).
   const { instructions } = parseInstructions(text, { codes: index.codes(), missed: true });
@@ -187,7 +188,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // (перший акт виклику — завжди). Потрібні запити: картка, якщо її немає в кеші, і текст редакції.
   const wouldOverrun = (a) => now() - started + (client.estimateWaitMs?.((client.peekCard(a.nreg) ? 0 : 1) + 1) ?? 0) > budgetMs;
   const mayRetry = retryInBudget({ client, started, budgetMs, now }); // повтор після помилки порталу — теж у межах бюджету
-  for (const { a, cached: inCache, late } of withLate(order, acts.values(), copies)) {
+  for (const { a, cached: inCache, late = savedOnly } of withLate(order, acts.values(), copies)) {
     onProgress(done, order.length, `Перевірка змін: ${a.doc.title.slice(0, 80)}`);
     // Після відмови старий збережений текст свіжим не замінити — він теж уже без запиту.
     const cached = inCache || (stopReason && isCached(a)) || fromSaved(client, a.nreg, copies, (card) => editionOf(summarizeCard(card)), () => wouldOverrun(a)); // портал не відповідає чи відмовив — копія запиту не потребує
@@ -208,7 +209,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
           a.results = applyAll(doc, a.list, { edition: a.edition });
           // Частину змін до акта сервер не застосував: і серед розібраних, і серед рядків, не прив'язаних до жодного акта.
           a.unapplied = a.list.some((ins, k) => a.results[k]?.status !== 'ok') || unbound.length > 0;
-          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || late || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
+          a.future = await futureCheck({ client, a, doc, overBudget: () => stopReason || late || copies.rescued.has(a.nreg) || overBudget(), mayRetry: mayRetry(), copies, onStop: (why) => (stopReason = why) });
           // Нові елементи, номер яких сервер доповнив («17 .» → «17¹.», #291): таблицю могли скопіювати з того самого PDF.
           const torn = a.results.flatMap((r) => r.tornNums || []);
           // Новий елемент, місце якого перевіряє людина (#294): текст його відомий, а місця звірка таблиці не порівнює — тож звіряємо й ці абзаци.
@@ -261,7 +262,7 @@ export async function checkAmendments({ text, table = null, date = null, client,
   // За порядком рядків: рядки, схожі на зміни, яких розбір не показав (missed), мають номери після розібраних, а людині — і в
   // check_amendments, і в таблиці, наслідках змін, check_project — їх треба бачити на своєму місці.
   const sorted = [...results.values()].sort((x, y) => x.ins.line - y.ins.line || x.ins.n - y.ins.n);
-  return settleOutage({ date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason }, copies.outage);
+  return settleOutage({ date, table: tbl ? { ...tbl, unresolved: tableUnresolved } : null, instructions, results: sorted, acts, unresolvedActs, indexDate: index.loadedFrom || null, stopReason }, copies.silent);
 }
 
 /**

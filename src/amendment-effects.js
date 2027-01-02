@@ -146,7 +146,7 @@ export async function checkAmendmentEffects({
         l.stopped++;
         continue;
       }
-      if (!inCache && (mayOverrun === null ? overBudget() || (fetched > 0 && wouldOverrun(need)) : (fetched > 0 || !mayOverrun) && wouldOverrun(need))) {
+      if (!inCache && (copies.rescued.has(e.nreg) || (mayOverrun === null ? overBudget() || (fetched > 0 && wouldOverrun(need)) : (fetched > 0 || !mayOverrun) && wouldOverrun(need)))) {
         l.skipped++;
         late.push({ e, d });
         continue;
@@ -168,7 +168,7 @@ export async function checkAmendmentEffects({
     e.linked.skipped--;
     await review(e, d);
   }
-  return { date, rep, acts, stopReason, stopKind, outage: Boolean(copies.outage), limits: { perAct: perActLimit, total: totalLimit } };
+  return { date, rep, acts, stopReason, stopKind, outage: copies.silent, limits: { perAct: perActLimit, total: totalLimit } };
 }
 
 /** Поточна редакція документа: з картки (якщо є) або з переліку документів. */

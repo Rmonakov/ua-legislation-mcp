@@ -58,11 +58,22 @@ export class Copies {
     this._streak = 0;
     this._last = null;
     this.outage = null; // збій, яким закінчився останній запит цього виклику — байдуже, картки чи тексту; портал щось відповів — null
+    this._over = false; // час вийшов, поки портал не відповідав на запит тексту: далі — лише збережене (late)
+    this.rescued = new Set(); // акти (nreg), на які часу вже не було, — узято зі збереженого; нових запитів через них не робимо
+    this._fails = 0; // збої поспіль: мовчання, 504 і 500–503 після повтору важать за два
+  }
+
+  /**
+   * Чи радити повторити пізніше, а не зараз (#299): портал мовчить, віддає 504 або помилився двічі поспіль. Одна швидка помилка 500, 502 чи 503, на повтор
+   * якої забракло часу, — ще не збій: наступний виклик почне з неї, і здебільшого вона минає.
+   */
+  get silent() {
+    return Boolean(this.outage) && this._fails >= 2;
   }
 
   /** Збій, після якого решту в цьому виклику беремо зі збереженого, не питаючи; null — портал ще питаємо. */
   get down() {
-    return this._streak >= 2 ? this._last : null;
+    return this._streak >= 2 || this._over ? this._last : null;
   }
 
   /** Помилка, через яку картку цього акта беремо з копії без запиту; null — портал треба питати. */
@@ -78,6 +89,8 @@ export class Copies {
   /** Чим закінчився запит до порталу: err — помилка, без неї — дані отримано. */
   heard(err = null) {
     this.outage = isOutage(err) ? err : null;
+    if (!this.outage) this._over = false;
+    this._fails = this.outage ? this._fails + (err.kind === 'network' || err.status === 504 || err.retried ? 2 : 1) : 0;
     if (err) this.refuse(err);
   }
 
@@ -114,8 +127,9 @@ export class Copies {
    * тексту, однаково (#299): збій на тексті теж забирає весь час.
    */
   late() {
+    if (this._streak) this._streak = 2;
+    else if (this.outage) this._over = true;
     if (this.outage) this._last = this.outage;
-    if (this.outage || this._streak) this._streak = 2;
   }
 
   /**
@@ -143,7 +157,9 @@ export function fromCopy(client, nreg, copies, late = () => false, edition = nul
   if (!copies.active) return false;
   if (late()) copies.late();
   const card = client.peekCard(nreg, copies);
-  return Boolean(card?.savedCopy || (card && edition && copies.down && client.hasText(nreg, edition(card), copies.down)));
+  const saved = Boolean(card?.savedCopy || (card && edition && copies.down && client.hasText(nreg, edition(card), copies.down)));
+  if (saved && copies._over) copies.rescued.add(nreg);
+  return saved;
 }
 
 /**
@@ -174,6 +190,7 @@ export function* withLate(order, acts, copies) {
   if (left.length) copies.late(); // пропущених немає — час, може, ще є: попередні редакції для цитат питаємо, як завжди
   for (const a of left) {
     const again = { a: Object.assign(a, { skipped: null }), cached: false, late: true };
+    copies.rescued.add(a.nreg);
     order.push(again);
     yield again;
   }
@@ -286,7 +303,7 @@ const textLine = (t, nreg, edition) =>
 // ─── На решту не вистачило часу, бо портал не відповідає (задача 299) ───────
 
 /**
- * Чому решту не перевірено, коли час виклику забрав портал, що не відповідає (outage у результатах перевірок = Copies.outage наприкінці виклику). Повторити
+ * Чому решту не перевірено, коли час виклику забрав портал, що не відповідає (outage у результатах перевірок = Copies.silent наприкінці виклику). Повторити
  * зараз не радимо — звіт був би той самий; слів «в цьому виклику» теж не пишемо: навички кажуть асистентові викликати після них ще раз.
  */
 export const DOWN_WHY = 'портал Ради зараз не відповідає';

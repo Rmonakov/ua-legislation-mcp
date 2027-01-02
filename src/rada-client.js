@@ -985,7 +985,8 @@ export class RadaClient {
     const limit = this._limitError(currentKey());
     if (!failed && !refusal && !limit) return null;
     const until = Math.max(failed ? failed.at + REFRESH_PAUSE_MS : 0, refusal?.pause?.until ?? 0);
-    return { reason: failed?.reason ?? firstSentence((refusal || limit).message), when: nextText(limit ? null : until), lost: failed ? failed.lost : true };
+    const when = !limit && !until && isOutage(refusal) ? null : nextText(limit ? null : until); // після збою в цьому виклику наступний спитає одразу
+    return { reason: failed?.reason ?? firstSentence((refusal || limit).message), when, lost: failed ? failed.lost : true };
   }
 
   /** Старий текст: { stale } — показати з позначкою; картка вже показує, що редакцію змінено, — помилка: за таким текстом висновків не роблять (правило 8). */
